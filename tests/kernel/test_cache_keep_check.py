@@ -2,18 +2,21 @@
 """Tests of the keep courses' check (cache_keep_check.py, M3.10): a
 course directory made here as cache-keep-record.sh is to leave it, from a
 daemon and an agent whose `rebase --keep-local` works as the plan says,
-reads every line as the course's expected() says once the section FILL
-IN LATER is filled (FILLED below); each pin is then shown to catch a
-fault planted in what the daemon or the agent did, each premise not met
-is ERROR and not a verdict, each control reads CAUGHT only by its own
-rule, and, with the section as it is in the check (nothing fixed yet), a
-build that does not offer a hook, a plant or `--keep-local`, or a
-format not fixed, reads WAITING and never ok. No kernel, no daemon.
+reads every line as the course's expected() says, with the section FILL
+IN LATER as the check has it (filled from #285: class Fixed pins each
+value against the daemon's own words and formats) and with a filled copy
+of other forms (FILLED below); each pin is then shown to catch a fault
+planted in what the daemon or the agent did, each premise not met is
+ERROR and not a verdict, each control reads CAUGHT only by its own rule,
+and, with the section emptied (UNFIXED), a build that does not offer a
+hook, a plant or `--keep-local`, or a format not fixed, reads WAITING and
+never ok. No kernel, no daemon.
 
 Run: python3 tests/kernel/test_cache_keep_check.py
 """
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,17 +46,40 @@ def sha(n):
     return f'{n:064x}'
 
 
+def dry_run(head, absent, upload, needed, found):
+    """A keep's dry run as rebase.rs prints it (REAL's form), with FILLED's form after it."""
+    return (f'head {head}\nhead_parent {B0}\nbase {B0}\npending none\nrow none\nlease none\n'
+            f'held_copies_bytes 8192\npresent_bytes {SIZE - absent}\nabsent_bytes {absent}\n'
+            f'first_cut_upload_bytes {upload}\nfree_needed_bytes {needed}\nfree_found_bytes {found}\n'
+            f'chain_to_ancestor none\nhistory none\nliveness_warning the first cut is whole\n'
+            f'other_writer none\napprove skyzfsd rebase --keep-local --onto {head} --yes\n'
+            f'upload_bytes {upload}\nspace_needed {needed}\nspace_found {found}\n')
+
+
 FILLED_WORDS = {k: (v if v is not None else f'refused for {k}') for k, v in ck.WORDS.items()}
 FILLED = ck.Spec(
     dry_run={'head': r'^head (\S+)$', 'absent_bytes': r'^absent_bytes (\d+)$', 'upload_bytes': r'^upload_bytes (\d+)$',
              'space_needed': r'^space_needed (\d+)$', 'space_found': r'^space_found (\d+)$'},
     batch_line=r'^skyzfsd: test hook: batch \d+ firmed$',
     kills=(('record', 'before_r3'), ('begun', 'before_r3'), ('fetch:1', 'before_r3'), ('firm', 'before_r3'),
-           ('copies', 'r3_on'), ('rebased', 'r3_on'), ('removed', 'done')),
+           ('copies', 'r3_on'), ('rebased', 'r3_on'), ('removed', 'done'), ('abort', 'abort')),
     plants={'base_early': ('keep-base-early', 'keep-k3-unchecked'), 'evict_early': ('keep-evict-early',),
             'copies_first': ('keep-copies-first',), 'refuse': ('keep-refuse-unchecked',), 'rule': ('rule-any-row',)},
     words=FILLED_WORDS)
-NOTHING_FIXED = ck.Spec()
+REAL = ck.Spec()
+
+
+def unfixed():
+    """The section FILL IN LATER with nothing fixed."""
+    spec = ck.Spec()
+    spec.dry_run = spec.batch_line = spec.kills = None
+    spec.plants = {k: None for k in ck.PLANTS}
+    spec.words = {k: None for k in ck.WORDS}
+    spec.new_keys = {}
+    return spec
+
+
+NOTHING_FIXED = unfixed()
 FILES = {'home.img': 'a1', 'present.map': 'b2', 'remote': 'c3', 'lock': 'd4', 'volume.start': 'e5',
          'copies.img': 'f6', 'intent.map': '17', 'volume': '28', 'rebase.record': None}
 BLOCK_TABLE = {'h_only': (40960, sha(1), sha(2)), 'both': (81920, sha(3), sha(4)),
@@ -77,10 +103,11 @@ class NodeB:
         return seen
 
 
-def features(spec):
-    names = list(ck.GATE) + ['abort', 'kill:fetch']
-    names += [ck.kill_feature(p) for p, _ in spec.kills or ()]
-    names += [f'plant:{n}' for v in spec.plants.values() for n in v or ()]
+def features(*specs):
+    names = list(ck.GATE) + ['agent:keep-local', 'abort', 'kill:fetch']
+    for spec in specs:
+        names += [ck.kill_feature(p) for p, _ in spec.kills or ()]
+        names += [f'plant:{n}' for v in spec.plants.values() for n in v or ()]
     return ''.join(f'offered {n}\n' for n in dict.fromkeys(names))
 
 
@@ -94,7 +121,7 @@ class Course:
         os.makedirs(self.k)
         self.w('course.txt', name + '\n')
         self.w('verdicts.tsv', '')
-        self.w('features.txt', features(FILLED))
+        self.w('features.txt', features(FILLED, REAL))
         getattr(self, name.replace('-', '_'))()
 
     def w(self, fn, text):
@@ -143,8 +170,7 @@ class Course:
         w = self.w
         self.stop_and_move()
         self.refusal('kk_dry_run', 2, FILLED_WORDS['kk_dry_run'])
-        w('kk_dry_run.out', f'head {H}\nabsent_bytes {SIZE - PRESENT * 4096}\nupload_bytes {SIZE}\n'
-                            f'space_needed {3 * SIZE}\nspace_found {9 * SIZE}\n')
+        w('kk_dry_run.out', dry_run(H, SIZE - PRESENT * 4096, SIZE, 3 * SIZE, 9 * SIZE))
         self.keep()
         w('header-kept.tsv', header(version=4, mark='rebased', base=H, approved_head=H, slots=8, slots_used=8,
                                     present_blocks=BLOCKS, firm_blocks=BLOCKS, tentative_blocks=0))
@@ -194,7 +220,6 @@ class Course:
 
     def kkeep_kills(self):
         w = self.w
-        w('header-stop.tsv', header(base=B0, present_blocks=PRESENT))
         w('kills.txt', ''.join(f'{p}\n' for p, _ in self.spec.kills or ()))
         for point, phase in self.spec.kills or ():
             self.kill_row(point, phase)
@@ -203,12 +228,13 @@ class Course:
 
     def kill_row(self, point, phase):
         w, s = self.w, f'kx_{ck.slug(point)}'
+        w(f'header-{s}-stop.tsv', header(base=B0, present_blocks=PRESENT))
         w(f'{s}_kill.rc', '137\n')
         w(f'{s}_kill.err', f'skyzfsd: test hook --kill-at-rebase: killed {point}\n')
         w(f'{s}_kill.out', '')
         if phase != 'done':
             self.refusal(f'{s}_start', 13, FILLED_WORDS['kx_start'], start=True)
-        if phase == 'before_r3':
+        if phase in ('before_r3', 'abort'):
             w(f'{s}_abort.rc', '0\n')
             w(f'header-{s}-abort.tsv', header(base=B0, versions='3,4,4'))
             w(f'files-{s}-abort.txt', 'copies.img\nhome.img\nintent.map\npresent.map\nvolume.start\n')
@@ -218,6 +244,8 @@ class Course:
                 w(f'{label}.sha256', f'{sha(7)}  a\n')
         elif phase == 'r3_on':
             self.refusal(f'{s}_abort', 2, FILLED_WORDS['kx_abort_past'])
+        if phase == 'abort':
+            return
         if phase == 'done':
             self.refusal(f'{s}_rerun', 12, FILLED_WORDS['kx_again'])
         else:
@@ -241,7 +269,7 @@ class Course:
         for label, (code, _) in ck.REFUSALS.items():
             self.refusal(label, code, FILLED_WORDS[label])
         w('kr_no_space-fs.tsv', f'free\t{SIZE}\n')
-        w('kr_no_space-dry.out', f'head {H}\nspace_needed {3 * SIZE}\n')
+        w('kr_no_space-dry.out', dry_run(H, SIZE - PRESENT * 4096, SIZE, 3 * SIZE, SIZE))
         w('kr_enospc.rc', '18\n')
         w('files-kr_enospc.txt', 'copies.img\nhome.img\npresent.map\nrebase.record\n')
         w('header-kr_enospc.tsv', header(version=4, mark='begun', base=B0, approved_head=H))
@@ -276,7 +304,8 @@ class Course:
             self.w(f'{row}-status.txt', status(cuts=5, uploaded=1, uploaded_whole=1, upload_found_committed=0,
                                                upload_committed_gone=0, upload_committed_kept=0, cuts_replaced=2,
                                                cuts_abandoned=1, cuts_held=1, upload_state='idle'))
-            self.w(f'{row}_keep.err', 'skyzfsd: test hook: batch 1 firmed\nother\nskyzfsd: test hook: batch 2 firmed\n')
+            self.w(f'{row}_keep.err', 'skyzfsd: test hook: batch 1 firmed\nother\nskyzfsd: test hook: batch 2 firmed\n'
+                                      'keep: batch 1 firm\nkeep: batch 2 firm\nskyzfsd: rebase: kept\n')
 
     def lines(self, spec=None, node_b=None):
         rep = cc.Report(self.name)
@@ -320,16 +349,20 @@ class Good(unittest.TestCase):
     """Every course, from a daemon whose keep works, with the section filled: every line as expected()."""
 
     def test_every_course_reads_as_expected_in_order(self):
-        for name in ck.COURSES:
-            with self.subTest(name):
-                c = Course(name)
-                try:
-                    lines, r = c.lines()
-                    want = ck.expected(name, FILLED)
-                    self.assertEqual([(k, lines[k][0]) for k in lines], list(want), lines)
-                    self.assertEqual(r, 0)
-                finally:
-                    c.done()
+        for spec_name, spec in (('FILLED', FILLED), ('the check\'s own', REAL)):
+            for name in ck.COURSES:
+                with self.subTest(name, spec=spec_name):
+                    c = Course(name, spec)
+                    try:
+                        lines, r = c.lines()
+                        want = list(ck.expected(name, spec))
+                        if spec is REAL:
+                            # No plant widens the judge's narrow rule (#285).
+                            want = [(k, 'WAITING' if k == 'ctl_ru_widened' else v) for k, v in want]
+                        self.assertEqual([(k, lines[k][0]) for k in lines], want, lines)
+                        self.assertEqual(r, 0)
+                    finally:
+                        c.done()
 
     def test_the_kills_have_their_rows(self):
         keys = [k for k, _ in ck.expected('kkeep-kills', FILLED)]
@@ -337,7 +370,11 @@ class Good(unittest.TestCase):
         self.assertIn('kx_copies_abort', keys)
         self.assertNotIn('kx_copies_copyout', keys)
         self.assertNotIn('kx_removed_start', keys)
-        self.assertEqual(len(keys), 1 + 4 * 7 + 2 * 5 + 3 + 2)
+        self.assertIn('kx_abort_abort_serves', keys)
+        self.assertNotIn('kx_abort_rerun', keys)
+        self.assertNotIn('kx_abort_bytes', keys)
+        self.assertEqual(len(keys), 1 + 4 * 7 + 2 * 5 + 3 + 5 + 2)
+        self.assertEqual(len(ck.expected('kkeep-kills', REAL)), 1 + 5 * 7 + 3 * 5 + 3 + 5 + 2)
 
     def test_the_zero_block(self):
         import hashlib
@@ -611,6 +648,25 @@ class Kills(Base):
                 self.c.w(fn, text)
                 self.assertPin('kx_begun_abort', 'FAILED', 1)
 
+    def test_each_row_holds_the_abort_to_its_own_old_base(self):
+        self.c.w('header-kx_firm-stop.tsv', header(base=C1, present_blocks=PRESENT))
+        self.assertPin('kx_firm_abort', 'FAILED', 1)
+        self.c.w('header-kx_firm-abort.tsv', header(base=C1, versions='3,4,4'))
+        got, r, _ = self.got()
+        self.assertEqual((got['kx_firm_abort'], got['kx_record_abort'], r), ('ok', 'ok', 0))
+        self.c.drop('header-kx_firm-stop.tsv')
+        self.assertPin('kx_firm_abort', 'ERROR', 2)
+
+    def test_the_aborts_own_point(self):
+        self.c.w('kx_abort_kill.err', 'skyzfsd: test hook --kill-at-rebase: killed removed\n')
+        self.assertPin('kx_abort_killed', 'FAILED', 1)
+        self.c.kill_row('abort', 'abort')
+        self.c.w('kx_abort_start.rc', '0\n')
+        self.assertPin('kx_abort_start', 'FAILED', 1)
+        self.c.kill_row('abort', 'abort')
+        self.c.w('files-kx_abort-abort.txt', 'copies.img\nrebase.record\n')
+        self.assertPin('kx_abort_abort', 'FAILED', 1)
+
     def test_after_the_abort_it_serves_stopped_and_copies_out(self):
         self.c.wait('kx_fetch_1-abort', 3, upload_state='idle', upload_eviction='allowed')
         self.assertPin('kx_fetch_1_abort_serves', 'FAILED', 1)
@@ -809,14 +865,103 @@ class Cost(Base):
         self.assertPin('kc_8g_idle', 'ERROR', 2)
 
 
+class Fixed(unittest.TestCase):
+    """The section FILL IN LATER as filled from #285: each value against the daemon's own formats and words
+    (rebase.rs, keep.rs, cli.rs and rebase.rs's Step and Point in skyzfs-local), copied here as the daemon
+    prints them."""
+
+    def test_the_dry_run(self):
+        out = ''.join(ln + '\n' for ln in dry_run(H, 7 * 4096, SIZE, 3 * SIZE, 9 * SIZE).splitlines()
+                      if ln.split()[0] not in ('upload_bytes', 'space_needed', 'space_found'))
+        self.assertEqual(len(out.splitlines()), 17)
+        self.assertEqual(ck.dry_run_figures(REAL, out),
+                         {'head': H, 'absent_bytes': str(7 * 4096), 'upload_bytes': str(SIZE),
+                          'space_needed': str(3 * SIZE), 'space_found': str(9 * SIZE)})
+        unknown = out.replace(f'free_found_bytes {9 * SIZE}', 'free_found_bytes unknown')
+        self.assertEqual(ck.dry_run_figures(REAL, unknown)['space_found'], 'unknown')
+        # Another key that ends the same does not stand in for one.
+        self.assertEqual(ck.dry_run_figures(REAL, f'present_bytes 4096\nxhead {H}\n'), {})
+
+    def test_the_batch_line(self):
+        err = 'keep: batch 1 firm\nkeep: batch 12 firm\nkeep: batch 3 firmed\nskyzfsd: keep: batch 4 firm\n'
+        self.assertEqual(len(re.findall(ck.BATCH_LINE, err, re.M)), 2)
+
+    def test_the_kill_points_in_the_keeps_order(self):
+        self.assertEqual([p for p, _ in ck.KILLS],
+                         ['record', 'begun', 'fetch:1', 'firm', 'batch:1', 'copies', 'token', 'rebased', 'removed',
+                          'abort'])
+        phases = [ph for _, ph in ck.KILLS]
+        self.assertEqual(phases, ['before_r3'] * 5 + ['r3_on'] * 3 + ['done', 'abort'])
+        self.assertTrue(set(phases) <= set(ck.PHASES))
+
+    def test_the_kill_points_are_the_hooks(self):
+        # skyzfsd's help (cli.rs) and the hook's line (kill.rs).
+        help_ = ('  skyzfsd rebase ... [--kill-at-rebase record|begun|fetch:N|firm|batch:N|copies|token]\n'
+                 '                 [--kill-at-rebase rebased|removed] (with --keep-local)\n'
+                 '                 [--kill-at-rebase abort|removed] (with --keep-local --abort)\n')
+        for p, _ in ck.KILLS:
+            with self.subTest(p):
+                word = ck.kill_feature(p).split(':', 1)[1]
+                self.assertRegex(help_, rf'(\[--kill-at-rebase |\|){re.escape(word)}(:N)?(\||\])')
+                m = ck.rb.KILL_HOOK.search(f'skyzfsd: test hook --kill-at-rebase: killed {p}\n')
+                self.assertEqual(m.group(1), p)
+
+    def test_the_plants(self):
+        self.assertEqual(ck.PLANTS, {'base_early': ('keep-base-early',), 'evict_early': ('keep-evict-early',),
+                                     'copies_first': ('keep-copies-first',), 'refuse': ('keep-no-refusal',),
+                                     'rule': None})
+
+    def test_no_new_status_key(self):
+        self.assertEqual(ck.NEW_STATUS_KEYS, {})
+
+    def test_every_word_is_fixed_and_in_the_daemons_text(self):
+        old, hd = 'ab' * 32, 'cd' * 32
+        said = {
+            'kr_old_base': f"skyzfsd: rebase: the old base {old} cannot be read (not found): collected, or not this "
+                           "volume's. Nothing was done: discard instead (--discard-local)",
+            'kr_no_space': 'skyzfsd: rebase: the file system has 100 free bytes, and the keep needs 200: the volume '
+                           'with every block present',
+            'kr_head_moved': f'skyzfsd: rebase: head is {hd} now, not the --onto given ({old}): it moved since. '
+                             'Nothing was done',
+            'kr_not_cache': 'skyzfsd: rebase: /v: not a cache volume: only a cache volume stops for want of a '
+                            'descent. Nothing was done',
+            'kr_both': 'skyzfsd: --discard-local and --keep-local: one or the other, not both',
+            'kr_other_mode': f'skyzfsd: rebase: a rebase onto {hd} (--keep-local) has begun and not ended: only '
+                             '--keep-local ends it, or --keep-local --abort --yes before it gave the held cuts up. '
+                             'Nothing was done',
+            'kr_abort_past': 'skyzfsd: rebase: the keep has passed step R3 (a new start token, the held cuts given '
+                             'up): it cannot be rolled back; run it again to end it. Nothing was done',
+            'kk_dry_run': 'skyzfsd: rebase: a dry run: nothing was changed. --yes with --onto head keeps the '
+                          "volume's content, onto head",
+            'kx_abort_past': 'skyzfsd: rebase: the keep has passed step R3 (a new start token, the held cuts given '
+                             'up): it cannot be rolled back; run it again to end it. Nothing was done',
+            'kx_again': f'skyzfsd: rebase: head {hd} descends from the base, or is its pending cut\'s commit, which '
+                        'the next start advances to: nothing to rebase. Nothing was done',
+        }
+        for k, v in ck.WORDS.items():
+            with self.subTest(k):
+                self.assertIsNotNone(v)
+                if k in said:
+                    self.assertIn(v, said[k])
+        # The discard's own other-mode words are not the keep's.
+        self.assertNotIn(ck.WORDS['kr_other_mode'], said['kr_other_mode'].replace('--keep-local', '--discard-local'))
+        # K2's 17 (the record kept) is not K0's.
+        self.assertNotIn(ck.WORDS['kr_old_base'], 'skyzfsd: rebase: the old base cannot be read: not found; the '
+                                                  'record is kept: run the keep again')
+
+    def test_the_kept_line(self):
+        self.assertIn(ck.KEPT_WORDS, f"kept the volume's content onto {H}: fetched 4096 bytes of the old base {B0} "
+                                     "in this run, made firm in 1 batches\n")
+
+
 class Pending(unittest.TestCase):
-    """The section FILL IN LATER as the check has it: each pin that needs what is not fixed reads WAITING."""
+    """The section FILL IN LATER emptied (UNFIXED): each pin that needs what is not fixed reads WAITING."""
 
     WAITS = {
         'kkeep': {'kk_dry_run', 'ctl_kk_base_early'},
         'kkeep-blocks': {'ctl_kb_base_early', 'ctl_kb_evict_early'},
         'kkeep-kills': {'kx_matrix', 'kx_k2_old_base', 'ctl_kx_copies_first'},
-        'kkeep-refuse': {k for k in ck.REFUSALS if ck.WORDS.get(k) is None} | {'ctl_kr_refusal'},
+        'kkeep-refuse': set(ck.REFUSALS) | {'ctl_kr_refusal'},
         'kkeep-rule': {'ctl_ru_widened'},
         'kkeep-cost': {f'{r}_batches' for r in ck.COST_ROWS},
     }
@@ -830,12 +975,12 @@ class Pending(unittest.TestCase):
         finally:
             c.done()
 
-    def test_nothing_is_fixed_yet(self):
-        self.assertIsNone(ck.DRY_RUN)
-        self.assertIsNone(ck.BATCH_LINE)
-        self.assertIsNone(ck.KILLS)
-        self.assertEqual(set(ck.PLANTS.values()), {None})
-        self.assertEqual(ck.NEW_STATUS_KEYS, {})
+    def test_nothing_is_fixed_in_the_copy(self):
+        self.assertIsNone(NOTHING_FIXED.dry_run)
+        self.assertIsNone(NOTHING_FIXED.batch_line)
+        self.assertIsNone(NOTHING_FIXED.kills)
+        self.assertEqual(set(NOTHING_FIXED.plants.values()), {None})
+        self.assertEqual(set(NOTHING_FIXED.words.values()), {None})
 
     def test_what_is_not_fixed_waits_and_nothing_else_does(self):
         for name, waits in self.WAITS.items():
@@ -856,10 +1001,31 @@ class Pending(unittest.TestCase):
                     self.assertEqual(r, 0)
 
     def test_a_feature_not_said_is_the_rigs(self):
-        lines, r = self.lines('kkeep', FILLED, lambda c: c.w('features.txt', 'offered skyzfsd:keep-local\n'))
+        lines, r = self.lines('kkeep', FILLED, lambda c: c.w('features.txt', 'offered agent:keep-local\n'))
         self.assertEqual({v for v, _ in lines.values()}, {'ERROR'})
+        lines, r = self.lines('kkeep', FILLED, lambda c: c.w('features.txt', 'offered skyzfsd:keep-local\n'))
+        self.assertEqual(lines['ctl_kk_base_early'][0], 'ERROR')
+        self.assertEqual((lines['kk_keep'][0], r), ('ok', 2))
         lines, r = self.lines('kkeep', FILLED, lambda c: c.drop('features.txt'))
         self.assertEqual(lines['rig_error'][0], 'ERROR')
+
+    def test_an_agent_without_keep_local_waits_its_own_refusals_only(self):
+        for name in ck.COURSES:
+            with self.subTest(name):
+                lines, r = self.lines(name, FILLED, lambda c: c.w(
+                    'features.txt', features(FILLED).replace('offered agent:keep-local\n',
+                                                             'missing agent:keep-local\n')))
+                got = {k for k, (v, _) in lines.items() if v == 'WAITING'}
+                self.assertEqual(got, set(ck.AGENT_GATED) if name == 'kkeep-refuse' else set(), lines)
+                self.assertEqual(r, 0)
+
+    def test_the_keep_by_skyzfsd_itself(self):
+        def edit(c):
+            c.w('keep.err', 'skyzfsd: test hook --plant x\n')
+            c.w('keep.out', f"kept the volume's content onto {H}: fetched 4096 bytes of the old base {B0} in this "
+                            "run, made firm in 1 batches\n")
+        lines, r = self.lines('kkeep', FILLED, edit)
+        self.assertEqual((lines['kk_keep'][0], r), ('ok', 0))
 
     def test_a_plant_not_offered_waits(self):
         drop = 'plant:keep-k3-unchecked'

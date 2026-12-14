@@ -28,9 +28,12 @@ judge asks for: `skyzfsd:keep-local`, `agent:keep-local`, `abort`,
 `kill:POINT` (the point's word before any `:N`), `plant:PLANT`; a name
 the judge asks for that the file does not say is ERROR), verdicts.tsv
 (the course's own verdicts, each FAILED as course_PIN) and, where the
-course met its own error, rig-error.txt (ERROR as rig_error). Where the
-build offers no `--keep-local` (to skyzfsd or to the agent) every line
-of the course is WAITING.
+course met its own error, rig-error.txt (ERROR as rig_error). Where
+skyzfsd offers no `--keep-local` every line of the course is WAITING;
+where the agent offers none (#285 is the daemon's part only), the
+agent's own refusals (kr_imported, kr_under_way) are, and the course runs
+`skyzfsd rebase --keep-local --pool-exported` itself (its line of a keep
+that ended stands for the agent's report of skyzfsd's 0).
 
 `--header` reads the present map as cache_rebase_check.py --header does
 and adds firm_blocks and tentative_blocks (the blocks with a firm mark,
@@ -86,16 +89,22 @@ whole read, as cache_kevict_check.py's reader writes it):
    as kb_after_evict's premise).
 3. kkeep-kills. kx_matrix (kills.txt, the points the course ran, in
    order: KILLS's). For each point P of KILLS (label kx_S, S the point
-   with `:` as `_`): kx_S_killed (kx_S_kill.*: the hook's line names P,
-   exit 137; no line: ERROR), kx_S_start (except after the record's
-   removal: 13, the directory unchanged, no device added), before R3
-   kx_S_abort (exit 0, header-kx_S-abort.tsv version 3 with the old base,
-   files-kx_S-abort.txt with no record), kx_S_abort_serves
+   with `:` as `_`), each on a volume of its own whose old base is
+   header-kx_S-stop.tsv's: kx_S_killed (kx_S_kill.*: the hook's line
+   names P, exit 137; no line: ERROR), kx_S_start (except after the
+   record's removal: 13, the directory unchanged, no device added),
+   before R3 kx_S_abort (exit 0, header-kx_S-abort.tsv version 3 with the
+   old base, files-kx_S-abort.txt with no record), kx_S_abort_serves
    (kx_S-abort-wait.tsv: no_descent), kx_S_copyout (kx_S-copyout.rc 0,
    kx_S-copyout.sha256 as kx_S-pool.sha256), at or past R3 kx_S_abort
    (refused 2, the directory unchanged), kx_S_rerun (0; after the
    record's removal 12, unchanged), kx_S_bytes (kx_S-read.tsv, read whole
-   after the re-run and a start, as kx_S-stop-read.tsv). kx_k2_old_base
+   after the re-run and a start, as kx_S-stop-read.tsv, read whole in the
+   stop with its misses passed through, so that the keep has blocks to
+   fetch). The abort's own point (phase abort): kx_abort_kill is the
+   abort killed there (of a keep killed at begun), then kx_abort_start
+   (13), kx_abort_abort (the abort again, as a before-R3 row's),
+   kx_abort_abort_serves and kx_abort_copyout. kx_k2_old_base
    (K2 failing on demand: k2_kill killed at KILLS's first fetch point,
    the old base removed, k2-removed.rc 0, then k2_rerun exits 17 with
    rebase.record and copies.img kept, files-k2.txt, and the header
@@ -148,50 +157,77 @@ import cache_rebase_check as rb  # noqa: E402
 RigError = cc.RigError
 
 # ======================================================================
-# FILL IN LATER: what the lead and coding have not fixed yet, and nothing
-# else. Each None makes every pin that needs it read WAITING, never ok.
-# Fill each in from the daemon's code once it lands; nothing below this
-# section needs to change. test_cache_keep_check.py's class Pending pins
-# the WAITING of each None; its other tests run on a filled copy (FILLED
-# there), which shows the form each value takes.
+# FILL IN LATER: what the lead and coding fix, and nothing else, filled
+# in from the daemon's code of #285 (M3.10 part 1). Each None left makes
+# every pin that needs it read WAITING, never ok. test_cache_keep_check.py
+# pins the values (class Fixed), the WAITING of a None (class Pending, on
+# an empty copy) and runs its other tests on a filled copy (FILLED there).
 # ======================================================================
 
 # 1. The dry run of `rebase --keep-local`: figure -> a regular expression
 #    with one group, searched in its standard output line by line. The
 #    figures the pins read: head (64 hex digits), absent_bytes,
-#    upload_bytes, space_needed and space_found (each a number of bytes).
-DRY_RUN = None
+#    upload_bytes, space_needed and space_found (each a number of bytes;
+#    space_found `unknown` where the file system cannot say). From #285:
+#    rebase.rs's dry_run, one `key value` a line.
+DRY_RUN = {
+    'head': r'^head ([0-9a-f]{64})$', 'absent_bytes': r'^absent_bytes (\d+)$',
+    'upload_bytes': r'^first_cut_upload_bytes (\d+)$', 'space_needed': r'^free_needed_bytes (\d+)$',
+    'space_found': r'^free_found_bytes (\d+|unknown)$',
+}
 # 2. The one line on standard error per K2 batch of a test-hooks build: a
 #    regular expression that matches it, the batch count being the lines
-#    it matches.
-BATCH_LINE = None
+#    it matches. From #285: keep.rs, `keep: batch N firm`, every 1 GiB
+#    fetched and at the end (any build, not only the test hooks').
+BATCH_LINE = r'^keep: batch \d+ firm$'
 # 3. The points of `skyzfsd rebase --keep-local --kill-at-rebase`, in the
 #    order a keep reaches them, each (POINT, PHASE): PHASE 'before_r3'
 #    (an abort rolls back), 'r3_on' (an abort is refused with 2) or 'done'
-#    (the record removed: a start serves, a re-run exits 12). The plan
-#    names record, begun, fetch:N, firm, copies, rebased and abort.
-KILLS = None
+#    (the record removed: a start serves, a re-run exits 12), and 'abort'
+#    for the abort's own point (`--keep-local --abort --kill-at-rebase
+#    abort`: the header written back, the record not yet removed). From
+#    #285: rebase.rs's Step::KEEP and Point, in a volume with fewer than
+#    1 GiB absent: fetch:1 ends the first fetch, firm the first F's image
+#    sync (before its map pages), batch:1 that F's end; R3 is copies (the
+#    new token written, copies.img not yet removed) and token (removed
+#    and synced); abort refuses once volume.start is not the record's.
+KILLS = (('record', 'before_r3'), ('begun', 'before_r3'), ('fetch:1', 'before_r3'), ('firm', 'before_r3'),
+         ('batch:1', 'before_r3'), ('copies', 'r3_on'), ('token', 'r3_on'), ('rebased', 'r3_on'),
+         ('removed', 'done'), ('abort', 'abort'))
 # 4. The plants, each control's names as the build's help offers them (a
 #    tuple: all of them are run together; base_early is K3 before K2's
-#    last block with K3's slot check switched off as well).
-PLANTS = {'base_early': None, 'evict_early': None, 'copies_first': None, 'refuse': None, 'rule': None}
+#    last block with K3's slot check switched off as well). From #285:
+#    keep.rs's Plant (keep-base-early switches K3's check off itself);
+#    keep-no-refusal is the free-space refusal's (K1) removed. No plant
+#    widens the judge's narrow rule: `rule` waits for one.
+PLANTS = {'base_early': ('keep-base-early',), 'evict_early': ('keep-evict-early',),
+          'copies_first': ('keep-copies-first',), 'refuse': ('keep-no-refusal',), 'rule': None}
 # 5. The words each refusal (REFUSALS, the kills' start and re-run, the
 #    dry run) must print, on its standard error or output. None: the exit
 #    and the files are judged and the line reads WAITING for the words.
-#    The four filled ones are Q8's words for checks the plan says are
-#    the discard's (the agent's pool check and record, the policy, the
-#    lock); the 13 and 12 are serve's and rebase's checks of either mode.
+#    kr_imported, kr_under_way and kr_held are Q8's words for the checks
+#    the plan says are the discard's (the agent's pool check and record,
+#    the lock); the 13 and 12 are serve's and rebase's checks of either
+#    mode. The rest from #285's rebase.rs, keep.rs and cli.rs.
 WORDS = {
-    'kr_old_base': None, 'kr_no_space': None, 'kr_imported': rb.REFUSALS['b_agent_imported'][1],
-    'kr_under_way': rb.REFUSALS['b_agent_under_way'][1], 'kr_held': rb.REFUSALS['b_serving'][1],
-    'kr_head_moved': None, 'kr_not_cache': rb.REFUSALS['b_not_cache'][1], 'kr_both': None,
-    'kr_other_mode': None, 'kr_abort_past': None, 'kk_dry_run': None, 'kx_start': rb.START_WORDS,
-    'kx_again': rb.REFUSALS['b_nostop_base'][1], 'kx_abort_past': None,
+    'kr_old_base': "collected, or not this volume's. Nothing was done: discard instead (--discard-local)",
+    'kr_no_space': 'free bytes, and the keep needs',
+    'kr_imported': rb.REFUSALS['b_agent_imported'][1], 'kr_under_way': rb.REFUSALS['b_agent_under_way'][1],
+    'kr_held': rb.REFUSALS['b_serving'][1],
+    'kr_head_moved': 'not the --onto given',
+    'kr_not_cache': rb.REFUSALS['b_not_cache'][1],
+    'kr_both': '--discard-local and --keep-local: one or the other, not both',
+    'kr_other_mode': '(--keep-local) has begun and not ended: only --keep-local ends it',
+    'kr_abort_past': 'the keep has passed step R3',
+    'kk_dry_run': 'a dry run: nothing was changed. --yes with --onto head keeps the volume\'s content',
+    'kx_start': rb.START_WORDS, 'kx_again': rb.REFUSALS['b_nostop_base'][1],
+    'kx_abort_past': 'the keep has passed step R3',
 }
 # 6. Status keys: the plan adds none ("What the rig observes (no new
-#    status key)"); every key read below is in status version 28. A key
-#    coding adds and a pin then reads goes here, key -> {pin: the status
-#    file the pin reads}; the pin reads WAITING while that file lacks it.
+#    status key)"), and #285 adds none; every key read below is in status
+#    version 28. A key coding adds and a pin then reads goes here, key ->
+#    {pin: the status file the pin reads}; the pin reads WAITING while that
+#    file lacks it.
 NEW_STATUS_KEYS = {}
 # ======================================================================
 
@@ -213,9 +249,14 @@ MIB = 1 << 20
 BLOCK = 4096
 ZERO_SHA = 'ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7'  # sha256 of 4096 zero bytes
 HEX64 = re.compile(r'[0-9a-f]{64}')
-GATE = ('skyzfsd:keep-local', 'agent:keep-local')
+GATE = ('skyzfsd:keep-local',)
+# The agent's own refusals, which only its `rebase --keep-local` makes
+# (M3.10 part 2): WAITING while the agent offers none.
+AGENT_GATED = ('kr_imported', 'kr_under_way')
 AGENT_OK = 'skyzfsd rebase exited with status 0 (agent exit 0)'
-PHASES = ('before_r3', 'r3_on', 'done')
+# skyzfsd's own line of a keep that ended (rebase.rs's kept).
+KEPT_WORDS = "kept the volume's content onto "
+PHASES = ('before_r3', 'r3_on', 'done', 'abort')
 KEPT_OUT = ('rebase.record', 'rebase.record.new', 'copies.img')
 # The refusals of kkeep-refuse: label -> (exit, whether the agent may have run skyzfsd: None for skyzfsd's own).
 REFUSALS = {
@@ -387,8 +428,8 @@ def judge_kept(f, key, label, premise):
     wrong = []
     if rc != '0':
         wrong.append(f'exit {rc}')
-    if AGENT_OK not in err:
-        wrong.append('the agent did not say skyzfsd\'s 0')
+    if AGENT_OK not in err and KEPT_WORDS not in out:
+        wrong.append('neither the agent said skyzfsd\'s 0 nor skyzfsd its line of a keep that ended')
     if wrong:
         return key, 'FAILED', f'{"; ".join(wrong)}: {cc.flat(err)[-300:]}'
     return key, 'ok', f'exit 0: {cc.flat(out)[-200:]}'
@@ -724,10 +765,12 @@ def kill_keys(point, phase):
     keys = [f'{s}_killed']
     if phase != 'done':
         keys.append(f'{s}_start')
-    if phase == 'before_r3':
+    if phase in ('before_r3', 'abort'):
         keys += [f'{s}_abort', f'{s}_abort_serves', f'{s}_copyout']
     elif phase == 'r3_on':
         keys.append(f'{s}_abort')
+    if phase == 'abort':
+        return keys
     return keys + [f'{s}_rerun', f'{s}_bytes']
 
 
@@ -748,6 +791,8 @@ def judge_abort(f, s, base, killed):
     key = f'{s}_abort'
     if not ok_premise(killed):
         return key, 'ERROR', f'not reached: {killed[0]} reads {killed[1]}'
+    if base is None:
+        return key, 'ERROR', f'no header-{s}-stop.tsv with a base: the row\'s old base is not known'
     rc = f.rc(f'{key}.rc')
     hd, files = f.header(f'{s}-abort'), f.text(f'files-{s}-abort.txt')
     if rc is None or hd is None or files is None:
@@ -800,8 +845,15 @@ def judge_rerun(f, key, premise):
     return key, 'ok', 'the re-run ended 0'
 
 
-def judge_kill_row(f, spec, point, phase, base):
+def row_base(f, s):
+    """The old base of the row S: its own volume's, header-S-stop.tsv."""
+    hd = f.header(f'{s}-stop')
+    return None if hd is None else hd.get('base')
+
+
+def judge_kill_row(f, spec, point, phase):
     s = f'kx_{slug(point)}'
+    base = row_base(f, s)
     waits = blocked(f, f'{s}_killed', offered=(kill_feature(point),))
     if waits:
         return [(k, waits[1], waits[2]) for k in kill_keys(point, phase)]
@@ -809,7 +861,7 @@ def judge_kill_row(f, spec, point, phase, base):
     lines = [killed]
     if phase != 'done':
         lines.append(refusal(f, f'{s}_start', 13, spec.words.get('kx_start'), premise=killed, start=True))
-    if phase == 'before_r3':
+    if phase in ('before_r3', 'abort'):
         waits = blocked(f, f'{s}_abort', offered=('abort',))
         if waits:
             lines += [(k, waits[1], waits[2]) for k in (f'{s}_abort', f'{s}_abort_serves', f'{s}_copyout')]
@@ -820,6 +872,8 @@ def judge_kill_row(f, spec, point, phase, base):
     elif phase == 'r3_on':
         waits = blocked(f, f'{s}_abort', offered=('abort',))
         lines.append(waits or refusal(f, f'{s}_abort', 2, spec.words.get('kx_abort_past'), premise=killed))
+    if phase == 'abort':
+        return lines
     if phase == 'done':
         rerun = refusal(f, f'{s}_rerun', 12, spec.words.get('kx_again'), premise=killed)
     else:
@@ -856,7 +910,6 @@ def k2_rule(f, prefix):
 def judge_kkeep_kills(f, spec):
     lines = []
     waits = blocked(f, 'kx_matrix', fixed=(('the kill points (KILLS)', spec.kills),))
-    base = old_base(f)
     if waits:
         lines.append(waits)
     else:
@@ -867,7 +920,7 @@ def judge_kkeep_kills(f, spec):
         else:
             lines.append(('kx_matrix', 'ok', f'{len(want)} points: {" ".join(want)}'))
         for point, phase in spec.kills:
-            lines += judge_kill_row(f, spec, point, phase, base)
+            lines += judge_kill_row(f, spec, point, phase)
     fetch = next((p for p, _ in spec.kills or () if p.startswith('fetch')), None)
     key = 'kx_k2_old_base'
     waits = blocked(f, key, fixed=(('a fetch point among the kill points (KILLS)', fetch),),
@@ -936,6 +989,9 @@ def judge_kkeep_refuse(f, spec):
             lines.append(judge_no_space(f, spec))
         elif label == 'kr_abort_past':
             lines.append(blocked(f, label, offered=('abort',)) or refusal(f, label, code, spec.words.get(label), ran))
+        elif label in AGENT_GATED:
+            lines.append(blocked(f, label, offered=('agent:keep-local',))
+                         or refusal(f, label, code, spec.words.get(label), ran))
         else:
             lines.append(refusal(f, label, code, spec.words.get(label), ran))
     lines.append(judge_enospc(f))
