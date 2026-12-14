@@ -535,17 +535,19 @@ def judge_first_whole(f, key, label):
     # - uploaded 2, uploaded_whole 1, last rule whole: the whole was the
     #   second, so the first was a delta: FAILED;
     # - uploaded 2, uploaded_whole 2: both whole;
-    # - uploaded_whole 0: every upload a delta, the first too: FAILED;
-    # - uploaded 3 or more: the order of the first two is not deduced:
-    #   ERROR, not reached.
+    # - uploaded_whole 0: every upload a delta, the first too: FAILED,
+    #   however many were uploaded (read before the next case);
+    # - uploaded 3 or more with one whole or more: the order of the first
+    #   two is not deduced: ERROR, not reached.
     up, whole = rb.number(st.get('uploaded')), rb.number(st.get('uploaded_whole'))
     rule = st.get('upload_rule')
     if up is None or whole is None or st.get('upload_mismatches') != '0':
         return key, 'FAILED', f'the first upload is not whole with no mismatch: {what}'
+    if whole == 0:
+        # However many: none whole, so the first was a delta.
+        return key, 'FAILED', f'no upload whole, the first a delta: {what}'
     if up >= 3:
         return key, 'ERROR', f'{up} uploads at the first read: which was first is not deduced: not reached: {what}'
-    if whole == 0:
-        return key, 'FAILED', f'no upload whole, the first a delta: {what}'
     if up == 1 and rule == 'whole':
         return key, 'ok', f'{s} s on, the one upload whole: {what}'
     if up == 2 and whole == 2:
@@ -803,8 +805,13 @@ def judge_kkeep_blocks(f, spec):
     lines.append(judge_after_evict(f, 'kb_after_evict', table, 'blocks-evict-read', 'kb-evict-status.txt'))
     key = 'ctl_kb_base_early'
     waits = blocked_plant(f, key, spec, 'base_early')
+    why = None if waits else first_cut(f, 'ctl-base-early-')
     if waits:
         lines.append(waits)
+    elif why:
+        # Its own cycle's first cut, as ctl_kb_evict_early's (the review
+        # of #287): the rig's fault there is not "the plant not seen".
+        lines.append((key, 'ERROR', f'not reached: {why}'))
     elif table is None:
         lines.append((key, 'ERROR', 'not reached: kb_blocks'))
     else:
@@ -936,7 +943,9 @@ def judge_resumed(f, key, s, premise):
     if files is None:
         return key, 'ERROR', f'no files-{s}-resume.txt: not reached'
     if 'rebase.record' not in files.split():
-        return key, 'ERROR', 'no rebase.record before the re-run: the re-run would begin anew, not go on'
+        # The keep was killed at its point (the premise): a record gone is
+        # the daemon's state, not the rig's (the review of #287).
+        return key, 'FAILED', 'killed at its point, and no rebase.record left for the re-run to take up'
     return key, 'ok', 'the re-run takes up the begun record'
 
 
