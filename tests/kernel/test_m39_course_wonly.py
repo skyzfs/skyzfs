@@ -9,9 +9,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -54,7 +57,9 @@ class Judge(unittest.TestCase):
               'pool_errors': 'errors: No known data errors',
               'pool_scan': 'scrub repaired 0B in 00:03:10 with 0 errors on Sun Dec 13 10:00:00 2026',
               'serve_rc': 0, 'detach_rc': 0, 'export_rc': 0, 'leg_index': 1 if depth == 256 else 2,
-              'remote_volume': f'm39-wonly-{depth}', 'from_snapshot': 'm39-t1'}
+              'bucket': f'b-wonly-{depth}', 'source': 'b/m39-src', 'source_objects': 900,
+              'source_bytes': 2 << 30, 'copied_objects': 900, 'copied_bytes': 2 << 30,
+              'log_sha_base': 'aa11', 'log_sha_leg': 'aa11'}
         kv.update(leg or {})
         write(os.path.join(d, 'leg.tsv'), ''.join(f'{k}\t{v}\n' for k, v in kv.items() if v is not None))
         if polls:
@@ -193,31 +198,48 @@ class Judge(unittest.TestCase):
                                                   'grew 4, 0 statuses with a write held, past_bound grew 0'),
                         self.verdict())
 
-    # -- every leg built the same way: a fresh volume, one snapshot
+    # -- every leg built the same way: a bucket of its own, a copy of one
+    # -- exported source
 
-    def test_legs_each_a_fresh_volume_of_one_snapshot_pass(self):
+    def test_legs_each_a_copy_of_one_source_pass(self):
         self.run_(depth=256)
         self.run_(depth=64)
         self.assertEqual((self.verdict(256), self.verdict(64)), ('PASS', 'PASS'))
         self.assertEqual([r['run'] for r in cw.runs(self.out)], ['256', '64'])
 
     def test_a_leg_with_no_fresh_volume_recorded_is_an_error(self):
-        self.run_(depth=256, leg={'remote_volume': None})
-        self.assertEqual(self.verdict(256), 'ERROR the leg recorded no fresh volume (remote_volume, from_snapshot)')
-        self.run_(depth=64, leg={'from_snapshot': None})
-        self.assertTrue(self.verdict(64).startswith('ERROR the leg recorded no fresh volume'), self.verdict(64))
+        for k in ('bucket', 'source', 'source_objects', 'source_bytes', 'copied_objects', 'copied_bytes',
+                  'log_sha_base', 'log_sha_leg'):
+            self.run_(depth=256, leg={k: None})
+            self.assertEqual(self.verdict(256), f'ERROR the leg recorded no fresh volume ({k})')
 
-    def test_two_legs_on_one_volume_are_an_error(self):
-        self.run_(depth=256, leg={'remote_volume': 'm39-src'})
-        self.run_(depth=64, leg={'remote_volume': 'm39-src'})
-        self.assertEqual(self.verdict(256), 'ERROR the leg shares its volume m39-src with wonly-64')
-        self.assertEqual(self.verdict(64), 'ERROR the leg shares its volume m39-src with wonly-256')
+    def test_two_legs_in_one_bucket_are_an_error(self):
+        self.run_(depth=256, leg={'bucket': 'b'})
+        self.run_(depth=64, leg={'bucket': 'b'})
+        self.assertEqual(self.verdict(256), 'ERROR the leg shares its bucket b with wonly-64')
+        self.assertEqual(self.verdict(64), 'ERROR the leg shares its bucket b with wonly-256')
 
-    def test_legs_cloned_from_two_snapshots_are_an_error(self):
-        self.run_(depth=256)
-        self.run_(depth=64, leg={'from_snapshot': 'm39-t2'})
-        self.assertEqual(self.verdict(256), 'ERROR the leg was cloned from m39-t1, another from m39-t2')
-        self.assertEqual(self.verdict(64), 'ERROR the leg was cloned from m39-t2, another from m39-t1')
+    def test_a_copy_that_differs_from_its_source_is_an_error(self):
+        g = 2 << 30
+        self.run_(depth=256, leg={'copied_objects': 899})
+        self.assertEqual(self.verdict(256), f"ERROR the leg's bucket holds 899 objects of {g} bytes, its source 900 of {g}")
+        self.run_(depth=256, leg={'copied_bytes': 5})
+        self.assertEqual(self.verdict(256), f"ERROR the leg's bucket holds 900 objects of 5 bytes, its source 900 of {g}")
+        self.run_(depth=256, leg={'log_sha_leg': 'bb22'})
+        self.assertEqual(self.verdict(256), "ERROR the leg's log device is not a copy of the exported one")
+
+    def test_legs_of_two_sources_are_an_error(self):
+        g = 2 << 30
+        for k, v, copied in (('source', 'b/other', None), ('source_objects', 901, 'copied_objects'),
+                             ('source_bytes', 7, 'copied_bytes'), ('log_sha_base', 'cc33', 'log_sha_leg')):
+            self.run_(depth=256)
+            self.run_(depth=64, leg=dict({k: v}, **({copied: v} if copied else {})))
+            other = {'source': 'b/m39-src', 'source_objects': 900, 'source_bytes': g, 'log_sha_base': 'aa11'}
+            other[k] = v
+            other = ' '.join(str(other[x]) for x in ('source', 'source_objects', 'source_bytes', 'log_sha_base'))
+            mine = f'b/m39-src 900 {g} aa11'
+            self.assertEqual(self.verdict(256), f"ERROR the leg's source ({mine}) is not wonly-64's ({other})", k)
+            self.assertEqual(self.verdict(64), f"ERROR the leg's source ({other}) is not wonly-256's ({mine})", k)
 
     def test_the_default_order_is_256_then_64_and_can_be_given(self):
         sh = os.path.join(HERE, 'm39-course-wonly.sh')
@@ -229,62 +251,37 @@ class Judge(unittest.TestCase):
         got = subprocess.run(['bash', '-c', prog, 'bash', sh], capture_output=True, text=True, env=env, check=True)
         self.assertEqual(got.stdout.strip(), '64 128')
 
-    def test_each_clone_is_imported_without_the_seeds_log_device(self):
-        # T's log device is the seed's, which has moved on since T: the
-        # import looks in a directory with the clone's device alone and
-        # is told the log is missing.
+    def test_each_leg_is_a_cache_volume_of_the_exported_source_in_its_own_bucket(self):
         with open(os.path.join(HERE, 'm39-course-wonly.sh')) as f:
             body = f.read()
         leg = body[body.index('wonly_leg() {'):body.index('wonly_abandon() {')]
-        self.assertNotIn('devlinks', leg)
+        course = body[body.index('course_wonly() {'):body.index('wonly_leg() {')]
+        # No clone, no rewind, no restore: a plain import of an exported pool.
+        for word in ('clone', ' -F', ' -f ', ' -m ', 'restore', 'devlinks', '$T'):
+            self.assertNotIn(word, leg)
+        self.assertIn('zpool import -d "$WORK/wonly-devs" -o cachefile=none m39 ', leg)
+        self.assertIn('--bucket "$bucket" --volume m39-src --cache-of-head --bound "$least"', leg)
+        self.assertIn('bucket=$M39_BUCKET-$label', leg)
+        self.assertIn('copy-bucket --endpoint "$ENDPOINT" --from "$M39_BUCKET" --to "$bucket"', leg)
+        # The import's directory: the volume's device and the leg's copy
+        # of the exported log device, nothing else.
+        self.assertEqual(leg.count('ln -s'), 2)
         self.assertIn('ln -s "$DEV" "$WORK/wonly-devs/data"', leg)
-        self.assertEqual(leg.count('ln -s'), 1)
-        self.assertIn('zpool import -f -m -d "$WORK/wonly-devs" ', leg)
-        self.assertLess(leg.index('zpool import'), leg.index('wonly_new_log "$leg"'))
-        self.assertLess(leg.index('wonly_new_log "$leg"'), leg.index('zfs create'))
-
-    def new_log(self, status, remove_rc=0):
-        """wonly_new_log with zpool, lim, fallocate and losetup stubbed:
-        (its rc, the leg's lines, the zpool calls)."""
-        sh = os.path.join(HERE, 'm39-course-wonly.sh')
-        with tempfile.TemporaryDirectory() as t:
-            write(os.path.join(t, 'status.txt'), status)
-            prog = ('whole() { :; }; HERE=.; WORK=$2; . "$1"; lim() { shift; "$@"; }; '
-                    'fallocate() { :; }; losetup() { echo /dev/loop9; }; '
-                    'zpool() { echo "$*" >> "$WORK/calls"; '
-                    '[ "$1" != status ] || cat "$WORK/status.txt"; '
-                    '[ "$1" != list ] || echo ONLINE; '
-                    f'[ "$1" != remove ] || {{ echo busy; return {remove_rc}; }}; }}; '
-                    'mkdir -p "$WORK/l"; rc=0; wonly_new_log "$WORK/l/leg.tsv" || rc=$?; echo "$rc"')
-            got = subprocess.run(['bash', '-c', prog, 'bash', sh, t], capture_output=True, text=True, check=True)
-            with open(os.path.join(t, 'l', 'leg.tsv')) as f:
-                leg = dict(line.rstrip('\n').split('\t', 1) for line in f)
-            calls = open(os.path.join(t, 'calls')).read().splitlines()
-        return got.stdout.strip(), leg, calls
-
-    def test_the_seeds_log_device_is_removed_and_a_new_one_added(self):
-        rc, leg, calls = self.new_log(
-            '  pool: m39\n state: DEGRADED\nconfig:\n\n\tNAME STATE\n\tm39 DEGRADED\n'
-            '\t  1111 ONLINE 0 0 0\n\tlogs\n\t  2222 UNAVAIL 0 0 0 was /dev/loop3\n\nerrors: No known data errors\n')
-        self.assertEqual(rc, '0')
-        self.assertEqual(calls, ['status -g m39', 'remove m39 2222', 'add -f m39 log /dev/loop9',
-                                 'list -H -o health m39'])
-        self.assertEqual(leg['log_missing_guid'], '2222')
-        self.assertEqual((leg['log_remove_rc'], leg['log_add_rc'], leg['log_health']), ('0', '0', 'ONLINE'))
-        self.assertNotIn('rig_error', leg)
-
-    def test_a_remove_that_failed_is_a_rigs_error_and_adds_nothing(self):
-        rc, leg, calls = self.new_log('\tlogs\n\t  2222 UNAVAIL 0 0 0\n', remove_rc=1)
-        self.assertEqual(rc, '1')
-        self.assertEqual(calls, ['status -g m39', 'remove m39 2222'])
-        self.assertEqual(leg['log_remove_rc'], '1')
-        self.assertEqual(leg['rig_error'], 'zpool remove of the log device: busy')
-
-    def test_a_pool_with_no_log_device_is_a_rigs_error(self):
-        rc, leg, calls = self.new_log('  pool: m39\nconfig:\n\n\tm39 ONLINE\n\t  1111 ONLINE 0 0 0\n')
-        self.assertEqual(rc, '1')
-        self.assertEqual(calls, ['status -g m39'])
-        self.assertEqual(leg['rig_error'], 'the imported pool names no log device to remove')
+        self.assertIn('ln -s "$loop" "$WORK/wonly-devs/log"', leg)
+        self.assertIn('cp --sparse=always "$WONLY_LOGBASE" "$WONLY_LOG"', leg)
+        self.assertIn('cp --sparse=always "$WORK/m39-log.img" "$WONLY_LOGBASE"', course)
+        order = [leg.index(w) for w in ('copy-bucket', '--cache-of-head', 'serve_depth', 'log_sha_leg',
+                                        'zpool import', 'zfs create')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('import-status.txt', leg)
+        # Only a source exported and drained.
+        self.assertIn('[ "${SRC_DRAINED[m39]:-}" = 1 ] ||', course)
+        with open(os.path.join(HERE, 'm39-pilot.sh')) as f:
+            pilot = f.read()
+        stop = pilot[pilot.index('stop_src() {'):]
+        stop = stop[:stop.index('\n}\n')]
+        self.assertIn('SRC_DRAINED[$p]=0\n    if drain ', stop)
+        self.assertIn('[ "$rc" != 0 ] || SRC_DRAINED[$p]=1', stop)
 
     def test_grew(self):
         polls = [{'ms': 1, 's': {'k': '2'}}, {'ms': 5, 's': {'k': '3'}}, {'ms': 9, 's': {'k': '7'}}]
@@ -463,6 +460,112 @@ class Writer(unittest.TestCase):
         over = body[body.index('def over_writer'):body.index('def writer')]
         self.assertNotIn('O_TRUNC', over)
         self.assertIn('os.O_WRONLY)', over)
+
+
+class FakeS3(BaseHTTPRequestHandler):
+    """Enough of S3 for copy-bucket: ListObjectsV2 with max-keys and a
+    continuation token, a bucket made by PUT, CopyObject. The store is
+    the server's `buckets` ({bucket: {key: bytes}}); `fail` names a key
+    whose copy answers 500, `drop` one the copy leaves out."""
+    def log_message(self, *args):
+        pass
+
+    def answer(self, code, body=''):
+        b = body.encode()
+        self.send_response(code)
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        objs = self.server.buckets.get(unquote(u.path).strip('/'))
+        if objs is None or q.get('list-type') != '2':
+            return self.answer(404, '<Error><Code>NoSuchBucket</Code></Error>')
+        keys = sorted(objs)
+        start = int(q.get('continuation-token', '0'))
+        n = int(q.get('max-keys', '1000'))
+        part = keys[start:start + n]
+        more = start + n < len(keys)
+        ns = 'http://s3.amazonaws.com/doc/2006-03-01/'
+        body = f'<ListBucketResult xmlns="{ns}"><IsTruncated>{"true" if more else "false"}</IsTruncated>'
+        body += ''.join(f'<Contents><Key>{k}</Key><Size>{len(objs[k])}</Size></Contents>' for k in part)
+        if more:
+            body += f'<NextContinuationToken>{start + n}</NextContinuationToken>'
+        self.answer(200, body + '</ListBucketResult>')
+
+    def do_PUT(self):
+        parts = unquote(urlsplit(self.path).path).strip('/').split('/', 1)
+        src = self.headers.get('x-amz-copy-source')
+        if len(parts) == 1:
+            if parts[0] in self.server.buckets:
+                return self.answer(409, '<Error><Code>BucketAlreadyOwnedByYou</Code></Error>')
+            self.server.buckets[parts[0]] = {}
+            return self.answer(200)
+        sb, sk = unquote(src).lstrip('/').split('/', 1)
+        if sk == self.server.fail:
+            return self.answer(500, '<Error><Code>InternalError</Code></Error>')
+        if sk == self.server.fail200:
+            # S3 may answer a copy 200 and say in the body that it failed.
+            return self.answer(200, '<Error><Code>InternalError</Code></Error>')
+        if sk != self.server.drop:
+            self.server.buckets[parts[0]][parts[1]] = self.server.buckets[sb][sk]
+        self.answer(200, '<CopyObjectResult><ETag>x</ETag></CopyObjectResult>')
+
+
+class CopyBucket(unittest.TestCase):
+    def setUp(self):
+        self.srv = ThreadingHTTPServer(('127.0.0.1', 0), FakeS3)
+        self.srv.buckets = {'src': {f'm39-src/seg/{i:04d}': b'x' * i for i in range(1, 8)}}
+        self.srv.buckets['src']['m39-src/refs/head'] = b'r' * 34
+        self.srv.fail = self.srv.fail200 = self.srv.drop = None
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.endpoint = f'http://127.0.0.1:{self.srv.server_address[1]}'
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def copy(self, to='dst'):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cw.main(['copy-bucket', '--endpoint', self.endpoint, '--from', 'src', '--to', to, '--page', '3'])
+        lines = dict(line.split('\t') for line in out.getvalue().splitlines())
+        return rc, lines, err.getvalue()
+
+    def test_every_object_is_copied_key_for_key_across_pages(self):
+        rc, lines, err = self.copy()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.srv.buckets['dst'], self.srv.buckets['src'])
+        self.assertEqual((lines['source_objects'], lines['source_bytes']), ('8', str(sum(range(1, 8)) + 34)))
+        self.assertEqual((lines['copied_objects'], lines['copied_bytes']), ('8', str(sum(range(1, 8)) + 34)))
+        self.assertIn('copy_ms', lines)
+
+    def test_a_bucket_that_is_there_already_is_refused(self):
+        self.srv.buckets['dst'] = {}
+        rc, lines, err = self.copy()
+        self.assertEqual((rc, lines), (1, {}))
+        self.assertIn('making the bucket dst answered 409', err)
+
+    def test_a_copy_that_failed_ends_1(self):
+        self.srv.fail = 'm39-src/seg/0005'
+        rc, lines, err = self.copy()
+        self.assertEqual((rc, lines), (1, {}))
+        self.assertIn('copying m39-src/seg/0005 answered 500', err)
+
+    def test_a_copy_answered_200_with_an_error_ends_1(self):
+        self.srv.fail200 = 'm39-src/seg/0003'
+        rc, lines, err = self.copy()
+        self.assertEqual((rc, lines), (1, {}))
+        self.assertIn('copying m39-src/seg/0003 answered 200', err)
+
+    def test_a_bucket_that_differs_after_the_copy_ends_1(self):
+        self.srv.drop = 'm39-src/seg/0002'
+        rc, lines, err = self.copy()
+        self.assertEqual(rc, 1)
+        self.assertEqual((lines['source_objects'], lines['copied_objects']), ('8', '7'))
+        self.assertIn('dst holds 7 objects, src 8', err)
 
 
 if __name__ == '__main__':

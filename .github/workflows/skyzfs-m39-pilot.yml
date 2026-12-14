@@ -21,8 +21,8 @@ name: skyzfs-m39-pilot
 #   source's head (depth 64 then 256 after a warm-up, and the least
 #   bound with no warm-up, judged by the same rules). wonly: a writer that never reads at
 #   the least bound, the store stopped 600 s, depth 256 then 64, each leg
-#   a fresh clone of the seed's published snapshot (its job also runs the
-#   phase publish).
+#   a cache volume of the cleanly exported seed's head in a bucket of its
+#   own, a copy of the seed's (BUCKET-wonly-DEPTH).
 #
 # Dispatch only (its first run came from a push, which a workflow that
 # has never run needs before it can be dispatched from a branch).
@@ -202,7 +202,7 @@ jobs:
           sudo env SKYZFSD="$SKYZFSD" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \
             M39_BUCKET="$BUCKET" M39_MINIO_DIR="$RUNNER_TEMP/minio-data" \
             AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
-            $PILOT_ENV M39_PHASES=seed,publish,wonly bash tests/kernel/m39-pilot.sh "$OUT" /var/lib/skz-m39 || rc=$?
+            $PILOT_ENV M39_PHASES=seed,wonly bash tests/kernel/m39-pilot.sh "$OUT" /var/lib/skz-m39 || rc=$?
           echo "m39-pilot.sh ended $rc (2: a phase failed, named under the table)"
       - name: The verdict
         if: always()

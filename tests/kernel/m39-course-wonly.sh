@@ -6,15 +6,19 @@
 #
 # Each depth of M39_WONLY_DEPTHS in turn (256 then 64 by default) runs
 # on a leg built the same way, so that no result depends on the order (the
-# lead's ruling on #281): a fresh volume in a new directory on a new file
-# system, which is a new volume in object storage (its own prefix,
-# m39-wonly-..., `skyzfsd clone` of the snapshot T that the publish phase
-# published of the seed, at the least bound this node allows: the
-# probe's words), the same warm steps, and the device deleted (`skyzfsd
-# detach`) after it. No leg reads anything another leg wrote. No test
-# hook and no plant: the volume is as `skyzfsd clone --bound` makes it,
-# with eviction allowed, and the node's zfs_dirty_data_max as it is. The
-# course needs the phases seed and publish before it.
+# lead's rulings on #281): the seed's pool exported cleanly and its
+# volume drained and stopped (stop_src), then for each leg a fresh cache
+# volume of that exported source's head (`create --cache-of-head` at the
+# least bound this node allows: the probe's words) in a new directory on
+# a new file system, in a bucket of its own (M39_BUCKET-LABEL) that holds
+# a copy of every object of the source's bucket as the export left it
+# (`m39_course_wonly.py copy-bucket`, a server-side copy), the pool's log
+# device a copy of the exported log device, the same warm steps, and the
+# device deleted (`skyzfsd detach`) after it. A leg uploads into its own
+# bucket only: no leg reads anything another leg wrote. The import is a
+# plain one, of a pool exported cleanly. No test hook and no plant: the
+# volume is as `create --cache-of-head --bound` makes it, with eviction
+# allowed, and the node's zfs_dirty_data_max as it is.
 #
 # Why a small file system: with the store stopped nothing written is
 # committed, so nothing written can be evicted. Once used passes the
@@ -31,16 +35,15 @@
 # the held writes are written.
 #
 # Each leg (OUT/wonly-DEPTH):
-# 1. the file system and the volume made; served at DEPTH, the depth in
-#    the status checked (a wrong one is ERROR); the pool imported from a
-#    directory that holds the clone's device alone, with its log device
-#    missing (`zpool import -m`), that log device removed and a new one
-#    of 1 GiB added (a loop file of the leg's own, WORK/wonly-log.img),
-#    as the agent's restore does (the GUID tool drops the logs, then
-#    `--log` is added): the log device of T's pool is the seed's, whose
-#    blocks have moved on since T, and an import that reads it asks for
-#    a rewind (`-F`, which discards data) and ends with an I/O error; a
-#    dataset m39/wonly (recordsize 128k, compression off).
+# 1. the file system, the bucket and the volume made; served at DEPTH,
+#    the depth in the status checked (a wrong one is ERROR); the pool
+#    imported from a directory that holds the volume's device and the
+#    leg's copy of the log device alone; a dataset m39/wonly (recordsize
+#    128k, compression off). leg.tsv has the bucket, the source, the
+#    source's and the copy's objects and bytes, and the sums of the
+#    exported log device and of the leg's copy, which the judge holds
+#    the same across the legs. An import that fails keeps the import's
+#    words and the volume's status (import-status.txt).
 # 2. The writer (m39_course_wonly.py writer, which never reads): first a
 #    file of M39_WONLY_RAND_MB written in order, `zpool sync`, drained;
 #    then, beside each other, new files of 64 MiB written in order (the
@@ -92,24 +95,31 @@ for v in $WONLY_DEPTHS; do [[ $v =~ ^[1-9][0-9]*$ ]] || { echo "M39_WONLY_DEPTHS
 WONLY_PY=$HERE/m39_course_wonly.py
 WONLY_IMG=$WORK/wonly-fs.img
 WONLY_LOG=$WORK/wonly-log.img
+WONLY_LOGBASE=$WORK/wonly-log-base.img
 WONLY_MNT=$WORK/wonly-fs
 WONLY_DATA=$WORK/wonly-data
 WONLY_WPID=""; WONLY_STOP=""; WONLY_WRC=""
 
 course_wonly() {
-    local d=$OUT/wonly least dirty floor fs depth n=0
+    local d=$OUT/wonly least dirty floor fs depth n=0 sha
     mkdir -p "$d"
-    [ -n "$T" ] || { phase_fail wonly "no published snapshot of the seed (the course needs the phase publish)"; return 1; }
+    [ "${SRC_DRAINED[m39]:-}" = 1 ] || { phase_fail wonly "the source was not drained after its export: its head is not the exported pool"; return 1; }
+    # The exported log device, which every leg's pool gets a copy of.
+    rm -f -- "$WONLY_LOGBASE"
+    cp --sparse=always "$WORK/m39-log.img" "$WONLY_LOGBASE" \
+        || { phase_fail wonly "the copy of the exported log device"; return 1; }
+    sha=$(sha256sum "$WONLY_LOGBASE" | cut -d' ' -f1)
     store_delay 0 > /dev/null 2>&1 || true
     least=$(least_bound "$d/probe.out") \
         || { phase_fail wonly "the probe named no least bound: $(tail -n 2 "$d/probe.out")"; return 1; }
     dirty=$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)
     floor=$(( (3 * dirty + (4 << 20) - 1) / (4 << 20) * (4 << 20) ))
     fs=$(( (least + floor + (WONLY_MARGIN_MB << 20) + (1 << 20) - 1) >> 20 << 20 ))
-    printf '%s\t%s\n' least "$least" dirty_data_max "$dirty" floor "$floor" fs_bytes "$fs" > "$d/bound.tsv"
+    printf '%s\t%s\n' least "$least" dirty_data_max "$dirty" floor "$floor" fs_bytes "$fs" log_sha_base "$sha" \
+        > "$d/bound.tsv"
     for depth in $WONLY_DEPTHS; do
         n=$((n + 1))
-        wonly_leg "$depth" "$least" "$fs" "$floor" "$n" || true
+        wonly_leg "$depth" "$least" "$fs" "$floor" "$n" "$sha" || true
     done
 }
 # The small file system's teardown (and the writer's, if left).
@@ -123,28 +133,6 @@ cleanup_wonly() {
         losetup -d "$l" 2> /dev/null || true
     done
     rm -f -- "$WONLY_IMG" "$WONLY_LOG"
-}
-# LEG: after an import with the log device missing, that log device
-# removed and the leg's own added (a new 1 GiB loop file); `log_*` in
-# LEG. The pool is ONLINE after it, as a restore's is.
-wonly_new_log() {
-    local leg=$1 d=${1%/*} guid loop rc
-    lim 60 zpool status -g m39 > "$d/status-import.txt" 2>&1 || true
-    guid=$(awk '$1 == "logs" { l = 1; next } l && NF { print $1; exit }' "$d/status-import.txt")
-    printf 'log_missing_guid\t%s\n' "$guid" >> "$leg"
-    [[ $guid =~ ^[0-9]+$ ]] || { printf 'rig_error\tthe imported pool names no log device to remove\n' >> "$leg"; return 1; }
-    rc=0
-    lim 300 zpool remove m39 "$guid" > "$d/log-remove.txt" 2>&1 || rc=$?
-    printf 'log_remove_rc\t%s\n' "$rc" >> "$leg"
-    [ "$rc" = 0 ] || { printf 'rig_error\tzpool remove of the log device: %s\n' "$(tail -n 1 "$d/log-remove.txt")" >> "$leg"; return 1; }
-    rm -f -- "$WONLY_LOG"
-    if ! fallocate -l 1G "$WONLY_LOG" || ! loop=$(losetup --find --show "$WONLY_LOG"); then
-        printf 'rig_error\tthe new log device could not be made\n' >> "$leg"; return 1
-    fi
-    rc=0
-    lim 120 zpool add -f m39 log "$loop" > "$d/log-add.txt" 2>&1 || rc=$?
-    printf 'log_add_rc\t%s\nlog_health\t%s\n' "$rc" "$(lim 30 zpool list -H -o health m39 2>&1 | head -n 1)" >> "$leg"
-    [ "$rc" = 0 ] || { printf 'rig_error\tzpool add of the new log device: %s\n' "$(tail -n 1 "$d/log-add.txt")" >> "$leg"; return 1; }
 }
 # BYTES LEG: an ext4 of BYTES (no reserved blocks) at WONLY_MNT.
 wonly_fs_up() {
@@ -184,17 +172,26 @@ wonly_writer_stop() {
     fi
     WONLY_WPID=""
 }
-# DEPTH LEAST FS FLOOR N
+# DEPTH LEAST FS FLOOR N LOGSHA
 wonly_leg() {
-    local depth=$1 least=$2 fs=$3 cvol=$WONLY_MNT/vol t0 rc xrc label=wonly-$1 props
+    local depth=$1 least=$2 fs=$3 cvol=$WONLY_MNT/vol t0 rc xrc label=wonly-$1 props loop
     [ "$WONLY_WRITER" = files ] || label=wonly-$WONLY_WRITER-$1
     local d=$OUT/$label
-    local leg=$d/leg.tsv remote=m39-$label
+    local leg=$d/leg.tsv bucket=$M39_BUCKET-$label
     mkdir -p "$d"
-    printf '%s\t%s\n' kind wonly writer "$WONLY_WRITER" leg_index "$5" remote_volume "$remote" from_snapshot "$T" \
-        depth "$depth" least "$least" bound "$least" fs_bytes "$fs" floor "$4" \
+    printf '%s\t%s\n' kind wonly writer "$WONLY_WRITER" leg_index "$5" bucket "$bucket" source "$M39_BUCKET/m39-src" \
+        log_sha_base "$6" depth "$depth" least "$least" bound "$least" fs_bytes "$fs" floor "$4" \
         outage_s "$WONLY_OUTAGE_S" resume_limit_s "$WONLY_RESUME_S" \
         dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" > "$leg"
+    # The leg's own bucket: every object of the source's, as the export
+    # left them (nothing has written there since).
+    rc=0
+    lim 1800 python3 -I "$WONLY_PY" copy-bucket --endpoint "$ENDPOINT" --from "$M39_BUCKET" --to "$bucket" \
+        >> "$leg" 2> "$d/copy-bucket.err" || rc=$?
+    if [ "$rc" != 0 ]; then
+        printf 'rig_error\tthe copy of the source bucket: %s\n' "$(tail -n 1 "$d/copy-bucket.err")" >> "$leg"
+        phase_fail "$label" "copy-bucket $M39_BUCKET to $bucket: $(tail -n 2 "$d/copy-bucket.err")"; return 1
+    fi
     # The disk: the small file system's file grows to its size.
     if [ "$(free_bytes)" -lt $((fs + (GUARD_GB << 30))) ]; then
         printf 'rig_error\tthe disk: %s bytes free under WORK, the file system needs %s and the guard %s GiB\n' \
@@ -205,10 +202,11 @@ wonly_leg() {
         printf 'rig_error\tthe small file system could not be made\n' >> "$leg"
         phase_fail "$label" "the small file system"; return 1
     fi
-    if ! lim 300 "$SKYZFSD" clone --dir "$cvol" --run-dir "$RUN" --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" \
-        --volume "$remote" --from m39-src --snapshot "$T" --bound "$least" > "$d/create.out" 2>&1; then
-        printf 'rig_error\tclone: %s\n' "$(tail -n 1 "$d/create.out")" >> "$leg"
-        phase_fail "$label" "clone --volume $remote --snapshot $T --bound $least: $(tail -n 2 "$d/create.out")"
+    if ! lim 180 "$SKYZFSD" create --dir "$cvol" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
+        --endpoint "$ENDPOINT" --bucket "$bucket" --volume m39-src --cache-of-head --bound "$least" \
+        > "$d/create.out" 2>&1; then
+        printf 'rig_error\tcreate --cache-of-head: %s\n' "$(tail -n 1 "$d/create.out")" >> "$leg"
+        phase_fail "$label" "create --cache-of-head --bucket $bucket --bound $least: $(tail -n 2 "$d/create.out")"
         cleanup_wonly; return 1
     fi
     if ! serve_depth "$label" "$cvol" "$depth" "$leg"; then
@@ -217,19 +215,23 @@ wonly_leg() {
         cleanup_wonly; return 1
     fi
     poll_start "$d/polls.jsonl" "$cvol" "$RUN" 1 "$cvol/home.img" "$WONLY_MNT"
-    # The clone's device alone: T's log device is the seed's (step 1).
-    rm -rf -- "${WORK:?}/wonly-devs"
+    # The pool's devices: the volume's and the leg's copy of the
+    # exported log device, alone in the import's directory.
+    rm -rf -- "${WORK:?}/wonly-devs" "$WONLY_LOG"
     mkdir -p "$WORK/wonly-devs"
+    if ! cp --sparse=always "$WONLY_LOGBASE" "$WONLY_LOG" || ! loop=$(losetup --find --show "$WONLY_LOG"); then
+        printf 'rig_error\tthe copy of the log device\n' >> "$leg"
+        poll_stop; serve_down; cleanup_wonly
+        phase_fail "$label" "the copy of the log device"; return 1
+    fi
+    printf 'log_sha_leg\t%s\n' "$(sha256sum "$WONLY_LOG" | cut -d' ' -f1)" >> "$leg"
     ln -s "$DEV" "$WORK/wonly-devs/data"
-    # -f: the snapshot is of the pool imported (by this host); -m: its
-    # log device is not there.
-    if ! lim 600 zpool import -f -m -d "$WORK/wonly-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
+    ln -s "$loop" "$WORK/wonly-devs/log"
+    if ! lim 600 zpool import -d "$WORK/wonly-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
         printf 'rig_error\tthe import: %s\n' "$(tail -n 1 "$d/import.txt")" >> "$leg"
+        { echo "# skyzfsd status, after the import failed"; status "$cvol" "$RUN"; } > "$d/import-status.txt" 2>&1
         poll_stop; serve_down; cleanup_wonly
         phase_fail "$label" "import: $(tail -n 2 "$d/import.txt")"; return 1
-    fi
-    if ! wonly_new_log "$leg"; then
-        wonly_abandon "$label" "$cvol" "$leg"; phase_fail "$label" "the log device: $(sed -n 's/^rig_error\t//p' "$leg" | tail -n 1)"; return 1
     fi
     printf 'freeing_start\t%s\n' "$(lim 30 zpool get -Hp -o value freeing m39 2>&1 | head -n 1)" >> "$leg"
     lim 120 zfs destroy -r m39/wonly > /dev/null 2>&1 || true

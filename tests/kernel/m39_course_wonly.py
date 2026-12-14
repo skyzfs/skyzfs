@@ -6,6 +6,7 @@ writes under a writer that never reads. The writer, and the judge.
     python3 -I m39_course_wonly.py warm --dir D
     python3 -I m39_course_wonly.py writer --dir D --out FILE --stop FILE [--mode files|over]
         [--rand-mb N] [--keep-gb N] [--file-mb N] [--over-mb M]
+    python3 -I m39_course_wonly.py copy-bucket --endpoint URL --from B --to B2 [--page N]
 
 `prep` writes D/rand, N MiB in order, and syncs it. `writer` then writes,
 beside each other and until the file --stop is there: new files
@@ -16,6 +17,13 @@ place from its start to its end and again, 4 MiB at a time at 4 MiB
 places (whole records of 1M), never truncating it. `warm` reads the
 metadata of D/over and nothing of its data: a stat, and a walk of its
 block tree by lseek SEEK_DATA and SEEK_HOLE.
+`copy-bucket` makes the bucket B2, which must be new, and copies every
+object of B into it, key for key, by S3's server-side copy (curl's
+SigV4, the keys AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from the
+environment, given to curl on its standard input); it then lists both
+and prints, as leg.tsv lines, source_objects, source_bytes,
+copied_objects, copied_bytes and copy_ms. It ends 1 when a request
+fails or the two lists differ (key or size).
 The writer opens nothing for reading and reads nothing back. Every second it
 appends a line to --out: ms since the epoch, bytes written in order,
 bytes overwritten, files written, files unlinked, write errors, the last
@@ -29,10 +37,14 @@ in order (each has its test in test_m39_course_wonly.py):
   writer counts; a writer that ended other than 0 or met ENOSPC of the
   pool (the pool too small: the rig's sizing); the runner disk under
   the guard at the leg's end (free_end under guard_bytes); a leg not
-  built as the others were (the lead's ruling on #281: every leg a fresh
-  volume of its own in object storage, cloned from one snapshot): no
-  remote_volume or from_snapshot recorded, a remote_volume another leg
-  of OUT has too, or a from_snapshot other than another leg's.
+  built as the others were (the lead's rulings on #281: every leg a
+  cache volume of the cleanly exported source's head in a bucket of its
+  own, a copy of the source's, with a copy of the exported log device):
+  one of bucket, source, source_objects, source_bytes, copied_objects,
+  copied_bytes, log_sha_base, log_sha_leg not recorded; a bucket another
+  leg of OUT has too; a copy that differs from its source (objects,
+  bytes, or the log device's sum); a source (name, objects, bytes, log
+  device's sum) other than another leg's.
 - FAILED (against the daemon): held_max at or above the depth (every tag
   taken: the pin held_max < depth); the pool not ONLINE and healthy
   after a scrub; not resumed: the `zpool sync` begun when the store
@@ -56,8 +68,11 @@ in order (each has its test in test_m39_course_wonly.py):
 import argparse
 import os
 import random
+import subprocess
 import sys
 import threading
+import xml.etree.ElementTree as ET
+from urllib.parse import quote
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -308,23 +323,37 @@ def rate(rows, lo, hi):
     return (b - a) / mp.MIB / ((hi - lo) / 1000)
 
 
+BUILT_KEYS = ('bucket', 'source', 'source_objects', 'source_bytes', 'copied_objects', 'copied_bytes',
+              'log_sha_base', 'log_sha_leg')
+
+
+def source_of(leg):
+    return (leg.get('source'), leg.get('source_objects'), leg.get('source_bytes'), leg.get('log_sha_base'))
+
+
 def built_same(legs):
-    """{run: the rig's error or None}: every leg a volume of its own in
-    object storage (remote_volume), all cloned from one snapshot
-    (from_snapshot)."""
+    """{run: the rig's error or None}: every leg a bucket of its own,
+    a copy of one source's (the objects, the bytes and the log device's
+    sum as the source's), and every leg's source the same."""
     out = {}
     for name, leg in legs.items():
-        vol, snap = leg.get('remote_volume'), leg.get('from_snapshot')
-        if not vol or not snap:
-            out[name] = 'the leg recorded no fresh volume (remote_volume, from_snapshot)'
+        if any(not leg.get(k) for k in BUILT_KEYS):
+            out[name] = 'the leg recorded no fresh volume (' + ', '.join(k for k in BUILT_KEYS if not leg.get(k)) + ')'
             continue
-        same = sorted(o for o, other in legs.items() if o != name and other.get('remote_volume') == vol)
-        other_snaps = sorted({other.get('from_snapshot') for o, other in legs.items()
-                              if o != name and other.get('from_snapshot') not in (None, snap)})
+        bucket, src = leg['bucket'], source_of(leg)
+        same = sorted(o for o, other in legs.items() if o != name and other.get('bucket') == bucket)
+        others = sorted(o for o, other in legs.items()
+                        if o != name and all(other.get(k) for k in BUILT_KEYS) and source_of(other) != src)
         if same:
-            out[name] = f"the leg shares its volume {vol} with {', '.join(same)}"
-        elif other_snaps:
-            out[name] = f"the leg was cloned from {snap}, another from {', '.join(other_snaps)}"
+            out[name] = f"the leg shares its bucket {bucket} with {', '.join(same)}"
+        elif (leg['copied_objects'], leg['copied_bytes']) != (leg['source_objects'], leg['source_bytes']):
+            out[name] = (f"the leg's bucket holds {leg['copied_objects']} objects of {leg['copied_bytes']} bytes, "
+                         f"its source {leg['source_objects']} of {leg['source_bytes']}")
+        elif leg['log_sha_leg'] != leg['log_sha_base']:
+            out[name] = "the leg's log device is not a copy of the exported one"
+        elif others:
+            out[name] = (f"the leg's source ({' '.join(src)}) is not {', '.join(others)}'s "
+                         f"({' '.join(source_of(legs[others[0]]))})")
         else:
             out[name] = None
     return out
@@ -492,8 +521,8 @@ def runs(out):
                         f"{mp.fmt(f['after_back'] / mp.MIB if f['after_back'] is not None else None, 0)} MiB after"),
             'pool': f"{leg.get('pool_health', 'n/a')}; {leg.get('pool_scan', 'n/a')}",
             'verdict': verdict(f),
-            'notes': f"leg {leg.get('leg_index', '?')}, volume {leg.get('remote_volume', 'n/a')} cloned from "
-                     f"{leg.get('from_snapshot', 'n/a')}; writer {leg.get('writer', 'files')} rc {leg.get('writer_rc', '?')}, freeing at the start "
+            'notes': f"leg {leg.get('leg_index', '?')}, bucket {leg.get('bucket', 'n/a')}, a copy of "
+                     f"{leg.get('source', 'n/a')} ({leg.get('copied_objects', '?')} objects); writer {leg.get('writer', 'files')} rc {leg.get('writer_rc', '?')}, freeing at the start "
                      f"{leg.get('freeing_start', 'n/a')} and at the stop {leg.get('freeing_down', 'n/a')}, "
                      f"{f['errors']} write errors"
                      f"{' (last: ' + f['last_error'] + ')' if f['last_error'] else ''}; least free of the "
@@ -502,6 +531,71 @@ def runs(out):
                      f"detach {leg.get('detach_rc', '?')}, export {leg.get('export_rc', '?')}",
         })
     return found
+
+
+S3_NS = '{http://s3.amazonaws.com/doc/2006-03-01/}'
+
+
+def s3(a, method, path, query='', headers=()):
+    """(HTTP status, body) of one request to the store, signed by curl."""
+    url = a.endpoint.rstrip('/') + quote(path, safe='/') + ('?' + query if query else '')
+    key = os.environ.get('AWS_ACCESS_KEY_ID', 'minioadmin')
+    secret = os.environ.get('AWS_SECRET_ACCESS_KEY', 'minioadmin')
+    region = os.environ.get('AWS_REGION', 'us-east-1')
+    cmd = ['curl', '-sS', '-K', '-', '--aws-sigv4', f'aws:amz:{region}:s3', '-X', method,
+           '-o', '-', '-w', '\n%{http_code}', url]
+    for h in headers:
+        cmd += ['-H', h]
+    r = subprocess.run(cmd, input=f'user = "{key}:{secret}"\n', capture_output=True, text=True, timeout=300)
+    body, _, code = r.stdout.rpartition('\n')
+    if r.returncode != 0 or not code.isdigit():
+        raise RuntimeError(f'{method} {path}: curl ended {r.returncode}: {r.stderr.strip()[:200]}')
+    return int(code), body
+
+
+def list_bucket(a, bucket):
+    """[(key, size)] of every object of bucket, in key order."""
+    found, token = [], None
+    while True:
+        q = {'list-type': '2'}
+        if a.page:
+            q['max-keys'] = str(a.page)
+        if token:
+            q['continuation-token'] = token
+        code, body = s3(a, 'GET', f'/{bucket}', '&'.join(f'{k}={quote(v, safe="")}' for k, v in sorted(q.items())))
+        if code != 200:
+            raise RuntimeError(f'listing {bucket} answered {code}: {body[:200]}')
+        root = ET.fromstring(body)
+        for c in root.findall(f'{S3_NS}Contents'):
+            found.append((c.findtext(f'{S3_NS}Key'), int(c.findtext(f'{S3_NS}Size'))))
+        token = root.findtext(f'{S3_NS}NextContinuationToken')
+        if root.findtext(f'{S3_NS}IsTruncated') != 'true' or not token:
+            return sorted(found)
+
+
+def copy_bucket(a):
+    t0 = time.monotonic()
+    try:
+        src = list_bucket(a, a.src)
+        code, body = s3(a, 'PUT', f'/{a.to}')
+        if code != 200:
+            raise RuntimeError(f'making the bucket {a.to} answered {code}: {body[:200]}')
+        for key, _ in src:
+            code, body = s3(a, 'PUT', f'/{a.to}/{key}', headers=(f"x-amz-copy-source: {quote(f'/{a.src}/{key}', safe='/')}",))
+            if code != 200 or '<Error>' in body:
+                raise RuntimeError(f'copying {key} answered {code}: {body[:200]}')
+        got = list_bucket(a, a.to)
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as e:
+        print(f'copy-bucket: {e}', file=sys.stderr)
+        return 1
+    print(f'source_objects\t{len(src)}\nsource_bytes\t{sum(n for _, n in src)}\n'
+          f'copied_objects\t{len(got)}\ncopied_bytes\t{sum(n for _, n in got)}\n'
+          f'copy_ms\t{int((time.monotonic() - t0) * 1000)}')
+    if got != src:
+        print(f'copy-bucket: {a.to} holds {len(got)} objects, {a.src} {len(src)}, or their keys or sizes differ',
+              file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv=None):
@@ -523,11 +617,18 @@ def main(argv=None):
     w.add_argument('--file-mb', type=int, default=64)
     w.add_argument('--mode', choices=('files', 'over'), default='files')
     w.add_argument('--over-mb', type=int, default=4096)
+    c = sub.add_parser('copy-bucket')
+    c.add_argument('--endpoint', required=True)
+    c.add_argument('--from', dest='src', required=True)
+    c.add_argument('--to', required=True)
+    c.add_argument('--page', type=int, default=0, help='max-keys of each listing (0: the store\'s)')
     a = p.parse_args(argv)
     if a.cmd == 'prep':
         return prep(a)
     if a.cmd == 'warm':
         return warm(a)
+    if a.cmd == 'copy-bucket':
+        return copy_bucket(a)
     return writer(a)
 
 

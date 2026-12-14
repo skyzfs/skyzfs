@@ -495,12 +495,21 @@ publish() {
     echo "$t" > "$d/name.txt"
 }
 # PREFIX: the source's pool exported, its uploads drained, its serve
-# stopped (SIGTERM: the lease let go).
+# stopped (SIGTERM: the lease let go). SRC_DRAINED[PREFIX] is 1 when the
+# export ended 0 and the uploads drained: its head in object storage is
+# then the exported pool.
+declare -A SRC_DRAINED=()
+# shellcheck disable=SC2034 # m39-course-wonly.sh reads SRC_DRAINED
 stop_src() {
     local p=$1 pool rc
     pool=$(pool_of "$p")
     rc=$(pool_export "$pool")
-    drain "$WORK/$p-vol" "$RUN" "$OUT/$p-drain.txt" 600 || log "the source $p did not drain in 600 s"
+    SRC_DRAINED[$p]=0
+    if drain "$WORK/$p-vol" "$RUN" "$OUT/$p-drain.txt" 600; then
+        [ "$rc" != 0 ] || SRC_DRAINED[$p]=1
+    else
+        log "the source $p did not drain in 600 s"
+    fi
     serve_down
     [ "$rc" = 0 ] || { phase_fail "stop-$p" "export ended $rc"; return 1; }
 }
