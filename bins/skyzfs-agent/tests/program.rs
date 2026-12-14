@@ -467,3 +467,92 @@ fn rebase_through_the_binary() {
         format!("rebase --dir {volume} --run-dir {run} --discard-local --pool-exported=agent\n")
     );
 }
+
+/// `rebase --keep-local` (M3.10) through the binary, on a fake `zpool`
+/// and a fake `skyzfsd`: 14 with the pool imported, `skyzfsd` not run;
+/// with no pool imported, `skyzfsd rebase --keep-local` asked with the
+/// agent's statement, its 17 and 18 passed through and printed; the abort
+/// asked as `skyzfsd`'s usage names it.
+#[test]
+fn rebase_keep_local_through_the_binary() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let top = tempfile::tempdir().expect("tmp");
+    let (volume, run, dir) = dirs(top.path());
+    let bin = top.path().join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}")).expect("script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        path.display().to_string()
+    };
+    let skyzfsd = script(
+        "skyzfsd",
+        "echo \"$*\" > \"$0.asked\"\n\
+         echo 'skyzfsd: rebase: said' >&2\n\
+         exit $(cat \"$0.status\")\n",
+    );
+    let asked = bin.join("skyzfsd.asked");
+    let common = [
+        "rebase",
+        "--volume",
+        &volume,
+        "--run",
+        &run,
+        "--device",
+        "/dev/ublkb7",
+        "--pool",
+        "tank",
+        "--dir",
+        &dir,
+        "--keep-local",
+        "--skyzfsd",
+        &skyzfsd,
+    ];
+    script(
+        "zpool",
+        "case \"$*\" in\n\
+         'list -H -p -o name,guid') printf 'tank\\t11\\n' ;;\n\
+         'status -P tank'|'status -P -g tank') printf '  pool: tank\\n state: ONLINE\\nconfig:\\n\\n\\tNAME STATE\\n\\ttank ONLINE\\n\\t  77 ONLINE\\n\\nerrors: none\\n' ;;\n\
+         *) exit 1 ;;\n\
+         esac\n",
+    );
+    fs::write(bin.join("skyzfsd.status"), "0\n").expect("status");
+    let out = agent(&common, Some(&bin));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(14), "{stderr}");
+    assert!(stderr.contains("it is named tank"), "{stderr}");
+    assert!(!asked.exists(), "skyzfsd was run");
+
+    script(
+        "zpool",
+        "[ \"$*\" = 'list -H -p -o name,guid' ] || exit 1\n",
+    );
+    for code in [17, 18] {
+        fs::write(bin.join("skyzfsd.status"), format!("{code}\n")).expect("status");
+        let out = agent(&common, Some(&bin));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "skyzfsd rebase exited with status {code} (agent exit {code})"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&asked).expect("asked"),
+            format!("rebase --dir {volume} --run-dir {run} --keep-local --pool-exported=agent\n")
+        );
+    }
+
+    fs::write(bin.join("skyzfsd.status"), "0\n").expect("status");
+    let mut abort = common.to_vec();
+    abort.extend(["--abort", "--yes"]);
+    let out = agent(&abort, Some(&bin));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        fs::read_to_string(&asked).expect("asked"),
+        format!("rebase --dir {volume} --run-dir {run} --keep-local --abort --yes\n")
+    );
+}
