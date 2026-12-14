@@ -1275,3 +1275,39 @@ The second of two parts of "M3.10 plan: rebase --keep-local": `skyzfs-agent reba
 ## M3.10 close-out (coding, 2026-12-14)
 
 `rebase --keep-local` is built and merged: the plan (#283), the daemon's core (#285) and the agent (#286, 373410df). **Built:** `skyzfsd rebase --keep-local [--abort]` (record version 2, K0 to K3 under a run id with F in batches, exits 17 and 18) and `skyzfs-agent rebase --keep-local [--abort]` (the discard's pool check, the publish refusal, the 24 hour limit for a keep's real run). **Not done, and the lead's:** testing's six courses (`kkeep`, `kkeep-blocks`, `kkeep-kills`, `kkeep-refuse`, `kkeep-rule`, `kkeep-cost`) have not run, so nothing here is shown on a kernel, in the cache rig or against MinIO; publishes under way are refused rather than carried over; the dry run prints no rate estimate for the first cut's upload. **Hooks for the rigs** are in "M3.10 part 1: as built" (kill points, plants, the `keep: batch N firm` line, the dry run's `key value` lines).
+
+## M3.10 exit runs: what the rig measured (testing's run 49359069752 on `zfs-topology` dbe39c76, Ubuntu 26.04 and 26.04-arm; the lead, 2026-12-14)
+
+The rig for `rebase --keep-local` merged in #287 (head e75fb2a2) and #289 (nits, head 1720bb61). Before it merged the review sent it back once (CHANGES NEEDED, four blocking findings: re-runs not driven, the agent not in the path, `kr_enospc` with no premise check, the first cut of `kkeep-blocks` not judged) and the rig's own errors were fixed in five rounds. All of them were faults of the rig; none was a daemon finding. The `head_moved` that stopped `kkeep-blocks` was the rig's order of steps (node B's rollback left the row naming the commit from before it).
+
+The run has every line ok, CAUGHT or INFO on both images, none ERROR, FAILED or WAITING. Tallies ok / CAUGHT / INFO, identical on both images:
+
+| course | ok | CAUGHT | INFO | controls caught |
+|---|---|---|---|---|
+| `kkeep` | 14 | 2 | 1 | `ctl_kk_head_differs`, `ctl_kk_base_early` |
+| `kkeep-blocks` | 10 | 2 | 1 | `ctl_kb_base_early`, `ctl_kb_evict_early` |
+| `kkeep-refuse` | 17 | 1 | 1 | `ctl_kr_refusal` |
+| `kkeep-rule` | 6 | 0 | 1 | none (see below) |
+| `kkeep-kills` | 75 | 1 | 1 | `ctl_kx_copies_first` |
+| `kkeep-cost` | 0 | 0 | 9 | |
+
+**kkeep-kills** (both images). Ten kill points (`record`, `begun`, `fetch:1`, `firm`, `batch:1`, `copies`, `token`, `rebased`, `removed`, `abort`), each killed with 137. A start is refused with 13 at nine of them (all but `removed`). `--abort` exits 0 at six (`record` to `abort`) and is refused with 2, "passed step R3", at `copies`, `token` and `rebased`. A re-run onto another base exits 2 at five (`record` to `batch:1`). A re-run to the end exits 0 at eight, fetching about 241.7 MB at `record`, `begun`, `fetch:1` and `firm` and 0 bytes from `batch:1` on; at `removed` it ends 12. With the old base deleted (K2) it exits 17 and keeps the record, the held copies and the begun header.
+
+**kkeep-refuse.** The agent's exits are 15 (the lock held by a daemon), 1 and 14, in the order 8, 6, 1, 14; an abort with a publish under way is not refused.
+
+**kkeep-cost** (stop at 120 s; the keep's time is from the log, with the serve's start included; no tps or latency recorded; `cache_overshoot_max` 0 and the counts balance in all eight rows):
+
+| image | volume | load | ready | keep | batches | fetched bytes | cuts | uploaded | replaced | abandoned | held | first whole cut landed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| amd64 | 1 GiB | idle | 14 s | ~8 s | 1 | 1,047,973,888 | 3 | 2 | 1 | 0 | 0 | yes |
+| amd64 | 1 GiB | writer | 141 s | ~5 s | 1 | 1,039,298,560 | 1326 | 0 | 1302 | 22 | 2 | no |
+| amd64 | 8 GiB | idle | 313 s | ~48 s | 4 | 8,570,470,400 | 3 | 2 | 1 | 0 | | yes |
+| amd64 | 8 GiB | writer | 471 s | ~36 s | 4 | 8,562,081,792 | 1312 | 0 | 1289 | 21 | 2 | no |
+| arm | 1 GiB | idle | 11 s | ~4 s | 1 | 1,048,236,032 | 3 | 2 | 1 | 0 | | yes |
+| arm | 1 GiB | writer | 137 s | ~4 s | 1 | 1,039,036,416 | 1634 | 0 | 1605 | 27 | 2 | no |
+| arm | 8 GiB | idle | 289 s | ~27 s | 3 | 8,570,707,968 | 3 | 2 | 1 | 0 | | yes |
+| arm | 8 GiB | writer | 436 s | ~26 s | 4 | 8,561,831,936 | 1604 | 0 | 1576 | 26 | 2 | no |
+
+On amd64 the idle rows uploaded 262,333 blocks (1 GiB) and 2,097,335 blocks (8 GiB). Under a writer no whole cut landed within 120 s at either size on either image: the stop time is the plan's, and a keep under a writer is a keep that the next cuts replace, not one that is uploaded in that window. The keep itself takes 4 to 8 s at 1 GiB and 26 to 48 s at 8 GiB, flat across load; the "ready" time is the serve's start after the keep, and it grows with the writer.
+
+**Not done.** (1) Two rows are not pinned, since they need a new kernel-run design (a volume over 1 GiB): a firm batch kept across re-runs, and tentative marks dropped on resume. The lead ruled them a later package, listed in #287's "not done". (2) `kkeep-rule` has no negative control: the plan's control (the narrow rule widened to any row) exists as a unit test's defect only (`check.rs`'s `JudgeMutants::ROW_NOT_COMPARED`), because #285 has no `--plant` for it. (3) The hosted runners have 4 KiB pages only, as before. M3.10 is complete when these are accepted or scheduled; none is a blocker of the milestone's exit, which was recorded on 2026-12-14.
