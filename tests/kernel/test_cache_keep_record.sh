@@ -309,6 +309,9 @@ is "the file system for 1 GiB: 9832 + 4712 + 2048 + 1024 MiB, past run 492606363
 is "kkeep-cost's 8 GiB file system sized by the seed's VDEV_MB" \
     "$(sed -n '/^kp_kkeep_cost() {$/,/^}$/p' "$SCRIPT" | grep -cE '^            kp_fs_up$')" 1
 
+is "the volumes' ext4 keeps no blocks for root, which the daemon is" \
+    "$(sed -n '/^kp_fs_up() {$/,/^}$/p' "$SCRIPT" | grep -c '^    mkfs.ext4 -q -F -m 0 "\$loop" ')" 1
+
 # The course: the keep not offered: nothing run; offered: the file
 # system, the seed, the course, the end.
 course_with() { # course keep-offered

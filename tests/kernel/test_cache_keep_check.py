@@ -500,6 +500,16 @@ class Kkeep(Base):
         self.c.w('kk-first-wait.tsv', 'seconds\tnone\nlimit\t90\n')
         self.assertPin('kk_first_whole', 'FAILED', 1)
 
+    def test_a_status_read_after_a_second_upload(self):
+        self.c.wait('kk-first', 3, uploaded=2, uploaded_whole=1, upload_rule='delta', upload_mismatches=0)
+        self.assertPin('kk_first_whole', 'ok', 0)
+        for kv in ({'uploaded_whole': 0}, {'upload_mismatches': 1}):
+            with self.subTest(kv):
+                st = dict(uploaded=2, uploaded_whole=1, upload_rule='delta', upload_mismatches=0)
+                st.update(kv)
+                self.c.wait('kk-first', 3, **st)
+                self.assertPin('kk_first_whole', 'FAILED', 1)
+
     def test_the_first_cut_onto_h(self):
         self.c.w('log.txt', log((C1, B0), (B0, None)))
         self.assertPin('kk_parent', 'FAILED', 1)
@@ -605,6 +615,15 @@ class Blocks(Base):
         self.assertPin('ctl_kb_base_early', 'FAILED', 1)
         self.c.blocks_read('ctl-evict-early-blocks-read')
         self.assertPin('ctl_kb_evict_early', 'FAILED', 1)
+
+    def test_eviction_that_brought_the_image_under_the_bound_is_reached(self):
+        self.c.w('ctl-evict-early-evict-status.txt',
+                 status(uploaded_whole=0, cache_used_image=1024, cache_bound=4 * trc.MIB, cache_evicted=454))
+        self.c.blocks_read('ctl-evict-early-blocks-read', h_only=(40960, sha(2)))
+        self.assertPin('ctl_kb_evict_early', 'CAUGHT', 0)
+        self.c.w('ctl-evict-early-evict-status.txt',
+                 status(uploaded_whole=0, cache_used_image=1024, cache_bound=4 * trc.MIB, cache_evicted=0))
+        self.assertPin('ctl_kb_evict_early', 'ERROR', 2)
 
     def test_control_evict_early_needs_its_premise(self):
         self.c.w('ctl-evict-early-evict-status.txt', status(uploaded_whole=1, cache_used_image=SIZE, cache_bound=1))

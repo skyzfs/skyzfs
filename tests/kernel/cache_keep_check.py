@@ -497,8 +497,13 @@ def judge_first_whole(f, key, label):
     what = rb.said(st, 'uploaded', 'uploaded_whole', 'upload_rule', 'upload_mismatches', 'upload_state')
     if s is None:
         return key, 'FAILED', f'no cut uploaded in {limit} s: {what}'
-    if (rb.number(st.get('uploaded_whole')) in (None, 0) or st.get('upload_rule') != 'whole'
-            or st.get('upload_mismatches') != '0'):
+    # The status is read once a cut was uploaded, and may be read after
+    # a second (run 49277216808: uploaded 2, uploaded_whole 1, the last
+    # rule delta): with more than one uploaded, the whole one is counted
+    # and the last rule may be another's.
+    up, whole = rb.number(st.get('uploaded')), rb.number(st.get('uploaded_whole'))
+    if (whole in (None, 0) or st.get('upload_mismatches') != '0'
+            or (st.get('upload_rule') != 'whole' and (up is None or up < 2))):
         return key, 'FAILED', f'the first upload is not whole with no mismatch: {what}'
     return key, 'ok', f'{s} s on: {what}'
 
@@ -683,8 +688,11 @@ def evict_premise(f, label):
     if st is None:
         return f'no {label}'
     used, bound = rb.number(st.get('cache_used_image')), rb.number(st.get('cache_bound'))
-    if st.get('uploaded_whole') != '0' or used is None or bound is None or used <= bound:
-        return (f'not over the bound with no whole cut committed: '
+    evicted = rb.number(st.get('cache_evicted'))
+    # Over the bound, or brought under it by eviction (run 49277216808:
+    # the control evicted 454 chunks and the image was then under it).
+    if st.get('uploaded_whole') != '0' or used is None or bound is None or (used <= bound and not evicted):
+        return (f'neither over the bound nor evicted with no whole cut committed: '
                 f'{rb.said(st, "uploaded_whole", "cache_used_image", "cache_bound", "cache_evicted")}')
     return None
 

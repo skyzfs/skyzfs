@@ -319,7 +319,10 @@ kp_fs_up() {
     AFTER_DETACH=kp_fs_down
     truncate -s "${fs_mb}M" "$KP_FS.img"
     loop=$(losetup --find --show "$KP_FS.img") || rig_error "no loop device for $KP_FS.img"
-    mkfs.ext4 -q -F "$loop" > /dev/null 2>&1 || rig_error "mkfs.ext4 of $loop failed"
+    # No blocks reserved for root (-m 0): the daemon runs as root, and the
+    # filler leaves what df says is free to others (run 49277216808: the
+    # keep with 8 MiB left ended 0, in ext4's 5 % kept for root).
+    mkfs.ext4 -q -F -m 0 "$loop" > /dev/null 2>&1 || rig_error "mkfs.ext4 of $loop failed"
     mkdir -p "$KP_FS"
     mount "$loop" "$KP_FS" || rig_error "mounting $loop at $KP_FS failed"
     findmnt -n -o FSTYPE,SOURCE,OPTIONS --target "$KP_FS" > "$CDIR/fs.txt"
