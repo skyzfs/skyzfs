@@ -433,11 +433,11 @@ is "... the kills' and the cost's volumes" \
     "$(grep -cE '^        kkeep-kills\) VDEV_MB=\$KP_KILLS_MB ;;$|^        kkeep-cost\) VDEV_MB=\$KP_COST_1G_MB ;;$' "$CUT")" 2
 is "cache_check.py hands them to their check" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(" ".join(c.KEEP_COURSES))' "$HERE")" "$CK_NAMED"
-# The input's description is read by other courses' tests ([a-z ] only
-# after "By name:"): the courses are named in the header's comment.
-is "the workflow runs the tests, names them in its header and not in the input's description" \
-    "$(grep -c 'run: python3 tests/kernel/test_cache_keep_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_keep_record.sh$' "$WF") $(grep -c "^# The courses kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule\$" "$WF")$(grep -c 'kkeep' <(grep 'description: "courses' "$WF"))" \
-    "1 1 10"
+# The input's description names them by name (test_cache_full_record.sh
+# holds that it names every course of the rig), not in its default list.
+is "the workflow runs the tests, names them in its header and in the input's description, not in its default list" \
+    "$(grep -c 'run: python3 tests/kernel/test_cache_keep_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_keep_record.sh$' "$WF") $(grep -c "^# The courses kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule\$" "$WF")$(grep -c "By name: [a-z -]* $CK_NAMED " <(grep 'description: "courses' "$WF"))$(grep -E 'RECORDINGS:-' "$WF" | grep -c kkeep)" \
+    "1 1 110"
 
 # The plan's jobs, by the workflow's own step.
 cat > "$T/jobs.py" <<'EOF'

@@ -259,7 +259,7 @@ in_default() { # WORKFLOW -> one 1 or 0 per course, then the description's
         case " $list " in *" $c "*) printf 1 ;; *) printf 0 ;; esac
     done
     # Courses run by name only may follow (ckevict).
-    grep -cE "description: \"courses separated by spaces: $list\. Empty: the thirteen(\. By name: [a-z ]+)?\"" "$1"
+    grep -cE "description: \"courses separated by spaces: $list\. Empty: the thirteen(\. By name: [a-z -]+)?\"" "$1"
 }
 is "the workflow's default list has cfull, cfullb and cfullu, and its description says so" "$(in_default "$WF")" 1111
 # Planted: a workflow whose default list lost one of them (each in turn),
@@ -272,5 +272,31 @@ done
 sed 's/cunder cfull cfullb cfullu\. Empty/cunder, and by name cfull cfullb cfullu. Empty/' "$WF" > "$T/wf-desc.yml"
 is "planted: a description that still names them by name only is caught" \
     "$([ "$(in_default "$T/wf-desc.yml")" != 1111 ] && echo caught || echo missed)" caught
+
+# The description names every course of the cache rig: every list that
+# cut-record.sh's KNOWN takes with the uploads, but the other rigs'.
+cache_courses() { # CUT -> the cache rig's courses, one per line
+    local vars v
+    vars=$(sed -n 's/^\[ "\$UPLOAD" != 1 \] || { ALL=.*; KNOWN="\$ALL \(.*\)"; }$/\1/p' "$1" | tr -d '$')
+    for v in $vars; do
+        case $v in UPLOAD_NAMED|PUBLISH_NAMED|AGENT_NAMED|RESTORE_NAMED|BOUND_NAMED|BUSY_NAMED) continue ;; esac
+        sed -n "s/^$v=\"\(.*\)\"\$/\1/p" "$1"
+    done | tr ' ' '\n' | sed '/^$/d'
+}
+unnamed() { # WORKFLOW CUT -> the cache rig's courses its description does not name
+    local desc c
+    desc=" $(sed -n 's/^ *description: "courses separated by spaces: \(.*\)"$/\1/p' "$1" | tr -d '.:') "
+    for c in $(cache_courses "$2"); do
+        case $desc in *" $c "*) ;; *) printf '%s ' "$c" ;; esac
+    done
+}
+is "the cache rig's courses: every list of them read" "$(cache_courses "$CUT" | wc -l)" 40
+is "the description names every course of the cache rig" "$(unnamed "$WF" "$CUT")" ""
+for c in kkeep-blocks chold cfloornf chtagsc chydu; do
+    sed "/description: \"courses separated by spaces/s/ $c\([ \".]\)/\1/" "$WF" > "$T/wf-no-$c.yml"
+    is "planted: $c dropped from the description is caught" "$(unnamed "$T/wf-no-$c.yml" "$CUT")" "$c "
+done
+sed 's/^CHYDB_NAMED=.*/&\nCNEW_NAMED="cnew"/; s/\$CHYDB_NAMED /$CHYDB_NAMED $CNEW_NAMED /' "$CUT" > "$T/cut-new.sh"
+is "planted: a new list of courses that the description does not name is caught" "$(unnamed "$WF" "$T/cut-new.sh")" "cnew "
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

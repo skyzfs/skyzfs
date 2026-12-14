@@ -410,7 +410,7 @@ is "cut-record.sh names them by name only, knows them with the uploads and sourc
 is "cache_check.py hands them to their check" \
     "$(grep -c "^REBASE_COURSES = ('crebase', 'crebasec')$" "$HERE/cache_check.py") $(grep -c '^        import cache_rebase_check$' "$HERE/cache_check.py")" "1 1"
 is "the workflow runs the tests, says them by name only, not in its default list, installs xfsprogs" \
-    "$(grep -c 'run: python3 tests/kernel/test_cache_rebase_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_rebase_record.sh$' "$WF") $(grep -c 'By name: [a-z ]*crebasec crebase [a-z ]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c crebase) $(grep -c 'apt-get install .* xfsprogs ' "$WF")" \
+    "$(grep -c 'run: python3 tests/kernel/test_cache_rebase_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_rebase_record.sh$' "$WF") $(grep -c 'By name: [a-z -]*crebasec crebase [a-z -]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c crebase) $(grep -c 'apt-get install .* xfsprogs ' "$WF")" \
     "1 1 1 0 1"
 
 echo
