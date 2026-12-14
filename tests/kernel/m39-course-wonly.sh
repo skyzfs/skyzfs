@@ -32,7 +32,14 @@
 #
 # Each leg (OUT/wonly-DEPTH):
 # 1. the file system and the volume made; served at DEPTH, the depth in
-#    the status checked (a wrong one is ERROR); the pool imported; a
+#    the status checked (a wrong one is ERROR); the pool imported from a
+#    directory that holds the clone's device alone, with its log device
+#    missing (`zpool import -m`), that log device removed and a new one
+#    of 1 GiB added (a loop file of the leg's own, WORK/wonly-log.img),
+#    as the agent's restore does (the GUID tool drops the logs, then
+#    `--log` is added): the log device of T's pool is the seed's, whose
+#    blocks have moved on since T, and an import that reads it asks for
+#    a rewind (`-F`, which discards data) and ends with an I/O error; a
 #    dataset m39/wonly (recordsize 128k, compression off).
 # 2. The writer (m39_course_wonly.py writer, which never reads): first a
 #    file of M39_WONLY_RAND_MB written in order, `zpool sync`, drained;
@@ -84,6 +91,7 @@ whole WONLY_OVER_MB WONLY_UP_S WONLY_OUTAGE_S WONLY_RESUME_S WONLY_BACK_S WONLY_
 for v in $WONLY_DEPTHS; do [[ $v =~ ^[1-9][0-9]*$ ]] || { echo "M39_WONLY_DEPTHS: '$v'" >&2; exit 64; }; done
 WONLY_PY=$HERE/m39_course_wonly.py
 WONLY_IMG=$WORK/wonly-fs.img
+WONLY_LOG=$WORK/wonly-log.img
 WONLY_MNT=$WORK/wonly-fs
 WONLY_DATA=$WORK/wonly-data
 WONLY_WPID=""; WONLY_STOP=""; WONLY_WRC=""
@@ -111,8 +119,32 @@ cleanup_wonly() {
         umount "$WONLY_MNT" 2> /dev/null || umount -l "$WONLY_MNT" 2> /dev/null || true
     fi
     local l
-    for l in $(losetup -n -O NAME -j "$WONLY_IMG" 2> /dev/null); do losetup -d "$l" 2> /dev/null || true; done
-    rm -f -- "$WONLY_IMG"
+    for l in $(losetup -n -O NAME -j "$WONLY_IMG" 2> /dev/null) $(losetup -n -O NAME -j "$WONLY_LOG" 2> /dev/null); do
+        losetup -d "$l" 2> /dev/null || true
+    done
+    rm -f -- "$WONLY_IMG" "$WONLY_LOG"
+}
+# LEG: after an import with the log device missing, that log device
+# removed and the leg's own added (a new 1 GiB loop file); `log_*` in
+# LEG. The pool is ONLINE after it, as a restore's is.
+wonly_new_log() {
+    local leg=$1 d=${1%/*} guid loop rc
+    lim 60 zpool status -g m39 > "$d/status-import.txt" 2>&1 || true
+    guid=$(awk '$1 == "logs" { l = 1; next } l && NF { print $1; exit }' "$d/status-import.txt")
+    printf 'log_missing_guid\t%s\n' "$guid" >> "$leg"
+    [[ $guid =~ ^[0-9]+$ ]] || { printf 'rig_error\tthe imported pool names no log device to remove\n' >> "$leg"; return 1; }
+    rc=0
+    lim 300 zpool remove m39 "$guid" > "$d/log-remove.txt" 2>&1 || rc=$?
+    printf 'log_remove_rc\t%s\n' "$rc" >> "$leg"
+    [ "$rc" = 0 ] || { printf 'rig_error\tzpool remove of the log device: %s\n' "$(tail -n 1 "$d/log-remove.txt")" >> "$leg"; return 1; }
+    rm -f -- "$WONLY_LOG"
+    if ! fallocate -l 1G "$WONLY_LOG" || ! loop=$(losetup --find --show "$WONLY_LOG"); then
+        printf 'rig_error\tthe new log device could not be made\n' >> "$leg"; return 1
+    fi
+    rc=0
+    lim 120 zpool add -f m39 log "$loop" > "$d/log-add.txt" 2>&1 || rc=$?
+    printf 'log_add_rc\t%s\nlog_health\t%s\n' "$rc" "$(lim 30 zpool list -H -o health m39 2>&1 | head -n 1)" >> "$leg"
+    [ "$rc" = 0 ] || { printf 'rig_error\tzpool add of the new log device: %s\n' "$(tail -n 1 "$d/log-add.txt")" >> "$leg"; return 1; }
 }
 # BYTES LEG: an ext4 of BYTES (no reserved blocks) at WONLY_MNT.
 wonly_fs_up() {
@@ -185,12 +217,19 @@ wonly_leg() {
         cleanup_wonly; return 1
     fi
     poll_start "$d/polls.jsonl" "$cvol" "$RUN" 1 "$cvol/home.img" "$WONLY_MNT"
-    devlinks m39
-    # -f: the snapshot is of the pool imported (by this host).
-    if ! lim 600 zpool import -f -d "$WORK/m39-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
+    # The clone's device alone: T's log device is the seed's (step 1).
+    rm -rf -- "${WORK:?}/wonly-devs"
+    mkdir -p "$WORK/wonly-devs"
+    ln -s "$DEV" "$WORK/wonly-devs/data"
+    # -f: the snapshot is of the pool imported (by this host); -m: its
+    # log device is not there.
+    if ! lim 600 zpool import -f -m -d "$WORK/wonly-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
         printf 'rig_error\tthe import: %s\n' "$(tail -n 1 "$d/import.txt")" >> "$leg"
         poll_stop; serve_down; cleanup_wonly
         phase_fail "$label" "import: $(tail -n 2 "$d/import.txt")"; return 1
+    fi
+    if ! wonly_new_log "$leg"; then
+        wonly_abandon "$label" "$cvol" "$leg"; phase_fail "$label" "the log device: $(sed -n 's/^rig_error\t//p' "$leg" | tail -n 1)"; return 1
     fi
     printf 'freeing_start\t%s\n' "$(lim 30 zpool get -Hp -o value freeing m39 2>&1 | head -n 1)" >> "$leg"
     lim 120 zfs destroy -r m39/wonly > /dev/null 2>&1 || true

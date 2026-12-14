@@ -229,6 +229,63 @@ class Judge(unittest.TestCase):
         got = subprocess.run(['bash', '-c', prog, 'bash', sh], capture_output=True, text=True, env=env, check=True)
         self.assertEqual(got.stdout.strip(), '64 128')
 
+    def test_each_clone_is_imported_without_the_seeds_log_device(self):
+        # T's log device is the seed's, which has moved on since T: the
+        # import looks in a directory with the clone's device alone and
+        # is told the log is missing.
+        with open(os.path.join(HERE, 'm39-course-wonly.sh')) as f:
+            body = f.read()
+        leg = body[body.index('wonly_leg() {'):body.index('wonly_abandon() {')]
+        self.assertNotIn('devlinks', leg)
+        self.assertIn('ln -s "$DEV" "$WORK/wonly-devs/data"', leg)
+        self.assertEqual(leg.count('ln -s'), 1)
+        self.assertIn('zpool import -f -m -d "$WORK/wonly-devs" ', leg)
+        self.assertLess(leg.index('zpool import'), leg.index('wonly_new_log "$leg"'))
+        self.assertLess(leg.index('wonly_new_log "$leg"'), leg.index('zfs create'))
+
+    def new_log(self, status, remove_rc=0):
+        """wonly_new_log with zpool, lim, fallocate and losetup stubbed:
+        (its rc, the leg's lines, the zpool calls)."""
+        sh = os.path.join(HERE, 'm39-course-wonly.sh')
+        with tempfile.TemporaryDirectory() as t:
+            write(os.path.join(t, 'status.txt'), status)
+            prog = ('whole() { :; }; HERE=.; WORK=$2; . "$1"; lim() { shift; "$@"; }; '
+                    'fallocate() { :; }; losetup() { echo /dev/loop9; }; '
+                    'zpool() { echo "$*" >> "$WORK/calls"; '
+                    '[ "$1" != status ] || cat "$WORK/status.txt"; '
+                    '[ "$1" != list ] || echo ONLINE; '
+                    f'[ "$1" != remove ] || {{ echo busy; return {remove_rc}; }}; }}; '
+                    'mkdir -p "$WORK/l"; rc=0; wonly_new_log "$WORK/l/leg.tsv" || rc=$?; echo "$rc"')
+            got = subprocess.run(['bash', '-c', prog, 'bash', sh, t], capture_output=True, text=True, check=True)
+            with open(os.path.join(t, 'l', 'leg.tsv')) as f:
+                leg = dict(line.rstrip('\n').split('\t', 1) for line in f)
+            calls = open(os.path.join(t, 'calls')).read().splitlines()
+        return got.stdout.strip(), leg, calls
+
+    def test_the_seeds_log_device_is_removed_and_a_new_one_added(self):
+        rc, leg, calls = self.new_log(
+            '  pool: m39\n state: DEGRADED\nconfig:\n\n\tNAME STATE\n\tm39 DEGRADED\n'
+            '\t  1111 ONLINE 0 0 0\n\tlogs\n\t  2222 UNAVAIL 0 0 0 was /dev/loop3\n\nerrors: No known data errors\n')
+        self.assertEqual(rc, '0')
+        self.assertEqual(calls, ['status -g m39', 'remove m39 2222', 'add -f m39 log /dev/loop9',
+                                 'list -H -o health m39'])
+        self.assertEqual(leg['log_missing_guid'], '2222')
+        self.assertEqual((leg['log_remove_rc'], leg['log_add_rc'], leg['log_health']), ('0', '0', 'ONLINE'))
+        self.assertNotIn('rig_error', leg)
+
+    def test_a_remove_that_failed_is_a_rigs_error_and_adds_nothing(self):
+        rc, leg, calls = self.new_log('\tlogs\n\t  2222 UNAVAIL 0 0 0\n', remove_rc=1)
+        self.assertEqual(rc, '1')
+        self.assertEqual(calls, ['status -g m39', 'remove m39 2222'])
+        self.assertEqual(leg['log_remove_rc'], '1')
+        self.assertEqual(leg['rig_error'], 'zpool remove of the log device: busy')
+
+    def test_a_pool_with_no_log_device_is_a_rigs_error(self):
+        rc, leg, calls = self.new_log('  pool: m39\nconfig:\n\n\tm39 ONLINE\n\t  1111 ONLINE 0 0 0\n')
+        self.assertEqual(rc, '1')
+        self.assertEqual(calls, ['status -g m39'])
+        self.assertEqual(leg['rig_error'], 'the imported pool names no log device to remove')
+
     def test_grew(self):
         polls = [{'ms': 1, 's': {'k': '2'}}, {'ms': 5, 's': {'k': '3'}}, {'ms': 9, 's': {'k': '7'}}]
         self.assertEqual(cw.grew(polls, 'k', 5, 8), 0)
