@@ -152,7 +152,10 @@ and crebase and crebasec (cache-rebase-record.sh, M3.8 Q8) to
 cache_rebase_check.py, and chyd, chydk and chydc (cache-hyd-record.sh,
 M3.7) to cache_hyd_check.py, and chydm, chydl and chydu
 (cache-hydm-record.sh, cache-hydl-record.sh, cache-hydu-record.sh, M3.7)
-to cache_hydm_check.py, cache_hydl_check.py and cache_hydu_check.py.
+to cache_hydm_check.py, cache_hydl_check.py and cache_hydu_check.py, and
+kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule and kkeep-cost
+(M3.10, `rebase --keep-local`; cache-keep-record.sh is still to be
+written) to cache_keep_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.
@@ -187,6 +190,8 @@ BAR_COURSES = ('cbar',)
 START_COURSES = ('cstart', 'cstartc')
 # cache-rebase-record.sh's course and control (M3.8 Q8), which cache_rebase_check.py judges.
 REBASE_COURSES = ('crebase', 'crebasec')
+# The courses of `rebase --keep-local` (M3.10), which cache_keep_check.py judges.
+KEEP_COURSES = ('kkeep', 'kkeep-blocks', 'kkeep-kills', 'kkeep-refuse', 'kkeep-rule', 'kkeep-cost')
 # cache-hyd-record.sh's courses and controls (M3.7), which cache_hyd_check.py judges.
 HYD_COURSES = ('chyd', 'chydk', 'chydc')
 # The courses of M3.7's second rig package, each with its own check.
@@ -922,6 +927,10 @@ def main(node_b=real_node_b):
         # The operator's exit of the stop (M3.8 Q8): its check.
         import cache_rebase_check
         return cache_rebase_check.main()
+    if sys.argv[1] in KEEP_COURSES:
+        # rebase --keep-local (M3.10): their check.
+        import cache_keep_check
+        return cache_keep_check.main()
     if sys.argv[1] in HYD_COURSES:
         # Hydration and promotion of a cache volume (M3.7): their check.
         import cache_hyd_check

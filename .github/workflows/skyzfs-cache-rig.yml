@@ -348,6 +348,7 @@ jobs:
       - run: bash tests/kernel/test_cache_start_record.sh
       - run: python3 tests/kernel/test_cache_rebase_check.py -v
       - run: bash tests/kernel/test_cache_rebase_record.sh
+      - run: python3 tests/kernel/test_cache_keep_check.py -v
       - run: python3 tests/kernel/test_cache_hyd_check.py -v
       - run: bash tests/kernel/test_cache_hyd_record.sh
       - run: python3 tests/kernel/test_cache_hydm_check.py -v
