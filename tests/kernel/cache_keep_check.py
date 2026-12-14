@@ -8,8 +8,8 @@ Usage: cache_keep_check.py NAME DIR LOG BASE DEV_BYTES
        cache_keep_check.py --header PRESENT_MAP OUT
 
 Called by cache_check.py (the cache rig's CUT_CHECK), which hands it the
-courses. What a course recorded is in DIR/k (cache-keep-record.sh, still
-to be written, leaves each file named below). The lines, each `KEY
+courses. What a course recorded is in DIR/k (cache-keep-record.sh leaves
+each file named below). The lines, each `KEY
 VERDICT DETAIL` in DIR/results.tsv:
 
 - ERROR is the rig's own fault (a file the course should have left and did
@@ -30,10 +30,11 @@ the judge asks for that the file does not say is ERROR), verdicts.tsv
 (the course's own verdicts, each FAILED as course_PIN) and, where the
 course met its own error, rig-error.txt (ERROR as rig_error). Where
 skyzfsd offers no `--keep-local` every line of the course is WAITING;
-where the agent offers none (#285 is the daemon's part only), the
-agent's own refusals (kr_imported, kr_under_way) are, and the course runs
-`skyzfsd rebase --keep-local --pool-exported` itself (its line of a keep
-that ended stands for the agent's report of skyzfsd's 0).
+where the agent offers none (a build from before #286), the agent's own
+refusals (AGENT_GATED) are, and the course runs `skyzfsd rebase
+--keep-local --pool-exported` itself (its line of a keep that ended
+stands for the agent's report of skyzfsd's 0). With the agent, kkeep's
+keep and dry run go through it.
 
 `--header` reads the present map as cache_rebase_check.py --header does
 and adds firm_blocks and tentative_blocks (the blocks with a firm mark,
@@ -212,7 +213,11 @@ PLANTS = {'base_early': ('keep-base-early',), 'evict_early': ('keep-evict-early'
 WORDS = {
     'kr_old_base': "collected, or not this volume's. Nothing was done: discard instead (--discard-local)",
     'kr_no_space': 'free bytes, and the keep needs',
-    'kr_imported': rb.REFUSALS['b_agent_imported'][1], 'kr_under_way': rb.REFUSALS['b_agent_under_way'][1],
+    'kr_imported': rb.REFUSALS['b_agent_imported'][1],
+    'kr_under_way': 'A keep gives up the held cuts and the state their requests count in',
+    'ka_order_under_way': 'A keep gives up the held cuts and the state their requests count in',
+    'ka_held': rb.REFUSALS['b_agent_held'][1], 'ka_order_corrupt': 'the record is corrupt (',
+    'ka_order_held': 'another agent holds the record in', 'kr_lock': rb.REFUSALS['b_lock'][1],
     'kr_held': rb.REFUSALS['b_serving'][1],
     'kr_head_moved': 'not the --onto given',
     'kr_not_cache': rb.REFUSALS['b_not_cache'][1],
@@ -222,6 +227,8 @@ WORDS = {
     'kk_dry_run': 'a dry run: nothing was changed. --yes with --onto head keeps the volume\'s content',
     'kx_start': rb.START_WORDS, 'kx_again': rb.REFUSALS['b_nostop_base'][1],
     'kx_abort_past': 'the keep has passed step R3',
+    # rebase.rs's again: a begun record and an --onto not its head.
+    'kx_other_onto': 'has begun and not ended: run it again with --onto',
 }
 # 6. Status keys: the plan adds none ("What the rig observes (no new
 #    status key)"), and #285 adds none; every key read below is in status
@@ -252,7 +259,11 @@ HEX64 = re.compile(r'[0-9a-f]{64}')
 GATE = ('skyzfsd:keep-local',)
 # The agent's own refusals, which only its `rebase --keep-local` makes
 # (M3.10 part 2): WAITING while the agent offers none.
-AGENT_GATED = ('kr_imported', 'kr_under_way')
+AGENT_GATED = ('kr_imported', 'kr_under_way', 'ka_held', 'ka_order_under_way', 'ka_order_corrupt',
+               'ka_order_held', 'kr_abort_under_way')
+# The premises of some refusals: label -> the file where the rig says it holds the lock (`held`).
+LOCK_PREMISE = {'kr_lock': 'kr-lock-held.txt', 'ka_order_held': 'ka-lock-held.txt'}
+UNDER_WAY = ('kr_under_way', 'ka_order_under_way')
 AGENT_OK = 'skyzfsd rebase exited with status 0 (agent exit 0)'
 # skyzfsd's own line of a keep that ended (rebase.rs's kept).
 KEPT_WORDS = "kept the volume's content onto "
@@ -262,7 +273,11 @@ KEPT_OUT = ('rebase.record', 'rebase.record.new', 'copies.img')
 REFUSALS = {
     'kr_old_base': (17, None), 'kr_no_space': (18, None), 'kr_imported': (14, False), 'kr_under_way': (1, False),
     'kr_held': (5, None), 'kr_head_moved': (2, None), 'kr_not_cache': (2, None), 'kr_both': (2, None),
-    'kr_other_mode': (2, None), 'kr_abort_past': (2, None),
+    'kr_other_mode': (2, None), 'kr_abort_past': (2, None), 'kr_lock': (5, None),
+    # Through the agent (#286): the daemon's lock is its 15, and its checks
+    # run 8, 6, 1, 14, each shown before the next where both hold.
+    'ka_held': (15, True), 'ka_order_under_way': (1, False), 'ka_order_corrupt': (6, False),
+    'ka_order_held': (8, False),
 }
 COST_ROWS = tuple(f'kc_{s}_{load}' for s in ('1g', '8g') for load in ('idle', 'load'))
 COST_SIZE = {'1g': 1 << 30, '8g': 8 << 30}
@@ -499,11 +514,15 @@ def judge_first_whole(f, key, label):
         return key, 'FAILED', f'no cut uploaded in {limit} s: {what}'
     # The status is read once a cut was uploaded, and may be read after
     # a second (run 49277216808: uploaded 2, uploaded_whole 1, the last
-    # rule delta): with more than one uploaded, the whole one is counted
-    # and the last rule may be another's.
+    # rule delta): which was first is then not seen.
     up, whole = rb.number(st.get('uploaded')), rb.number(st.get('uploaded_whole'))
-    if (whole in (None, 0) or st.get('upload_mismatches') != '0'
-            or (st.get('upload_rule') != 'whole' and (up is None or up < 2))):
+    if whole in (None, 0) or st.get('upload_mismatches') != '0' or up is None:
+        return key, 'FAILED', f'the first upload is not whole with no mismatch: {what}'
+    if up > whole:
+        # Two uploads between two reads, one of them whole: which was the
+        # first is not seen (the review of #287: no longer taken as ok).
+        return key, 'ERROR', f'the first upload not seen alone: not reached: {what}'
+    if st.get('upload_rule') != 'whole':
         return key, 'FAILED', f'the first upload is not whole with no mismatch: {what}'
     return key, 'ok', f'{s} s on: {what}'
 
@@ -716,6 +735,18 @@ def judge_after_evict(f, key, table, label, status, ctl=False):
     return key, 'ok', f'every block its want, over the bound with no whole cut: {evicted}'
 
 
+def first_cut(f, prefix):
+    """The cut a blocks cycle commits before node B's commits (PREFIXkb0-cut-wait.tsv) -> None, or why not."""
+    w = rb.waited(f, f'{prefix}kb0-cut')
+    if w is None:
+        return f'no {prefix}kb0-cut-wait.tsv'
+    s, limit, st = w
+    if s is None:
+        return (f'no cut committed in {limit} s before node B\'s commits ({prefix}kb0-cut): '
+                f'{rb.said(st, "uploaded", "upload_checked", "upload_mismatches", "cuts_abandoned")}')
+    return None
+
+
 def judge_kkeep_blocks(f, spec):
     st = f.status('kb-serve-status.txt')
     bound = rb.number((st or {}).get('cache_bound'))
@@ -730,7 +761,10 @@ def judge_kkeep_blocks(f, spec):
     table, why = block_table(f)
     lines.append(('kb_blocks', 'ok', 'h_only, both and hole, each head\'s content not its want') if table else
                  ('kb_blocks', 'ERROR', why))
-    premise = rb.first_bad(lines[0], moved, lines[2])
+    why = first_cut(f, '')
+    lines.append(('kb_first_cut', 'ERROR', why) if why else
+                 ('kb_first_cut', 'ok', 'a cut committed before node B\'s commits: the intent map names few regions'))
+    premise = rb.first_bad(lines[0], moved, lines[2], lines[3])
     kept = judge_kept(f, 'kb_keep', 'keep', premise)
     lines.append(kept)
     lines += judge_blocks(f, table, 'blocks-read', kept)
@@ -753,8 +787,10 @@ def judge_kkeep_blocks(f, spec):
                          (key, 'FAILED', 'every block read its want: the plant not seen'))
     key = 'ctl_kb_evict_early'
     waits = blocked_plant(f, key, spec, 'evict_early')
-    lines.append(waits or judge_after_evict(f, key, table, 'ctl-evict-early-blocks-read',
-                                            'ctl-evict-early-evict-status.txt', ctl=True))
+    why = None if waits else first_cut(f, 'ctl-evict-early-')
+    lines.append(waits or (key, 'ERROR', f'not reached: {why}') if waits or why else
+                 judge_after_evict(f, key, table, 'ctl-evict-early-blocks-read',
+                                   'ctl-evict-early-evict-status.txt', ctl=True))
     return lines
 
 
@@ -779,6 +815,8 @@ def kill_keys(point, phase):
         keys.append(f'{s}_abort')
     if phase == 'abort':
         return keys
+    if phase == 'before_r3':
+        keys += [f'{s}_killed_again', f'{s}_resumed', f'{s}_other_onto']
     return keys + [f'{s}_rerun', f'{s}_bytes']
 
 
@@ -788,8 +826,11 @@ def judge_killed(f, key, label, point):
         return key, 'ERROR', f'no {label}.rc, .err or .out: not reached'
     m = rb.KILL_HOOK.search(err)
     said = cc.flat(err.strip().splitlines()[-1] if err.strip() else out.strip()[-200:])
+    if m is None and rc == '0':
+        # The keep ended before its point: the rig gave it nothing to reach it with.
+        return key, 'ERROR', f'the keep ended 0 before {point}: not reached: {said}'
     if m is None:
-        return key, 'ERROR', f'the hook did not kill the keep at {point} (exit {rc}): not reached: {said}'
+        return key, 'FAILED', f'the keep ended {rc} before its hook at {point}: {said}'
     if m.group(1) != point or rc != '137':
         return key, 'FAILED', f'asked to die at {point}, the keep said it was killed {m.group(1)}, exit {rc}: {said}'
     return key, 'ok', f'killed at {point}, exit 137'
@@ -842,15 +883,31 @@ def judge_copyout(f, key, s, premise):
     return compare_files(key, f.sums(f'{s}-pool'), f.sums(f'{s}-copyout'), 'the copy-out')
 
 
+FETCHED = re.compile(r'fetched (\d+) bytes of the old base [0-9a-f]{64} in this run')
+
+
 def judge_rerun(f, key, premise):
     if not ok_premise(premise):
         return key, 'ERROR', f'not reached: {premise[0]} reads {premise[1]}'
-    rc, err = f.rc(f'{key}.rc'), f.text(f'{key}.err')
+    rc, err, out = f.rc(f'{key}.rc'), f.text(f'{key}.err'), f.text(f'{key}.out') or ''
     if rc is None or err is None:
         return key, 'ERROR', f'no {key}.rc or .err: not reached'
     if rc != '0':
         return key, 'FAILED', f'the re-run ended {rc}: {cc.flat(err)[-300:]}'
-    return key, 'ok', 'the re-run ended 0'
+    m = FETCHED.search(out)
+    return key, 'ok', 'the re-run ended 0' + (f', fetched {m.group(1)} bytes in this run' if m else '')
+
+
+def judge_resumed(f, key, s, premise):
+    """Before the re-run, the begun record it takes up (files-S-resume.txt)."""
+    if not ok_premise(premise):
+        return key, 'ERROR', f'not reached: {premise[0]} reads {premise[1]}'
+    files = f.text(f'files-{s}-resume.txt')
+    if files is None:
+        return key, 'ERROR', f'no files-{s}-resume.txt: not reached'
+    if 'rebase.record' not in files.split():
+        return key, 'ERROR', 'no rebase.record before the re-run: the re-run would begin anew, not go on'
+    return key, 'ok', 'the re-run takes up the begun record'
 
 
 def row_base(f, s):
@@ -882,10 +939,19 @@ def judge_kill_row(f, spec, point, phase):
         lines.append(waits or refusal(f, f'{s}_abort', 2, spec.words.get('kx_abort_past'), premise=killed))
     if phase == 'abort':
         return lines
+    premise = killed
+    if phase == 'before_r3':
+        # The abort's arm done, the keep killed again at the point: the
+        # re-run's arm takes up that begun record.
+        again = judge_killed(f, f'{s}_killed_again', f'{s}_kill2', point)
+        resumed = judge_resumed(f, f'{s}_resumed', s, again)
+        other = refusal(f, f'{s}_other_onto', 2, spec.words.get('kx_other_onto'), premise=resumed)
+        lines += [again, resumed, other]
+        premise = resumed
     if phase == 'done':
         rerun = refusal(f, f'{s}_rerun', 12, spec.words.get('kx_again'), premise=killed)
     else:
-        rerun = judge_rerun(f, f'{s}_rerun', killed)
+        rerun = judge_rerun(f, f'{s}_rerun', premise)
     lines.append(rerun)
     lines.append(judge_reads_as(f, f'{s}_bytes', f'{s}-read', f'{s}-stop-read') if ok_premise(rerun) else
                  (f'{s}_bytes', 'ERROR', f'not reached: {rerun[0]} reads {rerun[1]}'))
@@ -975,34 +1041,79 @@ def judge_no_space(f, spec):
     return refusal(f, key, 18, spec.words.get(key))
 
 
-def judge_enospc(f):
+def judge_enospc(f, spec):
     key = 'kr_enospc'
+    waits = blocked(f, key, fixed=(("the dry run's lines (DRY_RUN)", spec.dry_run),))
+    if waits:
+        return waits
     rc, files, hd = f.rc('kr_enospc.rc'), f.text('files-kr_enospc.txt'), f.header('kr_enospc')
     if rc is None or files is None or hd is None:
         return key, 'ERROR', 'no kr_enospc.rc, files-kr_enospc.txt or header-kr_enospc.tsv: not reached'
+    # The premise: the filler left less room than the keep has to fetch
+    # (run 49277216808: ext4's blocks kept for root gave it room, and the
+    # keep ended 0).
+    absent = rb.number(dry_run_figures(spec, f.text('kr_enospc-dry.out')).get('absent_bytes'))
+    free = rb.number((f.table('kr_enospc-fs.tsv') or {}).get('free'))
+    if absent is None or free is None:
+        return key, 'ERROR', 'no free space in kr_enospc-fs.tsv or no absent bytes in kr_enospc-dry.out'
+    if free >= absent:
+        return key, 'ERROR', f'{free} bytes free, not under the {absent} absent: not reached'
     wrong = [f'exit {rc}, not 18'] if rc != '18' else []
     if 'rebase.record' not in files.split():
         wrong.append('rebase.record gone')
     if hd.get('mark') != 'begun':
         wrong.append(f'the header {hd.get("mark", "missing")}, not begun')
     if wrong:
-        return key, 'FAILED', '; '.join(wrong)
-    return key, 'ok', 'exit 18, the record and the begun header kept'
+        return key, 'FAILED', f'{"; ".join(wrong)} ({free} bytes free, {absent} absent)'
+    return key, 'ok', f'exit 18, the record and the begun header kept ({free} bytes free, {absent} absent)'
+
+
+def judge_abort_under_way(f, premise):
+    """The agent's abort with a publish under way in its record: not refused (#286)."""
+    key = 'kr_abort_under_way'
+    if not ok_premise(premise):
+        return key, 'ERROR', f'not reached: {premise[0]} reads {premise[1]}'
+    rc, err = f.rc(f'{key}.rc'), f.text(f'{key}.err')
+    hd, files = f.header(key), f.text(f'files-{key}.txt')
+    if rc is None or err is None or hd is None or files is None:
+        return key, 'ERROR', f'no {key}.rc, .err, header-{key}.tsv or files-{key}.txt: not reached'
+    wrong = [] if rc == '0' and AGENT_OK in err else [f'exit {rc}: {cc.flat(err)[-200:]}']
+    if hd.get('version') != '3' or hd.get('mark') != 'none':
+        wrong.append(f'the header {rb.said(hd, "version", "mark")}, not version 3 with no mark')
+    left = sorted(set(files.split()) & {'rebase.record', 'rebase.record.new'})
+    if left:
+        wrong.append(f'left: {" ".join(left)}')
+    if wrong:
+        return key, 'FAILED', f'the abort with a publish under way: {"; ".join(wrong)}'
+    return key, 'ok', 'not refused: exit 0, the header version 3 with no mark, no record'
+
+
+def refusal_premise(f, label):
+    """The line a refusal of kkeep-refuse rests on: the lock taken, a publish left under way."""
+    if label in LOCK_PREMISE:
+        held = (f.text(LOCK_PREMISE[label]) or '').strip()
+        return (label, 'ok', 'held') if held == 'held' else (label, 'ERROR', f'{LOCK_PREMISE[label]}: {held or "none"}')
+    if label in UNDER_WAY:
+        return rb.judge_under_way(f)
+    return None
 
 
 def judge_kkeep_refuse(f, spec):
     lines = []
     for label, (code, ran) in REFUSALS.items():
+        premise = refusal_premise(f, label)
         if label == 'kr_no_space':
             lines.append(judge_no_space(f, spec))
         elif label == 'kr_abort_past':
             lines.append(blocked(f, label, offered=('abort',)) or refusal(f, label, code, spec.words.get(label), ran))
         elif label in AGENT_GATED:
             lines.append(blocked(f, label, offered=('agent:keep-local',))
-                         or refusal(f, label, code, spec.words.get(label), ran))
+                         or refusal(f, label, code, spec.words.get(label), ran, premise=premise))
         else:
-            lines.append(refusal(f, label, code, spec.words.get(label), ran))
-    lines.append(judge_enospc(f))
+            lines.append(refusal(f, label, code, spec.words.get(label), ran, premise=premise))
+    lines.append(blocked(f, 'kr_abort_under_way', offered=('agent:keep-local', 'abort'))
+                 or judge_abort_under_way(f, rb.judge_under_way(f)))
+    lines.append(judge_enospc(f, spec))
     key = 'ctl_kr_refusal'
     waits = blocked_plant(f, key, spec, 'refuse')
     if waits:
@@ -1152,13 +1263,14 @@ def expected(name, spec):
                 'ctl_kk_head_differs', 'kk_files', 'kk_snapshot', 'kk_scrub', 'kk_first_whole', 'kk_parent',
                 'kk_h_reachable', 'kk_nodeb', 'ctl_kk_base_early')
     elif name == 'kkeep-blocks':
-        keys = ('kb_bound', 'kb_moved', 'kb_blocks', 'kb_keep') + tuple(f'kb_{n}' for n in BLOCK_NAMES) + (
+        keys = ('kb_bound', 'kb_moved', 'kb_blocks', 'kb_first_cut', 'kb_keep') + tuple(
+            f'kb_{n}' for n in BLOCK_NAMES) + (
             'kb_rest', 'kb_after_evict', 'ctl_kb_base_early', 'ctl_kb_evict_early')
     elif name == 'kkeep-kills':
         rows = tuple(k for p, ph in spec.kills or () for k in kill_keys(p, ph))
         keys = ('kx_matrix',) + rows + ('kx_k2_old_base', 'ctl_kx_copies_first')
     elif name == 'kkeep-refuse':
-        keys = tuple(REFUSALS) + ('kr_enospc', 'ctl_kr_refusal')
+        keys = tuple(REFUSALS) + ('kr_abort_under_way', 'kr_enospc', 'ctl_kr_refusal')
     elif name == 'kkeep-rule':
         keys = ('ru_keep', 'ru_moved', 'ru_stops_again', 'ru_ready', 'ru_head_moved', 'ru_head_kept',
                 'ctl_ru_widened')

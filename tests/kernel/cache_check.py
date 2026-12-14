@@ -154,8 +154,8 @@ M3.7) to cache_hyd_check.py, and chydm, chydl and chydu
 (cache-hydm-record.sh, cache-hydl-record.sh, cache-hydu-record.sh, M3.7)
 to cache_hydm_check.py, cache_hydl_check.py and cache_hydu_check.py, and
 kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule and kkeep-cost
-(M3.10, `rebase --keep-local`; cache-keep-record.sh is still to be
-written) to cache_keep_check.py.
+(M3.10, `rebase --keep-local`, cache-keep-record.sh) to
+cache_keep_check.py.
 
 Exit 1: a line FAILED. Exit 2: a line ERROR (the rig's own), with none
 FAILED. Exit 0 otherwise.

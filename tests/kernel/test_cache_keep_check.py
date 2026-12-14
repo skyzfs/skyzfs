@@ -206,6 +206,8 @@ class Course:
         w = self.w
         w('kb-serve-status.txt', status(cache_bound=4 * trc.MIB, cache_used_image=4 * trc.MIB))
         self.stop_and_move('kb')
+        for prefix in ('', 'ctl-evict-early-'):
+            self.wait(f'{prefix}kb0-cut', 20, uploaded=1, upload_checked='matched')
         w('blocks.tsv', ''.join(f'{n}\t{o}\t{a}\t{b}\n' for n, (o, a, b) in BLOCK_TABLE.items()))
         self.keep()
         self.blocks_read('blocks-read')
@@ -246,6 +248,12 @@ class Course:
             self.refusal(f'{s}_abort', 2, FILLED_WORDS['kx_abort_past'])
         if phase == 'abort':
             return
+        if phase == 'before_r3':
+            w(f'{s}_kill2.rc', '137\n')
+            w(f'{s}_kill2.err', f'skyzfsd: test hook --kill-at-rebase: killed {point}\n')
+            w(f'{s}_kill2.out', '')
+            w(f'files-{s}-resume.txt', 'home.img\npresent.map\nrebase.record\nvolume.start\n')
+            self.refusal(f'{s}_other_onto', 2, FILLED_WORDS['kx_other_onto'])
         if phase == 'done':
             self.refusal(f'{s}_rerun', 12, FILLED_WORDS['kx_again'])
         else:
@@ -268,8 +276,18 @@ class Course:
         w = self.w
         for label, (code, _) in ck.REFUSALS.items():
             self.refusal(label, code, FILLED_WORDS[label])
+        w('ag2-publish.rc', '7\n')
+        w('ag2-record.txt', 'enrolled skzcut pool_guid=1 leaf_guid=987\npublish crb2 phase=begun\n')
+        w('kr-lock-held.txt', 'held\n')
+        w('ka-lock-held.txt', 'held\n')
+        w('kr_abort_under_way.rc', '0\n')
+        w('kr_abort_under_way.err', f'skyzfs-agent: rebase: {ck.AGENT_OK}\n')
+        w('header-kr_abort_under_way.tsv', header(base=B0))
+        w('files-kr_abort_under_way.txt', 'home.img\nintent.map\npresent.map\nvolume.start\n')
         w('kr_no_space-fs.tsv', f'free\t{SIZE}\n')
         w('kr_no_space-dry.out', dry_run(H, SIZE - PRESENT * 4096, SIZE, 3 * SIZE, SIZE))
+        w('kr_enospc-fs.tsv', f'free\t{PRESENT * 4096}\n')
+        w('kr_enospc-dry.out', dry_run(H, SIZE - PRESENT * 4096, SIZE, 3 * SIZE, 9 * SIZE))
         w('kr_enospc.rc', '18\n')
         w('files-kr_enospc.txt', 'copies.img\nhome.img\npresent.map\nrebase.record\n')
         w('header-kr_enospc.tsv', header(version=4, mark='begun', base=B0, approved_head=H))
@@ -373,8 +391,11 @@ class Good(unittest.TestCase):
         self.assertIn('kx_abort_abort_serves', keys)
         self.assertNotIn('kx_abort_rerun', keys)
         self.assertNotIn('kx_abort_bytes', keys)
-        self.assertEqual(len(keys), 1 + 4 * 7 + 2 * 5 + 3 + 5 + 2)
-        self.assertEqual(len(ck.expected('kkeep-kills', REAL)), 1 + 5 * 7 + 3 * 5 + 3 + 5 + 2)
+        self.assertIn('kx_firm_killed_again', keys)
+        self.assertIn('kx_firm_resumed', keys)
+        self.assertNotIn('kx_copies_killed_again', keys)
+        self.assertEqual(len(keys), 1 + 4 * 10 + 2 * 5 + 3 + 5 + 2)
+        self.assertEqual(len(ck.expected('kkeep-kills', REAL)), 1 + 5 * 10 + 3 * 5 + 3 + 5 + 2)
 
     def test_the_zero_block(self):
         import hashlib
@@ -501,12 +522,17 @@ class Kkeep(Base):
         self.assertPin('kk_first_whole', 'FAILED', 1)
 
     def test_a_status_read_after_a_second_upload(self):
+        # Which of the two was first is not seen: not reached, not ok (the review of #287).
         self.c.wait('kk-first', 3, uploaded=2, uploaded_whole=1, upload_rule='delta', upload_mismatches=0)
+        self.assertPin('kk_first_whole', 'ERROR', 2)
+        self.c.wait('kk-first', 3, uploaded=2, uploaded_whole=2, upload_rule='whole', upload_mismatches=0)
         self.assertPin('kk_first_whole', 'ok', 0)
-        for kv in ({'uploaded_whole': 0}, {'upload_mismatches': 1}):
+        for kv in ({'uploaded_whole': 0}, {'upload_mismatches': 1}, {'uploaded': None}):
             with self.subTest(kv):
                 st = dict(uploaded=2, uploaded_whole=1, upload_rule='delta', upload_mismatches=0)
-                st.update(kv)
+                st.update({k: v for k, v in kv.items() if v is not None})
+                if None in kv.values():
+                    del st['uploaded']
                 self.c.wait('kk-first', 3, **st)
                 self.assertPin('kk_first_whole', 'FAILED', 1)
 
@@ -562,6 +588,20 @@ class Blocks(Base):
     def test_a_bound_not_below_the_size_is_not_reached(self):
         self.c.w('kb-serve-status.txt', status(cache_bound=SIZE))
         self.assertPin('kb_bound', 'ERROR', 2)
+
+    def test_a_first_cut_that_did_not_commit_is_not_reached(self):
+        # Run 49288173105: kb0-cut waited out its limit (upload_checked head_moved), and the keep ran anyway.
+        self.c.wait('kb0-cut', '', uploaded=0, upload_checked='head_moved', upload_mismatches=2)
+        got, r, lines = self.got()
+        self.assertEqual((got['kb_first_cut'], got['kb_keep'], r), ('ERROR', 'ERROR', 2))
+        self.assertIn('head_moved', lines['kb_first_cut'][1])
+        self.c.drop('kb0-cut-wait.tsv')
+        self.assertPin('kb_first_cut', 'ERROR', 2)
+
+    def test_the_control_needs_its_own_first_cut(self):
+        self.c.wait('ctl-evict-early-kb0-cut', 200, uploaded=0)
+        got, r, _ = self.got()
+        self.assertEqual((got['kb_first_cut'], got['ctl_kb_evict_early'], r), ('ok', 'ERROR', 2))
 
     def test_a_table_that_cannot_tell_is_not_reached(self):
         for n, (o, want, _) in BLOCK_TABLE.items():
@@ -636,10 +676,59 @@ class Kills(Base):
     def test_killed_elsewhere_fails_and_no_hook_is_not_reached(self):
         self.c.w('kx_firm_kill.err', 'skyzfsd: test hook --kill-at-rebase: killed fetch:1\n')
         self.assertPin('kx_firm_killed', 'FAILED', 1)
+        # Ended before its point with a refusal: a verdict on the daemon (the review of #287).
+        for rc in ('1', '17', '18'):
+            with self.subTest(rc):
+                self.c.w('kx_firm_kill.rc', f'{rc}\n')
+                self.c.w('kx_firm_kill.err', 'skyzfsd: rebase: refused\n')
+                got, r, _ = self.got()
+                self.assertEqual((got['kx_firm_killed'], got['kx_firm_start'], r), ('FAILED', 'ERROR', 1))
+        # Ended 0 with no hook: the point was never reached, the rig's.
+        self.c.w('kx_firm_kill.rc', '0\n')
         self.c.w('kx_firm_kill.err', 'skyzfsd: rebase: done\n')
         got, r, _ = self.got()
         self.assertEqual((got['kx_firm_killed'], got['kx_firm_start'], got['kx_firm_abort'], r),
                          ('ERROR', 'ERROR', 'ERROR', 2))
+
+    def test_each_point_before_r3_is_killed_again_and_resumed(self):
+        for point, phase in FILLED.kills:
+            if phase != 'before_r3':
+                continue
+            s = f'kx_{ck.slug(point)}'
+            with self.subTest(point):
+                lines = self.assertPin(f'{s}_resumed', 'ok', 0)
+                self.assertEqual(lines[f'{s}_killed_again'][0], 'ok')
+                self.c.drop(f'{s}_kill2.rc')
+                got, r, _ = self.got()
+                self.assertEqual((got[f'{s}_killed_again'], got[f'{s}_resumed'], got[f'{s}_rerun'],
+                                  got[f'{s}_bytes'], r), ('ERROR',) * 4 + (2,))
+                self.c.kkeep_kills()
+                self.c.w(f'{s}_kill2.err', 'skyzfsd: test hook --kill-at-rebase: killed copies\n')
+                self.assertPin(f'{s}_killed_again', 'FAILED', 1)
+                self.c.kkeep_kills()
+
+    def test_the_rerun_must_take_up_the_record(self):
+        self.c.w('files-kx_begun-resume.txt', 'home.img\npresent.map\n')
+        got, r, _ = self.got()
+        self.assertEqual((got['kx_begun_resumed'], got['kx_begun_rerun'], r), ('ERROR', 'ERROR', 2))
+        self.c.drop('files-kx_begun-resume.txt')
+        self.assertPin('kx_begun_resumed', 'ERROR', 2)
+
+    def test_a_rerun_onto_another_head_is_refused(self):
+        self.c.w('kx_firm_other_onto.rc', '0\n')
+        self.assertPin('kx_firm_other_onto', 'FAILED', 1)
+        self.c.refusal('kx_firm_other_onto', 2, FILLED_WORDS['kx_other_onto'])
+        self.c.sums('kx_firm_other_onto-post', **{'rebase.record': '0e'})
+        self.assertPin('kx_firm_other_onto', 'FAILED', 1)
+        self.c.refusal('kx_firm_other_onto', 2, FILLED_WORDS['kx_other_onto'])
+        self.c.w('files-kx_firm-resume.txt', 'home.img\n')
+        self.assertPin('kx_firm_other_onto', 'ERROR', 2)
+
+    def test_the_rerun_says_what_it_fetched(self):
+        self.c.w('kx_begun_rerun.out', f"kept the volume's content onto {H}: fetched 4096 bytes of the old base {B0} "
+                                       'in this run, made firm in 1 batches\n')
+        lines = self.assertPin('kx_begun_rerun', 'ok', 0)
+        self.assertIn('fetched 4096 bytes in this run', lines['kx_begun_rerun'][1])
 
     def test_a_kill_with_another_exit_fails(self):
         self.c.w('kx_begun_kill.rc', '0\n')
@@ -774,11 +863,90 @@ class Refuse(Base):
                 self.c.refusal(label, ck.REFUSALS[label][0], FILLED_WORDS[label])
 
     def test_the_agent_must_refuse_before_skyzfsd(self):
-        for label in ('kr_imported', 'kr_under_way'):
+        for label in ('kr_imported', 'kr_under_way', 'ka_order_under_way', 'ka_order_corrupt', 'ka_order_held'):
             with self.subTest(label):
                 self.c.w(f'{label}.err', f'{FILLED_WORDS[label]}\n{rb_ran()}\n')
                 self.assertPin(label, 'FAILED', 1)
                 self.c.refusal(label, ck.REFUSALS[label][0], FILLED_WORDS[label])
+
+    def test_the_table_is_the_codes(self):
+        # skyzfsd's lock 5; the agent's (program.rs's exit): HELD 8, RECORD 6, ERROR 1, IMPORTED 14,
+        # DAEMON_HELD 15 with skyzfsd run; each other refusal before skyzfsd.
+        labels = ('kr_lock', 'ka_held', 'ka_order_held', 'ka_order_corrupt', 'ka_order_under_way', 'kr_under_way',
+                  'kr_imported')
+        self.assertEqual({k: ck.REFUSALS[k] for k in labels},
+                         {'kr_lock': (5, None), 'ka_held': (15, True), 'ka_order_held': (8, False),
+                          'ka_order_corrupt': (6, False), 'ka_order_under_way': (1, False),
+                          'kr_under_way': (1, False), 'kr_imported': (14, False)})
+
+    def test_a_held_lock_through_the_agent_is_15_and_runs_skyzfsd(self):
+        self.c.w('ka_held.rc', '5\n')
+        self.assertPin('ka_held', 'FAILED', 1)
+        self.c.w('ka_held.rc', '15\n')
+        self.c.w('ka_held.err', 'skyzfsd: rebase: a daemon holds this volume\n')
+        self.assertPin('ka_held', 'FAILED', 1)
+
+    def test_the_agent_checks_in_the_order_8_6_1_14(self):
+        # Each label holds two checks at once: the one before must be shown, not the one after.
+        for label, later in (('ka_order_held', 'ka_order_corrupt'), ('ka_order_corrupt', 'ka_order_under_way'),
+                             ('ka_order_under_way', 'kr_imported')):
+            with self.subTest(label):
+                self.c.refusal(label, ck.REFUSALS[later][0], FILLED_WORDS[later])
+                self.assertPin(label, 'FAILED', 1)
+                self.c.refusal(label, ck.REFUSALS[label][0], FILLED_WORDS[label])
+                self.assertPin(label, 'ok', 0)
+
+    def test_a_lock_not_held_is_not_reached(self):
+        for label, fn in ck.LOCK_PREMISE.items():
+            for text in (None, 'free\n'):
+                with self.subTest((label, text)):
+                    if text is None:
+                        self.c.drop(fn)
+                    else:
+                        self.c.w(fn, text)
+                    self.assertPin(label, 'ERROR', 2)
+                    self.c.w(fn, 'held\n')
+
+    def test_no_publish_under_way_is_not_reached(self):
+        for edit in (lambda: self.c.drop('ag2-publish.rc'), lambda: self.c.w('ag2-record.txt', 'enrolled -\n')):
+            with self.subTest(edit):
+                self.c.kkeep_refuse()
+                edit()
+                got, r, _ = self.got()
+                self.assertEqual({k: got[k] for k in ('kr_under_way', 'ka_order_under_way', 'kr_abort_under_way')},
+                                 dict.fromkeys(('kr_under_way', 'ka_order_under_way', 'kr_abort_under_way'), 'ERROR'))
+                self.assertEqual(r, 2)
+
+    def test_the_abort_is_not_refused_for_a_publish_under_way(self):
+        self.assertPin('kr_abort_under_way', 'ok', 0)
+        for fn, text in (('kr_abort_under_way.rc', '1\n'),
+                         ('kr_abort_under_way.err', 'skyzfs-agent: rebase: a publish is under way\n'),
+                         ('header-kr_abort_under_way.tsv', header(version=4, mark='begun', base=B0)),
+                         ('files-kr_abort_under_way.txt', 'home.img\nrebase.record\n')):
+            with self.subTest(fn):
+                self.c.kkeep_refuse()
+                self.c.w(fn, text)
+                self.assertPin('kr_abort_under_way', 'FAILED', 1)
+        self.c.kkeep_refuse()
+        self.c.drop('files-kr_abort_under_way.txt')
+        self.assertPin('kr_abort_under_way', 'ERROR', 2)
+
+    def test_the_abort_waits_for_the_agent(self):
+        self.c.w('features.txt', features(FILLED, REAL).replace('offered agent:keep-local', 'missing agent:keep-local'))
+        self.assertPin('kr_abort_under_way', 'WAITING')
+
+    def test_enospc_needs_the_filler_to_leave_the_keep_short(self):
+        self.c.w('kr_enospc-fs.tsv', f'free\t{SIZE}\n')
+        self.assertPin('kr_enospc', 'ERROR', 2)
+        self.c.w('kr_enospc-fs.tsv', f'free\t{SIZE - PRESENT * 4096}\n')
+        self.assertPin('kr_enospc', 'ERROR', 2)
+        self.c.w('kr_enospc-fs.tsv', f'free\t{SIZE - PRESENT * 4096 - 1}\n')
+        self.assertPin('kr_enospc', 'ok', 0)
+        for fn in ('kr_enospc-fs.tsv', 'kr_enospc-dry.out'):
+            with self.subTest(fn):
+                self.c.kkeep_refuse()
+                self.c.drop(fn)
+                self.assertPin('kr_enospc', 'ERROR', 2)
 
     def test_no_space_needs_less_free_than_needed(self):
         self.c.w('kr_no_space-fs.tsv', f'free\t{4 * SIZE}\n')
@@ -980,7 +1148,7 @@ class Pending(unittest.TestCase):
         'kkeep': {'kk_dry_run', 'ctl_kk_base_early'},
         'kkeep-blocks': {'ctl_kb_base_early', 'ctl_kb_evict_early'},
         'kkeep-kills': {'kx_matrix', 'kx_k2_old_base', 'ctl_kx_copies_first'},
-        'kkeep-refuse': set(ck.REFUSALS) | {'ctl_kr_refusal'},
+        'kkeep-refuse': set(ck.REFUSALS) | {'kr_enospc', 'ctl_kr_refusal'},
         'kkeep-rule': {'ctl_ru_widened'},
         'kkeep-cost': {f'{r}_batches' for r in ck.COST_ROWS},
     }
