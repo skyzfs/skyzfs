@@ -53,18 +53,29 @@
 #    import. The control's: ctl-base-early-{stop-read,keep,read}.
 # 2. kkeep-blocks: zfs_dirty_data_max lowered (as ckevict, so that a
 #    bound below the volume is allowed), the least bound probed, each
-#    volume bounded at the least plus KP_BOUND_EXTRA. Three node B commits
-#    onto head (h1 at KP_AT_H, h2 at KP_AT_BOTH, h at KP_AT_HOLE); the
-#    rig writes its own random block at KP_AT_BOTH through the device in
-#    the stop. blocks.tsv: each block's want (node B's read of S1 at
-#    KP_AT_H and KP_AT_HOLE, the rig's block at KP_AT_BOTH) and head's
-#    (node B's read of H). After the keep, a serve with MinIO up until the
+#    volume bounded at the least plus KP_BOUND_EXTRA. The three blocks are
+#    the course's own (KP_B_H, KP_B_BOTH, KP_B_HOLE, kp_blocks_at): at the
+#    middle of the volume, h_only and hole in one region of the intent map
+#    (4 MiB) and both in another, away from region 0, which every group
+#    names (its labels), so that eviction may take them where a defect
+#    lets it; the seed's block is written raw at KP_B_H too. Each volume
+#    first commits a cut (serve kb0: its regions named since then are the
+#    few it writes after), then node B commits onto head three times (h1
+#    at KP_B_H, h2 at KP_B_BOTH, h at KP_B_HOLE); the rig writes its own
+#    random block at KP_B_BOTH through the device in the stop. blocks.tsv:
+#    each block's want (node B's read of S1 at KP_B_H and KP_B_HOLE, the
+#    rig's block at KP_B_BOTH) and head's (node B's read of H). After the keep, a serve with MinIO up until the
 #    status says eviction allowed, then MinIO stopped KP_EVICT_S, so that
 #    the whole first cut cannot commit while the passes run, and started
 #    again: the three blocks read (blocks-evict-read.tsv) and the status
 #    (kb-evict-status.txt) at once; then the blocks again
 #    (blocks-read.tsv) and the device whole (kb-read.tsv, against the
-#    stop's read, kb-want.tsv). Controls first: keep-evict-early (its
+#    stop's read, kb-want.tsv). Eviction's hand walks the present map's
+#    slots in order and the bound is the least plus 16 MiB, so that most
+#    of the image is evicted where the intent map lets it (run
+#    49265771388: with every region named, as a volume that never
+#    committed a cut has, nothing was evictable and the control
+#    keep-evict-early was not seen). Controls first: keep-evict-early (its
 #    evict phase), keep-base-early (its blocks read), each on a volume of
 #    S1's with the same blocks; then the course's own.
 # 3. kkeep-kills (its own job): a volume of KP_KILLS_MB a point. For each
@@ -138,7 +149,7 @@ KP_FIRST_S=${CUT_KP_FIRST_S:-900}
 # kkeep-blocks: zfs_dirty_data_max while it runs, and the bound past the
 # least; how long MinIO is down while the passes run.
 KP_D_LOW=${CUT_KP_D_LOW:-$((16 << 20))}
-KP_BOUND_EXTRA=${CUT_KP_BOUND_EXTRA:-$((128 << 20))}
+KP_BOUND_EXTRA=${CUT_KP_BOUND_EXTRA:-$((16 << 20))}
 KP_EVICT_S=${CUT_KP_EVICT_S:-20}
 KP_ALLOWED_S=${CUT_KP_ALLOWED_S:-120}
 # kkeep-refuse: what the filler leaves for ENOSPC inside K2.
@@ -153,6 +164,10 @@ KP_PLANTS="keep-base-early keep-evict-early keep-copies-first keep-no-refusal"
 # The kill points' words, as the help names them.
 KP_KILL_WORDS="record begun fetch firm batch copies token rebased removed abort"
 KP_FS=$WORK/ckeep-fs
+# kkeep-blocks' three blocks (kp_blocks_at sets them for that course).
+KP_B_H=$KP_AT_H
+KP_B_BOTH=$KP_AT_BOTH
+KP_B_HOLE=$KP_AT_HOLE
 # The volumes of kkeep-kills (a point each) and of kkeep-cost's 1 GiB rows.
 KP_KILLS_MB=${CUT_KP_KILLS_MB:-256}
 KP_COST_1G_MB=1024
@@ -321,12 +336,17 @@ kp_fill() {
 }
 kp_unfill() { rm -f "$KP_FS/filler"; }
 # The seed (cache_seed), with KP_AT_H's block written raw on the seed's
-# device before its export (WORK/ckeep-h.blk), and the ref snap/kp-s1.
+# device before its export (WORK/ckeep-h.blk), at KP_B_H as well where
+# that is another, and the ref snap/kp-s1.
 kp_seed() {
     dd if=/dev/urandom of="$WORK/ckeep-h.blk" bs=4096 count=1 status=none
     dd if=/dev/urandom of="$WORK/ckeep-both.blk" bs=4096 count=1 status=none
     eval "kp_export_pool() $(declare -f export_pool | sed 1d)"
-    export_pool() { kp_raw "$WORK/ckeep-h.blk" "$KP_AT_H"; kp_export_pool; }
+    export_pool() {
+        kp_raw "$WORK/ckeep-h.blk" "$KP_AT_H"
+        [ "$KP_B_H" = "$KP_AT_H" ] || kp_raw "$WORK/ckeep-h.blk" "$KP_B_H"
+        kp_export_pool
+    }
     cache_seed
     eval "export_pool() $(declare -f kp_export_pool | sed 1d)"
     rb_nb s1-ref.txt copy-ref --ref head --to snap/kp-s1 || rig_error "node B could not copy head to snap/kp-s1"
@@ -409,14 +429,14 @@ kp_commit_key() {
         if (index(p, bk "/") == 1 && p ~ ("/commit/" b "$")) { print substr(p, length(bk) + 2); exit }
     }' "$1"
 }
-# LABEL: three blocks (KP_AT_H, KP_AT_BOTH, KP_AT_HOLE) read from FILE,
+# FILE LABEL [direct]: three blocks (KP_B_H, KP_B_BOTH, KP_B_HOLE) read from FILE,
 # `NAME OFFSET SHA` into DIR/k/LABEL.tsv.
 kp_blocks() {
     local file=$1 label=$2 n off flag=()
     [ "${3:-}" = direct ] && flag=(iflag=direct)
     : > "$CDIR/$label.tsv"
     for n in h_only both hole; do
-        case $n in h_only) off=$KP_AT_H ;; both) off=$KP_AT_BOTH ;; hole) off=$KP_AT_HOLE ;; esac
+        case $n in h_only) off=$KP_B_H ;; both) off=$KP_B_BOTH ;; hole) off=$KP_B_HOLE ;; esac
         printf '%s\t%s\t%s\n' "$n" "$off" \
             "$(dd if="$file" bs=4096 skip=$((off / 4096)) count=1 "${flag[@]}" status=none | sha256sum | cut -d' ' -f1)" \
             >> "$CDIR/$label.tsv"
@@ -511,6 +531,14 @@ kp_kkeep() {
 
 # --- kkeep-blocks. ---
 
+# kkeep-blocks' blocks: at the volume's middle, on a region of 4 MiB,
+# h_only and hole in one region, both in the next but one.
+kp_blocks_at() {
+    KP_B_H=$(( ((VDEV_MB << 20) / 2) & ~((4 << 20) - 1) ))
+    KP_B_HOLE=$((KP_B_H + (512 << 10)))
+    KP_B_BOTH=$((KP_B_H + (8 << 20)))
+    printf 'h_only\t%s\nboth\t%s\nhole\t%s\n' "$KP_B_H" "$KP_B_BOTH" "$KP_B_HOLE" > "$CDIR/blocks-at.tsv"
+}
 # The least bound the node allows, probed; the bound into bound.txt.
 kp_bound() {
     local rc=0 least
@@ -550,15 +578,25 @@ kp_blocks_cycle() {
     KP_CYCLES=$((KP_CYCLES + 1))
     kp_volume "${p}kb" "$UNDER_OPT" "$KP_BOUND"
     kp_head_blocks "${p}base-blocks"
-    rb_move "${p}h1" "$KP_AT_H"
-    rb_move "${p}h2" "$KP_AT_BOTH"
-    rb_move "${p}h" "$KP_AT_HOLE"
+    # A cut committed first: the intent map then names only the regions
+    # written after it.
+    SERVE_ARGS=(--lease-ttl-s 300)
+    rb_serve "${p}kb0"
+    import_pool
+    rb_write "kb-0" 2
+    z 60 zpool sync "$POOL"
+    rb_wait_at_least "${p}kb0-cut" uploaded 1 "$KP_FIRST_S"
+    export_pool
+    kp_down "${p}kb0"
+    rb_move "${p}h1" "$KP_B_H"
+    rb_move "${p}h2" "$KP_B_BOTH"
+    rb_move "${p}h" "$KP_B_HOLE"
     h=$(rb_head "${p}h-moved.txt")
     kp_head_blocks "${p}head-blocks"
     SERVE_ARGS=(--lease-ttl-s 300)
     rb_serve "${p}kb1"
     [ -n "$p" ] || cp "$CDIR/status-start-kb1.txt" "$CDIR/kb-serve-status.txt"
-    kp_raw "$WORK/ckeep-both.blk" "$KP_AT_BOTH"
+    kp_raw "$WORK/ckeep-both.blk" "$KP_B_BOTH"
     import_pool
     rb_write kb-a "$KP_STOP_MB"
     z 60 zpool sync "$POOL"
@@ -753,12 +791,16 @@ kp_kkeep_refuse() {
         rb_refuse ctl-refuse kp_skz --onto "$h" --yes --plant keep-no-refusal
         kp_unfill
         [ ! -e "$VOL/rebase.record" ] || { kp_run ctl-refuse-abort kp_abort; kp_rc_is ctl-refuse-abort 0; }
-        # The planted keep may have ended (the filler left it room): node
-        # B commits again, so that the volume has a keep to make.
-        rb_move kr-ctl "$KP_AT_HOLE"
-        h=$(rb_head kr-ctl-moved.txt)
     fi
     kp_unfill
+    # The planted keep may have ended (the filler left it room) and
+    # fetched every block (run 49265771388: the kill at fetch:1 below was
+    # then never reached): a fresh volume in the stop again.
+    kp_volume kr2
+    rb_move kr2-h "$KP_AT_HOLE"
+    h=$(rb_head kr2-h-moved.txt)
+    kp_stop kr2-stop kr2-1
+    kp_down kr2-1
     # ENOSPC inside K2.
     kp_run kr_enospc-kill kp_skz --onto "$h" --yes --kill-at-rebase fetch:1
     kp_rc_is kr_enospc-kill 137
@@ -933,6 +975,7 @@ kp_course() {
     fi
     echo $((VDEV_MB << 20)) > "$CDIR/size.txt"
     kp_fs_up
+    [ "$1" != kkeep-blocks ] || kp_blocks_at
     kp_seed
     case $1 in
         kkeep) kp_kkeep ;;

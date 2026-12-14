@@ -67,6 +67,33 @@ EOF
 is "... each of the three in the boot area, a block apart at least" \
     "$( (src; for o in $KP_AT_H $KP_AT_BOTH $KP_AT_HOLE; do [ "$o" -ge $((512 << 10)) ] && [ $((o + 4096)) -le $((4 << 20)) ] && [ $((o % 4096)) = 0 ] && echo -n y; done) )" yyy
 
+# kkeep-blocks' own blocks: in the middle of the volume, h_only and hole
+# in one region of 4 MiB, both in another, none in region 0 or the last.
+mkdir -p "$T/ba"
+is "the blocks of a 512 MiB volume" "$( (src; CDIR=$T/ba; VDEV_MB=512; kp_blocks_at; echo "$KP_B_H $KP_B_BOTH $KP_B_HOLE") )" \
+    "268435456 276824064 268959744"
+is "... each in its region, past region 0 and before the last, for 512 MiB and 1 GiB" \
+    "$( (src; CDIR=$T/ba; for mb in 512 1024; do VDEV_MB=$mb; kp_blocks_at
+        r() { echo $(($1 >> 22)); }
+        [ "$(r "$KP_B_H")" = "$(r "$KP_B_HOLE")" ] && [ "$(r "$KP_B_H")" != "$(r "$KP_B_BOTH")" ] \
+            && [ "$(r "$KP_B_H")" -gt 0 ] && [ "$(r "$KP_B_BOTH")" -lt $(((mb >> 2) - 1)) ] && echo -n y; done) )" yy
+is "... other courses read the boot area's" "$( (src; echo "$KP_B_H $KP_B_BOTH $KP_B_HOLE") )" "3145728 3407872 3670016"
+rm -rf "${T:?}/bl"; mkdir -p "$T/bl"; head -c $((5 << 20)) /dev/urandom > "$T/bl/img"
+( src; CDIR=$T/bl; KP_B_H=4096; KP_B_BOTH=$((1 << 20)); KP_B_HOLE=$((4 << 20)); kp_blocks "$T/bl/img" x )
+is "the blocks read at the course's offsets" \
+    "$(cut -f1,2 "$T/bl/x.tsv" | tr '\t\n' ': ')|$(sed -n 2p "$T/bl/x.tsv" | cut -f3)" \
+    "h_only:4096 both:1048576 hole:4194304 |$(dd if="$T/bl/img" bs=4096 skip=256 count=1 status=none | sha256sum | cut -d' ' -f1)"
+is "the course sets them before the seed; the seed writes S1's block there too" \
+    "$(grep -c '^    \[ "\$1" != kkeep-blocks \] || kp_blocks_at$' "$SCRIPT") $(grep -c '^        \[ "\$KP_B_H" = "\$KP_AT_H" \] || kp_raw "\$WORK/ckeep-h.blk" "\$KP_B_H"$' "$SCRIPT") $(grep -n -e '^    \[ "\$1" != kkeep-blocks \] || kp_blocks_at$' -e '^    kp_seed$' "$SCRIPT" | cut -d: -f2 | tr -d ' ' | tr '\n' ' ')" \
+    '1 1 ["$1"!=kkeep-blocks]||kp_blocks_at kp_seed '
+is "a blocks cycle commits a cut before node B's commits, at the course's blocks" \
+    "$(sed -n '/^kp_blocks_cycle() {$/,/^}$/p' "$SCRIPT" | grep -oE 'rb_wait_at_least "\$\{p\}kb0-cut" uploaded 1|rb_move "\$\{p\}h[12]?" "\$KP_[A-Z_]+"|kp_raw [^ ]+ "\$KP_[A-Z_]+"' | tr '\n' '|')" \
+    'rb_wait_at_least "${p}kb0-cut" uploaded 1|rb_move "${p}h1" "$KP_B_H"|rb_move "${p}h2" "$KP_B_BOTH"|rb_move "${p}h" "$KP_B_HOLE"|kp_raw "$WORK/ckeep-both.blk" "$KP_B_BOTH"|'
+is "the bound: the least plus 16 MiB" "$( (src; echo $((KP_BOUND_EXTRA >> 20))) )" 16
+is "kkeep-refuse: a fresh volume in the stop after the control, before ENOSPC's kill" \
+    "$(sed -n '/^kp_kkeep_refuse() {$/,/^}$/p' "$SCRIPT" | grep -nE '^    (kp_volume kr2|kp_stop kr2-stop kr2-1|kp_run kr_enospc-kill .*)$|rb_refuse ctl-refuse ' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "rb_refuse kp_volume kp_stop kp_run "
+
 # What the helps offer.
 feat_with() { # skyzfsd-help agent-help [skyzfsd-rc]
     rm -rf "${T:?}/f"; mkdir -p "$T/f"; : > "$T/rig-error.txt"
