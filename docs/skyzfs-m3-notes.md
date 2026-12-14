@@ -1097,93 +1097,101 @@ The tpcb stall course at the final head (run 49213962474): every run PASS (INFO:
 
 **Cost.** One full-length job is 30 to 77 runner-minutes by course; the pilot's 137 runner-minutes included the CI the push starts.
 
-## M3.10 plan: rebase --keep-local (plan only, coding, 2026-12-14; for the review's vet before any code)
+## M3.10 plan: rebase --keep-local (plan only, coding, 2026-12-14; revised after the review's vet of f314b640 and the lead's rulings; for the review's re-vet before any code)
 
-The last paragraph of "M3.8 Q8" ("Later package: `--keep-local`") is a sketch. This section is the plan; where they differ, this one stands. Nothing is built. Everything below is read from the notes and from `rebase.rs`, `present.rs`, `hydrate.rs` and `check.rs` as of `zfs-topology` 0c07ddd9; the points marked **(check at code)** are assumptions to confirm in the code before the first commit.
+The last paragraph of "M3.8 Q8" ("Later package: `--keep-local`") is a sketch. This section is the plan; where they differ, this one stands. Nothing is built. It is read from the notes and from `rebase.rs`, `present.rs`, `hydrate.rs`, `cache.rs` and `check.rs`; points marked **(check at code)** are assumptions to confirm before the first commit. **What the vet changed:** K2 is a walker of its own and not `serve --hydrate` (B2); a firming step between K2 and R3, and K3 *checks* the slots (B1); the abort is a rollback before R3, not a conversion (the lead's ruling 1); `skyzfsd` takes exits 17 and 18 (N1); the status text is corrected (N2); more crash rows (N3); the liveness cost and the history caveat are said (N4, N5); each rig course has its own negative control (B3).
 
 ### What it does to the local-only writes
 
-The stop is Q8's: `Descent::None`, head is neither the present map's base nor its pending cut's commit, so another writer moved head. `--discard-local` gives up the volume's content and takes head's. `--keep-local` does the opposite: **the volume's content wins, whole.** After it, head's next commit is a child of the approved head H whose tree is exactly what this volume's pool holds, so every write acknowledged here is in it and nothing of H's content that this volume did not already hold is read, merged or kept in the live pool. There is no merge: a block-level merge of two ZFS pools' blocks is not a pool.
+The stop is Q8's: `Descent::None`, head is neither the present map's base nor its pending cut's commit. `--discard-local` gives up the volume's content and takes head's. `--keep-local` does the opposite: **the volume's content wins, whole.** After it, the next commit is a child of the approved head H whose tree is exactly what this volume's pool holds. There is no merge: a block-level merge of two ZFS pools is not a pool.
 
-- *Local-only writes* are every acknowledged write the object store has not committed: the writes in the held cuts, and those since the last cut. They are all in `home.img` (a write goes to the image before it is acknowledged, and a block is evicted only once a committed cut covers it, **(check at code)**: `Cache` evicts by chunk and refuses a chunk with a written block not yet in a committed cut). The held cuts (`copies.img`, `intent.map`) are only deltas against the old base, and are given up; the image loses nothing by it.
-- *The absent blocks* are the blocks of the old base that the cache never held. They must be fetched, because the new commit's tree is a whole image, and a block left absent would read as H's content, not as this volume's.
-- *History is kept.* Nothing in object storage is deleted or rewritten. The other writer's commits stay as H and its ancestors, and the new commit has H as its parent. The other writer's ZFS state (its snapshots, its txgs) is not in the live pool after this, but is reachable by commit (node B can import it). The output says so.
-- *The cost is a whole-image upload.* The first cut after the command is a whole cut of every block, as after a discard but with every block present. For a volume of N bytes that is N bytes to upload and, on the disk, N bytes of image (see K1).
+- *Local-only writes* are every acknowledged write the store has not committed (those in the held cuts and those since). They are all in `home.img`: a write goes to the image before it is acknowledged, and a chunk is evicted only when every intent region it touches is clear (`evict.rs`). The held cuts (`copies.img`, `intent.map`) are deltas against the old base and are given up at R3; the image loses nothing by it.
+- *The absent blocks* are the old base's blocks the cache never held, and must be fetched: the new tree is a whole image, and a block left absent would read as H's content, not this volume's. A block that is a hole or zero in the old base and absent here is fetched as zeros and must stay zeros, whatever H holds there.
+- *History.* Nothing in object storage is deleted or rewritten. The other writer's commits stay as H and its ancestors, and the new commit has H as its parent, so they are reachable by hash and by `snap/` refs (node B can import them). **If H does not descend from the old base** (a rollback, or a clone of an older commit), the volume's own commits after the fork leave head's chain too: they are reachable by hash and `snap/` refs only, and only until M4's garbage collection. The output says both, for the other writer's line and for this volume's.
+- *The cost is bytes and liveness.* The first cut is a whole cut of every block (N bytes for a volume of N). After K2 the image is fully allocated with no holes, so M2.4e's hole set does not help it, and **under writes that cut can be abandoned at the copies' bound again and again** (M2.4e's own caveat), so it may never land. Until it lands the volume stays over its bound and evicts nothing. The dry run says so, with the upload size and an estimate from the uploader's last rate where the status file has one.
+
+### K2 is a walker of its own
+
+`serve --hydrate` (`InPlace::hydrate`, `hydrate_turn`) cannot be run offline as built. It is a method of an opened store on the queue's thread, and: (a) the open refuses the volume with `RebaseBegun` after R2; (b) every open writes a new start token, which gives up the held cuts at K2 and not at R3, defeating the order and the rollback; (c) `hydrate()` refuses a bounded volume whose bound cannot hold every block, the normal case here; (d) once every block is present the walk **promotes**, rewriting `volume` as `complete` and removing `present.map`, which K3 needs; (e) the walk holds below reserve plus `hydrate_headroom` (the reserve again, at least 64 MiB), and offline nothing frees space, so it would wait for good.
+
+Choice: **an offline walker over `present.rs` and the fetcher**, in `rebase.rs`, reusing only the fetch logic (the fetcher on the map's header base, eight fetches in flight). It opens no store, so (a), (b) and (d) cannot occur, it has no bound check (c), and it has no hold (e). It takes the volume's lock and the start-token state as `rebase` does (exit 5 as Q8's). For each absent block it writes the bytes to the image with the block's own offset and marks it present **tentative** in memory and in the slot pages as the fill does (`Cache::fill_from`'s mark), never syncing per block.
+
+**K1's figure is the store's own threshold** and not "absent bytes plus the reserve": free space of at least N3's `whole_volume_bytes` (the image in whole chunks, the copies' bound, the state) less what is allocated, plus the reserve plus `hydrate_headroom` (the copies' bound is needed by the first whole cut under writes). Short of it: exit 15 and nothing changed. The text says that the image exceeds the bound until the first cut commits and eviction trims it, so `cache_overshoot_max` reads high and is no fault.
 
 ### The steps
 
-The record is `rebase.record` with mode 2 (`keep`; the reader refuses a mode it does not know, and a daemon from before this package refuses a keep record's volume by exit 13 at its start, and a version 4 header by `Unreadable::Version` as for a discard). Steps, each a kill point, each idempotent; R1 to R4's numbers are Q8's.
+The record is `rebase.record` with mode 2 (`keep`; the reader refuses a mode it does not know). Each step is a kill point and idempotent; R1, R2, R3 are Q8's.
 
-- **K0, preflight, changes nothing.** Reads head, the row, the present map (base, pending cut, held bytes), and checks that the **old base can be read**: its commit's tree is read from the store and one block of it is fetched (the fetcher's base is the map's header). If the old base cannot be read (collected; M4's pinning is not built) the command exits 14 and nothing is changed: the operator can still discard. The dry run (no `--yes`) prints, besides Q8's items: the absent bytes to fetch, the bytes the first cut will upload (the volume's size), the free space needed and found (K1), head's commit with its parent chain back to the old base's last common ancestor, and says plainly that head's content that the volume does not hold is dropped from the live pool. It exits 2.
-- **K1, free space.** The image must hold every block: free space of at least the absent bytes plus the reserve (the figure `bound.rs` already uses for a fill), judged on the file system under the volume's directory; otherwise exit 15 and nothing changed. The output says that the image exceeds the bound until the first cut commits and eviction trims it, so `cache_overshoot_max` reads high and is no fault.
-- **R1.** `rebase.record`, mode `keep`, the old base and pending cut, the approved head and row, who stated the pool exported. Written by temp file, fsync, rename and directory fsync.
-- **R2.** The present map's header goes to version 4 "begun" with the approved head, synced, as in Q8. From here a start refuses with 13.
-- **K2, fetch the absent blocks under the old base.** The same walk as `serve --hydrate` (`hydrate.rs`, eight fetches in flight), run offline with no rate limit and no volume served, over every absent block: for each block, write it to the image, sync, then mark it present (N1's order, so a power cut never leaves a block marked with no bytes). The header still names the old base, so the fetcher's base is the old one. A re-run goes on from the marks that are set. A fetch that fails partway leaves more blocks present, which is harmless; if the old base turns unreadable now, the command exits 14 with the record and mark kept (the volume still refuses to start, with 13), and see the ruling asked below.
-- **R3.** A new start token is written and synced, `copies.img` is removed and the directory synced. The held cuts are given up here, after K2 and not before: until the image is whole, a failure of K2 must not cost the operator the held cuts' state, and the cuts' bytes are in the image all the same. A start with no copies file begins a new state, with no intent map trusted.
-- **K3, the header.** One synced header write: base := the approved head, no pending cut, every slot present (K2 has marked them), the mark "rebased" with the approved head and row, still version 4. A re-run that finds "rebased" and the record finishes R4' below.
-- **R4'.** `rebase.record` removed, directory synced. No punch (R5 of the discard): the image is the volume.
+- **K0, preflight, changes nothing.** Reads head, the row, the present map, and checks the old base can be read (its commit's tree, one block). If not: exit 14 (below, `OLD_BASE`), nothing changed; the operator can still discard. The dry run prints, besides Q8's items: the absent bytes, the first cut's upload size, the free space needed and found (K1), head's commit with its chain to the common ancestor with the old base (or says there is none), the liveness warning above, and that **the other writer should be stopped first** (its lease would refuse the first serve with exit 10). It exits 2.
+- **K1.** Free space, as above.
+- **R1.** `rebase.record` (mode `keep`, old base and pending cut, approved head and row, who stated the pool exported).
+- **R2.** The header goes to version 4 "begun". A start refuses with 13 from here.
+- **K2.** The walker, as above. A re-run goes on from the marks set. Fetched content is the old base's: harmless if left.
+- **F, firm.** Sync the image. Turn every tentative mark firm. Write the map and sync it. (B1: without this, K3 then a power cut leaves tentative marks, which another boot's start counts as absent and deallocates, so those blocks would read from H while their neighbours are the volume's: two bases mixed in one pool.)
+- **R3.** New start token, `copies.img` removed, directory synced. The held cuts are given up here, after F. **R3 is the last reversible step's end: nothing after it is rolled back.**
+- **K3.** One synced header write: base := H, no pending cut, the mark "rebased" with H and R, still version 4. K3 **checks** that every slot is present and firm, and refuses (exit 1, record kept, nothing written) otherwise; it does not set them.
+- **R6'.** `rebase.record` removed, directory synced. No punch.
 
-The first start after the command begins a new state; its first cut is `whole`, `base` `None`, onto `cache` {H, no pending cut}, judged by Q8's narrow rule unchanged (descent `Base`, head is H, the row read equals the approved row R). Nothing in the judge changes, **(check at code)**. The commit goes through the normal path (pending recorded, swap, advance), and the advance clears the mark and the approved row, as in Q8. If head moves after the approval, the volume stops again with `no_descent`: nothing goes onto a head nobody approved.
+**Abort, rolled back before R3** (the lead's ruling; there is no conversion to a discard). `skyzfsd rebase --keep-local --abort --yes` on a begun keep record that has not passed R3 (the record's step, and the token and `copies.img` untouched, are the evidence): write the header back to version 3 with the record's old base and pending cut, sync, remove the record, sync the directory. Nothing irreversible happened before R3 (the token, `copies.img` and the intent map are untouched, and the extra fills are the old base's content), so the volume serves again, stopped by `no_descent`, and the operator can copy data out of the live pool before choosing `rebase --discard-local`. It is refused with 2 at or past R3. The older version 4 copies of page 0 keep pre-Q8 daemons refused for about one more commit, which errs safe.
 
-Writes to a present block allocate nothing, so after the command no write is held for the bound (M3.8's holds act on allocation); eviction waits for the first cut's check as after any state with a cut to come.
+The first start after the command begins a new state (the new intent map names every region, `intent.rs:251`): **that is what protects the keep from eviction until the first whole cut commits**, not the start check (which allows eviction at once on `Descent::Base`). The first cut is `whole`, judged by Q8's narrow rule unchanged **(check at code)**. If head moves after the approval, the volume stops again. Writes to a present block allocate nothing, so none is held for the bound.
 
 ### Exit codes
 
-`skyzfsd rebase --keep-local`, those of Q8 plus two (numbers to be confirmed against the tables at code time; `rebase`'s codes are its own):
-- 0 done, or a begun keep record finished. 1 error, record left for a re-run. 2 usage or refused (Q8's causes; also `--keep-local` with `--discard-local`, neither, or a record of the other mode). 5 held (lock, live server, a device under the recorded number). 12 `NoStop`.
-- **14, new**, `OLD_BASE_UNREADABLE`: K0 or K2 could not read the old base. At K0 nothing is changed; at K2 the record stays.
-- **15, new**, `NO_SPACE`: K1. Nothing changed.
-- `serve` keeps 13 for a begun rebase, either mode; no new code.
+`skyzfsd rebase --keep-local`, Q8's plus two, **17 and 18** (the agent already uses 14 and 15 for other things, and `skyzfsd`'s one table serves every command; the agent passes 17 and 18 through with the same meaning): 0 done, or a begun record finished, or an abort done; 1 error, record kept for a re-run (also K3's refusal of a slot not firm); 2 usage or refused (both modes, neither, `--abort` at or past R3, a record of the other mode, a head that moved since the dry run); 5 held; 12 `NoStop`; **17** `OLD_BASE`, the old base cannot be read: at K0 nothing is changed, at K2 the record stays and the operator re-runs or aborts; **18** `NO_SPACE`, K1, nothing changed. `serve` keeps 13 for a begun rebase of either mode.
 
-`skyzfs-agent rebase --keep-local`: the same pool check as the discard (exit 14 `IMPORTED`, matching by GUID), the same refusal while its record holds a publish under way (exit 1), then `skyzfsd rebase ... --keep-local --pool-exported=agent`, mapped as Q8's table plus 14 to agent 17 (`OLD_BASE`) and 15 to agent 18 (`NO_SPACE`); a new agent code is taken only after reading its table at code time (the F5 rule: no reuse of `skyzfsd`'s numbers with another meaning).
+`skyzfs-agent rebase --keep-local`: the same pool check as the discard (14 `IMPORTED`, by GUID), the same refusal while its record holds a publish under way (1), then `skyzfsd rebase ... --pool-exported=agent`, Q8's table plus 17 and 18 passed through. A Q8-era `skyzfsd rebase` meeting a keep record refuses its mode: exit 1.
 
-### Status keys
+### What the rig observes (no new status key)
 
-None new in the daemon's status and no version bump: the first start after the command shows what a seed shows (`cache_present` at the volume's size, `last_rule whole`, `cache_rebased` while the mark stands, `cache_overshoot_max` high). The command's own output and `rebase.record` (mode, who stated the pool exported) carry the rest. The one text change: `no_descent`'s reason names `--keep-local` as well as `--discard-local`.
+There is no status key `cache_rebased` or `cache_present`: the mark is `InPlace::cache_rebased` (a method), the count is `cache_present_blocks`. The rig reads the mark, base and header version with `cache_rebase_check.py --header`, as `crebase` does, and the first serve's status (`last_rule whole`, `cache_overshoot_max`, `cache_present_blocks` where the status has it). The daemon's status text changes only in `no_descent`'s reason, which names `--keep-local` as well as `--discard-local`.
 
 ### The crash matrix
 
-Each row: what a kill leaves, what a start does, what the re-run does.
-
 | Killed at | Leaves | A start | The re-run |
 |---|---|---|---|
-| K0, K1 | nothing | as before the command (stopped by `no_descent`) | restarts at K0 |
-| R1 before the rename | a temp file | as before | restarts, temp ignored |
-| after R1, before R2 | the record | refused, 13 | finishes R2 on; head not rechecked, the record's head and row used |
+| K0, K1 | nothing | as before (stopped by `no_descent`) | restarts at K0 |
+| R1 before its rename | a temp file | as before | restarts, temp ignored |
+| after R1, before R2 | the record | refused, 13 | finishes R2 on, the record's head and row used |
 | after R2 | "begun" header | refused, 13 | goes on to K2 |
-| inside K2 (after any block's bytes, or its mark) | some blocks present, bytes before mark | refused, 13 | goes on from the marks; a block with bytes and no mark is fetched again |
-| after K2, before R3 | every block present, held cuts still there | refused, 13 | R3 on |
-| after R3's token, or the copies' removal | token new, copies gone or not | refused, 13 | R3 again (removal is idempotent), then K3 |
-| after K3, before the record's removal | "rebased" header, record | refused, 13 (the record) | finishes R4'; exit 0 |
-| after R4' | "rebased" header, no record | serves; first cut judged by the narrow rule | exits 12 (`NoStop`: head is the base) |
-| the first cut's swap, then a kill before the advance | row names the new commit | `Descent::Pending` advance clears the mark; as Q8's (e) | not needed |
+| inside K2 | some blocks written and marked tentative | refused, 13 | goes on; a tentative mark is only a hint, the block is fetched again |
+| after K2, before F | every block present, tentative | refused, 13 | F on |
+| inside F (after the image sync, or the map's pages) | firm marks partly | refused, 13 | F again |
+| after F, before R3 | every mark firm, held cuts there | refused, 13 | R3 on (or `--abort`) |
+| inside R3 | token new, copies gone or not | refused, 13 | R3 again, then K3 |
+| after K3, before the record's removal | "rebased" header, record | refused, 13 | finishes R6'; 0 |
+| after R6' | "rebased" header, no record | serves; first cut narrow rule | exits 12 |
+| inside `--abort` (after the header, before the record's removal) | version 3 header, record | refused, 13 (the record) | `--abort` again finishes, or a re-run of keep begins again at R2 |
+| the first serve before the first whole cut commits, killed or rebooted | new state | another boot: a new state, whole again, every region still named | not needed |
+| the first serve with the other writer holding the lease | | exit 10, only `volume.start` written | stop the other writer, start again |
+| the first cut's swap, a kill before the advance | row names the new commit | `Descent::Pending` advance clears the mark | not needed |
+| a Q8-era `skyzfsd rebase` on the record | | | exit 1 (mode refused) |
 
-A re-run naming the other mode, or an `--onto` that is not the record's, is refused with 2 and changes nothing. A power cut (not a kill) differs from the table only at K2, where the order of write, sync, mark decides it, and at K3, where one synced header write decides it, as in Q8.
+A power cut differs from a kill only at K2 (tentative marks are dropped by another boot, which is why F exists), at F (the image's sync before the map's firm pages), and at K3 (one synced header write). `--kill-at-rebase` gains `fetch:N` (K2), `firm` (F, inside), `copies` (R3, between token and removal), and `abort` (between the abort's header and its record); `slots`, `punch` and `map` of Q8 do not occur in a keep (R4's header is K3, which is `rebased`; `rebased` is `map`'s place and is named `rebased`).
 
-### The rig courses testing must build
+### The rig courses testing must build, each with a negative control
 
-On the cache rig's kind of volume (a volume with a pool, MinIO, a second writer):
-1. **`kkeep`** (the main course): a volume with local-only writes (some in held cuts, some after the last cut, a ZFS snapshot among them), a second instance's commit moves head, the stop shows; stop, detach, export; `skyzfs-agent rebase --keep-local` (the dry run first: its figures against the volume's); then start, import the pool, and check that every file and the snapshot are there, a scrub is clean, the first cut is `whole` (`last_rule whole`) and its parent is H, node B imports the new head and sees the local data, and the other writer's commit is reachable by hash.
-2. **`kkeep` blocks**: with absent blocks (a cache volume whose bound is below its size): every block reads as the old base plus the local writes, not as H's content, including a block that H changed and the volume never held.
-3. **Kills**: a kill at each point of the matrix (`--kill-at-rebase` gains `fetch:N`, `copies`, `rebased`, besides Q8's `record|begun|token|slots|map|punch|removed`, of which `slots` and `punch` do not occur in keep), then a start (13), then the re-run converges to the same bytes; a power cut at K2 on the simulated disk (unit tests) and a kill in the rig.
-4. **Refusals**, each with the volume's files unchanged byte for byte: old base collected (exit 14 at K0; the rig deletes the old base's objects), no space (15; a small file system under the volume's directory), pool imported (agent 14), a publish under way (agent 1), a held lock or live server (5), a head that moved since the dry run (2), the volume not `cache` (2), the two modes together (2).
-5. **The narrow rule**: head moved again after the approval (stops again), and a rollback after a lost advance (`HeadMoved`, nothing uploaded), as Q8's (c) to (e), run on a keep volume.
-6. **The cost figure**: the first cut's upload time and bytes at 1 and 8 GiB, as INFO, and `cache_overshoot_max` against the bound.
+On the cache rig's volume with a pool, MinIO and a second writer. A control is a planted defect (the daemon's `--plant` or the command's own plant, test-hooks only) with its own rule that the same course's own check catches, or the course shows nothing.
 
-Unit tests (store and command): a keep record is refused by a reader of modes 1 only and read by this one; K2's mark order under a power cut on the simulated disk; the walk's re-run from partial marks; R3 never before K2's last mark; the judge's rule with a keep header; the dry run changes nothing. Each with a planted defect.
+1. **`kkeep`**: local-only writes (some in held cuts, some after the last cut, a ZFS snapshot among them); a second instance moves head; stop, detach, export; `skyzfs-agent rebase --keep-local` (the dry run first, its figures against the volume's); start, import, every file and the snapshot present, a clean scrub, the first cut `whole` with parent H, node B imports the new head and sees the local data, the other writer's commit reachable by hash. *Control* `keep-base-early`: K3 before K2's last block; a block that H changed reads as H's content (the mix check).
+2. **`kkeep-blocks`**: a cache volume whose bound is below its size, with: a block H changed that the volume never held; a block the volume overwrote and H also changed; **a block that is a hole or zero in the old base, absent locally, and written non-zero in H, which must read zeros after the keep** (N2 row 10); every other block reads as the old base plus the local writes. *Controls* `keep-base-early` (as above) and `keep-evict-early`: regions left clear in the new state, so eviction before the first commit loses a block to H's content.
+3. **`kkeep-kills`**: a kill at each row of the matrix (a start gives 13, the re-run converges to the same bytes; a re-run naming another mode or `--onto` is refused), and `--abort` at each point before R3 (the volume serves again, `no_descent` stops it, a copy-out of the pool succeeds), and refused at R3. A power cut is the unit tests'. *Control* `keep-copies-first`: R3 before K2; a K2 failure (old base removed mid-run) then exits 17 with `copies.img` gone, which the course catches.
+4. **`kkeep-refuse`**: each refusal with the volume's files unchanged byte for byte: old base collected (17 at K0), no space (18; a small file system), pool imported (agent 14), a publish under way (agent 1), lock held or server live (5), head moved since the dry run (2), not `cache` (2), both modes (2), `--abort` past R3 (2). *Control*: the refusal's check removed (a `--plant`), caught by the file comparison.
+5. **`kkeep-rule`**: head moved again after the approval (stops again), and a rollback after a lost advance (`HeadMoved`, nothing uploaded), Q8's (c) to (e) on a keep volume. *Control*: the narrow rule widened to any row (a judge plant), caught as in Q8.
+6. **`kkeep-cost`**: the first cut's time and bytes at 1 and 8 GiB, idle and under a write load (INFO; the load run says whether the cut landed or was abandoned at the copies' bound, and how often). *Control*: none can be a verdict, since the figures are INFO; the course's pin is that the status reports the abandonment (`cuts_abandoned` rises) and the volume stays over its bound until it lands.
+
+Unit tests (store and command), each with a planted defect: the record's mode read and refused by a reader of mode 1 only; the walker's marks tentative until F (control `keep-tentative`: K3 with marks left tentative, a power cut after K3 on the simulated disk then reads two bases); K3 refuses a slot not firm; the walker's re-run from partial marks; R3 never before F; the abort's header write and its refusal past R3; the dry run changes nothing; the judge's rule with a keep header.
 
 ### What stays refused
 
-- **Online.** The volume must be stopped, its device detached and its pool exported, as Q8; the agent's pool check is the only one that looks at pools.
-- **A publish under way** in the agent's record (exit 1): a publish's snapshot is in the local image and would survive a keep, so it could be resumed, but its cut is among the held ones that R3 gives up. A later package may carry publishes over; this one refuses.
-- **A volume that is not `cache`** (`complete` volumes have no map and no absent blocks; refused as the discard is).
-- **An old base that cannot be read** (14): the operator discards.
-- **Both modes at once, or another mode on a begun record.**
-- **A merge** of any kind, a partial keep (some regions), and keeping what the stop's head holds in the live pool.
+- **Online** (stopped, device detached, pool exported, as Q8; only the agent looks at pools).
+- **A publish under way** in the agent's record (exit 1; the operator gives each up while serving, Q8's open item (b), and the snapshot stays in the pool). A later package may carry publishes over.
+- **A volume that is not `cache`.**
+- **An old base that cannot be read** (17): the operator discards.
+- **Both modes at once; another mode on a begun record; a conversion of a begun keep to a discard** (the lead's ruling: abort, then a fresh `--discard-local`).
+- **A merge**, a partial keep, keeping head's content in the live pool.
 - **Several clones of one host** (S1): still not told apart.
 
-### Rulings asked
+### Rulings (the lead, 2026-12-14)
 
-1. *Converting a begun keep to a discard.* If K2 cannot finish (the old base turned unreadable after K0), a begun keep record is stuck: the other mode is refused, the volume refuses to start. **Recommendation:** allow `--discard-local --yes --onto H` over a keep record that has not reached K3 (nothing in the store changed, and the held cuts' bytes are lost only by the operator's explicit `--yes`), the record's mode rewritten with a line saying it was converted; a keep record at or past K3 is never converted. Options: (a) this; (b) never, the operator removes the record and header by hand with no tool (unsafe); (c) the discard is allowed over any begun record (loses Q8's rule that a re-run names the record's mode).
-2. *Publishes.* **Recommendation:** refuse in this package (above). Option: carry them over, which needs the publish's cut to be named in the first whole cut.
-3. *The whole-image cost.* **Recommendation:** accept it; a delta against H would need H's content, which is the thing being dropped. Option: print the estimated upload time in the dry run, using the uploader's last rate in the status file if there is one.
+1. No conversion; an abort rolls back before R3 (above). 2. Publishes under way are refused in this package. 3. The whole-image cost is accepted; the dry run says the first cut may never land under load.
