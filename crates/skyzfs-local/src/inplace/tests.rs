@@ -2390,6 +2390,7 @@ mod demote;
 mod evict;
 mod hold;
 mod hydrate;
+mod keep;
 mod ported;
 mod rebase;
 mod recorded;

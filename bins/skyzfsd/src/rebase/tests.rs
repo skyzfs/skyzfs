@@ -9,10 +9,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use skyzfs_blk::{Base, BlockTarget, Buf, Op, Request, RequestId};
-use skyzfs_local::fetch::{BaseContent, FakeFetch};
+use skyzfs_local::fetch::{BaseContent, FakeFetch, Fetched, Wake};
 use skyzfs_local::inplace::{BaseChange, CommittedCut, OpenOptions, Opened, VolumeConfig};
 use skyzfs_local::sim::SimDisk;
 use skyzfs_local::volume::system_write_unit;
@@ -101,6 +101,104 @@ fn row_of(number: u64, commit: CommitHash) -> Vec<u8> {
     row::encode_with(&cut, &commit, Some(b"another's token."))
 }
 
+/// The old base's blocks as the volume was made: what its serve's fake
+/// fetch gave.
+const OLD_BYTE: u8 = 0x80;
+/// The approved head's blocks.
+const HEAD_BYTE: u8 = 0xee;
+/// The tests' batch of a keep: 1 MiB, eight in the volume.
+const BATCH: u64 = 1 << 20;
+
+/// A fetch of two bases, by the commit it was told: [`OLD`]'s blocks
+/// [`OLD_BYTE`], any other's [`HEAD_BYTE`]. A fetch ends in its begin;
+/// once `gone`, every fetch ends `NotFound` (the old base collected).
+#[derive(Clone, Default)]
+struct Bases(Arc<Mutex<Shared>>);
+
+#[derive(Default)]
+struct Shared {
+    commit: Option<[u8; 32]>,
+    wake: Option<Wake>,
+    ended: Vec<Fetched>,
+    gone: bool,
+    asked: u64,
+}
+
+impl Bases {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Fetch for Bases {
+    fn set_base(&mut self, commit: [u8; 32]) {
+        self.lock().commit = Some(commit);
+    }
+
+    fn set_wake(&mut self, wake: Wake) {
+        self.lock().wake = Some(wake);
+    }
+
+    fn begin(&mut self, first: u64, count: u64) {
+        let wake = {
+            let mut shared = self.lock();
+            shared.asked += count;
+            let data = if shared.gone {
+                Err(io::ErrorKind::NotFound)
+            } else {
+                let byte = if shared.commit == Some(OLD) {
+                    OLD_BYTE
+                } else {
+                    HEAD_BYTE
+                };
+                Ok(Buf::filled(count as usize, byte))
+            };
+            shared.ended.push(Fetched { first, count, data });
+            shared.wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    fn ended(&mut self) -> Vec<Fetched> {
+        std::mem::take(&mut self.lock().ended)
+    }
+}
+
+/// Object storage as the tests have it: the looks, the chain, the fetch.
+struct Storing<'a> {
+    looks: &'a mut VecDeque<Looked>,
+    chain: Result<Option<Ancestor>, String>,
+    bases: Bases,
+}
+
+impl Storage for Storing<'_> {
+    fn look(&mut self, _: &Remote) -> Result<Looked, String> {
+        let looked = if self.looks.len() > 1 {
+            self.looks.pop_front()
+        } else {
+            self.looks.front().cloned()
+        };
+        looked.ok_or_else(|| "no answer".to_string())
+    }
+
+    fn chain(
+        &mut self,
+        _: &Remote,
+        _: CommitHash,
+        _: CommitHash,
+    ) -> Result<Option<Ancestor>, String> {
+        self.chain.clone()
+    }
+
+    fn fetch(&mut self, _: &Remote) -> Result<Box<dyn Fetch>, String> {
+        Ok(Box::new(self.bases.clone()))
+    }
+}
+
 struct Setup {
     keep: tempfile::TempDir,
     volume: Volume,
@@ -108,6 +206,12 @@ struct Setup {
     /// What object storage answers, the first look first; the last is
     /// answered again.
     looks: VecDeque<Looked>,
+    /// The bases a keep fetches from.
+    bases: Bases,
+    /// `zfs_dirty_data_max` as the run reads it.
+    dirty_data_max: Option<u64>,
+    /// The lines said on standard error, as they were said.
+    said: Vec<String>,
 }
 
 impl Setup {
@@ -139,7 +243,7 @@ impl Setup {
             let mut opened = Opened::open(disk.clone(), lock, OpenOptions::default())
                 .map_err(|(e, _)| e)
                 .expect("opens");
-            let base: BaseContent = Arc::new(|_, into: &mut [u8]| into.fill(0x80));
+            let base: BaseContent = Arc::new(|_, into: &mut [u8]| into.fill(OLD_BYTE));
             opened.serve_cache(Box::new(FakeFetch::new(base).0), BOOT);
             let mut store = opened.start(None).expect("starts");
             for (n, block) in [3u64, 300, 301].into_iter().enumerate() {
@@ -185,6 +289,9 @@ impl Setup {
             volume: Volume { dir, run_dir },
             kernel: Kernel::default(),
             looks: VecDeque::from([looked]),
+            bases: Bases::default(),
+            dirty_data_max: None,
+            said: Vec::new(),
         }
     }
 
@@ -228,25 +335,51 @@ impl Setup {
     fn rebasing(&self, onto: Option<CommitHash>, yes: bool) -> Rebasing {
         Rebasing {
             volume: self.volume.clone(),
+            mode: Mode::Discard,
             stated: Stated::Operator,
             onto,
             yes,
+            abort: false,
             kill_at: None,
+            plants: Vec::new(),
+        }
+    }
+
+    /// `rebase --keep-local`.
+    fn keeping(&self, onto: Option<CommitHash>, yes: bool) -> Rebasing {
+        Rebasing {
+            mode: Mode::Keep,
+            ..self.rebasing(onto, yes)
+        }
+    }
+
+    /// `rebase --keep-local --abort --yes`.
+    fn aborting(&self) -> Rebasing {
+        Rebasing {
+            abort: true,
+            ..self.keeping(None, true)
         }
     }
 
     fn run_with(&mut self, rebasing: &Rebasing, at: Option<Step>, mutants: Mutants) -> Output {
-        let looks = &mut self.looks;
-        let look = |_: &Remote| {
-            let looked = if looks.len() > 1 {
-                looks.pop_front()
-            } else {
-                looks.front().cloned()
-            };
-            looked.ok_or_else(|| "no answer".to_string())
+        self.run_to(rebasing, at.map(Point::Step), mutants)
+    }
+
+    /// The rebase, broken off after point `at`.
+    fn run_to(&mut self, rebasing: &Rebasing, at: Option<Point>, mutants: Mutants) -> Output {
+        let mut storage = Storing {
+            looks: &mut self.looks,
+            chain: Ok(Some(Ancestor {
+                commit: [0x51; 32],
+                from_head: 1,
+                from_base: 2,
+            })),
+            bases: self.bases.clone(),
         };
-        let mut reached = |step: Step| {
-            if Some(step) == at {
+        let said = &mut self.said;
+        let mut say = |line: &str| said.push(line.to_string());
+        let mut reached = |point: Point| {
+            if Some(point) == at {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -254,10 +387,15 @@ impl Setup {
         };
         rebase_with(
             rebasing,
-            &mut self.kernel,
-            BOOT,
-            look,
-            &mut reached,
+            Run {
+                control: &mut self.kernel,
+                boot: BOOT,
+                storage: &mut storage,
+                dirty_data_max: self.dirty_data_max,
+                batch_bytes: BATCH,
+                say: &mut say,
+                reached: &mut reached,
+            },
             mutants,
         )
     }
@@ -726,4 +864,408 @@ fn a_rebase_cut_off_after_any_step_is_ended_by_running_it_again() {
     let planted = Mutants(Mutants::RECORD_HEAD_NOT_COMPARED);
     let output = setup.run_with(&other, None, planted);
     assert_eq!(output.exit, Exit::Done, "the defect: {output:?}");
+}
+
+/// What a complete keep leaves: base the approved head, no pending cut,
+/// every block present, the mark "rebased" with the approved head and
+/// row, no record and no copies; the image the volume's content, the
+/// old base's where nothing was written; the start token new.
+fn assert_kept(setup: &Setup, approved: Approved, token: Option<[u8; 16]>) {
+    let stored = setup.stored();
+    assert_eq!(stored.base, approved.head);
+    assert_eq!(stored.pending, None);
+    assert_eq!(stored.present_bytes, stored.volume.size);
+    assert_eq!(stored.copies_bytes, 0);
+    assert_eq!(stored.mark, Some(RebaseMark::Rebased(approved)));
+    assert_eq!(read_record(&setup.dir()), Ok(None));
+    assert!(!setup.volume.dir.join("copies.img").exists());
+    let token_now = start_token(&setup.dir());
+    assert!(token_now.is_some() && token_now != token, "R3's new token");
+    let image = std::fs::read(setup.volume.dir.join("home.img")).expect("the image");
+    for (block, bytes) in image.chunks(4096).enumerate() {
+        let want = if [3, 300, 301].contains(&block) {
+            0x33
+        } else {
+            OLD_BYTE
+        };
+        assert!(bytes.iter().all(|&b| b == want), "block {block}");
+    }
+}
+
+/// A `cache` volume with a held cut's copies, as a serve with held cuts
+/// leaves one: `copies.img` there.
+fn with_copies(setup: Setup) -> Setup {
+    std::fs::write(setup.volume.dir.join("copies.img"), vec![0x5c; 8192]).expect("the copies");
+    setup
+}
+
+/// The keep's dry run (M3.10, K0): the discard's lines, and the
+/// absent bytes, the first cut's size, the free space needed and found,
+/// the chain to the common ancestor, what history keeps, the liveness
+/// warning and that the other writer must stop; exit 2, nothing changed,
+/// and the old base read (one block).
+#[test]
+fn a_keeps_dry_run_prints_its_figures_and_changes_nothing() {
+    let mut setup = with_copies(Setup::new(true));
+    let before = setup.files();
+    let output = setup.run_with(&setup.keeping(None, false), None, Mutants::default());
+    assert_eq!(output.exit, Exit::Usage, "{output:?}");
+    assert!(setup.files() == before, "a file changed");
+    assert_eq!(setup.bases.lock().asked, 1, "the old base read, one block");
+    let value = |key: &str| {
+        output
+            .out
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("{key}: {}", output.out))
+            .to_string()
+    };
+    let size = 8u64 << 20;
+    assert_eq!(value("present_bytes"), (3 * 4096).to_string());
+    assert_eq!(value("held_copies_bytes"), "8192");
+    assert_eq!(value("absent_bytes"), (size - 3 * 4096).to_string());
+    assert_eq!(value("first_cut_upload_bytes"), size.to_string());
+    let needed: u64 = value("free_needed_bytes").parse().expect("a number");
+    let space = keeping::keep_space(&setup.dir(), &setup.stored().volume, None).expect("space");
+    assert_eq!(needed, space.needed);
+    assert!(
+        needed > size,
+        "the whole volume and its copies' bound: {needed}"
+    );
+    assert!(value("free_found_bytes").parse::<u64>().is_ok());
+    assert_eq!(
+        value("chain_to_ancestor"),
+        format!("ancestor={} from_head=1 from_base=2", "51".repeat(32))
+    );
+    assert!(value("history").contains("this volume's 2 commits after the fork leave head's"));
+    assert!(value("liveness_warning").contains("abandoned at the copies' bound"));
+    assert!(value("other_writer").contains("status 10"));
+    assert!(value("approve").ends_with(&format!(
+        "--keep-local --pool-exported --onto {} --yes",
+        "4e".repeat(32)
+    )));
+    assert!(
+        output.err.contains("keeps the volume's content"),
+        "{output:?}"
+    );
+    // The discard's dry run has none of the keep's lines.
+    let output = setup.run_with(&setup.rebasing(None, false), None, Mutants::default());
+    assert!(!output.out.contains("absent_bytes"), "{output:?}");
+}
+
+/// `--keep-local --onto HEAD --yes`: every absent block fetched from the
+/// old base, the volume onto head, a line per batch made firm and one
+/// at the end; run again, head is the base: 12.
+#[test]
+fn the_keep_leaves_the_volumes_content_onto_the_approved_head() {
+    let mut setup = with_copies(Setup::new(true));
+    let token = start_token(&setup.dir());
+    let approved = approved_of(&setup.looked());
+    let output = setup.run_with(&setup.keeping(Some(HEAD), true), None, Mutants::default());
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert!(
+        output.out.starts_with(&format!(
+            "kept the volume's content onto {}: fetched {} bytes of the old base {}",
+            "4e".repeat(32),
+            (8 << 20) - 3 * 4096,
+            "c0".repeat(32)
+        )),
+        "{output:?}"
+    );
+    assert_kept(&setup, approved, token);
+    // At least one batch and the last; how many more, the disk's syncs
+    // say (fetches go on during each).
+    assert!(setup.said.len() >= 2, "{:?}", setup.said);
+    for (n, line) in setup.said.iter().enumerate() {
+        assert_eq!(line, &format!("keep: batch {} firm", n + 1));
+    }
+    let mut looked = setup.looked();
+    looked.head_parent = Some(OLD);
+    setup.head(looked);
+    for yes in [false, true] {
+        let rebasing = setup.keeping(Some(HEAD), yes);
+        refused(&mut setup, &rebasing, Exit::NoStop, "nothing to rebase");
+    }
+}
+
+/// K0: an old base that cannot be read (collected) is refused with 17
+/// and nothing changed, dry run or not. The defect that does not read it
+/// begins the keep, which then stops at K2 with 17 and its record kept.
+#[test]
+fn an_old_base_that_cannot_be_read_is_refused_with_17() {
+    let mut setup = Setup::new(false);
+    setup.bases.lock().gone = true;
+    for yes in [false, true] {
+        let rebasing = setup.keeping(Some(HEAD), yes);
+        refused(&mut setup, &rebasing, Exit::OldBase, "cannot be read");
+    }
+    let planted = Mutants(Mutants::OLD_BASE_NOT_CHECKED);
+    let output = setup.run_with(&setup.keeping(Some(HEAD), true), None, planted);
+    assert_eq!(output.exit, Exit::OldBase, "the defect: {output:?}");
+    assert!(read_record(&setup.dir()).expect("readable").is_some());
+}
+
+/// K1: a file system with less free space than the keep needs (here a
+/// reserve no disk has) is refused with 18 and nothing changed. The
+/// defect (the plant `keep-no-refusal`) begins the keep.
+#[test]
+fn a_keep_short_of_free_space_is_refused_with_18() {
+    let mut setup = Setup::new(false);
+    setup.dirty_data_max = Some(1 << 56);
+    let rebasing = setup.keeping(Some(HEAD), true);
+    refused(
+        &mut setup,
+        &rebasing,
+        Exit::NoSpace,
+        "free bytes, and the keep needs",
+    );
+    let planted = Mutants(Mutants::NO_SPACE_CHECK);
+    let output = setup.run_with(&rebasing, None, planted);
+    assert_eq!(output.exit, Exit::Done, "the defect: {output:?}");
+}
+
+/// The plant `keep-no-refusal` is the defect of K1's check, through
+/// `rebase` itself (the rig's control); a build without the hooks has
+/// no plant.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_plant_keep_no_refusal_removes_the_free_space_refusal() {
+    let mut setup = Setup::new(false);
+    setup.dirty_data_max = Some(1 << 56);
+    let rebasing = Rebasing {
+        plants: vec![keeping::Plant::NoRefusal],
+        ..setup.keeping(Some(HEAD), true)
+    };
+    let mut storage = Storing {
+        looks: &mut setup.looks,
+        chain: Ok(None),
+        bases: setup.bases.clone(),
+    };
+    let said = &mut setup.said;
+    let output = rebase(
+        &rebasing,
+        Run {
+            control: &mut setup.kernel,
+            boot: BOOT,
+            storage: &mut storage,
+            dirty_data_max: setup.dirty_data_max,
+            batch_bytes: BATCH,
+            say: &mut |line: &str| said.push(line.to_string()),
+            reached: &mut |_| ControlFlow::Continue(()),
+        },
+    );
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert_eq!(
+        setup.said.first().map(String::as_str),
+        Some(
+            "skyzfsd: test hook --plant keep-no-refusal: planted, the keep breaks this rule on \
+             purpose"
+        )
+    );
+}
+
+/// The plants of the store reach it from the command: with
+/// `keep-base-early` the absent blocks are fetched from the approved
+/// head, which the image then holds (the rig's mix check).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_keeps_plants_reach_the_store() {
+    let mut setup = Setup::new(false);
+    let rebasing = Rebasing {
+        plants: vec![keeping::Plant::BaseEarly],
+        ..setup.keeping(Some(HEAD), true)
+    };
+    let output = setup.run_with(&rebasing, None, Mutants::default());
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    let image = std::fs::read(setup.volume.dir.join("home.img")).expect("the image");
+    assert!(image[..4096].iter().all(|&b| b == HEAD_BYTE), "the defect");
+}
+
+/// A keep cut off after each of its points: a start in between is
+/// refused (13), the command of the other mode, without `--yes` or with
+/// another `--onto` is refused with 2 and changes nothing, and the same
+/// command ends it as one not cut off. The defect that does not compare
+/// the modes ends the keep under a discard's command line.
+#[test]
+fn a_keep_cut_off_after_any_point_is_ended_by_running_it_again() {
+    let points = [
+        Point::Step(Step::Record),
+        Point::Step(Step::Begun),
+        Point::Fetch(1),
+        Point::Fetch(20),
+        Point::Step(Step::Firm),
+        Point::Batch(2),
+        Point::Step(Step::Copies),
+        Point::Step(Step::Token),
+        Point::Step(Step::Rebased),
+        Point::Step(Step::Removed),
+    ];
+    for point in points {
+        let mut setup = with_copies(Setup::new(true));
+        let token = start_token(&setup.dir());
+        let approved = approved_of(&setup.looked());
+        let rebasing = setup.keeping(Some(HEAD), true);
+        let output = setup.run_to(&rebasing, Some(point), Mutants::default());
+        assert_eq!(output.exit, Exit::Error, "{point:?}: {output:?}");
+        assert!(output
+            .err
+            .contains(&format!("stopped after step {}", point.name())));
+        if point == Point::Step(Step::Removed) {
+            assert_kept(&setup, approved, token);
+            continue;
+        }
+        setup.head(Looked {
+            head: [0x62; 32],
+            ..setup.looked()
+        });
+        let before = setup.files();
+        let mut volume = StoreVolume::new(&setup.volume.dir, OpenOptions::default());
+        let lock = volume.lock().expect("the lock");
+        match volume.open(lock, false) {
+            Err((OpenError::RebaseBegun(_), _)) => {}
+            Err((other, _)) => panic!("{point:?}: {other:?}"),
+            Ok(_) => panic!("{point:?}: a start mid-keep serves"),
+        }
+        assert!(setup.files() == before, "{point:?}: the start wrote");
+        for again in [
+            setup.keeping(None, false),
+            setup.keeping(Some([0x62; 32]), true),
+        ] {
+            refused(&mut setup, &again, Exit::Usage, "has begun and not ended");
+        }
+        let discard = setup.rebasing(Some(HEAD), true);
+        refused(
+            &mut setup,
+            &discard,
+            Exit::Usage,
+            "only --keep-local ends it",
+        );
+        let output = setup.run_with(&rebasing, None, Mutants::default());
+        assert_eq!(output.exit, Exit::Done, "{point:?}: {output:?}");
+        assert_kept(&setup, approved, token);
+    }
+    // The defect: a keep's record ended by a discard.
+    let mut setup = Setup::new(true);
+    let rebasing = setup.keeping(Some(HEAD), true);
+    setup.run_with(&rebasing, Some(Step::Begun), Mutants::default());
+    let discard = setup.rebasing(Some(HEAD), true);
+    let output = setup.run_with(&discard, None, Mutants(Mutants::MODE_NOT_COMPARED));
+    assert_eq!(output.exit, Exit::Done, "the defect: {output:?}");
+}
+
+/// A discard's record is ended by a discard only: a keep is refused
+/// with 2 and changes nothing; so is an abort.
+#[test]
+fn a_discards_record_is_not_ended_by_a_keep_nor_aborted() {
+    let mut setup = Setup::new(true);
+    let rebasing = setup.rebasing(Some(HEAD), true);
+    setup.run_with(&rebasing, Some(Step::Begun), Mutants::default());
+    let keep = setup.keeping(Some(HEAD), true);
+    refused(
+        &mut setup,
+        &keep,
+        Exit::Usage,
+        "only --discard-local ends it",
+    );
+    let abort = setup.aborting();
+    refused(&mut setup, &abort, Exit::Usage, "which has no abort");
+}
+
+/// `--keep-local --abort --yes` before R3: the volume's base and pending
+/// cut as they were, no mark, no record, the copies and the start token
+/// untouched; it serves again. At or after R3 (or with no record) it is
+/// refused with 2 and nothing changed.
+#[test]
+fn the_abort_rolls_a_keep_back_before_r3_only() {
+    for point in [
+        Point::Step(Step::Record),
+        Point::Step(Step::Begun),
+        Point::Fetch(3),
+        Point::Batch(2),
+    ] {
+        let mut setup = with_copies(Setup::new(true));
+        let token = start_token(&setup.dir());
+        let rebasing = setup.keeping(Some(HEAD), true);
+        setup.run_to(&rebasing, Some(point), Mutants::default());
+        // The abort cut off after its header: run again, it ends.
+        let output = setup.run_with(&setup.aborting(), Some(Step::Abort), Mutants::default());
+        assert!(
+            output.err.contains("stopped after step abort"),
+            "{output:?}"
+        );
+        let output = setup.run_with(&setup.aborting(), None, Mutants::default());
+        assert_eq!(output.exit, Exit::Done, "{point:?}: {output:?}");
+        assert_eq!(
+            output.out,
+            format!(
+                "aborted the keep onto {}: the base is {} again\n",
+                "4e".repeat(32),
+                "c0".repeat(32)
+            )
+        );
+        let stored = setup.stored();
+        assert_eq!(stored.base, OLD);
+        assert_eq!(stored.pending, Some(PENDING));
+        assert_eq!(stored.mark, None);
+        assert_eq!(stored.copies_bytes, 8192);
+        assert_eq!(read_record(&setup.dir()), Ok(None));
+        assert_eq!(start_token(&setup.dir()), token);
+        let mut volume = StoreVolume::new(&setup.volume.dir, OpenOptions::default());
+        let lock = volume.lock().expect("the lock");
+        assert!(
+            volume.open(lock, false).is_ok(),
+            "{point:?}: it serves again"
+        );
+    }
+    for point in [Point::Step(Step::Copies), Point::Step(Step::Rebased)] {
+        let mut setup = with_copies(Setup::new(true));
+        let rebasing = setup.keeping(Some(HEAD), true);
+        setup.run_to(&rebasing, Some(point), Mutants::default());
+        let abort = setup.aborting();
+        refused(&mut setup, &abort, Exit::Usage, "has passed step R3");
+    }
+    let mut setup = Setup::new(false);
+    let abort = setup.aborting();
+    refused(&mut setup, &abort, Exit::Usage, "nothing to abort");
+}
+
+/// The old base gone while the keep fetches: 17, the record and the
+/// mark kept; the abort then rolls it back.
+#[test]
+fn an_old_base_gone_while_the_keep_fetches_exits_17_and_keeps_the_record() {
+    let mut setup = Setup::new(false);
+    let rebasing = setup.keeping(Some(HEAD), true);
+    setup.run_to(&rebasing, Some(Point::Fetch(2)), Mutants::default());
+    setup.bases.lock().gone = true;
+    let output = setup.run_with(&rebasing, None, Mutants::default());
+    assert_eq!(output.exit, Exit::OldBase, "{output:?}");
+    assert!(output.err.contains("the record is kept"), "{output:?}");
+    assert!(read_record(&setup.dir()).expect("readable").is_some());
+    let output = setup.run_with(&setup.aborting(), None, Mutants::default());
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert_eq!(setup.stored().base, OLD);
+}
+
+/// The common ancestor of two lines of commits: the first of the base's
+/// line that head's holds, with the commits back to it from each.
+#[test]
+fn the_common_ancestor_is_the_first_of_the_bases_line_heads_holds() {
+    let c = |n: u8| [n; 32];
+    assert_eq!(
+        ancestor_of(&[c(9), c(8), c(2), c(1)], &[c(5), c(4), c(2), c(1)]),
+        Some(Ancestor {
+            commit: c(2),
+            from_head: 2,
+            from_base: 2
+        })
+    );
+    assert_eq!(
+        ancestor_of(&[c(9), c(5), c(4)], &[c(5), c(4)]),
+        Some(Ancestor {
+            commit: c(5),
+            from_head: 1,
+            from_base: 0
+        })
+    );
+    assert_eq!(ancestor_of(&[c(9), c(8)], &[c(5), c(4)]), None);
 }

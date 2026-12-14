@@ -6,6 +6,9 @@
 //! next state's first cut, whole, goes up onto that head under the
 //! narrow rule (`check::judge`): head the base and the approved head,
 //! the row the approved row. The first advance of the base ends it.
+//! After a `--keep-local` (M3.10) the header is marked the same, every
+//! block present with the volume's own content, and the same rule takes
+//! its first cut, unchanged.
 
 mod common;
 
@@ -13,10 +16,14 @@ use std::ops::ControlFlow;
 
 use common::*;
 use skynbd_store::{FaultOp, FaultWhen};
+use std::sync::Arc;
+
+use skyzfs_local::fetch::{BaseContent, FakeFetch};
+use skyzfs_local::inplace::rebase::keep::{keep, KeepRun, Kept, KEEP_BATCH};
 use skyzfs_local::inplace::rebase::{begin, finish, Discarded, Mode, Record, Stated};
 use skyzfs_local::inplace::{Approved, ApprovedRow, InPlace, PRESENT_NAME};
 use skyzfs_local::sim::SimDisk;
-use skyzfs_local::volume::identity_of;
+use skyzfs_local::volume::{identity_of, start_token};
 use skyzfs_upload::{Checked, Doing, Rule, Step};
 
 /// The steps of a run that are not reads.
@@ -85,11 +92,46 @@ fn discard(disk: &SimDisk, old_base: [u8; 32], approved: Approved) {
         old_pending: None,
         approved,
         stated: Stated::Agent,
+        start: None,
     };
     let mut go_on = |_| ControlFlow::Continue(());
     assert!(begin(disk, &record, &mut go_on).expect("R1"));
     let done = finish(disk, &record, &mut go_on).expect("R2 to R6");
     assert!(matches!(done, Discarded::Done { .. }), "{done:?}");
+}
+
+/// The keep of the volume on `disk`, run to its end, onto `approved`:
+/// its absent blocks fetched from the old base, block `b` full of
+/// [`old_byte`]`(b)` (cut 1's commit, the base the map records now,
+/// changed only blocks the volume holds).
+fn kept(disk: &SimDisk, approved: Approved) {
+    let stored = skyzfs_local::inplace::rebase::stored(disk).expect("stored");
+    let record = Record {
+        identity: identity_of(disk).expect("a volume"),
+        mode: Mode::Keep,
+        old_base: stored.base,
+        old_pending: stored.pending,
+        approved,
+        stated: Stated::Agent,
+        start: start_token(disk),
+    };
+    let mut go_on = |_| ControlFlow::Continue(());
+    assert!(begin(disk, &record, &mut go_on).expect("R1"));
+    let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
+    let mut fetch = FakeFetch::new(base).0;
+    let done = keep(
+        disk,
+        &record,
+        KeepRun {
+            fetch: &mut fetch,
+            boot: *b"a keep's boot...",
+            batch_bytes: KEEP_BATCH,
+            say: &mut |_| {},
+            reached: &mut |_| ControlFlow::Continue(()),
+        },
+    )
+    .expect("R2 to R6'");
+    assert!(matches!(done, Kept::Done { .. }), "{done:?}");
 }
 
 /// The version of the newest copy of the present map's header on disk.
@@ -179,6 +221,51 @@ async fn after_a_discard_the_first_cut_goes_up_whole_onto_the_approved_head() {
         "{steps:?}"
     );
     fx.assert_uploaded(10, "the next cut").await;
+    fx.died(up);
+    assert_eq!(header_version(&fx.disk), 3);
+}
+
+/// The keep, then a start: every block is present and reads as the
+/// volume's own content (the old base's, with its writes, those of the
+/// held cut given up too), nothing is fetched, no cut is held; the
+/// first cut goes up whole onto the approved head under the narrow rule
+/// unchanged, its tree the volume's content, and its advance ends the
+/// mark (`check.rs` needs no change for a keep).
+#[tokio::test]
+async fn after_a_keep_the_first_cut_goes_up_whole_onto_the_approved_head() {
+    let (mut fx, head) = stopped(93).await;
+    let own = fx.now.clone();
+    assert!(own != head.content, "head moved away from the volume");
+    kept(&fx.disk, approved(&head));
+    assert_eq!(header_version(&fx.disk), 4);
+    let (mut store, _control) = fx.start_serving(head.content.clone());
+    assert_eq!(store.cache_base(), Some(head.head));
+    assert_eq!(store.cache_pending(), None);
+    assert_eq!(store.cache_rebased(), Some(approved(&head)));
+    assert!(store.held_cuts().is_empty(), "the held cuts were given up");
+    let figures = store.cache_figures().expect("a cache volume");
+    assert_eq!(figures.present_blocks, BLOCKS);
+    let read = fx.read_all(&mut store);
+    assert!(
+        read == own,
+        "every block reads as the volume's own{}",
+        differing(&read, &own)
+    );
+    fx.write(&mut store, 12, 0x12);
+    fx.group(&mut store, 9);
+    let mut up = fx.driver(store, 8);
+    let steps = up.run().await.expect("the upload");
+    let said = told(&steps);
+    assert!(
+        said.contains(&Step::Began {
+            number: 1,
+            rule: Rule::Whole
+        }),
+        "{steps:?}"
+    );
+    let uploaded = fx.assert_uploaded(9, "the first cut after the keep").await;
+    assert_eq!(uploaded.parent, Some(head.head), "onto the approved head");
+    assert_eq!(up.local().cache_rebased(), None, "the advance cleared it");
     fx.died(up);
     assert_eq!(header_version(&fx.disk), 3);
 }

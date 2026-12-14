@@ -174,6 +174,9 @@ pub const USAGE: &str = "usage:
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
                  [--run-dir DIR]
+  skyzfsd rebase --dir DIR --keep-local --pool-exported[=agent] [--onto HEAD --yes]
+                 [--run-dir DIR]
+  skyzfsd rebase --dir DIR --keep-local --abort --yes [--run-dir DIR]
   skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
   skyzfsd status --dir DIR [--run-dir DIR]
   skyzfsd cuts   --dir DIR [--run-dir DIR]
@@ -211,6 +214,13 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--plant promote-map-first|hydrate-evicts|hydrate-overwrites]... (with --hydrate)
                  (--plant again for more than one, each name once; three pairs are refused)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]
+                 (with --discard-local)
+  skyzfsd rebase ... [--kill-at-rebase record|begun|fetch:N|firm|batch:N|copies|token]
+                 [--kill-at-rebase rebased|removed] (with --keep-local)
+                 [--kill-at-rebase abort|removed] (with --keep-local --abort)
+                 [--plant keep-base-early|keep-evict-early|keep-copies-first]...
+                 [--plant keep-no-slot-check|keep-no-refusal]... (with --keep-local)
+                 (--plant again for more than one, each name once)
   skyzfsd demote ... [--kill-at-demote token|map|synced|new|rename|sync]
                  [--plant demote-switch-first|demote-block-absent|demote-named-taken]...
                  (--plant again for more than one, each name once)";
@@ -572,15 +582,14 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       under its recorded number (a server is live, a device waits for
       one, or a deleted device is still held open by a pool that was
       not exported): stop the daemon, export the pool and detach first.
-      --discard-local is the only kind in this version: what this node
+      --discard-local (else --keep-local, below; exactly one is given,
+      status 2 otherwise): what this node
       holds of the volume and object storage does not is given up, the
       held cuts and every present block, and the volume becomes a cache
       volume of head as it is now: its base is head, no block is held,
-      and the next serve's first cut goes up whole onto head. In this
-      version, mine-wins is done by hand: while no_descent holds the
-      volume still serves, so copy out of the live pool what is to be
-      kept, give up the agent's publishes under way, then export,
-      detach and discard. Nothing is written to object storage.
+      and the next serve's first cut goes up whole onto head. While
+      no_descent holds the volume still serves, so what is to be kept
+      can also be copied out of the live pool by hand before a discard. Nothing is written to object storage.
       --pool-exported is the caller's statement that the pool on the
       volume's device is exported, and is not checked: given by hand
       (bare) it is the operator's; the agent's form,
@@ -607,6 +616,56 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       at the end; a file system that cannot deallocate keeps them, and
       the line printed says so. One line is printed: the head, and the
       bytes dropped.
+
+  skyzfsd rebase --dir DIR --keep-local --pool-exported[=agent] [--onto HEAD --yes]
+                 [--run-dir DIR]
+  skyzfsd rebase --dir DIR --keep-local --abort --yes [--run-dir DIR]
+      The other way out of that stop (M3.10): the volume's content
+      wins, whole. Every block the cache never held is fetched from the
+      old base (the volume's base) and written into the image, and the
+      volume's base becomes head as approved, so that the next serve's
+      first cut, whole, goes up as a child of head whose content is
+      exactly what this volume's pool holds. There is no merge: head's
+      own changes are not in it. Nothing in object storage is deleted:
+      the other writer's commits stay reachable as head and its
+      ancestors; where head does not descend from the old base, this
+      volume's own commits after the fork stay reachable by hash and
+      snapshot only. Offline only, refused with status 5 as the discard
+      is, and the same refusals and dry run, with these besides: exit
+      17 where the old base cannot be read (one block of it is
+      fetched), nothing changed (discard instead); exit 18 where the
+      file system has less free space than the volume needs with every
+      block present, plus its copies' bound and state, less what the
+      image holds already, plus the reserve (zfs_dirty_data_max) and
+      hydration's headroom, nothing changed. The dry run prints, after
+      the discard's lines: absent_bytes (fetched by the keep),
+      first_cut_upload_bytes (the whole volume), free_needed_bytes,
+      free_found_bytes (unknown where the file system cannot say),
+      chain_to_ancestor (head's and the old base's commits back to
+      their common ancestor, or none within the limit), history,
+      liveness_warning (the first cut is whole and, under writes, may
+      be abandoned at the copies' bound again and again; until it
+      lands the volume stays over its bound and evicts nothing), and
+      other_writer (stop it first: its lease refuses the first serve
+      with status 10). With --yes, --onto HEAD as for the discard. The
+      keep is recorded first and every step of it can be run again:
+      one cut off is ended by the same command (a keep record is ended
+      only by --keep-local, a discard's only by --discard-local:
+      status 2), and serve refuses the volume until then (status 13).
+      While it fetches it says `keep: batch N firm` on standard error
+      each time the blocks fetched so far are made durable (every
+      1 GiB, and at the end). Exit 17 or 18 while it fetches keeps the
+      record: run it again once the cause is gone, or abort. A run
+      that fails or is killed loses at most what it fetched since its
+      last batch. Then the held cuts are given up (a new start token),
+      the base becomes head, and the record is removed. One line is
+      printed: the head and the bytes fetched.
+      --keep-local --abort --yes rolls a keep back while its held cuts
+      are still there: the volume's base and pending cut as they were,
+      the record removed, the blocks fetched kept (they are the old
+      base's); the volume serves again and stops for want of a descent
+      as before. Refused with status 2 once the keep has given the
+      held cuts up, and for a discard's record: run it again to end it.
 
   skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
       Make a complete volume a cache volume (M3.7), every block still
@@ -748,7 +807,14 @@ which is handed those requests again;
 pending cut's commit, and there is nothing to rebase;
 13 serve refused: a rebase of the volume has begun and not ended (run
 rebase again): nothing was written, no device was touched, and the
-volume is not failed.
+volume is not failed;
+17 rebase --keep-local: the old base cannot be read (collected, or
+object storage refuses it): before the keep began nothing was changed,
+and while it fetched the record is kept (run it again, or --abort);
+18 rebase --keep-local: not enough free space for the volume with
+every block present: before the keep began nothing was changed, and
+where the disk filled while it fetched the record is kept (make space
+and run it again, or --abort).
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -815,6 +881,15 @@ pub enum Exit {
     /// and not ended (M3.8 Q8). The store wrote nothing, no device was
     /// touched, and the volume is not failed: run `rebase` again.
     RebaseBegun,
+    /// 17: `rebase --keep-local`: the old base cannot be read (M3.10,
+    /// `OLD_BASE`). At its preflight nothing was changed; while the keep
+    /// fetched, its record is kept, for a run again or `--abort`.
+    OldBase,
+    /// 18: `rebase --keep-local`: not enough free space (M3.10,
+    /// `NO_SPACE`). At its preflight nothing was changed; at ENOSPC
+    /// while the keep ran, its record is kept, for a run again once
+    /// space is made, or `--abort`.
+    NoSpace,
 }
 
 impl Exit {
@@ -835,6 +910,8 @@ impl Exit {
             Exit::StopForced => 11,
             Exit::NoStop => 12,
             Exit::RebaseBegun => 13,
+            Exit::OldBase => 17,
+            Exit::NoSpace => 18,
         }
     }
 
@@ -1304,16 +1381,27 @@ pub use skyzfs_local::inplace::rebase::Stated;
 pub struct Rebasing {
     /// The volume.
     pub volume: Volume,
-    /// `--pool-exported` (the operator's) or `--pool-exported=agent`.
+    /// `--discard-local` or `--keep-local` (M3.10), exactly one.
+    pub mode: skyzfs_local::inplace::rebase::Mode,
+    /// `--pool-exported` (the operator's) or `--pool-exported=agent`;
+    /// with `--abort`, which writes no record, the operator's where not
+    /// given.
     pub stated: Stated,
     /// `--onto HEAD`: the head approved, with `--yes`.
     pub onto: Option<[u8; 32]>,
-    /// `--yes`: discard; without it, only read and print.
+    /// `--yes`: discard or keep; without it, only read and print.
     pub yes: bool,
-    /// Test hook `--kill-at-rebase STEP`: the step of the discard right
+    /// `--abort` (with `--keep-local` and `--yes` only): the keep begun
+    /// rolled back, before its step R3 only.
+    pub abort: bool,
+    /// Test hook `--kill-at-rebase POINT`: the point of the rebase right
     /// after which the daemon kills itself, as `kill -9` would
-    /// ([`crate::rebase::reached`]).
-    pub kill_at: Option<skyzfs_local::inplace::rebase::Step>,
+    /// ([`crate::rebase::reached`]); only one the rebase asked reaches.
+    pub kill_at: Option<skyzfs_local::inplace::rebase::Point>,
+    /// Test hook `--plant NAME`, again for more, with `--keep-local`
+    /// only: rules of the keep broken on purpose
+    /// (`skyzfs_local::inplace::rebase::keep::Plant`).
+    pub plants: Vec<skyzfs_local::inplace::rebase::keep::Plant>,
 }
 
 /// `demote`: a `complete` volume made a `cache` volume with every
@@ -1575,10 +1663,13 @@ const REBASE: &[Opt] = &[
     opt("--dir", true, false),
     opt("--run-dir", true, false),
     opt("--discard-local", false, false),
+    opt("--keep-local", false, false),
     flag_with_value("--pool-exported"),
     opt("--onto", true, false),
     opt("--yes", false, false),
+    opt("--abort", false, false),
     opt("--kill-at-rebase", true, true),
+    repeated("--plant", true),
 ];
 
 const DEMOTE: &[Opt] = &[
@@ -2249,12 +2340,31 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
         }
         "rebase" => {
             let given = Given::collect(REBASE, args, hooks)?;
-            // The only kind in this version: it is named, so that a
-            // later kind (--keep-local) is not taken for it.
-            if !given.flag("--discard-local") {
-                return Err(UsageError::Missing("--discard-local"));
+            use skyzfs_local::inplace::rebase::{keep::Plant as KeepPlant, Mode, Point};
+            // The kind is named, exactly one: neither is taken for the
+            // other.
+            let mode = match (given.flag("--discard-local"), given.flag("--keep-local")) {
+                (true, false) => Mode::Discard,
+                (false, true) => Mode::Keep,
+                (true, true) => {
+                    return Err(UsageError::Refused(
+                        "--discard-local and --keep-local: one or the other, not both".into(),
+                    ))
+                }
+                (false, false) => {
+                    return Err(UsageError::Missing("--discard-local or --keep-local"))
+                }
+            };
+            let abort = given.flag("--abort");
+            if abort && mode != Mode::Keep {
+                return Err(UsageError::Value(
+                    "--abort".into(),
+                    "only with --keep-local: a discard has no abort",
+                ));
             }
             let stated = match given.get("--pool-exported") {
+                // An abort writes no record: it is not asked.
+                None if abort => Stated::Operator,
                 None => return Err(UsageError::Missing("--pool-exported")),
                 Some("") => Stated::Operator,
                 Some("agent") => Stated::Agent,
@@ -2275,7 +2385,20 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 })
                 .transpose()?;
             let yes = given.flag("--yes");
-            if yes && onto.is_none() {
+            if abort {
+                if !yes {
+                    return Err(UsageError::Value(
+                        "--abort".into(),
+                        "needs --yes: it rolls back the keep begun",
+                    ));
+                }
+                if onto.is_some() {
+                    return Err(UsageError::Value(
+                        "--onto".into(),
+                        "not with --abort: the keep begun is rolled back, onto nothing",
+                    ));
+                }
+            } else if yes && onto.is_none() {
                 return Err(UsageError::Value(
                     "--yes".into(),
                     "needs --onto HEAD, the head the dry run printed",
@@ -2283,19 +2406,59 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             }
             let kill_at = given
                 .get("--kill-at-rebase")
-                .map(|step| {
-                    skyzfs_local::inplace::rebase::Step::named(step).ok_or(UsageError::Value(
+                .map(|name| {
+                    let point = Point::named(name).ok_or(UsageError::Value(
                         "--kill-at-rebase".into(),
-                        "not record, begun, token, slots, map, punch or removed",
-                    ))
+                        "not record, begun, token, slots, map, punch, removed, fetch:N, firm, \
+                         batch:N, copies, rebased or abort",
+                    ))?;
+                    if point.occurs_in(mode, abort) {
+                        Ok(point)
+                    } else {
+                        Err(UsageError::Refused(format!(
+                            "--kill-at-rebase {name}: {} never reaches it, so it would never \
+                             be reached",
+                            match (mode, abort) {
+                                (_, true) => "an abort (abort, removed)",
+                                (Mode::Discard, false) => {
+                                    "a discard (record, begun, token, slots, map, punch, \
+                                     removed)"
+                                }
+                                (Mode::Keep, false) => {
+                                    "a keep (record, begun, fetch:N, firm, batch:N, copies, \
+                                     token, rebased, removed)"
+                                }
+                            }
+                        )))
+                    }
                 })
                 .transpose()?;
+            let plants = given
+                .all("--plant")
+                .map(|name| {
+                    KeepPlant::named(name).ok_or(UsageError::Value(
+                        "--plant".into(),
+                        "expected keep-base-early, keep-evict-early, keep-copies-first, \
+                         keep-no-slot-check or keep-no-refusal",
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !plants.is_empty() && (mode != Mode::Keep || abort) {
+                return Err(UsageError::Refused(
+                    "--plant: only for a keep (--keep-local without --abort): it would change \
+                     nothing"
+                        .into(),
+                ));
+            }
             Ok(Command::Rebase(Rebasing {
                 volume: volume(&given)?,
+                mode,
                 stated,
                 onto,
                 yes,
+                abort,
                 kill_at,
+                plants,
             }))
         }
         "demote" => {
