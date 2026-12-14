@@ -1,0 +1,97 @@
+name: M3.9 node
+description: >-
+  The node of skyzfs-m39-pilot.yml's jobs, the pilot's and each exit
+  course's: the machine as it came (OUT/machine-start.txt), the package
+  mirrors, the runner's disk reclaimed, ZFS, the ublk driver, postgres
+  and netem; the GUID tool (REGUID); skyzfsd and the agent with their
+  test hooks and the launcher (SKYZFSD, AGENT_BIN, LAUNCHER, and
+  OUT/commit.txt); MinIO with the bucket. A step that fails writes why to
+  the job's summary and ends 2 (the rig's own error).
+
+inputs:
+  image:
+    description: the runner image (the build cache's key)
+    required: true
+  out:
+    description: the directory the job's files go to
+    required: true
+  bucket:
+    description: the bucket MinIO is made with
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: The machine as it came
+      shell: bash
+      env:
+        OUT: ${{ inputs.out }}
+      run: |
+        mkdir -p "$OUT"
+        { echo "## as it came"; nproc; free -b; df -B1 /; df -B1 /mnt 2>/dev/null || true; lsblk 2>/dev/null || true; } > "$OUT/machine-start.txt"
+        cat "$OUT/machine-start.txt"
+    - name: Package mirrors
+      shell: bash
+      run: bash tests/lib/apt-fallback.sh
+    - name: Reclaim runner disk
+      shell: bash
+      env:
+        OUT: ${{ inputs.out }}
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                    /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+        { echo "## after the reclaim"; df -B1 /; } | tee -a "$OUT/machine-start.txt"
+    - name: Install ZFS, the ublk driver, postgres and the tool's build packages
+      shell: bash
+      env:
+        OUT: ${{ inputs.out }}
+      run: |
+        . tests/lib/net-try.sh
+        if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup postgresql postgresql-contrib libdevmapper-dev libudev-dev libclang-dev strace build-essential libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev curl file iproute2' > "$OUT/setup-apt.log" 2>&1; then
+          tail -n 40 "$OUT/setup-apt.log"
+          echo "**Exit 2**: installing the packages failed in $NET_TRIES tries: $(net_why "$OUT/setup-apt.log")" >> "$GITHUB_STEP_SUMMARY"
+          exit 2
+        fi
+        sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+        sudo systemctl stop postgresql 2>/dev/null || true
+        sudo modprobe zfs
+        if ! sudo modprobe ublk_drv; then
+          echo "**Exit 2**: no ublk driver on this kernel ($(uname -r))." >> "$GITHUB_STEP_SUMMARY"; exit 2
+        fi
+        sudo modprobe sch_netem || echo "::warning::no sch_netem module: minio.sh delay will say so"
+        uname -r; sudo zfs version
+    - name: Build the GUID tool
+      shell: bash
+      env:
+        OUT: ${{ inputs.out }}
+      run: |
+        b="$RUNNER_TEMP/reguid-build"
+        if ! bash contrib/skyzfs-reguid/build.sh "$b" > "$OUT/tool-build.txt" 2>&1 || [ ! -x "$b/skyzfs-reguid" ]; then
+          tail -n 40 "$OUT/tool-build.txt"
+          echo "**Exit 2**: the GUID tool did not build (tool-build.txt)." >> "$GITHUB_STEP_SUMMARY"
+          exit 2
+        fi
+        echo "REGUID=$b/skyzfs-reguid" >> "$GITHUB_ENV"
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: cut-daemon-${{ inputs.image }}
+    - name: Build skyzfsd and the agent with their test hooks, and the launcher
+      shell: bash
+      env:
+        OUT: ${{ inputs.out }}
+      run: |
+        cargo build --release --locked -p skyzfsd --features test-hooks
+        cargo build --release --locked -p skyzfs-agent-cli --features test-hooks
+        cargo build --release --locked -p skyzfs-reguid-launch
+        { echo "SKYZFSD=$PWD/target/release/skyzfsd"
+          echo "AGENT_BIN=$PWD/target/release/skyzfs-agent"
+          echo "LAUNCHER=$PWD/target/release/skyzfs-reguid-launch"; } >> "$GITHUB_ENV"
+        git rev-parse HEAD > "$OUT/commit.txt"
+    - name: MinIO
+      shell: bash
+      env:
+        BUCKET: ${{ inputs.bucket }}
+      run: |
+        bash tests/bench/minio.sh up "$RUNNER_TEMP/minio-data" "$BUCKET" || {
+          echo "**Exit 2**: MinIO did not come up (the rig's own error)." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
