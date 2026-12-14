@@ -278,6 +278,9 @@ def bracket(out, label, course='chhalf'):
                       f"{leg.get('pgbench_rc', 'n/a')}")
     if pg is None or pg['tps'] is None:
         return None, f'bracket {label}: no tps'
+    if pg['tps'] <= 0:
+        # Half of 0 would leave FAILED out of reach: the rig's fault.
+        return None, f"bracket {label}: {pg['tps']:g} tps measured"
     if pg['failed'] or pg['errors']:
         return None, (f"bracket {label}: {pg['failed']} failed, "
                       f"{len(pg['errors'])} error lines")
@@ -553,8 +556,8 @@ def lat_cell(lat, k):
 
 def sweep_md(word, why, fig):
     plan = fig.get('plan', {})
-    md = [f'### chsweep: the walk\'s rate (INFO, no verdict): **{word}**',
-          '']
+    md = [f'### chsweep: the walk\'s rate (throughput INFO, correctness '
+          f'judged): **{word}**', '']
     if not fig:
         return md + [f'- {w}' for w in why] + ['']
     apart = (' (over 10%: the brackets disagree)'

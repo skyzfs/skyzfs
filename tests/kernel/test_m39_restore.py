@@ -442,6 +442,16 @@ class Chhalf(HH):
         self.cold('hyd', self.steady(11, 600.0))
         self.assertEqual(self.hh()[0], 'ERROR')
 
+    def test_a_bracket_of_0_tps_is_error(self):
+        # rc 0 and 0 tps: half the lower bracket would be 0 and FAILED out
+        # of reach. Planted: such a bracket taken as a reference.
+        self.good()
+        self.ref('b', 0.0)
+        self.cold('hyd', self.steady(11, 0.0))
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'ERROR', why)
+        self.assertIn('0 tps measured', why[0])
+
     def test_a_bracket_with_failed_transactions_is_error(self):
         self.good()
         self.ref('b', 1000.0, failed=3)
@@ -646,6 +656,10 @@ class Sweep(HH):
         self.assertEqual(v, {'crst': 'NOT RUN', 'chhalf': 'NOT RUN',
                              'chsweep': 'INFO'})
         self.assertIn('| 256 | 349 |', text)
+        # The heading names what is judged. Planted: "no verdict".
+        self.assertIn('(throughput INFO, correctness judged): **INFO**',
+                      text)
+        self.assertNotIn('no verdict', text)
         # The walk's own fetches (128 MiB/s in the fixture) apart from
         # the blocks made local (256). Planted: one shown for the other.
         self.assertIn('| 270 | 128.0 | 256.0 |', text)
