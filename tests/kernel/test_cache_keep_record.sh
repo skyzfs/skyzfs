@@ -147,12 +147,12 @@ is "... a row with no cut: the rig's error" "$(head -c 9 "$T/rig-error.txt")" ri
 is "kkeep-blocks' cycles after the first: the rollback, then the row; kkeep's: the rollback alone" \
     "$(sed -n '/^kp_blocks_cycle() {$/,/^}$/p' "$SCRIPT" | grep -cE '^        kp_rollback "\$\{p\}s1"$|^        kp_row_head "\$\{p\}s1-row"$') $(grep -c 'kp_row_head' "$SCRIPT")" "2 2"
 
-# kkeep's first upload seen alone: after the read, one block written as
-# it reads, the wait, then the import (runs 49314467810 and 49323605367:
-# read later, the status had two uploads).
-is "kkeep's first upload: the read, the block read and written back at KP_AT_H, the wait, the import" \
-    "$(sed -n '/^kp_kkeep_cycle() {$/,/^}$/p' "$SCRIPT" | sed -n '/^    rb_serve kk2$/,/^    import_pool$/p' | grep -oE '^    (rb_read kk-read|dd if="\$DEV" of="\$WORK/ckeep-first.blk" bs=4096 skip=\$\(\(KP_AT_H / 4096\)\) count=1 iflag=direct|kp_raw "\$WORK/ckeep-first.blk" "\$KP_AT_H"|rb_wait_at_least kk-first uploaded 1 "\$KP_FIRST_S"|import_pool)' | cut -c5-20 | tr '\n' '|')" \
-    'rb_read kk-read|dd if="$DEV" of=|kp_raw "$WORK/ck|rb_wait_at_least|import_pool|'
+# kkeep's first upload seen alone: the store down from the import to the
+# export, then up, then the wait (runs 49314467810 and 49323605367: two
+# uploads at the first read; 49326180470: a raw write makes no cut).
+is "kkeep's first upload: the read, the store down, the import to the export, the store up, the wait" \
+    "$(sed -n '/^kp_kkeep_cycle() {$/,/^}$/p' "$SCRIPT" | sed -n '/^    rb_serve kk2$/,/^    drain kk-rest.txt idle 1$/p' | grep -oE '^    (rb_read kk-read|under_store (down|up)|import_pool|lim 900 zpool scrub|rb_write kk-d 4|export_pool|rb_wait_at_least kk-first uploaded 1 "\$KP_FIRST_S")' | sed 's/^    //' | tr '\n' '|')" \
+    'rb_read kk-read|under_store down|import_pool|lim 900 zpool scrub|rb_write kk-d 4|export_pool|under_store up|rb_wait_at_least kk-first uploaded 1 "$KP_FIRST_S"|'
 
 # What the helps offer.
 feat_with() { # skyzfsd-help agent-help [skyzfsd-rc]

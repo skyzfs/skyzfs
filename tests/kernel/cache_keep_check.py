@@ -513,6 +513,10 @@ def judge_first_whole(f, key, label):
         return key, 'ERROR', f'no {label}-wait.tsv'
     s, limit, st = w
     what = rb.said(st, 'uploaded', 'uploaded_whole', 'upload_rule', 'upload_mismatches', 'upload_state')
+    if s is None and st.get('cuts') == '0':
+        # No cut was taken, so none could go up: the rig gave the serve no
+        # ZFS sync (run 49326180470: a raw write and its flush).
+        return key, 'ERROR', f'no cut taken in {limit} s: not reached: {what}, cuts 0'
     if s is None:
         return key, 'FAILED', f'no cut uploaded in {limit} s: {what}'
     # The status is read once a cut was uploaded, and may be read after

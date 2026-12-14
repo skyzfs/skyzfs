@@ -516,6 +516,12 @@ class Kkeep(Base):
         self.c.w('kk-first-wait.tsv', 'seconds\tnone\nlimit\t90\n')
         self.assertPin('kk_first_whole', 'FAILED', 1)
 
+    def test_no_cut_taken_is_not_reached(self):
+        self.c.wait('kk-first', '', uploaded=0, uploaded_whole=0, cuts=0)
+        self.assertPin('kk_first_whole', 'ERROR', 2)
+        self.c.wait('kk-first', '', uploaded=0, uploaded_whole=0, cuts=3)
+        self.assertPin('kk_first_whole', 'FAILED', 1)
+
     def test_a_status_read_after_a_second_upload(self):
         # Which of the two was first is not seen: not reached, not ok (the review of #287).
         self.c.wait('kk-first', 3, uploaded=2, uploaded_whole=1, upload_rule='delta', upload_mismatches=0)

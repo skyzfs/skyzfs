@@ -45,10 +45,10 @@
 #    course's own, each on a volume of S1's: the dry run (kk_dry_run, a
 #    refusal: its directory read before and after), node B's read of H
 #    (kk-head), the keep (keep.*), the header and files after it; served:
-#    the device read whole (kk-read), one block of the boot area written
-#    as it reads and the first upload seen alone (kk-first-wait.tsv on
-#    uploaded), the pool imported, its files and its snapshot kk1 read
-#    (pool-after, snap-after), a scrub, a write, the export, the drain,
+#    the device read whole (kk-read); with the store down, the pool
+#    imported, its files and its snapshot kk1 read (pool-after,
+#    snap-after), a scrub, a write, the export; the store up and the first
+#    upload seen alone (kk-first-wait.tsv on uploaded), the drain,
 #    node B's log (log.txt); the serve stopped; node B's log from H, by a
 #    ref made while head was H (snap/kk-h: rolled back to it and then to
 #    where head was, h-log.txt); volume-name.txt and snap.txt for node B's
@@ -565,17 +565,16 @@ kp_kkeep_cycle() {
     SERVE_ARGS=(--lease-ttl-s 300)
     rb_serve kk2
     rb_read kk-read
-    # The first upload seen alone: one write, of the boot area's block at
-    # KP_AT_H as it reads (nothing changes), makes one cut, and the status
-    # is read once it is up, before the import's writes make more. Read
-    # after them, or watched from the serve's start, the status had two
-    # uploads, a whole and a delta, and which was first was not seen (runs
-    # 49314467810 and 49323605367: uploaded 2, uploaded_whole 1, the last
-    # rule delta, within 5 s of the start).
-    dd if="$DEV" of="$WORK/ckeep-first.blk" bs=4096 skip=$((KP_AT_H / 4096)) count=1 iflag=direct status=none \
-        || rig_error "reading the block at $KP_AT_H of $DEV failed"
-    kp_raw "$WORK/ckeep-first.blk" "$KP_AT_H"
-    rb_wait_at_least kk-first uploaded 1 "$KP_FIRST_S"
+    # The first upload seen alone: the store down while the pool is
+    # imported, read, scrubbed, written and exported, so that the cuts of
+    # those syncs are held and replaced; then the store up with the pool
+    # exported, so that the newest cut goes up and none comes after it.
+    # Read after the steps with the store up, or watched from the serve's
+    # start, the status had two uploads within 5 s, a whole and a delta
+    # (runs 49314467810 and 49323605367); a raw write and its flush make
+    # no cut, a ZFS sync does (run 49326180470: writes 1, flushes 1,
+    # cuts 0).
+    under_store down
     import_pool
     kp_pool_sums pool-after
     (cd "$MNT/.zfs/snapshot/kk1" && find . -maxdepth 1 -type f -printf '%P\n' | LC_ALL=C sort | xargs -r sha256sum --) \
@@ -587,6 +586,8 @@ kp_kkeep_cycle() {
     rb_write kk-d 4
     z 60 zpool sync "$POOL"
     export_pool
+    under_store up
+    rb_wait_at_least kk-first uploaded 1 "$KP_FIRST_S"
     drain kk-rest.txt idle 1
     mv "$RDIR/kk-rest.txt" "$CDIR/"
     rb_nb log.txt log || true
