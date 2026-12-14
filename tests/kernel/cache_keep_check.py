@@ -66,7 +66,12 @@ whole read, as cache_kevict_check.py's reader writes it):
    snap-after.sha256, as before the stop, pool-before.sha256 and
    snap-before.sha256), kk_scrub (scrub.rc, scrub-status.txt: repaired
    nothing with 0 errors), kk_first_whole (kk-first-wait.tsv: a cut
-   uploaded, upload_rule whole, status offset 576, no mismatch), kk_parent
+   uploaded with no mismatch, and the first upload whole, deduced from
+   uploaded, uploaded_whole and the last upload_rule (status offset 576):
+   one upload whole; two, one whole and the last a delta, so the first
+   whole; two both whole. Two, one whole and the last whole, mean the
+   first was a delta: FAILED, as no whole upload is. Three or more read
+   at once leave the first two's order open: ERROR), kk_parent
    (log.txt: a commit whose parent is H), kk_h_reachable (h-log.txt,
    node B's log from H by its hash: H first), kk_nodeb (node B imports
    head read-only, volume-name.txt, and finds snap.txt's snapshot with
@@ -519,19 +524,37 @@ def judge_first_whole(f, key, label):
         return key, 'ERROR', f'no cut taken in {limit} s: not reached: {what}, cuts 0'
     if s is None:
         return key, 'FAILED', f'no cut uploaded in {limit} s: {what}'
-    # The status is read once a cut was uploaded, and may be read after
-    # a second (run 49277216808: uploaded 2, uploaded_whole 1, the last
-    # rule delta): which was first is then not seen.
+    # Which upload was first, deduced from the keys (no record keeps the
+    # order: the status has the last rule only, the request log no upload
+    # lines, a commit no whole/delta mark). The daemon can upload a whole
+    # cut and a delta on it before any read the rig can make (runs
+    # 49314467810, 49323605367, 49336762397: uploaded 2 within 5 s):
+    # - uploaded 1: its rule is the last rule, whole with uploaded_whole 1;
+    # - uploaded 2, uploaded_whole 1, last rule delta: the delta was the
+    #   second, so the first was the whole one;
+    # - uploaded 2, uploaded_whole 1, last rule whole: the whole was the
+    #   second, so the first was a delta: FAILED;
+    # - uploaded 2, uploaded_whole 2: both whole;
+    # - uploaded_whole 0: every upload a delta, the first too: FAILED;
+    # - uploaded 3 or more: the order of the first two is not deduced:
+    #   ERROR, not reached.
     up, whole = rb.number(st.get('uploaded')), rb.number(st.get('uploaded_whole'))
-    if whole in (None, 0) or st.get('upload_mismatches') != '0' or up is None:
+    rule = st.get('upload_rule')
+    if up is None or whole is None or st.get('upload_mismatches') != '0':
         return key, 'FAILED', f'the first upload is not whole with no mismatch: {what}'
-    if up > whole:
-        # Two uploads between two reads, one of them whole: which was the
-        # first is not seen (the review of #287: no longer taken as ok).
-        return key, 'ERROR', f'the first upload not seen alone: not reached: {what}'
-    if st.get('upload_rule') != 'whole':
-        return key, 'FAILED', f'the first upload is not whole with no mismatch: {what}'
-    return key, 'ok', f'{s} s on: {what}'
+    if up >= 3:
+        return key, 'ERROR', f'{up} uploads at the first read: which was first is not deduced: not reached: {what}'
+    if whole == 0:
+        return key, 'FAILED', f'no upload whole, the first a delta: {what}'
+    if up == 1 and rule == 'whole':
+        return key, 'ok', f'{s} s on, the one upload whole: {what}'
+    if up == 2 and whole == 2:
+        return key, 'ok', f'{s} s on, both uploads whole: {what}'
+    if up == 2 and whole == 1 and rule == 'delta':
+        return key, 'ok', f'{s} s on, the second a delta, so the first whole: {what}'
+    if up == 2 and whole == 1 and rule == 'whole':
+        return key, 'FAILED', f'the second upload whole, so the first a delta: {what}'
+    return key, 'FAILED', f'the first upload is not whole with no mismatch: {what}'
 
 
 def judge_parent(f, key, label, h):

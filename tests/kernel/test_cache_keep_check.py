@@ -522,20 +522,29 @@ class Kkeep(Base):
         self.c.wait('kk-first', '', uploaded=0, uploaded_whole=0, cuts=3)
         self.assertPin('kk_first_whole', 'FAILED', 1)
 
-    def test_a_status_read_after_a_second_upload(self):
-        # Which of the two was first is not seen: not reached, not ok (the review of #287).
-        self.c.wait('kk-first', 3, uploaded=2, uploaded_whole=1, upload_rule='delta', upload_mismatches=0)
-        self.assertPin('kk_first_whole', 'ERROR', 2)
-        self.c.wait('kk-first', 3, uploaded=2, uploaded_whole=2, upload_rule='whole', upload_mismatches=0)
-        self.assertPin('kk_first_whole', 'ok', 0)
-        for kv in ({'uploaded_whole': 0}, {'upload_mismatches': 1}, {'uploaded': None}):
-            with self.subTest(kv):
-                st = dict(uploaded=2, uploaded_whole=1, upload_rule='delta', upload_mismatches=0)
-                st.update({k: v for k, v in kv.items() if v is not None})
-                if None in kv.values():
-                    del st['uploaded']
-                self.c.wait('kk-first', 3, **st)
-                self.assertPin('kk_first_whole', 'FAILED', 1)
+    def test_the_first_upload_deduced_from_the_keys(self):
+        # Which upload was first, from uploaded, uploaded_whole and the last rule (runs 49314467810,
+        # 49323605367 and 49336762397: a whole and a delta before the first read).
+        for (up, whole, rule, mism), want in (
+                ((1, 1, 'whole', 0), 'ok'),            # the delta not yet taken
+                ((2, 1, 'delta', 0), 'ok'),            # the second a delta: the first whole
+                ((2, 2, 'whole', 0), 'ok'),            # both whole
+                ((2, 1, 'whole', 0), 'FAILED'),        # the second whole: the first a delta
+                ((1, 0, 'delta', 0), 'FAILED'),        # the one upload a delta
+                ((2, 0, 'delta', 0), 'FAILED'),        # no upload whole
+                ((1, 1, 'delta', 0), 'FAILED'),        # keys that disagree
+                ((2, 1, 'delta', 1), 'FAILED'),        # a mismatch
+                ((3, 1, 'delta', 0), 'ERROR'),         # the first two's order open: not reached
+                ((5, 2, 'delta', 0), 'ERROR')):
+            with self.subTest(up=up, whole=whole, rule=rule, mismatches=mism):
+                self.c.wait('kk-first', 3, uploaded=up, uploaded_whole=whole, upload_rule=rule,
+                            upload_mismatches=mism)
+                self.assertPin('kk_first_whole', want, {'ok': 0, 'FAILED': 1, 'ERROR': 2}[want])
+
+    def test_no_uploaded_key(self):
+        st = dict(uploaded_whole=1, upload_rule='whole', upload_mismatches=0)
+        self.c.wait('kk-first', 3, **st)
+        self.assertPin('kk_first_whole', 'FAILED', 1)
 
     def test_the_first_cut_onto_h(self):
         self.c.w('log.txt', log((C1, B0), (B0, None)))
