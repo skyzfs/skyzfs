@@ -18,12 +18,6 @@
 #  7. mount time: `skyzfs-agent restore` (the product restore path:
 #     clone, GUID tool, import, mount) of that snapshot on a cold cache,
 #     at a 10 ms origin and at 0 ms, M39_MOUNT_REPS times each (mNNx/);
-#  6. the held-write figures under tpcb with the store stopped, on cache
-#     volumes of the source's head (`create --cache-of-head --bound`):
-#     one at the least bound, depth 256, no warm-up (hold-info/, not
-#     judged), and one at M39_HOLD_BOUND_GB served at each depth of
-#     M39_HOLD_DEPTHS with a warm-up and `skyzfsd detach` between
-#     (hold-warm-DEPTH/); hold() says how;
 #  4. hydration at a 10 ms origin: a restore with --hydrate (the rate not
 #     given) for M39_HYD_DEFAULT_S, and one with --hydrate=4096 until it
 #     promotes or M39_HYD_MAX_S (hyd32/, hydmax/);
@@ -37,7 +31,17 @@
 # its own with memory.max M39_PG_MEM, shared_buffers M39_SHARED_BUFFERS,
 # the ARC capped at the difference.
 #
-# Nothing here is a verdict: a phase that fails is a line of
+# The exit courses (M3.9) are phases too, each in a file of its own,
+# tests/kernel/m39-course-NAME.sh, sourced here: it defines course_NAME
+# (run as the phase NAME, after the seed and the stop of the source) and
+# may define cleanup_NAME (run at exit). A course's verdicts are its
+# judge's, m39_course_NAME.py, read by `m39_pilot.py judge OUT --course
+# NAME`: a course added in another branch is a pair of new files and a
+# job of its own in the workflow, and touches nothing here. Today:
+# stall (tpcb with the store stopped, m39-course-stall.sh) and wonly (a
+# writer that never reads, m39-course-wonly.sh).
+#
+# The figures here are not verdicts: a phase that fails is a line of
 # OUT/phase-errors.tsv (the rig's own error), the phases that need it are
 # not run, and the script ends 2; otherwise 0. The disk guard
 # (M39_GUARD_GB free under WORK) ends a hydration leg, and says so.
@@ -74,28 +78,33 @@ HYD_FALLBACK_GB=${M39_HYD_FALLBACK_GB:-16}
 GUARD_GB=${M39_GUARD_GB:-6}
 # Lists separated by commas or spaces (the workflow's env input has no
 # spaces in a value).
-HOLD_DEPTHS=${M39_HOLD_DEPTHS:-64 256}
-HOLD_DEPTHS=${HOLD_DEPTHS//,/ }
-HOLD_UP_S=${M39_HOLD_UP_S:-120}
-OUTAGE_S=${M39_OUTAGE_S:-600}
-HOLD_BACK_S=${M39_HOLD_BACK_S:-120}
-HOLD_BOUND_GB=${M39_HOLD_BOUND_GB:-8}
-HOLD_INFO=${M39_HOLD_INFO:-1}
-WARM_ROUND_S=${M39_WARM_ROUND_S:-60}
-WARM_MAX_S=${M39_WARM_MAX_S:-1200}
-WARM_FETCHES=${M39_WARM_FETCHES:-10}
 LEASE_TTL_S=${M39_LEASE_TTL_S:-1200}
 SEED_LIMIT_S=${M39_SEED_LIMIT_S:-3600}
 # MinIO's data directory, for `minio.sh usage` (empty: not read).
 MINIO_DIR=${M39_MINIO_DIR:-}
-PHASES=${M39_PHASES:-seed tpcb publish mount hold hydrate}
+PHASES=${M39_PHASES:-seed tpcb publish mount stall hydrate}
 PHASES=${PHASES//,/ }
-for v in SIZE_GB SCALE CLIENTS JOBS TPCB_S MOUNT_REPS HYD_DEFAULT_S HYD_MAX_S HYD_FALLBACK_GB GUARD_GB \
-    HOLD_UP_S OUTAGE_S HOLD_BACK_S HOLD_BOUND_GB HOLD_INFO WARM_ROUND_S WARM_MAX_S WARM_FETCHES LEASE_TTL_S \
-    SEED_LIMIT_S; do
-    [[ ${!v} =~ ^[0-9]+$ ]] || { echo "$v is a whole number: '${!v}'" >&2; exit 64; }
+# NAME...: each a whole number, or the script ends 64.
+whole() {
+    local v
+    for v in "$@"; do [[ ${!v} =~ ^[0-9]+$ ]] || { echo "$v is a whole number: '${!v}'" >&2; exit 64; }; done
+}
+whole SIZE_GB SCALE CLIENTS JOBS TPCB_S MOUNT_REPS HYD_DEFAULT_S HYD_MAX_S HYD_FALLBACK_GB GUARD_GB LEASE_TTL_S \
+    SEED_LIMIT_S
+# The courses (see above), each file sourced: its knobs are checked here.
+COURSES=""
+for f in "$HERE"/m39-course-*.sh; do
+    [ -e "$f" ] || continue
+    # shellcheck source=/dev/null
+    . "$f"
+    f=${f##*/m39-course-}; COURSES="$COURSES ${f%.sh}"
 done
-for v in $HOLD_DEPTHS; do [[ $v =~ ^[1-9][0-9]*$ ]] || { echo "M39_HOLD_DEPTHS: '$v'" >&2; exit 64; }; done
+for v in $PHASES; do
+    case " seed tpcb publish mount hydrate $COURSES " in
+        *" $v "*) ;;
+        *) echo "M39_PHASES: no phase '$v' (seed tpcb publish mount hydrate,$COURSES)" >&2; exit 64 ;;
+    esac
+done
 export AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-minioadmin}
 export AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-minioadmin}
 export AWS_REGION=${AWS_REGION:-us-east-1}
@@ -121,8 +130,12 @@ mkdir -m 0700 "$ALTS"
 : > "$OUT/log.txt"
 
 log() { echo "m39 $(date +%T) $*" | tee -a "$OUT/log.txt" >&2; }
-mark() { printf '%s\t%s\n' "$1" "$(date +%s%3N)" >> "$OUT/marks.tsv"; }
-now_ms() { date +%s%3N; }
+# The time in ms since the epoch, from bash's clock and not date(1):
+# Ubuntu 26.04's date is uutils', whose `%3N` drops the zeros that lead
+# the nanoseconds (cache-full-record.sh's full_now says more), so a time
+# in the first 100 ms of a second would read up to 900 ms late.
+now_ms() { local t=${EPOCHREALTIME/[^0-9]/}; echo $((10#$t / 1000)); }
+mark() { printf '%s\t%s\n' "$1" "$(now_ms)" >> "$OUT/marks.tsv"; }
 # PHASE WHY: the phase failed (the rig's own error); 1.
 FAILED=""
 phase_fail() {
@@ -184,10 +197,12 @@ pg_stop() {
     }
     PG_UP=""
 }
-# LABEL SECONDS PROGRESS: tpcb-like into OUT/LABEL.pgbench (its summary
-# and its progress lines).
+# LABEL SECONDS PROGRESS [ARGS...]: tpcb-like into OUT/LABEL.pgbench
+# (its summary and its progress lines).
 pgb() {
-    as_pg "$PGBENCH" -h "$SOCK" -c "$CLIENTS" -j "$JOBS" -T "$2" -P "$3" bench > "$1.pgbench" 2>&1
+    local label=$1 secs=$2 every=$3
+    shift 3
+    as_pg "$PGBENCH" -h "$SOCK" -c "$CLIENTS" -j "$JOBS" -T "$secs" -P "$every" "$@" bench > "$label.pgbench" 2>&1
 }
 
 # --------------------------------------------------------------- serve
@@ -249,14 +264,15 @@ drain() {
 
 # -------------------------------------------------------------- poller
 POLL_PID=""; POLL_STOP=""
-# FILE VOL RUNDIR EVERY [IMAGE]: m39_pilot.py poll in the background.
+# FILE VOL RUNDIR EVERY [IMAGE [DFDIR]]: m39_pilot.py poll in the
+# background (the free bytes of DFDIR's file system, WORK's by default).
 poll_start() {
     local img=()
     [ -z "${5:-}" ] || img=(--image "$5")
     POLL_STOP=$1.stop
     rm -f "$POLL_STOP"
     python3 -I "$PY" poll --skyzfsd "$SKYZFSD" --dir "$2" --run-dir "$3" --out "$1" --every "$4" \
-        --stop "$POLL_STOP" --df "$WORK" "${img[@]}" 2>> "$OUT/poll.err" &
+        --stop "$POLL_STOP" --df "${6:-$WORK}" "${img[@]}" 2>> "$OUT/poll.err" &
     POLL_PID=$!
 }
 poll_stop() {
@@ -270,7 +286,9 @@ poll_stop() {
 
 # ---------------------------------------------------------------- store
 store_delay() { bash "$MINIO_SH" delay "$1"; }
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
 store_down() { docker stop -t 2 minio > /dev/null; }
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
 store_up() {
     local _i
     docker start minio > /dev/null || return 1
@@ -280,12 +298,21 @@ store_up() {
     done
     return 1
 }
+# LEG: the store started again, up_ms (docker start) and back_ms (it
+# answers) in LEG (a leg.tsv); 1 where it does not answer in 60 s.
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
+store_back() {
+    printf 'up_ms\t%s\n' "$(now_ms)" >> "$1"
+    store_up || { log "MinIO did not answer 60 s after docker start"; return 1; }
+    printf 'back_ms\t%s\n' "$(now_ms)" >> "$1"
+}
 
 # ---------------------------------------------------------------- pools
 LOGLOOPS=()
 # PREFIX: the pool's devices as links in WORK/PREFIX-devs (DEV and the
 # prefix's log loop, WORK/PREFIX-logloop), the only place an import
 # looks.
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
 devlinks() {
     rm -rf -- "${WORK:?}/$1-devs"
     mkdir -p "$WORK/$1-devs"
@@ -468,12 +495,21 @@ publish() {
     echo "$t" > "$d/name.txt"
 }
 # PREFIX: the source's pool exported, its uploads drained, its serve
-# stopped (SIGTERM: the lease let go).
+# stopped (SIGTERM: the lease let go). SRC_DRAINED[PREFIX] is 1 when the
+# export ended 0 and the uploads drained: its head in object storage is
+# then the exported pool.
+declare -A SRC_DRAINED=()
+# shellcheck disable=SC2034 # m39-course-wonly.sh reads SRC_DRAINED
 stop_src() {
     local p=$1 pool rc
     pool=$(pool_of "$p")
     rc=$(pool_export "$pool")
-    drain "$WORK/$p-vol" "$RUN" "$OUT/$p-drain.txt" 600 || log "the source $p did not drain in 600 s"
+    SRC_DRAINED[$p]=0
+    if drain "$WORK/$p-vol" "$RUN" "$OUT/$p-drain.txt" 600; then
+        [ "$rc" != 0 ] || SRC_DRAINED[$p]=1
+    else
+        log "the source $p did not drain in 600 s"
+    fi
     serve_down
     [ "$rc" = 0 ] || { phase_fail "stop-$p" "export ended $rc"; return 1; }
 }
@@ -590,147 +626,80 @@ hyd_leg() {
     HYD_END=$end
 }
 
-# ----------------------------------------------------------------- hold
-# The held-write figures (figure 6), each run a cache volume of the
-# source's head (`create --cache-of-head --bound`) made just before it:
-# - info (M39_HOLD_INFO=1): the least bound, depth 256, no warm-up: the
-#   first pilot's stall (reads of blocks evicted before the outage wait
-#   for the store), recorded and not judged;
-# - warm: the bound M39_HOLD_BOUND_GB (at least the least), one volume
-#   served at each depth of M39_HOLD_DEPTHS in turn, the daemon stopped
-#   and the device deleted (`skyzfsd detach`) between, each with a
-#   warm-up: tpcb with the store up in rounds of M39_WARM_ROUND_S until
-#   a round evicts nothing and fetches at most M39_WARM_FETCHES, up to
-#   M39_WARM_MAX_S (warm.tsv).
-# Then each run: tpcb for M39_HOLD_UP_S with the store up, M39_OUTAGE_S
-# with it stopped, M39_HOLD_BACK_S after. A serve whose status does not
-# say the depth asked ends its run (depth_ok 0 in leg.tsv).
-hold() {
-    local d=$OUT/hold rc=0 least bound depth
-    mkdir -p "$d"
-    store_delay 0 > /dev/null 2>&1 || true
+# ------------------------------------------------------- for the courses
+# FILE: the least bound this node allows a cache volume of the source's
+# head, from the refusal of a probe with --bound 4096 (its words in
+# FILE); on stdout, or 1.
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
+least_bound() {
+    local rc=0
     rm -rf -- "$WORK/m39-probe"
     lim 180 "$SKYZFSD" create --dir "$WORK/m39-probe" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
         --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume m39-src --cache-of-head --bound 4096 \
-        > "$d/probe.out" 2>&1 || rc=$?
+        > "$1" 2>&1 || rc=$?
     rm -rf -- "$WORK/m39-probe"
-    least=$(tr -s ' \t\n' ' ' < "$d/probe.out" | sed -n 's/.*Give --bound \([0-9][0-9]*\) or more.*/\1/p' | head -n 1)
-    [ -n "$least" ] || { phase_fail hold "the probe (rc $rc) named no least bound: $(tail -n 2 "$d/probe.out")"; return 1; }
-    bound=$((HOLD_BOUND_GB << 30))
-    [ "$bound" -ge "$least" ] || bound=$least
-    printf '%s\t%s\n' least "$least" warm_bound "$bound" dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" \
-        > "$d/bound.tsv"
-    if [ "$HOLD_INFO" = 1 ]; then
-        hold_volume info "$least" || true
-        hold_leg info 256 "$WORK/m39-cv-info" "$least" "$least" 0 || true
-    fi
-    hold_volume warm "$bound" || return 1
-    for depth in $HOLD_DEPTHS; do
-        hold_leg "warm-$depth" "$depth" "$WORK/m39-cv-warm" "$least" "$bound" 1 || true
-    done
-}
-# KIND BOUND: the cache volume WORK/m39-cv-KIND of the source's head now.
-hold_volume() {
-    rm -rf -- "${WORK:?}/m39-cv-$1"
-    lim 180 "$SKYZFSD" create --dir "$WORK/m39-cv-$1" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
-        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume m39-src --cache-of-head --bound "$2" \
-        > "$OUT/hold/create-$1.out" 2>&1 \
-        || { phase_fail "hold-$1" "create --cache-of-head --bound $2: $(tail -n 2 "$OUT/hold/create-$1.out")"; return 1; }
+    echo "probe_rc $rc" >> "$1"
+    tr -s ' \t\n' ' ' < "$1" | sed -n 's/.*Give --bound \([0-9][0-9]*\) or more.*/\1/p' | head -n 1 | grep .
 }
 # VOL KEY: one key of a status of VOL, or nothing.
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
 skey() {
     local st
     st=$(status "$1" "$RUN" 2> /dev/null) || st=""
     sget "$2" "$st"
 }
-# LABEL VOL DIR: tpcb with the store up in rounds until a round evicts
-# nothing and fetches at most WARM_FETCHES (warm.tsv); `settled` or
-# `not-settled` in DIR/leg.tsv.
-warm_up() {
-    local vol=$2 d=$3 n=0 t0=$SECONDS e0 f0 e1 f1 res=not-settled
-    printf 'round\tseconds\tevicted\tfetches\tpresent_blocks\tused_image\ttps\n' > "$d/warm.tsv"
-    e0=$(skey "$vol" cache_evicted); f0=$(skey "$vol" cache_fetches)
-    while [ $((SECONDS - t0)) -lt "$WARM_MAX_S" ]; do
-        n=$((n + 1))
-        pgb "$d/warm-$n" "$WARM_ROUND_S" 10 || log "$1: the warm-up's round $n ended $?"
-        e1=$(skey "$vol" cache_evicted); f1=$(skey "$vol" cache_fetches)
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" $((SECONDS - t0)) "$e1" "$f1" "$(skey "$vol" cache_present_blocks)" \
-            "$(skey "$vol" cache_used_image)" "$(sed -n 's/^tps = \([0-9.]*\) (without.*/\1/p' "$d/warm-$n.pgbench")" \
-            >> "$d/warm.tsv"
-        if [[ $e0$e1$f0$f1 =~ ^[0-9]+$ ]] && [ "$e1" = "$e0" ] && [ $((f1 - f0)) -le "$WARM_FETCHES" ]; then
-            res=settled; break
-        fi
-        e0=$e1; f0=$f1
-    done
-    printf 'warm\t%s\nwarm_s\t%s\nwarm_rounds\t%s\n' "$res" $((SECONDS - t0)) "$n" >> "$d/leg.tsv"
-}
-# LABEL DEPTH CVOL LEAST BOUND WARM
-hold_leg() {
-    local label=$1 depth=$2 cvol=$3 d=$OUT/hold-$1 pgpid rc=0 _i t0 xrc got
-    mkdir -p "$d"
-    printf '%s\t%s\n' kind "${label%%-*}" depth "$depth" least "$4" bound "$5" clients "$CLIENTS" \
-        dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" > "$d/leg.tsv"
-    serve_up "hold-$label" "$cvol" --depth "$depth" --lease-ttl-s "$LEASE_TTL_S" \
-        || { phase_fail "hold-$label" "serve: $(tail -n 2 "$OUT/serve-hold-$label.err")"; return 1; }
-    grep -o 'serving device [0-9]* ([a-z ]*)' "$OUT/serve-hold-$label.err" | head -n 1 \
-        | sed 's/^/device\t/' >> "$d/leg.tsv"
+# LABEL CVOL DEPTH LEG [ARGS...]: serve CVOL at DEPTH (serve-LABEL.*),
+# and check that its status says that depth (depth_status, depth_ok in
+# LEG): a device taken over keeps the depth it was made with. A wrong
+# depth stops the serve, deletes the device, and is 1.
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
+serve_depth() {
+    local label=$1 cvol=$2 depth=$3 leg=$4 got
+    shift 4
+    serve_up "$label" "$cvol" --depth "$depth" --lease-ttl-s "$LEASE_TTL_S" "$@" || return 1
+    grep -o 'serving device [0-9]* ([a-z ]*)' "$OUT/serve-$label.err" | head -n 1 | sed 's/^/device\t/' >> "$leg"
     got=$(skey "$cvol" depth)
-    printf 'depth_status\t%s\n' "$got" >> "$d/leg.tsv"
+    printf 'depth_status\t%s\n' "$got" >> "$leg"
     if [ "$got" != "$depth" ]; then
-        printf 'depth_ok\t0\n' >> "$d/leg.tsv"
+        printf 'depth_ok\t0\n' >> "$leg"
         serve_down
-        lim 60 "$SKYZFSD" detach --dir "$cvol" --run-dir "$RUN" > "$d/detach.txt" 2>&1 || true
-        phase_fail "hold-$label" "serve --depth $depth: the status says depth '$got'"; return 1
+        lim 60 "$SKYZFSD" detach --dir "$cvol" --run-dir "$RUN" > "${leg%/*}/detach.txt" 2>&1 || true
+        return 1
     fi
-    printf 'depth_ok\t1\n' >> "$d/leg.tsv"
-    poll_start "$d/polls.jsonl" "$cvol" "$RUN" 2 "$cvol/home.img"
-    devlinks m39
-    if ! lim 600 zpool import -d "$WORK/m39-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
-        poll_stop; serve_down
-        phase_fail "hold-$label" "import: $(tail -n 2 "$d/import.txt")"; return 1
-    fi
-    t0=$(now_ms)
-    lim 1800 zpool scrub -w m39 > "$d/scrub.txt" 2>&1 || log "hold $label: the scrub ended $? or passed 1800 s"
-    printf 'scrub_ms\t%s\n' $(($(now_ms) - t0)) >> "$d/leg.tsv"
-    PGDATA=$WORK/m39-pg/data
-    pg_start || { poll_stop; phase_fail "hold-$label" "postgres did not start"; return 1; }
-    if [ "$6" = 1 ]; then warm_up "$label" "$cvol" "$d"; else printf 'warm\tnone\n' >> "$d/leg.tsv"; fi
-    status "$cvol" "$RUN" > "$d/status-before.txt" 2>&1 || true
-    printf 'pg_start_ms\t%s\n' "$(now_ms)" >> "$d/leg.tsv"
-    pgb "$d/hold" $((HOLD_UP_S + OUTAGE_S + HOLD_BACK_S)) 5 &
-    pgpid=$!
-    sleep "$HOLD_UP_S"
-    printf 'down_ms\t%s\n' "$(now_ms)" >> "$d/leg.tsv"
-    store_down || log "docker stop minio failed"
-    sleep "$OUTAGE_S"
-    printf 'up_ms\t%s\n' "$(now_ms)" >> "$d/leg.tsv"
-    store_up || log "MinIO did not answer 60 s after docker start"
-    for _i in $(seq 1 $(((HOLD_BACK_S + 600) * 4))); do kill -0 "$pgpid" 2> /dev/null || break; sleep 0.25; done
-    if kill -0 "$pgpid" 2> /dev/null; then
-        log "hold $label: pgbench had not ended ${HOLD_BACK_S} + 600 s after the store came back"
-        printf 'pgbench_overran\t1\n' >> "$d/leg.tsv"
-        pkill -9 -f "$PGBENCH" || true
-    fi
-    wait "$pgpid"; rc=$?
-    printf 'pgbench_rc\t%s\n' "$rc" >> "$d/leg.tsv"
-    pg_stop
-    lim 60 zpool status -p m39 > "$d/zpool-status.txt" 2>&1 || true
-    printf 'pool_state\t%s\n' "$(lim 30 zpool status -x m39 2>&1 | head -n 1)" >> "$d/leg.tsv"
-    status "$cvol" "$RUN" > "$d/status-after.txt" 2>&1 || true
-    xrc=$(pool_export m39)
-    printf 'export_rc\t%s\n' "$xrc" >> "$d/leg.tsv"
-    drain "$cvol" "$RUN" "$d/drain.txt" 600 || log "hold $label: not drained in 600 s"
+    printf 'depth_ok\t1\n' >> "$leg"
+}
+# POOL LEG [PREFIX]: the pool's health in LEG: pool_health (zpool list),
+# pool_state (zpool status -x), pool_errors (the `errors:` line) and
+# pool_scan (the `scan:` line); `zpool status -p` in PREFIX-zpool-status.txt.
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
+pool_facts() {
+    local d=${2%/*} p=${3:-}
+    lim 60 zpool status -p "$1" > "$d/${p}zpool-status.txt" 2>&1 || true
+    {
+        printf 'pool_health\t%s\n' "$(lim 30 zpool list -H -o health "$1" 2>&1 | head -n 1)"
+        printf 'pool_state\t%s\n' "$(lim 30 zpool status -x "$1" 2>&1 | head -n 1)"
+        printf 'pool_errors\t%s\n' "$(sed -n 's/^ *\(errors: .*\)$/\1/p' "$d/${p}zpool-status.txt" | head -n 1)"
+        printf 'pool_scan\t%s\n' "$(sed -n 's/^ *scan: //p' "$d/${p}zpool-status.txt" | head -n 1)"
+    } >> "$2"
+}
+# LABEL CVOL LEG: after a leg, with the pool exported: drained (600 s),
+# the poller and the serve stopped, the device deleted (`skyzfsd
+# detach`: a SIGTERM keeps it, and a later serve would take it over at
+# its own depth). serve_rc and detach_rc in LEG; 1 where detach failed.
+# shellcheck disable=SC2329 # the courses (m39-course-*.sh) call it
+leg_end() {
+    local rc=0 d=${3%/*}
+    drain "$2" "$RUN" "$d/drain.txt" "${4:-600}" || log "$1: not drained in ${4:-600} s"
     poll_stop
     serve_down
-    printf 'serve_rc\t%s\n' "$(cat "$OUT/serve-hold-$label.rc")" >> "$d/leg.tsv"
-    # The device is kept by a SIGTERM and a later serve would take it
-    # over at its own depth: delete it.
-    rc=0
-    lim 60 "$SKYZFSD" detach --dir "$cvol" --run-dir "$RUN" > "$d/detach.txt" 2>&1 || rc=$?
-    printf 'detach_rc\t%s\n' "$rc" >> "$d/leg.tsv"
-    dfline "after-hold-$label"
-    [ "$xrc" = 0 ] || { phase_fail "hold-$label" "the export ended $xrc"; return 1; }
-    [ "$rc" = 0 ] || { phase_fail "hold-$label" "skyzfsd detach ended $rc: $(tail -n 2 "$d/detach.txt")"; return 1; }
+    printf 'serve_rc\t%s\n' "$(cat "$OUT/serve-$1.rc" 2> /dev/null)" >> "$3"
+    lim 60 "$SKYZFSD" detach --dir "$2" --run-dir "$RUN" > "$d/detach.txt" 2>&1 || rc=$?
+    printf 'detach_rc\t%s\n' "$rc" >> "$3"
+    # The disk guard: the judges read a leg that ends under it as the
+    # rig's own error (m39_pilot.py disk_short), never the daemon's.
+    printf 'free_end\t%s\nguard_bytes\t%s\n' "$(free_bytes)" $((GUARD_GB << 30)) >> "$3"
+    dfline "after-$1"
+    [ "$rc" = 0 ]
 }
 
 # ---------------------------------------------------------------- cleanup
@@ -745,6 +714,10 @@ cleanup() {
         lim 120 zpool export "$pl" > /dev/null 2>&1 || true
     done
     serve_down
+    local c
+    for c in $COURSES; do
+        if declare -F "cleanup_$c" > /dev/null; then "cleanup_$c" || true; fi
+    done
     store_up > /dev/null 2>&1 || true
     store_delay 0 > /dev/null 2>&1 || true
     local l
@@ -779,9 +752,6 @@ fi
 if [ -n "$T" ] && want mount; then
     mark mount-begin; mount_legs; mark mount-end
 fi
-if [ -n "$SEED_OK" ] && want hold; then
-    mark hold-begin; hold || true; mark hold-end
-fi
 if [ -n "$T" ] && want hydrate; then
     mark hydrate-begin
     hyd_leg hyd32 m39 "$SIZE_GB" "$HYD_DEFAULT_S" default || true
@@ -799,6 +769,12 @@ if [ -n "$T" ] && want hydrate; then
     fi
     mark hydrate-end
 fi
+# The courses, in the order M39_PHASES names them.
+for c in $PHASES; do
+    [[ " $COURSES " == *" $c "* ]] || continue
+    if [ -z "$SEED_OK" ]; then phase_fail "$c" "no seed (the course needs the source's head)" || true; continue; fi
+    mark "$c-begin"; "course_$c" || true; mark "$c-end"
+done
 # A phase that failed in a subshell is in the file too.
 [ -z "$FAILED" ] && [ ! -s "$OUT/phase-errors.tsv" ] || exit 2
 exit 0

@@ -1,23 +1,32 @@
 name: skyzfs-m39-pilot
 
-# M3.9's pilot: calibration figures for the exit run, no verdicts. One
-# job per image runs tests/kernel/m39-pilot.sh (its header says what
-# each phase measures): the machine; the seed upload of a sparse volume
-# (64 GiB unless M39_SIZE_GB) loaded with pgbench; tpcb on it; the real
-# agent's publish; the product restore path (`skyzfs-agent restore`) on
-# a cold cache at a 10 ms and a 0 ms origin (netem on MinIO,
-# tests/bench/minio.sh delay); the held-write figures under tpcb with
-# the store stopped, at depth 256 and 64, on a cache volume of the
-# source's head at the least bound; hydration at 10 ms with and without
-# an asked rate, and du of the image after the promotion; whether
-# ahead_dropped is in the status. tests/kernel/m39_pilot.py writes the
-# table to the summary. Nothing is judged: a phase that failed is the
-# rig's own error (exit 2), named under the table.
+# M3.9's pilot and its exit courses. Every job of a node runs
+# tests/kernel/m39-pilot.sh (its header says what each phase measures)
+# on a node set up by .github/actions/m39-node, on each image of
+# `images`, and uploads what it left.
+# - pilot (input `pilot`, off by default): the calibration figures, no
+#   verdicts: the machine; the seed upload of a sparse volume (64 GiB
+#   unless M39_SIZE_GB) loaded with pgbench; tpcb on it; the real
+#   agent's publish; the product restore path on a cold cache at a
+#   10 ms and a 0 ms origin; hydration; whether ahead_dropped is in the
+#   status. A phase that failed is the rig's own error (exit 2).
+# - one job a course (input of the course's name): the seed, then the
+#   course (tests/kernel/m39-course-NAME.sh), then its judge
+#   (m39_course_NAME.py, through `m39_pilot.py judge`), whose exit is the
+#   job's: 1 a run FAILED (against the daemon), 2 a run is ERROR or the
+#   rig failed (not a verdict), 0 every run PASS or INFO. Read the
+#   summary's table and not the colour. A course added in another
+#   branch is its two files, their tests, and a job of its own here.
+#   stall: tpcb with the store stopped 600 s on cache volumes of the
+#   source's head (depth 64 then 256 after a warm-up, and the least
+#   bound with no warm-up, judged by the same rules). wonly: a writer that never reads at
+#   the least bound, the store stopped 600 s, depth 256 then 64, each leg
+#   a cache volume of the cleanly exported seed's head in a bucket of its
+#   own, a copy of the seed's (BUCKET-wonly-DEPTH).
 #
 # Dispatch only (its first run came from a push, which a workflow that
 # has never run needs before it can be dispatched from a branch).
-# Nothing cancels a run: each is a group of its own. M39_PHASES=seed,hold
-# in `env` runs figure 6 alone.
+# Nothing cancels a run: each is a group of its own.
 on:
   workflow_dispatch:
     inputs:
@@ -25,8 +34,20 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04"]'
       env:
-        description: "variables for the script, NAME=VALUE separated by spaces (M39_SIZE_GB=16 M39_OUTAGE_S=300 M39_HOLD_DEPTHS=256,64 ...)"
+        description: "variables for the script, NAME=VALUE separated by spaces (M39_SIZE_GB=16 M39_HOLD_DEPTHS=256,64 ...); a course's job sets M39_PHASES itself"
         default: ""
+      pilot:
+        description: "the pilot's calibration figures"
+        type: boolean
+        default: false
+      stall:
+        description: "the exit course stall (tpcb with the store stopped)"
+        type: boolean
+        default: true
+      wonly:
+        description: "the exit course wonly (a writer that never reads)"
+        type: boolean
+        default: true
 
 concurrency:
   group: m39-pilot-${{ github.run_id }}
@@ -37,16 +58,17 @@ permissions:
 
 jobs:
   unit:
-    name: the figures' logic (no kernel)
+    name: the figures' and the judges' logic (no kernel)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: python3 tests/kernel/test_m39_pilot.py -v
-      - run: shellcheck tests/kernel/m39-pilot.sh
+      - run: for t in tests/kernel/test_m39_*.py; do python3 "$t" -v || exit 1; done
+      - run: shellcheck tests/kernel/m39-*.sh
 
   pilot:
     name: M3.9 pilot, ${{ matrix.image }}
     needs: unit
+    if: inputs.pilot
     runs-on: ${{ matrix.image }}
     timeout-minutes: 340
     strategy:
@@ -59,61 +81,14 @@ jobs:
       BUCKET: skyzfs-m39-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6
-      - name: Check the inputs, the machine as it came
+      - name: Check the inputs
         run: |
           [[ $PILOT_ENV =~ ^([A-Z][A-Z0-9_]*=[0-9A-Za-z.,_-]+( |$))*$ ]] || { echo "::error::env is NAME=VALUE separated by spaces: '$PILOT_ENV'"; exit 64; }
-          mkdir -p "$OUT"
-          { echo "## as it came"; nproc; free -b; df -B1 /; df -B1 /mnt 2>/dev/null || true; lsblk 2>/dev/null || true; } > "$OUT/machine-start.txt"
-          cat "$OUT/machine-start.txt"
-      - name: Package mirrors
-        run: bash tests/lib/apt-fallback.sh
-      - name: Reclaim runner disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
-          { echo "## after the reclaim"; df -B1 /; } | tee -a "$OUT/machine-start.txt"
-      - name: Install ZFS, the ublk driver, postgres and the tool's build packages
-        run: |
-          . tests/lib/net-try.sh
-          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup postgresql postgresql-contrib libdevmapper-dev libudev-dev libclang-dev strace build-essential libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev curl file iproute2' > "$OUT/setup-apt.log" 2>&1; then
-            tail -n 40 "$OUT/setup-apt.log"
-            echo "**Exit 2**: installing the packages failed in $NET_TRIES tries: $(net_why "$OUT/setup-apt.log")" >> "$GITHUB_STEP_SUMMARY"
-            exit 2
-          fi
-          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
-          sudo systemctl stop postgresql 2>/dev/null || true
-          sudo modprobe zfs
-          if ! sudo modprobe ublk_drv; then
-            echo "**Exit 2**: no ublk driver on this kernel ($(uname -r))." >> "$GITHUB_STEP_SUMMARY"; exit 2
-          fi
-          sudo modprobe sch_netem || echo "::warning::no sch_netem module: minio.sh delay will say so"
-          uname -r; sudo zfs version
-      - name: Build the GUID tool
-        run: |
-          b="$RUNNER_TEMP/reguid-build"
-          if ! bash contrib/skyzfs-reguid/build.sh "$b" > "$OUT/tool-build.txt" 2>&1 || [ ! -x "$b/skyzfs-reguid" ]; then
-            tail -n 40 "$OUT/tool-build.txt"
-            echo "**Exit 2**: the GUID tool did not build (tool-build.txt)." >> "$GITHUB_STEP_SUMMARY"
-            exit 2
-          fi
-          echo "REGUID=$b/skyzfs-reguid" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/m39-node
         with:
-          shared-key: cut-daemon-${{ matrix.image }}
-      - name: Build skyzfsd and the agent with their test hooks, and the launcher
-        run: |
-          cargo build --release --locked -p skyzfsd --features test-hooks
-          cargo build --release --locked -p skyzfs-agent-cli --features test-hooks
-          cargo build --release --locked -p skyzfs-reguid-launch
-          { echo "SKYZFSD=$PWD/target/release/skyzfsd"
-            echo "AGENT_BIN=$PWD/target/release/skyzfs-agent"
-            echo "LAUNCHER=$PWD/target/release/skyzfs-reguid-launch"; } >> "$GITHUB_ENV"
-          git rev-parse HEAD > "$OUT/commit.txt"
-      - name: MinIO
-        run: |
-          bash tests/bench/minio.sh up "$RUNNER_TEMP/minio-data" "$BUCKET" || {
-            echo "**Exit 2**: MinIO did not come up (the rig's own error)." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
+          image: ${{ matrix.image }}
+          out: ${{ env.OUT }}
+          bucket: ${{ env.BUCKET }}
       - name: The pilot
         timeout-minutes: 300
         run: |
@@ -140,4 +115,110 @@ jobs:
         with:
           name: m39-pilot-${{ matrix.image }}
           path: pilot-out/
+          retention-days: 90
+
+  stall:
+    name: M3.9 exit course stall (tpcb with the store stopped), ${{ matrix.image }}
+    needs: unit
+    if: inputs.stall
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+    env:
+      PILOT_ENV: ${{ inputs.env || '' }}
+      OUT: ${{ github.workspace }}/stall-out
+      BUCKET: skyzfs-m39-stall-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the inputs
+        run: |
+          [[ $PILOT_ENV =~ ^([A-Z][A-Z0-9_]*=[0-9A-Za-z.,_-]+( |$))*$ ]] || { echo "::error::env is NAME=VALUE separated by spaces: '$PILOT_ENV'"; exit 64; }
+      - uses: ./.github/actions/m39-node
+        with:
+          image: ${{ matrix.image }}
+          out: ${{ env.OUT }}
+          bucket: ${{ env.BUCKET }}
+      - name: The seed and the course
+        timeout-minutes: 260
+        run: |
+          rc=0
+          # shellcheck disable=SC2086  # NAME=VALUE words
+          sudo env SKYZFSD="$SKYZFSD" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \
+            M39_BUCKET="$BUCKET" M39_MINIO_DIR="$RUNNER_TEMP/minio-data" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
+            $PILOT_ENV M39_PHASES=seed,stall bash tests/kernel/m39-pilot.sh "$OUT" /var/lib/skz-m39 || rc=$?
+          echo "m39-pilot.sh ended $rc (2: a phase failed, named under the table)"
+      - name: The verdict
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$OUT" 2>/dev/null || true
+          {
+            echo "Image ${{ matrix.image }}, commit $(cat "$OUT/commit.txt" 2>/dev/null), env \`${PILOT_ENV:-none}\`"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 -I tests/kernel/m39_pilot.py judge "$OUT" --course stall --summary "$GITHUB_STEP_SUMMARY" > /dev/null
+      - name: Stop MinIO
+        if: always()
+        run: bash tests/bench/minio.sh down "$RUNNER_TEMP/minio-data" || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: m39-stall-${{ matrix.image }}
+          path: stall-out/
+          retention-days: 90
+
+  wonly:
+    name: M3.9 exit course wonly (a writer that never reads), ${{ matrix.image }}
+    needs: unit
+    if: inputs.wonly
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+    env:
+      PILOT_ENV: ${{ inputs.env || '' }}
+      OUT: ${{ github.workspace }}/wonly-out
+      BUCKET: skyzfs-m39-wonly-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the inputs
+        run: |
+          [[ $PILOT_ENV =~ ^([A-Z][A-Z0-9_]*=[0-9A-Za-z.,_-]+( |$))*$ ]] || { echo "::error::env is NAME=VALUE separated by spaces: '$PILOT_ENV'"; exit 64; }
+      - uses: ./.github/actions/m39-node
+        with:
+          image: ${{ matrix.image }}
+          out: ${{ env.OUT }}
+          bucket: ${{ env.BUCKET }}
+      - name: The seed and the course
+        timeout-minutes: 260
+        run: |
+          rc=0
+          # shellcheck disable=SC2086  # NAME=VALUE words
+          sudo env SKYZFSD="$SKYZFSD" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \
+            M39_BUCKET="$BUCKET" M39_MINIO_DIR="$RUNNER_TEMP/minio-data" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
+            $PILOT_ENV M39_PHASES=seed,wonly bash tests/kernel/m39-pilot.sh "$OUT" /var/lib/skz-m39 || rc=$?
+          echo "m39-pilot.sh ended $rc (2: a phase failed, named under the table)"
+      - name: The verdict
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$OUT" 2>/dev/null || true
+          {
+            echo "Image ${{ matrix.image }}, commit $(cat "$OUT/commit.txt" 2>/dev/null), env \`${PILOT_ENV:-none}\`"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 -I tests/kernel/m39_pilot.py judge "$OUT" --course wonly --summary "$GITHUB_STEP_SUMMARY" > /dev/null
+      - name: Stop MinIO
+        if: always()
+        run: bash tests/bench/minio.sh down "$RUNNER_TEMP/minio-data" || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: m39-wonly-${{ matrix.image }}
+          path: wonly-out/
           retention-days: 90
