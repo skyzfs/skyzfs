@@ -266,7 +266,7 @@ is "the check's course is the script's" "$( (src; echo "$BAR_NAMED") )" "$(py '"
 is "the workflow runs both tests" \
     "$(grep -c 'python3 tests/kernel/test_cache_bar_check.py -v' "$WF")$(grep -c 'bash tests/kernel/test_cache_bar_record.sh' "$WF")" 11
 is "the workflow names it by name and not in its default list" \
-    "$(grep -c 'Empty: the thirteen. By name: [a-z ]*cbar[a-z ]*"$' "$WF")$(grep 'RECORDINGS:-' "$WF" | grep -c cbar)" 10
+    "$(grep -c 'Empty: the thirteen. By name: [a-z -]*cbar[a-z -]*"$' "$WF")$(grep 'RECORDINGS:-' "$WF" | grep -c cbar)" 10
 is "the workflow hands the courses the agent" "$(grep -c 'CUT_AGENT="\$SKYZFS_AGENT"' "$WF")" 1
 
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

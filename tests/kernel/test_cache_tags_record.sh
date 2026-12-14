@@ -341,8 +341,9 @@ is "cut-record.sh names them by name only and sources the file" \
 is "... and gives them their volume" "$(grep -c '^        chtags|chtagsc) VDEV_MB=\$CT_VDEV_MB ;;$' "$CUT")" 1
 is "cache_check.py hands them to their check" \
     "$(grep -c "^TAGS_COURSES = ('chtags', 'chtagsc')$" "$HERE/cache_check.py") $(grep -c '^        import cache_tags_check$' "$HERE/cache_check.py")" "1 1"
-# By name only: the input's description lists the default list alone
-# (test_cache_full_record.sh holds it so); the header says so.
+# By name only: not in the input's default list (the description names
+# them after "By name:", test_cache_full_record.sh holds it); the header
+# says so.
 is "the workflow runs the tests, says them by name only, not in its default list" \
     "$(grep -c 'run: python3 tests/kernel/test_cache_tags_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_tags_record.sh$' "$WF") $(grep -c '^# The course chtags and its control chtagsc (M3.8 item 5, by name only$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c chtags)" \
     "1 1 1 0"

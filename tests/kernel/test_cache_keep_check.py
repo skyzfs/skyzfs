@@ -206,7 +206,7 @@ class Course:
         w = self.w
         w('kb-serve-status.txt', status(cache_bound=4 * trc.MIB, cache_used_image=4 * trc.MIB))
         self.stop_and_move('kb')
-        for prefix in ('', 'ctl-evict-early-'):
+        for prefix in ('', 'ctl-evict-early-', 'ctl-base-early-'):
             self.wait(f'{prefix}kb0-cut', 20, uploaded=1, upload_checked='matched')
         w('blocks.tsv', ''.join(f'{n}\t{o}\t{a}\t{b}\n' for n, (o, a, b) in BLOCK_TABLE.items()))
         self.keep()
@@ -535,6 +535,7 @@ class Kkeep(Base):
                 ((1, 1, 'delta', 0), 'FAILED'),        # keys that disagree
                 ((2, 1, 'delta', 1), 'FAILED'),        # a mismatch
                 ((3, 1, 'delta', 0), 'ERROR'),         # the first two's order open: not reached
+                ((3, 0, 'delta', 0), 'FAILED'),        # none whole: the first a delta, however many
                 ((5, 2, 'delta', 0), 'ERROR')):
             with self.subTest(up=up, whole=whole, rule=rule, mismatches=mism):
                 self.c.wait('kk-first', 3, uploaded=up, uploaded_whole=whole, upload_rule=rule,
@@ -612,6 +613,15 @@ class Blocks(Base):
         self.c.wait('ctl-evict-early-kb0-cut', 200, uploaded=0)
         got, r, _ = self.got()
         self.assertEqual((got['kb_first_cut'], got['ctl_kb_evict_early'], r), ('ok', 'ERROR', 2))
+
+    def test_the_base_early_control_needs_its_own_first_cut(self):
+        # The review of #287: the rig's fault in that cycle must not read FAILED ("plant not seen").
+        self.c.blocks_read('ctl-base-early-blocks-read')
+        self.c.wait('ctl-base-early-kb0-cut', 200, uploaded=0)
+        got, r, lines = self.got()
+        self.assertEqual((got['kb_first_cut'], got['ctl_kb_base_early'], r), ('ok', 'ERROR', 2), lines)
+        self.c.drop('ctl-base-early-kb0-cut-wait.tsv')
+        self.assertPin('ctl_kb_base_early', 'ERROR', 2)
 
     def test_a_table_that_cannot_tell_is_not_reached(self):
         for n, (o, want, _) in BLOCK_TABLE.items():
@@ -718,9 +728,10 @@ class Kills(Base):
                 self.c.kkeep_kills()
 
     def test_the_rerun_must_take_up_the_record(self):
+        # Killed at its point and no record left: the daemon's state, FAILED (the review of #287).
         self.c.w('files-kx_begun-resume.txt', 'home.img\npresent.map\n')
         got, r, _ = self.got()
-        self.assertEqual((got['kx_begun_resumed'], got['kx_begun_rerun'], r), ('ERROR', 'ERROR', 2))
+        self.assertEqual((got['kx_begun_resumed'], got['kx_begun_rerun'], r), ('FAILED', 'ERROR', 1))
         self.c.drop('files-kx_begun-resume.txt')
         self.assertPin('kx_begun_resumed', 'ERROR', 2)
 
@@ -732,7 +743,7 @@ class Kills(Base):
         self.assertPin('kx_firm_other_onto', 'FAILED', 1)
         self.c.refusal('kx_firm_other_onto', 2, FILLED_WORDS['kx_other_onto'])
         self.c.w('files-kx_firm-resume.txt', 'home.img\n')
-        self.assertPin('kx_firm_other_onto', 'ERROR', 2)
+        self.assertPin('kx_firm_other_onto', 'ERROR', 1)  # not reached; kx_firm_resumed reads FAILED
 
     def test_before_r3_the_bytes_are_the_fresh_volumes(self):
         # The re-run's arm runs on S-r: its bytes against S-r's stop, not the abort arm's volume's.

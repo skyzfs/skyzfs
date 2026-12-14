@@ -192,7 +192,7 @@ is "... and the check runs" \
     "$(mkdir -p "$T/k/h"; cd "$T/k" && python3 -I "$HERE/cache_check.py" chydl "$T/k" - - 1048576 > /dev/null; cut -f 1,2 "$T/k/results.tsv" | head -n 1)" \
     "rig_error	ERROR"
 is "the workflow runs the tests, says them by name only, not in its default list" \
-    "$(for t in hydm hydl hydu; do grep -c "run: python3 tests/kernel/test_cache_${t}_check.py -v$" "$WF"; grep -c "run: bash tests/kernel/test_cache_${t}_record.sh$" "$WF"; done | tr '\n' ' ')$(grep -c 'By name: [a-z ]*chyd chydk chydc chydm chydl chydu [a-z ]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c chyd)" \
+    "$(for t in hydm hydl hydu; do grep -c "run: python3 tests/kernel/test_cache_${t}_check.py -v$" "$WF"; grep -c "run: bash tests/kernel/test_cache_${t}_record.sh$" "$WF"; done | tr '\n' ' ')$(grep -c 'By name: [a-z -]*chyd chydk chydc chydm chydl chydu [a-z -]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c chyd)" \
     "1 1 1 1 1 1 1 0"
 
 echo

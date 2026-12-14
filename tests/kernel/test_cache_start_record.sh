@@ -193,7 +193,7 @@ is "cut-record.sh names them by name only, knows them with the uploads and sourc
 is "cache_check.py hands them to their check" \
     "$(grep -c "^START_COURSES = ('cstart', 'cstartc')$" "$HERE/cache_check.py") $(grep -c '^        import cache_start_check$' "$HERE/cache_check.py")" "1 1"
 is "the workflow runs the tests, says them by name only, not in its default list" \
-    "$(grep -c 'run: python3 tests/kernel/test_cache_start_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_start_record.sh$' "$WF") $(grep -c 'By name: [a-z ]*cstart cstartc [a-z ]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c cstart)" \
+    "$(grep -c 'run: python3 tests/kernel/test_cache_start_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_start_record.sh$' "$WF") $(grep -c 'By name: [a-z -]*cstart cstartc [a-z -]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c cstart)" \
     "1 1 1 0"
 
 echo

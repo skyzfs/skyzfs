@@ -34,9 +34,11 @@
 #    start.
 #  - nohyd: the same with no --hydrate (INFO).
 #
-# chsweep (INFO, no verdict): chhalf's method with one cold leg per rate
-# of M39R_SWEEP_RATES (swRATE, --hydrate=RATE) between the brackets, in
-# chsweep/. Not in the default courses: M39R_COURSES=chsweep.
+# chsweep: chhalf's method with one cold leg per rate of M39R_SWEEP_RATES
+# (swRATE, --hydrate=RATE) between the brackets, in chsweep/. INFO for its
+# throughput only: a leg whose restore ended non-zero, whose file was not
+# read, or whose pgbench failed is FAILED. Not in the default courses:
+# M39R_COURSES=chsweep.
 #
 # Every cold leg logs a sample of its transactions (pgbench -l
 # --sampling-rate M39R_TXLOG_RATE: latency and end time of each, txlog.gz)
