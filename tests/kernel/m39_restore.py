@@ -508,16 +508,18 @@ def sweep_md(word, why, fig):
            f"{mp.fmt((fig['spread'] or 0) * 100)}%{apart}"
            f"; half {mp.fmt(fig['ref'] * HALF if fig['ref'] else None, 0)}.",
            '', '| --hydrate | half reached at t (s) | 30 s mean at t=300 s '
-           '| promoted at t (s) | walk MiB/s | tx latency ms p50 / p99 (n) '
+           '| promoted at t (s) | walk fetched MiB/s | made local MiB/s | '
+           'tx latency ms p50 / p99 (n) '
            'while walking | after promotion | looks held / all | reads '
            'waiting max | reads waited while walking | note |',
-           '|---|---|---|---|---|---|---|---|---|---|---|']
+           '|---|---|---|---|---|---|---|---|---|---|---|---|']
     for r in fig['legs']:
         y = r.get('yield') or {}
         md.append(
             f"| {r['rate']} | {mp.fmt(r.get('half_t'), 0)} | "
             f"{mp.fmt(r.get('at300'), 0)} | {mp.fmt(r.get('promoted_t'), 0)}"
-            f" | {mp.fmt(r.get('walk'), 1)} | "
+            f" | {mp.fmt(r.get('walk_fetched'), 1)} | "
+            f"{mp.fmt(r.get('walk'), 1)} | "
             f"{lat_cell(r.get('lat'), 'walk')} | "
             f"{lat_cell(r.get('lat'), 'after')} | "
             f"{mp.fmt(y.get('held'))} / {mp.fmt(y.get('looks'))} | "
@@ -529,7 +531,10 @@ def sweep_md(word, why, fig):
            'a sample of the transactions (pgbench -l), by end time. The '
            'status (version 28) has no fetch-wait time and no read '
            'latency: held looks, reads waiting and reads waited are its '
-           'only counters of the walk yielding.', '']
+           'only counters of the walk yielding. Walk fetched: '
+           'cache_hydrate_fetched\'s growth (the walk\'s own fetches) up '
+           'to the promotion; made local: cache_hydrated\'s, which counts '
+           'the foreground\'s fills too.', '']
     return md
 
 
@@ -568,7 +573,8 @@ def cold_md(r, word, why):
         at300 = window_mean(r['ivs'], r['t0'] + BY_S)
     best = max((m for _t, m in r['roll']), default=None)
     return (f"| {r['label']} | {word or 'n/a'} | {mp.fmt(at300, 0)} | "
-            f"{mp.fmt(best, 0)} | {mp.fmt(r['walk'], 1)} | "
+            f"{mp.fmt(best, 0)} | {mp.fmt(r['walk_fetched'], 1)} / "
+            f"{mp.fmt(r['walk'], 1)} | "
             f"{r['hydrate_last'] or 'n/a'} at "
             f"{mp.fmt(r['promoted_t'], 0)} s | "
             f"{mp.fmt(r['tps_after_promotion'], 0)} | {why} |")
@@ -590,7 +596,8 @@ def chhalf_md(verdict, why, fig):
           f"(over {BRACKET_SPREAD * 100:.0f}%: no verdict); half "
           f"{mp.fmt(fig['ref'] * HALF if fig.get('ref') else None, 0)}.",
           '', '| leg | word | 30 s mean at t=300 s | best 30 s mean by '
-          't=300 s | walk MiB/s | hydrate (last) at promotion t | tps '
+          't=300 s | walk fetched / made local MiB/s | hydrate (last) at '
+          'promotion t | tps '
           'after promotion | why |', '|---|---|---|---|---|---|---|---|']
     if 'hyd' in fig:
         md.append(cold_md(fig['hyd'], fig['hyd_word'], fig['hyd_why']))
@@ -599,8 +606,10 @@ def chhalf_md(verdict, why, fig):
                           fig['nohyd_why']))
     md += [f'- {w}' for w in why]
     md += ['', 't=0 is the restore\'s start; time that no progress '
-           'line covers counts 0 transactions. The walk\'s rate is '
-           'cache_hydrated\'s growth over the walk\'s looks.', '']
+           'line covers counts 0 transactions. Walk fetched: '
+           'cache_hydrate_fetched\'s growth (the walk\'s own fetches) up '
+           'to the promotion; made local: cache_hydrated\'s, which counts '
+           'the foreground\'s fills too.', '']
     return md
 
 

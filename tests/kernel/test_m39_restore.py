@@ -242,6 +242,7 @@ class HH(Base):
                          's': {'cache_hydrate': w,
                                'cache_hydrated': str(i * 65536),
                                'cache_hydrate_total': '16777216',
+                               'cache_hydrate_fetched': str(i * 32768),
                                'cache_reads_waiting': str(i % 7),
                                'cache_reads_waited': str(100 + i * 2)}})
         write(os.path.join(d, 'polls.jsonl'),
@@ -560,6 +561,9 @@ class Sweep(HH):
         self.assertEqual(v, {'crst': 'NOT RUN', 'chhalf': 'NOT RUN',
                              'chsweep': 'INFO'})
         self.assertIn('| 256 | 349 |', text)
+        # The walk's own fetches (128 MiB/s in the fixture) apart from
+        # the blocks made local (256). Planted: one shown for the other.
+        self.assertIn('| 270 | 128.0 | 256.0 |', text)
 
     def test_no_plan_is_error(self):
         write(os.path.join(self.out, 'courses.txt'), 'chsweep\n')
