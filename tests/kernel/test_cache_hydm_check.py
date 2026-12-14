@@ -484,6 +484,17 @@ class ChunkRead(Base):
         self.assertEqual("no xfs-m-read.rc: the read's end was not recorded",
                          detail)
 
+    def test_a_whole_read_failed_stays_failed_with_a_chunk_read_no_evidence(self):
+        # The whole read shows a chunk that is not head's (outside the
+        # written ones), and a written chunk's own read left no status: the
+        # daemon's answer stays FAILED, the chunk's no evidence said beside
+        # it. Planted: kept_in's Missing raised before the whole read.
+        c = WRITES[0][0] // 256
+        self.c.w('ext4-m-read.tsv', read_tsv(salt={**{w: 'e' * 64 for w in WCHUNKS}, 1: 'f' * 64}))
+        self.c.drop(f'ext4-m-chunk-{c}.rc')
+        d = self.assertPin('ext4_m_blocks', 'FAILED', 1)
+        self.assertIn(f'no ext4-m-chunk-{c}.rc', d)
+
     def test_a_written_chunk_read_with_no_status_is_an_error(self):
         c = WRITES[0][0] // 256
         self.c.drop(f'ext4-m-chunk-{c}.rc')
@@ -555,6 +566,27 @@ class Control(Base):
         self.c.w(f'ext4-mc-chunk-{c}.err', ChunkRead.EIO)
         d = self.assertPin('ctl_overwrites', 'CAUGHT', 0)
         self.assertIn('caught by ext4_mc_writes_kept: 3 writes', d)
+
+    def test_found_overwrites_are_not_hidden_by_an_unread_asked_chunk(self):
+        # Asked writes found holding head's bytes in a chunk read back, and
+        # another chunk with an asked write unread: what was found is the
+        # plant's own fault, and the unread chunk does not make it unknown.
+        # Planted: any unread asked chunk raising Missing (`if blind:`).
+        # The course's asked writes are all in one chunk, so kept_in is
+        # given its answer here.
+        real = mc.kept_in
+        try:
+            mc.kept_in = lambda f, label, fs, prefix: (
+                [(1100, 'asked', mc.HEADS), (1200, 'present', mc.HEADS)], [],
+                [(6, 'EIO', [(1600, 'asked')])], [])
+            self.assertEqual(mc.overwritten(None, 'ext4-mc', 'ext4'), [1100])
+            mc.kept_in = lambda f, label, fs, prefix: ([], [], [(6, 'EIO', [(1600, 'asked')])], [])
+            with self.assertRaises(mc.Missing):
+                mc.overwritten(None, 'ext4-mc', 'ext4')
+            mc.kept_in = lambda f, label, fs, prefix: ([], [], [(6, 'EIO', [(1600, 'present')])], [])
+            self.assertEqual(mc.overwritten(None, 'ext4-mc', 'ext4'), [])
+        finally:
+            mc.kept_in = real
 
     def test_not_caught_when_only_unasked_chunks_are_unread(self):
         # The asked writes kept, and only a chunk without an asked write
