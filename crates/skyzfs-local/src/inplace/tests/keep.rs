@@ -647,6 +647,52 @@ fn r3_comes_after_k2_so_an_unreadable_old_base_loses_nothing() {
     }
 }
 
+/// K3's check runs before R3 too (the review of #285): a block not firm
+/// after the last F is refused (exit 1) with the start token and the
+/// copies as they were and the record kept, so the abort then rolls the
+/// keep back. The defect that checks at K3 only refuses after R3, the
+/// held cuts given up, and the abort is refused.
+#[test]
+fn a_mark_not_firm_is_refused_before_r3_so_the_abort_still_rolls_back() {
+    for (mutants, intact) in [
+        (KeepMutants::TENTATIVE, true),
+        (KeepMutants::TENTATIVE | KeepMutants::NO_EARLY_CHECK, false),
+    ] {
+        let disk = stopped_volume(31);
+        let token = crate::volume::start_token(&disk);
+        let ran = keep_run(&disk, None, mutants, BOOT);
+        assert!(
+            matches!(ran.kept, Err(KeepError::NotFirm(_))),
+            "{mutants}: {:?}",
+            ran.kept
+        );
+        disk.kill();
+        let copies = file_of(&disk, crate::inplace::COPIES_NAME).is_some();
+        let same = crate::volume::start_token(&disk) == token;
+        assert_eq!(
+            copies && same,
+            intact,
+            "{mutants}: copies {copies}, token {same}"
+        );
+        let found = stored(&disk).expect("stored");
+        assert_eq!(found.base, OLD, "{mutants}: no K3");
+        let record = read_record(&disk).expect("read").expect("the record kept");
+        let mut on = |_: Step| ControlFlow::Continue(());
+        let aborted = abort(&disk, &record, &mut on);
+        assert_eq!(aborted.is_ok(), intact, "{mutants}: {aborted:?}");
+        if intact {
+            disk.kill();
+            assert!(read_record(&disk).expect("read").is_none(), "removed");
+            let found = stored(&disk).expect("stored");
+            assert_eq!(found.base, OLD);
+            assert_eq!(found.pending, Some(PENDING));
+            assert_eq!(found.mark, None, "version 3");
+            assert!(file_of(&disk, crate::inplace::COPIES_NAME).is_some());
+            assert_eq!(crate::volume::start_token(&disk), token);
+        }
+    }
+}
+
 /// R3 renews the start token and leaves the intent map under the old
 /// one, so that the next start begins a new state with every region
 /// named, which keeps eviction off until the first cut commits. The

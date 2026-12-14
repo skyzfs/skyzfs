@@ -37,11 +37,16 @@
 //!   that set are made firm, and the map's pages are written and synced.
 //!   Fetches go on during the image's sync; a block they mark is made
 //!   firm by the next F. Each F says `keep: batch N firm`.
+//! - **K3's check, early**: after the last F and before R3, every block
+//!   present and no mark tentative, else the keep stops with nothing
+//!   written ([`KeepError::NotFirm`], exit 1) and R3 not begun, so that
+//!   [`abort`] can still roll it back (the review of #285).
 //! - **R3**: a new start token (never all zeros), `copies.img` removed,
 //!   the directory synced. The held cuts are given up here, after the
 //!   last F. Nothing after it is rolled back.
-//! - **K3**: checked first: every block present and no mark tentative,
-//!   after this run's T and F, else the keep stops with nothing written
+//! - **K3**: checked again first: every block present and no mark
+//!   tentative, after this run's T and F, else the keep stops with nothing
+//!   written
 //!   ([`KeepError::NotFirm`], exit 1). Then one synced header write: base
 //!   := the approved head, no pending cut, the mark rebased with the
 //!   approved head and row.
@@ -171,6 +176,9 @@ impl KeepMutants {
     pub(crate) const COPIES_FIRST: u16 = 1 << 2;
     /// K3 does not check the slots.
     pub(crate) const NO_SLOT_CHECK: u16 = 1 << 3;
+    /// The slots are not checked before R3, only at K3 (after R3, when
+    /// the abort is refused).
+    pub(crate) const NO_EARLY_CHECK: u16 = 1 << 10;
     /// T is skipped: the marks an earlier run left tentative stand.
     pub(crate) const NO_TAKE_UP: u16 = 1 << 4;
     /// T names the boot, not a fresh run id.
@@ -366,8 +374,9 @@ pub enum KeepError {
     /// ENOSPC (exit 18).
     #[error("{0}")]
     NoSpace(String),
-    /// K3's check: a block is absent or a mark tentative after this
-    /// run's T and F (exit 1). Nothing was written for K3.
+    /// K3's check, before R3 or at K3: a block is absent or a mark
+    /// tentative after this run's T and F (exit 1). Nothing was written
+    /// for K3; refused before R3, the keep can still be aborted.
     #[error("{0}")]
     NotFirm(String),
 }
@@ -518,22 +527,25 @@ pub(crate) fn keep_with<D: Dir>(
             batches: walk.batches,
         };
         drop(walk);
+        // K3's check, early: before R3, so that a refusal leaves the held
+        // cuts and the token, and the abort can still roll the keep back.
+        let checked = !m.has(KeepMutants::NO_SLOT_CHECK) && !m.has(KeepMutants::BASE_EARLY);
+        if checked && !m.has(KeepMutants::NO_EARLY_CHECK) {
+            if let Some(e) = not_firm(&map, "the held cuts are still there") {
+                return Err(e);
+            }
+        }
         // R3, after the last F.
         if !m.has(KeepMutants::COPIES_FIRST) {
             if let Some(point) = r3(dir, &mut *reached, m)? {
                 return Ok(Kept::Stopped(point));
             }
         }
-        // K3: checked, then one synced header.
-        let checked = !m.has(KeepMutants::NO_SLOT_CHECK) && !m.has(KeepMutants::BASE_EARLY);
-        if checked && !map.all_present_firm() {
-            let (present, _) = map.figures();
-            return Err(KeepError::NotFirm(format!(
-                "after this run's fetches {present} of {} blocks are present, and some may be \
-                 tentative: every block must be present and firm before the base is the approved \
-                 head. Nothing was written for it; run the rebase again",
-                map.shape().blocks
-            )));
+        // K3: checked again, then one synced header.
+        if checked {
+            if let Some(e) = not_firm(&map, "the held cuts were given up") {
+                return Err(e);
+            }
         }
         k3_header(&mut map, &mut file, record)?;
         if reached(Point::Step(Step::Rebased)).is_break() {
@@ -552,6 +564,21 @@ pub(crate) fn keep_with<D: Dir>(
         return Ok(Kept::Stopped(Point::Step(Step::Removed)));
     }
     Ok(done)
+}
+
+/// K3's check: [`KeepError::NotFirm`] where a block of `map` is absent
+/// or a mark tentative; `cuts` says where the held cuts stand.
+fn not_firm(map: &PresentMap, cuts: &str) -> Option<KeepError> {
+    if map.all_present_firm() {
+        return None;
+    }
+    let (present, _) = map.figures();
+    Some(KeepError::NotFirm(format!(
+        "after this run's fetches {present} of {} blocks are present, and some may be \
+         tentative: every block must be present and firm before the base is the approved \
+         head. Nothing was written for it, and {cuts}; run the rebase again",
+        map.shape().blocks
+    )))
 }
 
 /// K3's header: base := the approved head, no pending cut, the mark
