@@ -459,7 +459,20 @@ there, and the user decides when it merges.
   `demote-switch-first`, `demote-block-absent` and `demote-named-taken`
   (demote's own `--plant`, not serve's). The walk of `--hydrate` has
   eight fetches in flight since PR 2. The M3 notes' "M3.7 PR 2: as
-  built" has the rest.
+  built" has the rest. Since M3.10 (part 1) `skyzfsd rebase` takes
+  `--keep-local` beside `--discard-local` (exactly one): the volume's
+  content kept, every absent block fetched from the old base, the base
+  then the approved head; `--keep-local --abort --yes` rolls a keep back
+  before it gives the held cuts up (2 after). Exit 17 the old base cannot
+  be read, 18 too little free space (before the keep began nothing is
+  changed; while it fetched, the record is kept). Each batch made firm
+  says `keep: batch N firm` on stderr. The record is version 2 (248
+  bytes) for a keep only. The test-hooks build adds `--kill-at-rebase`
+  `fetch:N|firm|batch:N|copies|rebased` (with `--keep-local`) and
+  `abort` (with `--abort`), refusing (2) a point the rebase asked never
+  reaches, and `rebase --plant keep-base-early|keep-evict-early|
+  keep-copies-first|keep-no-slot-check|keep-no-refusal` (keep only). The
+  M3 notes' "M3.10 part 1: as built" has the rest.
   Since M3.9's preparation status is version 28 (`SKYZST28`, 1816
   bytes; 24 to 27 still read): the counts of fills passed through at
   ENOSPC and of the reads answered from them (`cache_enospc_passed`,

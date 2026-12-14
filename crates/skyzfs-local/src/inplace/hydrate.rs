@@ -414,13 +414,19 @@ impl<D: Dir> InPlace<D> {
     /// N3's count of the volume with every block present: its chunks
     /// whole, the copies' bound (or the copies' length, where more) and
     /// the state.
-    fn whole_volume_bytes(&self) -> u64 {
-        let size = self.geometry.size_bytes();
-        let chunk = CHUNK_BLOCKS * BLOCK_SIZE;
-        let image = size.div_ceil(chunk).saturating_mul(chunk);
-        let copies = super::state::default_bound(size).max(self.copies_len);
+    pub(crate) fn whole_volume_bytes(&self) -> u64 {
         let state = self.used_by_kind().map_or(0, |(_, _, state)| state);
-        image.saturating_add(copies).saturating_add(state)
+        super::bound::whole_volume_bytes(self.geometry.size_bytes(), self.copies_len, state)
+    }
+
+    /// The free bytes `rebase --keep-local` needs before it fetches every
+    /// absent block (M3.10, K1), as this store counts them, with
+    /// `allocated` the image's allocated bytes: the same figure the
+    /// command computes offline ([`super::rebase::keep_space`]), which a
+    /// test holds equal to this one.
+    #[cfg(test)]
+    pub(crate) fn keep_free_needed(&self, allocated: u64) -> u64 {
+        super::bound::keep_free_needed(self.whole_volume_bytes(), allocated, self.reserve())
     }
 
     /// The free bytes the walk leaves the foreground above the reserve:

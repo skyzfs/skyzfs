@@ -113,6 +113,7 @@ fn record(disk: &SimDisk) -> Record {
             row: Some(ROW),
         },
         stated: Stated::Operator,
+        start: None,
     }
 }
 
