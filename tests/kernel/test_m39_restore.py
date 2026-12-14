@@ -121,6 +121,21 @@ class Crst(Base):
         self.leg(16, 2, '10', mount_s=30.2, wall_s=29.0)
         self.assertEqual(self.crst()[0], 'FAILED')
 
+    def test_a_wrong_0ms_restore_fails(self):
+        # INFO covers the time only. Planted: a 0 ms leg's failed restore
+        # or unread file left INFO.
+        for kw in ({'rc': '1'}, {'read_ok': '0'}):
+            self.full()
+            self.leg(16, 2, '0', **kw)
+            v, why, _rows = self.crst()
+            self.assertEqual(v, 'FAILED', kw)
+            self.assertTrue(any('c16b0' in w for w in why), why)
+
+    def test_a_rig_fault_at_0ms_is_not_failed(self):
+        self.full()
+        self.leg(16, 2, '0', rc='delay')
+        self.assertEqual(self.crst()[0], 'PASS')
+
     def test_a_slow_0ms_leg_is_info(self):
         # Planted: the pin applied at 0 ms too.
         self.full()
@@ -299,11 +314,19 @@ class Chhalf(HH):
         self.assertEqual(v, 'FAILED', why)
 
     def test_half_of_the_mean_of_the_brackets(self):
-        # Planted: half of the lower bracket only (b = 950: half 475);
-        # the mean is 975, half 487.5.
+        # The leg is held against half the mean (975 / 2 = 488). Planted:
+        # the lower bracket (475) or the higher (500) as the reference.
         self.good(a=1000.0, b=950.0)
         self.cold('hyd', self.steady(11, 480.0))
-        self.assertEqual(self.hh()[0], 'FAILED')
+        v, why, fig = self.hh()
+        self.assertAlmostEqual(fig['ref'], 975.0)
+        self.assertEqual(v, 'NO VERDICT', why)
+        self.assertIn('reached 488 tps', why[0])
+        self.good(a=1000.0, b=1080.0)
+        self.cold('hyd', self.steady(11, 545.0))
+        v, why, fig = self.hh()
+        self.assertEqual(v, 'PASS', why)
+        self.assertIn('reached 520 tps', why[0])
 
     def test_reached_only_after_300s_fails(self):
         # Planted: the window may end after 300 s.
@@ -327,9 +350,11 @@ class Chhalf(HH):
     def test_fallen_back_with_brackets_apart_is_no_verdict(self):
         # A throughput FAILED is not an application error. Planted: the
         # fall-back at t=300 s read as one (FAILED whatever the brackets).
+        # Mean 1250, half 625: the fall-back to 600 FAILs against it, but
+        # 600 is between half the lower (500) and the higher (750).
         self.good(a=1000.0, b=1500.0)
         self.cold('hyd', [(float(t), 800.0) for t in range(11, 200)]
-                  + [(float(t), 400.0) for t in range(200, 431)])
+                  + [(float(t), 600.0) for t in range(200, 431)])
         self.assertEqual(self.hh()[0], 'NO VERDICT')
 
     def test_t0_is_the_restore_not_pgbench(self):
@@ -351,12 +376,60 @@ class Chhalf(HH):
         v, why, _fig = self.hh()
         self.assertEqual(v, 'ERROR', why)
 
-    def test_brackets_apart_is_no_verdict(self):
-        # Planted: 20% allowed.
-        self.good(a=1000.0, b=1150.0)
-        self.cold('hyd', self.steady(11, 600.0))
-        v, why, _fig = self.hh()
+    def test_the_bracket_rule(self):
+        # The lead's rule: PASS at or over half the higher bracket,
+        # FAILED under half the lower, NO VERDICT between, whatever the
+        # spread. Planted: the 10% spread rule, a strict 'over', the
+        # halves swapped.
+        for tps, word in ((650.0, 'PASS'), (649.0, 'NO VERDICT'),
+                          (500.0, 'NO VERDICT'), (499.0, 'FAILED'),
+                          (700.0, 'PASS')):
+            self.good(a=1000.0, b=1300.0)
+            self.cold('hyd', self.steady(11, tps))
+            v, why, _fig = self.hh()
+            self.assertEqual(v, word, (tps, why))
+
+    def test_pass_needs_the_half_rule_too(self):
+        # Lines at half seconds: 400 tps up to t=299.5, then one line at
+        # 300.5 of 30000 tps. No window ending by t=300 s at a line
+        # reaches half (500), yet the window ending at exactly 300 s
+        # holds half of the big line: 893, over half the higher bracket.
+        # The rule asks for both. Planted: the mean at t=300 s alone.
+        self.good()
+        self.cold('hyd', [(t + 0.5, 400.0) for t in range(11, 300)]
+                  + [(300.5, 30000.0)]
+                  + [(t + 0.5, 400.0) for t in range(301, 430)])
+        v, why, fig = self.hh()
+        self.assertGreater(fig['at300'], 650.0)
         self.assertEqual(v, 'NO VERDICT', why)
+
+    def test_the_bracket_rule_either_order(self):
+        # The higher bracket may be the second. Planted: a taken as the
+        # higher.
+        self.good(a=1300.0, b=1000.0)
+        self.cold('hyd', self.steady(11, 600.0))
+        self.assertEqual(self.hh()[0], 'NO VERDICT')
+        self.good(a=1000.0, b=1300.0)
+        self.cold('hyd', self.steady(11, 600.0))
+        self.assertEqual(self.hh()[0], 'NO VERDICT')
+
+    def test_an_error_stays_error_with_brackets_apart(self):
+        # Planted: the bracket rule looked at before the leg's ERROR.
+        for kw in ({'pg_start': 'failed'}, {'guard': '1'}):
+            self.good(a=1000.0, b=1500.0)
+            self.cold('hyd', self.steady(11, 100.0), **kw)
+            self.assertEqual(self.hh()[0], 'ERROR', kw)
+        self.good(a=1000.0, b=1500.0)
+        self.cold('hyd', self.steady(11, 900.0, end=120))
+        self.assertEqual(self.hh()[0], 'ERROR')
+
+    def test_an_unread_file_fails(self):
+        # cold_word's read_ok rule. Planted: the rule removed.
+        self.good()
+        self.cold('hyd', self.steady(11, 600.0), read_ok='0')
+        v, why, _fig = self.hh()
+        self.assertEqual(v, 'FAILED', why)
+        self.assertIn('not read', why[0])
 
     def test_brackets_within_10_percent_judge(self):
         self.good(a=1000.0, b=1090.0)
@@ -442,12 +515,24 @@ class Chhalf(HH):
         self.cold('hyd', self.steady(11, 600.0), failed=2)
         self.assertEqual(self.hh()[0], 'FAILED')
 
-    def test_nohyd_is_info(self):
-        # Planted: the leg without --hydrate judged too.
+    def test_nohyds_throughput_is_info(self):
+        # Planted: the leg without --hydrate judged on its throughput.
         self.good()
-        self.cold('nohyd', self.steady(11, 10.0), pgbench_rc='1')
+        self.cold('nohyd', self.steady(11, 10.0))
         self.cold('hyd', self.steady(11, 600.0))
         self.assertEqual(self.hh()[0], 'PASS')
+
+    def test_nohyds_correctness_is_judged(self):
+        # INFO covers throughput only. Planted: nohyd's application
+        # error, failed restore or unread file left INFO.
+        for kw in ({'pgbench_rc': '1'}, {'rc': '1'}, {'read_ok': '0'},
+                   {'failed': 3}):
+            self.good()
+            self.cold('nohyd', self.steady(11, 600.0), **kw)
+            self.cold('hyd', self.steady(11, 600.0))
+            v, why, _fig = self.hh()
+            self.assertEqual(v, 'FAILED', kw)
+            self.assertTrue(why[0].startswith('nohyd:'), why)
 
     def test_no_plan_is_error(self):
         self.assertEqual(self.hh()[0], 'ERROR')
@@ -564,6 +649,28 @@ class Sweep(HH):
         # The walk's own fetches (128 MiB/s in the fixture) apart from
         # the blocks made local (256). Planted: one shown for the other.
         self.assertIn('| 270 | 128.0 | 256.0 |', text)
+
+    def test_a_sweep_leg_that_fell_back_reads_failed_in_its_note(self):
+        # The leg's own word (INFO, in its note) holds the mean at t=300 s
+        # too. Planted: cold_word without the rule on the mean at 300 s.
+        self.three()
+        self.cold('sw128', [(float(t), 800.0) for t in range(11, 200)]
+                  + [(float(t), 400.0) for t in range(200, 431)])
+        legs = {r['rate']: r for r in self.sweep()[2]['legs']}
+        self.assertEqual(legs[128]['word'], 'FAILED')
+        self.assertIn('at t=300 s is 400', legs[128]['why'])
+        self.assertEqual(self.sweep()[0], 'INFO')
+
+    def test_a_sweep_legs_application_error_fails(self):
+        # INFO covers throughput only. Planted: the sweep always INFO.
+        self.three()
+        self.cold('sw128', self.steady(11, 700.0), pgbench_rc='2')
+        write(os.path.join(self.out, 'courses.txt'), 'chsweep\n')
+        rc, v, _text = self.judge()
+        self.assertEqual((rc, v['chsweep']), (1, 'FAILED'))
+        self.cold('sw128', self.steady(11, 700.0), read_ok='0')
+        rc, v, _text = self.judge()
+        self.assertEqual((rc, v['chsweep']), (1, 'FAILED'))
 
     def test_no_plan_is_error(self):
         write(os.path.join(self.out, 'courses.txt'), 'chsweep\n')

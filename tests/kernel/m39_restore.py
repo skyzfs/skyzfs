@@ -14,8 +14,10 @@ end. The pin: every repetition at every size at the 10 ms origin within
           or the time passed 30 s,
   PASS    otherwise.
 The course is FAILED where a leg is, else ERROR where a leg is or fewer
-legs than planned ran at a size, else PASS. The 0 ms legs, the blocks
-fetched and the import's time are INFO.
+legs than planned ran at a size, else PASS. The 0 ms legs' times, the
+blocks fetched and the import's time are INFO; INFO covers the time only:
+a 0 ms leg whose restore ended non-zero or whose file was not read makes
+the course FAILED too.
 
 chhalf, half the hydrated tpcb throughput within 5 min at a 10 ms origin.
 The reference is the mean tps of two brackets of tpcb on the source
@@ -28,21 +30,28 @@ the reference, and the 30 s mean ending at t=300 s is too (it has not
 fallen back). A progress line's tps covers the time since the line
 before (pgbench's own rule); time that no line covers counts 0
 transactions. The course is
-  FAILED     where the cold leg's restore ended non-zero, the restored
-             file could not be read, pgbench failed (rc, failed
-             transactions or an error line), no window reached half by
-             t=300 s, or the mean at t=300 s is under half;
+  FAILED     where a cold leg's restore (hyd's or nohyd's) ended
+             non-zero, its restored file could not be read, or its
+             pgbench failed (rc, failed transactions or an error line),
+             whatever the brackets; or where hyd's 30 s mean at t=300 s
+             is under half the LOWER bracket;
   ERROR      where a bracket did not measure, postgres did not start on
              the restored pool, the disk guard ended the leg, or the
              progress did not reach t=300 s;
-  NO VERDICT where the brackets differ by more than 10% of their mean;
   INFO       where the leg ran at another rate than 128 (an application
              error is still FAILED);
-  PASS       otherwise.
-An application error on the cold leg is FAILED whatever the brackets.
-The leg `nohyd` (no --hydrate) is INFO. --hydrate=256 is INFO (chsweep):
-on a slow arm64 runner its walk took the local disk the foreground needed
-and half was reached only at t=369 s (run 49162345555).
+  PASS       where hyd passes against the brackets' mean (half reached by
+             t=300 s and the mean at t=300 s at least half) and its mean
+             at t=300 s is at least half the HIGHER bracket;
+  NO VERDICT otherwise (between the halves of the two brackets).
+The bracket rule is the lead's: it replaced the 10% spread, which is
+reported. The leg `nohyd` (no --hydrate) is INFO for its throughput.
+--hydrate=256 is INFO (chsweep): on a slow arm64 runner its walk took
+the local disk the foreground needed and half was reached only at
+t=369 s (run 49162345555).
+
+chsweep is INFO for its throughput; a leg whose restore ended non-zero,
+whose file was not read, or whose pgbench failed makes it FAILED.
 
 The judge exits 1 where a course is FAILED, else 2 where one is ERROR,
 else 0 (PASS or NO VERDICT).
@@ -106,6 +115,21 @@ def crst_leg_word(leg):
     return 'PASS', f'{ns / 1e9:.2f} s'
 
 
+def crst_broken(leg):
+    """Why the leg's restore is wrong (a correctness failure, judged at
+    every delay), or None: the restore ended non-zero, or the restored
+    dataset's file was not read. A leg the rig could not set up is not
+    one."""
+    rc = leg.get('rc')
+    if rc is None or rc in ('setup', 'delay'):
+        return None
+    if rc != '0':
+        return f"the restore ended {rc}: {leg.get('err', '')}"
+    if leg.get('read_ok') != '1':
+        return 'restored, but a file of the dataset was not read'
+    return None
+
+
 def crst_legs(out):
     """One dict a leg of crst/."""
     d = os.path.join(out, 'crst')
@@ -136,7 +160,7 @@ def crst_legs(out):
             'fetches': mp.num(st.get('cache_fetches')),
             'import_s': (imp[1] - imp[0]) / 1e9 if imp else None,
             'rewrite_s': (rew[1] - rew[0]) / 1e9 if rew else None,
-            'word': word, 'why': why,
+            'word': word, 'why': why, 'broken': crst_broken(leg),
             'measured': leg.get('rc') == '0' and leg.get('read_ok') == '1'
             and mp.num(leg.get('mount_ns')) is not None,
         })
@@ -178,6 +202,11 @@ def crst_judge(out):
                                    if g['rewrite_s'] is not None]),
             }
             if delay != PIN_DELAY_MS:
+                # INFO covers the time only: a wrong restore is FAILED.
+                for g in mine:
+                    if g['broken']:
+                        words.append('FAILED')
+                        why.append(f"{g['name']}: FAILED {g['broken']}")
                 continue
             for g in mine:
                 words.append(g['word'])
@@ -416,6 +445,13 @@ def cold_word(r, ref):
                     f't={hit[0]:.0f} s; {at300:.0f} at t={BY_S:.0f} s')
 
 
+def app_failed(word, why):
+    """A cold leg's FAILED that is about correctness (the restore, the
+    file, pgbench's application error), not throughput: judged on every
+    leg, INFO ones included."""
+    return word == 'FAILED' and not why.startswith(THROUGHPUT)
+
+
 def chhalf_judge(out):
     """(verdict, reasons, figures)."""
     plan = mp.read_tsv(os.path.join(out, 'chhalf', 'plan.tsv'))
@@ -437,8 +473,10 @@ def chhalf_judge(out):
     nw, nwhy = cold_word(nohyd, ref if ref and ref > 0 else None)
     fig['hyd_word'], fig['hyd_why'] = hw, hwhy
     fig['nohyd_word'], fig['nohyd_why'] = nw, nwhy
-    if hw == 'FAILED' and not hwhy.startswith(THROUGHPUT):
+    if app_failed(hw, hwhy):
         return 'FAILED', [f'hyd: {hwhy}'] + why, fig
+    if app_failed(nw, nwhy):
+        return 'FAILED', [f'nohyd: {nwhy}'] + why, fig
     if plan.get('rate') != JUDGED_RATE:
         return 'INFO', [f"hyd ran at --hydrate={plan.get('rate')}: chhalf "
                         f'is judged at {JUDGED_RATE} only; it would read '
@@ -447,12 +485,25 @@ def chhalf_judge(out):
         return 'ERROR', why or ['no reference tps'], fig
     if hw == 'ERROR':
         return 'ERROR', [f'hyd: {hwhy}'], fig
-    if spread is None or spread > BRACKET_SPREAD:
-        return 'NO VERDICT', [
-            f'the brackets differ by {mp.fmt((spread or 0) * 100)}% of '
-            f'their mean (over {BRACKET_SPREAD * 100:.0f}%); hyd would '
-            f'read {hw}: {hwhy}'], fig
-    return hw, [f'hyd: {hwhy}'], fig
+    return bracket_verdict(hw, hwhy, hyd, a, b, fig)
+
+
+def bracket_verdict(hw, hwhy, hyd, a, b, fig):
+    """The lead's bracket rule: PASS where the leg passed against the
+    mean of the brackets and its 30 s mean at t=300 s is at least half
+    the higher bracket; FAILED where that mean is under half the lower;
+    NO VERDICT between."""
+    hi, lo = max(a, b), min(a, b)
+    at300 = window_mean(hyd['ivs'], hyd['t0'] + BY_S)
+    fig['at300'], fig['half_hi'], fig['half_lo'] = at300, HALF * hi, HALF * lo
+    said = (f'hyd: {hwhy}; the 30 s mean at t={BY_S:.0f} s is '
+            f'{at300:.0f}, half of the higher bracket {HALF * hi:.0f}, of '
+            f'the lower {HALF * lo:.0f}')
+    if hw == 'PASS' and at300 >= HALF * hi:
+        return 'PASS', [said], fig
+    if at300 < HALF * lo:
+        return 'FAILED', [said], fig
+    return 'NO VERDICT', [said + ': between the two'], fig
 
 
 def sweep_judge(out):
@@ -483,7 +534,14 @@ def sweep_judge(out):
         legs.append(r)
     fig = {'plan': plan, 'a': a, 'b': b, 'ref': ref, 'spread': spread,
            'legs': legs}
-    return 'INFO', [w for w in (wa, wb) if w], fig
+    why = [w for w in (wa, wb) if w]
+    # INFO covers the throughput only: a wrong restore or an application
+    # error on any leg is FAILED.
+    bad = [f"sw{r['rate']}: {r['why']}" for r in legs
+           if app_failed(r['word'], r['why'])]
+    if bad:
+        return 'FAILED', bad + why, fig
+    return 'INFO', why, fig
 
 
 def lat_cell(lat, k):
@@ -592,9 +650,11 @@ def chhalf_md(verdict, why, fig):
           f"Reference (the source served complete, 0 ms): bracket a "
           f"{mp.fmt(fig.get('a'), 0)} tps, bracket b "
           f"{mp.fmt(fig.get('b'), 0)} tps, mean {mp.fmt(fig.get('ref'), 0)}"
-          f", spread {mp.fmt((fig.get('spread') or 0) * 100)}% "
-          f"(over {BRACKET_SPREAD * 100:.0f}%: no verdict); half "
-          f"{mp.fmt(fig['ref'] * HALF if fig.get('ref') else None, 0)}.",
+          f", spread {mp.fmt((fig.get('spread') or 0) * 100)}%; half of "
+          f"the mean "
+          f"{mp.fmt(fig['ref'] * HALF if fig.get('ref') else None, 0)}"
+          f", of the higher bracket {mp.fmt(fig.get('half_hi'), 0)}, of the "
+          f"lower {mp.fmt(fig.get('half_lo'), 0)}.",
           '', '| leg | word | 30 s mean at t=300 s | best 30 s mean by '
           't=300 s | walk fetched / made local MiB/s | hydrate (last) at '
           'promotion t | tps '
