@@ -28,7 +28,11 @@ in order (each has its test in test_m39_course_wonly.py):
   own error (rig_error); the store down under 600 s; no status read; no
   writer counts; a writer that ended other than 0 or met ENOSPC of the
   pool (the pool too small: the rig's sizing); the runner disk under
-  the guard at the leg's end (free_end under guard_bytes).
+  the guard at the leg's end (free_end under guard_bytes); a leg not
+  built as the others were (the lead's ruling on #281: every leg a fresh
+  volume of its own in object storage, cloned from one snapshot): no
+  remote_volume or from_snapshot recorded, a remote_volume another leg
+  of OUT has too, or a from_snapshot other than another leg's.
 - FAILED (against the daemon): held_max at or above the depth (every tag
   taken: the pin held_max < depth); the pool not ONLINE and healthy
   after a scrub; not resumed: the `zpool sync` begun when the store
@@ -304,7 +308,29 @@ def rate(rows, lo, hi):
     return (b - a) / mp.MIB / ((hi - lo) / 1000)
 
 
-def facts(leg, polls, rows):
+def built_same(legs):
+    """{run: the rig's error or None}: every leg a volume of its own in
+    object storage (remote_volume), all cloned from one snapshot
+    (from_snapshot)."""
+    out = {}
+    for name, leg in legs.items():
+        vol, snap = leg.get('remote_volume'), leg.get('from_snapshot')
+        if not vol or not snap:
+            out[name] = 'the leg recorded no fresh volume (remote_volume, from_snapshot)'
+            continue
+        same = sorted(o for o, other in legs.items() if o != name and other.get('remote_volume') == vol)
+        other_snaps = sorted({other.get('from_snapshot') for o, other in legs.items()
+                              if o != name and other.get('from_snapshot') not in (None, snap)})
+        if same:
+            out[name] = f"the leg shares its volume {vol} with {', '.join(same)}"
+        elif other_snaps:
+            out[name] = f"the leg was cloned from {snap}, another from {', '.join(other_snaps)}"
+        else:
+            out[name] = None
+    return out
+
+
+def facts(leg, polls, rows, built=None):
     down, back = mp.num(leg.get('down_ms')), mp.num(leg.get('back_ms'))
     up = mp.num(leg.get('up_ms'))
     end = mp.num(leg.get('writer_end_ms'))
@@ -327,6 +353,7 @@ def facts(leg, polls, rows):
         'held_polls': sum(1 for r in polls if down is not None and up is not None and down < r.get('ms', 0) <= up
                           and (mp.num(r.get('s', {}).get('cache_writes_held')) or 0) > 0),
         'disk': mp.disk_short(leg),
+        'built': built,
         'pb_down': grew(polls, 'cache_past_bound', down, up),
         'writer': bool(rows),
         'writer_rc': leg.get('writer_rc'),
@@ -356,6 +383,8 @@ def rules(f):
         errors.append(f['outage'])
     if f['disk']:
         errors.append(f['disk'])
+    if f['built']:
+        errors.append(f['built'])
     if f['wh'] is None or f['pb'] is None or f['hm'] is None:
         errors.append('no status read')
     if not f['writer']:
@@ -421,14 +450,17 @@ def used(r):
 def runs(out):
     found = []
     names = sorted(x for x in os.listdir(out) if x.startswith('wonly-')) if os.path.isdir(out) else []
+    legs = {n: mp.read_tsv(os.path.join(out, n, 'leg.tsv')) for n in names}
+    legs = {n: leg for n, leg in legs.items() if leg}
+    built = built_same(legs)
+    # In the order the legs ran.
+    names = sorted(legs, key=lambda n: (mp.num(legs[n].get('leg_index')) or 0, n))
     for name in names:
         d = os.path.join(out, name)
-        leg = mp.read_tsv(os.path.join(d, 'leg.tsv'))
-        if not leg:
-            continue
+        leg = legs[name]
         polls = mp.read_polls(os.path.join(d, 'polls.jsonl'))
         rows = read_writer(os.path.join(d, 'writer.tsv'))
-        f = facts(leg, polls, rows)
+        f = facts(leg, polls, rows, built.get(name))
         bound, fs = mp.num(leg.get('bound')), mp.num(leg.get('fs_bytes'))
         start, down, up, back = (mp.num(leg.get(k)) for k in ('writer_ms', 'down_ms', 'up_ms', 'back_ms'))
         # cache_hold as the status prints it (`none`, `enospc`, ...).
@@ -460,7 +492,8 @@ def runs(out):
                         f"{mp.fmt(f['after_back'] / mp.MIB if f['after_back'] is not None else None, 0)} MiB after"),
             'pool': f"{leg.get('pool_health', 'n/a')}; {leg.get('pool_scan', 'n/a')}",
             'verdict': verdict(f),
-            'notes': f"writer {leg.get('writer', 'files')} rc {leg.get('writer_rc', '?')}, freeing at the start "
+            'notes': f"leg {leg.get('leg_index', '?')}, volume {leg.get('remote_volume', 'n/a')} cloned from "
+                     f"{leg.get('from_snapshot', 'n/a')}; writer {leg.get('writer', 'files')} rc {leg.get('writer_rc', '?')}, freeing at the start "
                      f"{leg.get('freeing_start', 'n/a')} and at the stop {leg.get('freeing_down', 'n/a')}, "
                      f"{f['errors']} write errors"
                      f"{' (last: ' + f['last_error'] + ')' if f['last_error'] else ''}; least free of the "

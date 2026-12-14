@@ -53,7 +53,8 @@ class Judge(unittest.TestCase):
               'pool_health': 'ONLINE', 'pool_state': "pool 'm39' is healthy",
               'pool_errors': 'errors: No known data errors',
               'pool_scan': 'scrub repaired 0B in 00:03:10 with 0 errors on Sun Dec 13 10:00:00 2026',
-              'serve_rc': 0, 'detach_rc': 0, 'export_rc': 0}
+              'serve_rc': 0, 'detach_rc': 0, 'export_rc': 0, 'leg_index': 1 if depth == 256 else 2,
+              'remote_volume': f'm39-wonly-{depth}', 'from_snapshot': 'm39-t1'}
         kv.update(leg or {})
         write(os.path.join(d, 'leg.tsv'), ''.join(f'{k}\t{v}\n' for k, v in kv.items() if v is not None))
         if polls:
@@ -191,6 +192,42 @@ class Judge(unittest.TestCase):
         self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down writes_held_max '
                                                   'grew 4, 0 statuses with a write held, past_bound grew 0'),
                         self.verdict())
+
+    # -- every leg built the same way: a fresh volume, one snapshot
+
+    def test_legs_each_a_fresh_volume_of_one_snapshot_pass(self):
+        self.run_(depth=256)
+        self.run_(depth=64)
+        self.assertEqual((self.verdict(256), self.verdict(64)), ('PASS', 'PASS'))
+        self.assertEqual([r['run'] for r in cw.runs(self.out)], ['256', '64'])
+
+    def test_a_leg_with_no_fresh_volume_recorded_is_an_error(self):
+        self.run_(depth=256, leg={'remote_volume': None})
+        self.assertEqual(self.verdict(256), 'ERROR the leg recorded no fresh volume (remote_volume, from_snapshot)')
+        self.run_(depth=64, leg={'from_snapshot': None})
+        self.assertTrue(self.verdict(64).startswith('ERROR the leg recorded no fresh volume'), self.verdict(64))
+
+    def test_two_legs_on_one_volume_are_an_error(self):
+        self.run_(depth=256, leg={'remote_volume': 'm39-src'})
+        self.run_(depth=64, leg={'remote_volume': 'm39-src'})
+        self.assertEqual(self.verdict(256), 'ERROR the leg shares its volume m39-src with wonly-64')
+        self.assertEqual(self.verdict(64), 'ERROR the leg shares its volume m39-src with wonly-256')
+
+    def test_legs_cloned_from_two_snapshots_are_an_error(self):
+        self.run_(depth=256)
+        self.run_(depth=64, leg={'from_snapshot': 'm39-t2'})
+        self.assertEqual(self.verdict(256), 'ERROR the leg was cloned from m39-t1, another from m39-t2')
+        self.assertEqual(self.verdict(64), 'ERROR the leg was cloned from m39-t2, another from m39-t1')
+
+    def test_the_default_order_is_256_then_64_and_can_be_given(self):
+        sh = os.path.join(HERE, 'm39-course-wonly.sh')
+        prog = 'whole() { :; }; HERE=.; WORK=/x; . "$1"; echo "$WONLY_DEPTHS"'
+        env = {k: v for k, v in os.environ.items() if not k.startswith('M39_')}
+        got = subprocess.run(['bash', '-c', prog, 'bash', sh], capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(got.stdout.strip(), '256 64')
+        env['M39_WONLY_DEPTHS'] = '64,128'
+        got = subprocess.run(['bash', '-c', prog, 'bash', sh], capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(got.stdout.strip(), '64 128')
 
     def test_grew(self):
         polls = [{'ms': 1, 's': {'k': '2'}}, {'ms': 5, 's': {'k': '3'}}, {'ms': 9, 's': {'k': '7'}}]

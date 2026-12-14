@@ -4,12 +4,17 @@
 # `wonly` after the seed; judged by m39_course_wonly.py (`m39_pilot.py
 # judge OUT --course wonly`).
 #
-# A cache volume of the source's head at the least bound this node
-# allows (the probe's words), served at each depth of M39_WONLY_DEPTHS
-# in turn (64 then 256), each on a volume and a file system of its own,
-# the device deleted (`skyzfsd detach`) between. No test hook and no
-# plant: the volume is as `create --cache-of-head --bound` makes it,
-# with eviction allowed, and the node's zfs_dirty_data_max as it is.
+# Each depth of M39_WONLY_DEPTHS in turn (256 then 64 by default) runs
+# on a leg built the same way, so that no result depends on the order (the
+# lead's ruling on #281): a fresh volume in a new directory on a new file
+# system, which is a new volume in object storage (its own prefix,
+# m39-wonly-..., `skyzfsd clone` of the snapshot T that the publish phase
+# published of the seed, at the least bound this node allows: the
+# probe's words), the same warm steps, and the device deleted (`skyzfsd
+# detach`) after it. No leg reads anything another leg wrote. No test
+# hook and no plant: the volume is as `skyzfsd clone --bound` makes it,
+# with eviction allowed, and the node's zfs_dirty_data_max as it is. The
+# course needs the phases seed and publish before it.
 #
 # Why a small file system: with the store stopped nothing written is
 # committed, so nothing written can be evicted. Once used passes the
@@ -63,7 +68,7 @@
 # The names m39-pilot.sh sets are not visible to the linter here.
 # shellcheck disable=SC2153
 
-WONLY_DEPTHS=${M39_WONLY_DEPTHS:-64 256}
+WONLY_DEPTHS=${M39_WONLY_DEPTHS:-256 64}
 WONLY_DEPTHS=${WONLY_DEPTHS//,/ }
 WONLY_UP_S=${M39_WONLY_UP_S:-15}
 WONLY_OUTAGE_S=${M39_WONLY_OUTAGE_S:-600}
@@ -84,8 +89,9 @@ WONLY_DATA=$WORK/wonly-data
 WONLY_WPID=""; WONLY_STOP=""; WONLY_WRC=""
 
 course_wonly() {
-    local d=$OUT/wonly least dirty floor fs depth
+    local d=$OUT/wonly least dirty floor fs depth n=0
     mkdir -p "$d"
+    [ -n "$T" ] || { phase_fail wonly "no published snapshot of the seed (the course needs the phase publish)"; return 1; }
     store_delay 0 > /dev/null 2>&1 || true
     least=$(least_bound "$d/probe.out") \
         || { phase_fail wonly "the probe named no least bound: $(tail -n 2 "$d/probe.out")"; return 1; }
@@ -94,7 +100,8 @@ course_wonly() {
     fs=$(( (least + floor + (WONLY_MARGIN_MB << 20) + (1 << 20) - 1) >> 20 << 20 ))
     printf '%s\t%s\n' least "$least" dirty_data_max "$dirty" floor "$floor" fs_bytes "$fs" > "$d/bound.tsv"
     for depth in $WONLY_DEPTHS; do
-        wonly_leg "$depth" "$least" "$fs" "$floor" || true
+        n=$((n + 1))
+        wonly_leg "$depth" "$least" "$fs" "$floor" "$n" || true
     done
 }
 # The small file system's teardown (and the writer's, if left).
@@ -145,14 +152,15 @@ wonly_writer_stop() {
     fi
     WONLY_WPID=""
 }
-# DEPTH LEAST FS FLOOR
+# DEPTH LEAST FS FLOOR N
 wonly_leg() {
     local depth=$1 least=$2 fs=$3 cvol=$WONLY_MNT/vol t0 rc xrc label=wonly-$1 props
     [ "$WONLY_WRITER" = files ] || label=wonly-$WONLY_WRITER-$1
     local d=$OUT/$label
-    local leg=$d/leg.tsv
+    local leg=$d/leg.tsv remote=m39-$label
     mkdir -p "$d"
-    printf '%s\t%s\n' kind wonly writer "$WONLY_WRITER" depth "$depth" least "$least" bound "$least" fs_bytes "$fs" floor "$4" \
+    printf '%s\t%s\n' kind wonly writer "$WONLY_WRITER" leg_index "$5" remote_volume "$remote" from_snapshot "$T" \
+        depth "$depth" least "$least" bound "$least" fs_bytes "$fs" floor "$4" \
         outage_s "$WONLY_OUTAGE_S" resume_limit_s "$WONLY_RESUME_S" \
         dirty_data_max "$(cat /sys/module/zfs/parameters/zfs_dirty_data_max)" > "$leg"
     # The disk: the small file system's file grows to its size.
@@ -165,11 +173,11 @@ wonly_leg() {
         printf 'rig_error\tthe small file system could not be made\n' >> "$leg"
         phase_fail "$label" "the small file system"; return 1
     fi
-    if ! lim 180 "$SKYZFSD" create --dir "$cvol" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
-        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume m39-src --cache-of-head --bound "$least" \
-        > "$d/create.out" 2>&1; then
-        printf 'rig_error\tcreate --cache-of-head: %s\n' "$(tail -n 1 "$d/create.out")" >> "$leg"
-        phase_fail "$label" "create --cache-of-head --bound $least: $(tail -n 2 "$d/create.out")"; return 1
+    if ! lim 300 "$SKYZFSD" clone --dir "$cvol" --run-dir "$RUN" --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" \
+        --volume "$remote" --from m39-src --snapshot "$T" --bound "$least" > "$d/create.out" 2>&1; then
+        printf 'rig_error\tclone: %s\n' "$(tail -n 1 "$d/create.out")" >> "$leg"
+        phase_fail "$label" "clone --volume $remote --snapshot $T --bound $least: $(tail -n 2 "$d/create.out")"
+        cleanup_wonly; return 1
     fi
     if ! serve_depth "$label" "$cvol" "$depth" "$leg"; then
         printf 'rig_error\tserve --depth %s: %s\n' "$depth" "$(tail -n 1 "$OUT/serve-$label.err")" >> "$leg"
@@ -178,7 +186,8 @@ wonly_leg() {
     fi
     poll_start "$d/polls.jsonl" "$cvol" "$RUN" 1 "$cvol/home.img" "$WONLY_MNT"
     devlinks m39
-    if ! lim 600 zpool import -d "$WORK/m39-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
+    # -f: the snapshot is of the pool imported (by this host).
+    if ! lim 600 zpool import -f -d "$WORK/m39-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
         printf 'rig_error\tthe import: %s\n' "$(tail -n 1 "$d/import.txt")" >> "$leg"
         poll_stop; serve_down; cleanup_wonly
         phase_fail "$label" "import: $(tail -n 2 "$d/import.txt")"; return 1
