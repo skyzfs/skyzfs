@@ -1082,6 +1082,6 @@ These are testing's figures as sent to the lead, on GitHub-hosted 26.04 runners 
 | arm64 64 | 10/64 | 2 (+2) | 157 (+62) | 927 s | 365 s | PASS |
 | arm64 256 | 13/256 | 9 (+0) | 113 (+25) | 204 s | 6.9 s | INFO, reads stall first |
 
-`held_max` stayed at 10 to 18 in every run, at depth 64 and 256 alike: the depth is never the limit. The depth cap 256 is still not shown safe (a hold at 256 was not reached; 256 always ran second on a fresh volume, so one run with it first is owed), and nothing here raises the cap or the floor of 64. The wrong-write-only judge counted holds after the store returned; fixed in `aa1f1bb5`.
+`held_max` stayed at 10 to 18 in every run, at depth 64 and 256 alike: the depth is never the limit. Run second, depth 256 never reached a hold (reads stalled first); run first on a fresh volume (amd64, run 49180726755, one run) it did: `held_max` 10/256, `writes_held_max` 2 (+2 with the store down), `past_bound` 52 (+41), oldest hold 790 s, resume 235 s, no reads waited, pool ONLINE with a clean scrub. So the stalls came from leg order, not from the depth. The cap 256 rests on that one run on one image (arm64 not run first); nothing here raises the cap or the floor of 64. The wrong-write-only judge counted holds after the store returned; fixed in `aa1f1bb5`.
 
 **Cost.** One full-length job is 30 to 77 runner-minutes by course; the pilot's 137 runner-minutes included the CI the push starts.
