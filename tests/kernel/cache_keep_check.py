@@ -127,9 +127,11 @@ whole read, as cache_kevict_check.py's reader writes it):
    it, ru-killed-row.txt and ru-rolled.txt), ru_head_moved (ru2-wait.tsv:
    head_moved, nothing uploaded), ru_head_kept (ru2-end-status.txt,
    ru2-row-after.txt: nothing uploaded, head still the approved one).
-   Control ctl_ru_widened (PLANTS rule): ru_head_kept's rule on
-   ctl-rule-end-status.txt and ctl-rule-row-after.txt against
-   ctl-rule-rolled.txt.
+   No control: the plan's (the narrow rule widened to any row, a judge
+   plant) was built as a unit test's defect only (check.rs's
+   JudgeMutants::ROW_NOT_COMPARED, caught by its tests), with no
+   `--plant` a rig could ask for (#285's "For testing's rigs"); a line
+   that could only ever wait is not in the table.
 6. kkeep-cost. INFO only, no pin, no control. For each row kc_SIZE_LOAD
    (1g and 8g, idle and load): kc_SIZE_LOAD-status.txt at the fixed stop
    time (kc_SIZE_LOAD-time.tsv, stop_s COST_STOP_S, size_bytes): whether
@@ -199,10 +201,11 @@ KILLS = (('record', 'before_r3'), ('begun', 'before_r3'), ('fetch:1', 'before_r3
 #    tuple: all of them are run together; base_early is K3 before K2's
 #    last block with K3's slot check switched off as well). From #285:
 #    keep.rs's Plant (keep-base-early switches K3's check off itself);
-#    keep-no-refusal is the free-space refusal's (K1) removed. No plant
-#    widens the judge's narrow rule: `rule` waits for one.
+#    keep-no-refusal is the free-space refusal's (K1) removed. The judge's
+#    narrow rule widened is a unit test's defect only (kkeep-rule has no
+#    control).
 PLANTS = {'base_early': ('keep-base-early',), 'evict_early': ('keep-evict-early',),
-          'copies_first': ('keep-copies-first',), 'refuse': ('keep-no-refusal',), 'rule': None}
+          'copies_first': ('keep-copies-first',), 'refuse': ('keep-no-refusal',)}
 # 5. The words each refusal (REFUSALS, the kills' start and re-run, the
 #    dry run) must print, on its standard error or output. None: the exit
 #    and the files are judged and the line reads WAITING for the words.
@@ -939,21 +942,22 @@ def judge_kill_row(f, spec, point, phase):
         lines.append(waits or refusal(f, f'{s}_abort', 2, spec.words.get('kx_abort_past'), premise=killed))
     if phase == 'abort':
         return lines
-    premise = killed
+    premise, stop = killed, f'{s}-stop-read'
     if phase == 'before_r3':
-        # The abort's arm done, the keep killed again at the point: the
-        # re-run's arm takes up that begun record.
+        # The abort's arm done, the re-run's arm on a fresh volume (S-r)
+        # in the stop: the keep killed at the point there, and the re-run
+        # takes up that begun record. Its bytes are S-r's at the stop.
         again = judge_killed(f, f'{s}_killed_again', f'{s}_kill2', point)
         resumed = judge_resumed(f, f'{s}_resumed', s, again)
         other = refusal(f, f'{s}_other_onto', 2, spec.words.get('kx_other_onto'), premise=resumed)
         lines += [again, resumed, other]
-        premise = resumed
+        premise, stop = resumed, f'{s}-r-stop-read'
     if phase == 'done':
         rerun = refusal(f, f'{s}_rerun', 12, spec.words.get('kx_again'), premise=killed)
     else:
         rerun = judge_rerun(f, f'{s}_rerun', premise)
     lines.append(rerun)
-    lines.append(judge_reads_as(f, f'{s}_bytes', f'{s}-read', f'{s}-stop-read') if ok_premise(rerun) else
+    lines.append(judge_reads_as(f, f'{s}_bytes', f'{s}-read', stop) if ok_premise(rerun) else
                  (f'{s}_bytes', 'ERROR', f'not reached: {rerun[0]} reads {rerun[1]}'))
     return lines
 
@@ -1192,14 +1196,6 @@ def judge_kkeep_rule(f, spec):
         wrong, why = head_kept(f, 'ru2-', h2)
         lines.append(('ru_head_kept', 'ERROR', why) if why else ('ru_head_kept', 'FAILED', '; '.join(wrong)) if wrong
                      else ('ru_head_kept', 'ok', f'nothing uploaded, head still {h2[:16]}'))
-    key = 'ctl_ru_widened'
-    waits = blocked_plant(f, key, spec, 'rule')
-    if waits:
-        lines.append(waits)
-    else:
-        wrong, why = head_kept(f, 'ctl-rule-', f.head('ctl-rule-rolled.txt'))
-        lines.append((key, 'ERROR', f'not reached: {why}') if why else (key, 'CAUGHT', '; '.join(wrong)) if wrong
-                     else (key, 'FAILED', 'the planted rule uploaded nothing and head stayed: the pin does not see it'))
     return lines
 
 
@@ -1272,8 +1268,7 @@ def expected(name, spec):
     elif name == 'kkeep-refuse':
         keys = tuple(REFUSALS) + ('kr_abort_under_way', 'kr_enospc', 'ctl_kr_refusal')
     elif name == 'kkeep-rule':
-        keys = ('ru_keep', 'ru_moved', 'ru_stops_again', 'ru_ready', 'ru_head_moved', 'ru_head_kept',
-                'ctl_ru_widened')
+        keys = ('ru_keep', 'ru_moved', 'ru_stops_again', 'ru_ready', 'ru_head_moved', 'ru_head_kept')
     elif name == 'kkeep-cost':
         return tuple((k, 'INFO') for row in COST_ROWS for k in (row, f'{row}_batches'))
     else:

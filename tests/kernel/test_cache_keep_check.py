@@ -64,7 +64,7 @@ FILLED = ck.Spec(
     kills=(('record', 'before_r3'), ('begun', 'before_r3'), ('fetch:1', 'before_r3'), ('firm', 'before_r3'),
            ('copies', 'r3_on'), ('rebased', 'r3_on'), ('removed', 'done'), ('abort', 'abort')),
     plants={'base_early': ('keep-base-early', 'keep-k3-unchecked'), 'evict_early': ('keep-evict-early',),
-            'copies_first': ('keep-copies-first',), 'refuse': ('keep-refuse-unchecked',), 'rule': ('rule-any-row',)},
+            'copies_first': ('keep-copies-first',), 'refuse': ('keep-refuse-unchecked',)},
     words=FILLED_WORDS)
 REAL = ck.Spec()
 
@@ -254,6 +254,7 @@ class Course:
             w(f'{s}_kill2.out', '')
             w(f'files-{s}-resume.txt', 'home.img\npresent.map\nrebase.record\nvolume.start\n')
             self.refusal(f'{s}_other_onto', 2, FILLED_WORDS['kx_other_onto'])
+            self.read(f'{s}-r-stop-read', 6)
         if phase == 'done':
             self.refusal(f'{s}_rerun', 12, FILLED_WORDS['kx_again'])
         else:
@@ -311,9 +312,6 @@ class Course:
         self.wait('ru2', 5, upload_checked='head_moved', uploaded=0, upload_state='idle')
         w('ru2-end-status.txt', status(uploaded=0, upload_checked='head_moved'))
         w('ru2-row-after.txt', f'head\t{H2}\n')
-        w('ctl-rule-rolled.txt', f'head\t{H2}\n')
-        w('ctl-rule-end-status.txt', status(uploaded=1, upload_checked='matched'))
-        w('ctl-rule-row-after.txt', f'head\t{D1}\n')
 
     def kkeep_cost(self):
         for row in ck.COST_ROWS:
@@ -374,9 +372,6 @@ class Good(unittest.TestCase):
                     try:
                         lines, r = c.lines()
                         want = list(ck.expected(name, spec))
-                        if spec is REAL:
-                            # No plant widens the judge's narrow rule (#285).
-                            want = [(k, 'WAITING' if k == 'ctl_ru_widened' else v) for k, v in want]
                         self.assertEqual([(k, lines[k][0]) for k in lines], want, lines)
                         self.assertEqual(r, 0)
                     finally:
@@ -724,6 +719,18 @@ class Kills(Base):
         self.c.w('files-kx_firm-resume.txt', 'home.img\n')
         self.assertPin('kx_firm_other_onto', 'ERROR', 2)
 
+    def test_before_r3_the_bytes_are_the_fresh_volumes(self):
+        # The re-run's arm runs on S-r: its bytes against S-r's stop, not the abort arm's volume's.
+        self.c.read('kx_begun-stop-read', 3)
+        self.assertPin('kx_begun_bytes', 'ok', 0)
+        self.c.read('kx_begun-r-stop-read', 3)
+        self.assertPin('kx_begun_bytes', 'FAILED', 1)
+        self.c.drop('kx_begun-r-stop-read.tsv')
+        self.assertPin('kx_begun_bytes', 'ERROR', 2)
+        # Past R3 the row has one volume.
+        self.c.read('kx_copies-stop-read', 3)
+        self.assertPin('kx_copies_bytes', 'FAILED', 1)
+
     def test_the_rerun_says_what_it_fetched(self):
         self.c.w('kx_begun_rerun.out', f"kept the volume's content onto {H}: fetched 4096 bytes of the old base {B0} "
                                        'in this run, made firm in 1 batches\n')
@@ -1009,10 +1016,9 @@ class Rule(Base):
                 self.assertEqual((got['ru_ready'], got['ru_head_moved'], got['ru_head_kept'], r),
                                  ('ERROR', 'ERROR', 'ERROR', 2))
 
-    def test_control_widened_missed(self):
-        self.c.w('ctl-rule-end-status.txt', status(uploaded=0))
-        self.c.w('ctl-rule-row-after.txt', f'head\t{H2}\n')
-        self.assertPin('ctl_ru_widened', 'FAILED', 1)
+    def test_no_control(self):
+        # The widened rule is a unit test's defect only (check.rs): no line waits for a plant that cannot come.
+        self.assertEqual([k for k, _ in ck.expected('kkeep-rule', REAL) if k.startswith('ctl_')], [])
 
 
 class Cost(Base):
@@ -1095,8 +1101,7 @@ class Fixed(unittest.TestCase):
 
     def test_the_plants(self):
         self.assertEqual(ck.PLANTS, {'base_early': ('keep-base-early',), 'evict_early': ('keep-evict-early',),
-                                     'copies_first': ('keep-copies-first',), 'refuse': ('keep-no-refusal',),
-                                     'rule': None})
+                                     'copies_first': ('keep-copies-first',), 'refuse': ('keep-no-refusal',)})
 
     def test_no_new_status_key(self):
         self.assertEqual(ck.NEW_STATUS_KEYS, {})
@@ -1149,7 +1154,7 @@ class Pending(unittest.TestCase):
         'kkeep-blocks': {'ctl_kb_base_early', 'ctl_kb_evict_early'},
         'kkeep-kills': {'kx_matrix', 'kx_k2_old_base', 'ctl_kx_copies_first'},
         'kkeep-refuse': set(ck.REFUSALS) | {'kr_enospc', 'ctl_kr_refusal'},
-        'kkeep-rule': {'ctl_ru_widened'},
+        'kkeep-rule': set(),
         'kkeep-cost': {f'{r}_batches' for r in ck.COST_ROWS},
     }
 

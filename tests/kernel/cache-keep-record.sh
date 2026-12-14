@@ -130,8 +130,8 @@
 #    (rb_swap_kill, ru-kill.tsv, serve-ru.log), node B's row and its
 #    rollback to snap/ru-h2 (ru-killed-row.txt, ru-rolled.txt), a serve
 #    that must judge head_moved and upload nothing (ru2-wait.tsv,
-#    ru2-end-status.txt, ru2-row-after.txt). No plant widens the narrow
-#    rule (#285): the control runs nothing.
+#    ru2-end-status.txt, ru2-row-after.txt). No control: the narrow rule
+#    widened is a unit test's defect only (check.rs), with no --plant.
 # 6. kkeep-cost (its own job; INFO only): for 1 and 8 GiB (the second
 #    seed a volume of its own, cut-NAME-8g), idle and under a writer: the
 #    keep (kc_ROW_keep.err holds its batch lines), a serve, the pool
@@ -444,7 +444,22 @@ kp_ref() { rb_nb "$1-ref.txt" copy-ref --ref head --to "snap/$1" || rig_error "n
 # boot area, so that the row names head again (LABEL-row-moved.txt).
 kp_rollback() {
     rb_nb "$1-rolled.txt" rollback --snapshot kp-s1 || rig_error "node B's rollback to kp-s1 ended $(cat "$CDIR/$1-rolled.txt.rc")"
-    rb_move "$1-row" "$KP_AT_HOLE"
+}
+# LABEL: after kp_rollback, the row made to name head's commit, as a
+# writer that rolled back would write it (set-row STATE:NUMBER:GROUP names
+# the commit head holds; CACHE_FOREIGN_STATE, as cache-record.sh's node B
+# writes it), guarded by the row read (LABEL-row.txt): LABEL-set.txt.
+# A rollback swaps head and leaves the row naming the commit from before
+# it, and the upload check then judges every cut of a fresh volume of head
+# head_moved (check.rs, as kkeep-rule pins): run 49300997915's kb0 serves
+# uploaded nothing in 900 s.
+kp_row_head() {
+    local cut
+    rb_nb "$1-row.txt" row
+    cut=$(rb_rowcut "$1-row.txt")
+    [ -n "$cut" ] || rig_error "node B's row after the rollback names no cut: $(tr '\t\n' '  ' < "$CDIR/$1-row.txt")"
+    rb_nb "$1-set.txt" set-row --row "$CACHE_FOREIGN_STATE:1:$(( ${cut##*:} + 1000 ))" --expect-row "$cut" \
+        || rig_error "node B could not make the row name head: $(tr '\t\n' '  ' < "$CDIR/$1-set.txt")"
 }
 # LABEL BASE: the old base BASE's commit object deleted from the bucket
 # (its key found in the bucket's listing, CUT_S3_LIST; the delete and a
@@ -622,7 +637,10 @@ kp_evict_phase() {
 kp_blocks_cycle() {
     local p=$1 plant=() h
     [ -z "${2:-}" ] || plant=(--plant "$2")
-    [ "$KP_CYCLES" = 0 ] || kp_rollback "${p}s1"
+    if [ "$KP_CYCLES" != 0 ]; then
+        kp_rollback "${p}s1"
+        kp_row_head "${p}s1-row"
+    fi
     KP_CYCLES=$((KP_CYCLES + 1))
     kp_volume "${p}kb" "$UNDER_OPT" "$KP_BOUND"
     kp_head_blocks "${p}base-blocks"
@@ -757,9 +775,13 @@ kp_kill_row() {
     esac
     [ "$phase" != abort ] || return 0
     if [ "$phase" = before_r3 ]; then
-        # The abort's arm is done: the keep killed at P again, so that the
-        # re-run below takes up a begun record (its directory before it:
-        # files-S-resume.txt).
+        # The abort's arm is done. The re-run's arm on a fresh volume S-r
+        # in the stop: the blocks a firm batch fetched stay present after
+        # the abort, so at batch:1 the same volume had nothing left to
+        # fetch and the point never came (run 49300997915). The keep killed
+        # at P there, so that the re-run below takes up a begun record
+        # (its directory before it: files-S-resume.txt).
+        kp_kill_ready "$s-r"
         kp_run "${s}_kill2" kp_skz --onto "$KP_H" --yes --kill-at-rebase "$p"
         rb_files "$s-resume"
         # A re-run that names another head is refused (2) and changes nothing.

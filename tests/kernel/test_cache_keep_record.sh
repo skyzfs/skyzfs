@@ -128,15 +128,24 @@ is "kkeep-refuse: ag2's publish under way before the stop; the agent's refusals 
 is "... the locks taken as a daemon and an agent take them, whether taken in kr- and ka-lock-held.txt" \
     "$(sed -n '/^kp_kkeep_refuse() {$/,/^}$/p;/^kp_agent_refusals() {$/,/^}$/p' "$SCRIPT" | grep -cE '^    if flock -x -n "\$fd"; then echo held > "\$CDIR/k[ra]-lock-held.txt"; else echo "not taken" > "\$CDIR/k[ra]-lock-held.txt"; fi$')" 2
 
-# The rollback: node B's row named head again after it (run 49288173105:
-# the row named the commit from before, and every upload read head_moved).
-rm -rf "${T:?}/rl"; mkdir -p "$T/rl/c"; : > "$T/rl/calls"
-( src; CDIR=$T/rl/c
-  rb_nb() { echo "nb $*" >> "$T/rl/calls"; }
+# The rollback alone; in kkeep-blocks the row then names head (run
+# 49300997915: after the rollback the row named the commit from before
+# it, and every cut of the fresh volume read head_moved).
+rm -rf "${T:?}/rl"; mkdir -p "$T/rl/c"; : > "$T/rl/calls"; : > "$T/rig-error.txt"
+( src; CDIR=$T/rl/c; CACHE_FOREIGN_STATE=5a5a
+  eval "$(grep '^rb_rowcut() ' "$HERE/cache-rebase-record.sh")"
+  rb_nb() { echo "nb $*" >> "$T/rl/calls"; printf 'head\thR\t9\nrow\tst\t4\t50\n' > "$CDIR/$1"; }
   rb_move() { echo "move $*" >> "$T/rl/calls"; }
-  kp_rollback s1 )
-is "the rollback to kp-s1, then a commit that the row names" "$(tr '\n' '|' < "$T/rl/calls")" \
-    "nb s1-rolled.txt rollback --snapshot kp-s1|move s1-row $(((3 << 20) + (512 << 10)))|"
+  kp_rollback s1; kp_row_head s1-row ) 2>/dev/null
+is "the rollback to kp-s1, then the row set to name head, guarded by the row read" "$(tr '\n' '|' < "$T/rl/calls")" \
+    "nb s1-rolled.txt rollback --snapshot kp-s1|nb s1-row-row.txt row|nb s1-row-set.txt set-row --row 5a5a:1:1050 --expect-row st:4:50|"
+( src; CDIR=$T/rl/c
+  eval "$(grep '^rb_rowcut() ' "$HERE/cache-rebase-record.sh")"
+  rb_nb() { printf 'row\tnone\n' > "$CDIR/$1"; }
+  kp_row_head s1-row ) 2>/dev/null
+is "... a row with no cut: the rig's error" "$(head -c 9 "$T/rig-error.txt")" rig_error
+is "kkeep-blocks' cycles after the first: the rollback, then the row; kkeep's: the rollback alone" \
+    "$(sed -n '/^kp_blocks_cycle() {$/,/^}$/p' "$SCRIPT" | grep -cE '^        kp_rollback "\$\{p\}s1"$|^        kp_row_head "\$\{p\}s1-row"$') $(grep -c 'kp_row_head' "$SCRIPT")" "2 2"
 
 # What the helps offer.
 feat_with() { # skyzfsd-help agent-help [skyzfsd-rc]
@@ -264,12 +273,12 @@ row_with() { # point [abort-rc rerun-rc]
       kp_kill_row "$1" )
     tr '\n' '|' < "$T/k/calls"
 }
-is "before R3 (fetch:1): the stop, the kill, a start, the abort; killed again, another head refused, the re-run, its read" \
+is "before R3 (fetch:1): the stop, the kill, a start, the abort; a fresh volume in the stop killed, another head refused, the re-run, its read" \
     "$(row_with fetch:1)" \
-    "ready kx_fetch_1|run kx_fetch_1_kill kp_skz --onto hH --yes --kill-at-rebase fetch:1|start kx_fetch_1_start|aborted kx_fetch_1|run kx_fetch_1_kill2 kp_skz --onto hH --yes --kill-at-rebase fetch:1|files kx_fetch_1-resume|refuse kx_fetch_1_other_onto kp_skz --onto $(printf 'a%.0s' {1..64}) --yes|run kx_fetch_1_rerun kp_skz --onto hH --yes|serve kx_fetch_1-3|read kx_fetch_1-read|down kx_fetch_1-3|"
+    "ready kx_fetch_1|run kx_fetch_1_kill kp_skz --onto hH --yes --kill-at-rebase fetch:1|start kx_fetch_1_start|aborted kx_fetch_1|ready kx_fetch_1-r|run kx_fetch_1_kill2 kp_skz --onto hH --yes --kill-at-rebase fetch:1|files kx_fetch_1-resume|refuse kx_fetch_1_other_onto kp_skz --onto $(printf 'a%.0s' {1..64}) --yes|run kx_fetch_1_rerun kp_skz --onto hH --yes|serve kx_fetch_1-3|read kx_fetch_1-read|down kx_fetch_1-3|"
 for p in record begun firm batch:1; do
-    is "... $p too: killed again at its point before the re-run" "$(row_with "$p" | cut -d'|' -f5,6)" \
-        "run kx_${p//:/_}_kill2 kp_skz --onto hH --yes --kill-at-rebase $p|files kx_${p//:/_}-resume"
+    is "... $p too: a fresh volume, killed at its point before the re-run" "$(row_with "$p" | cut -d'|' -f5,6,7)" \
+        "ready kx_${p//:/_}-r|run kx_${p//:/_}_kill2 kp_skz --onto hH --yes --kill-at-rebase $p|files kx_${p//:/_}-resume"
 done
 is "R3 on (token): the abort refused, the re-run" "$(row_with token)" \
     "ready kx_token|run kx_token_kill kp_skz --onto hH --yes --kill-at-rebase token|start kx_token_start|refuse kx_token_abort kp_abort|run kx_token_rerun kp_skz --onto hH --yes|serve kx_token-3|read kx_token-read|down kx_token-3|"
