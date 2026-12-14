@@ -1159,8 +1159,10 @@ fn a_keep_s_dry_run_passes_through_and_approves_a_keep() {
     );
 }
 
-/// A keep is let run [`KEEP_LIMIT`], a discard and an abort
-/// [`SKYZFSD_LIMIT`]. Mutant: a keep within the discard's limit.
+/// A keep's real run (`--yes`) is let run [`KEEP_LIMIT`]; a discard, an
+/// abort and a keep's dry run [`SKYZFSD_LIMIT`]. Mutants: a keep within
+/// the discard's limit (`KEEP_SHORT_LIMIT`), and a keep's dry run within
+/// the keep's (`DRY_RUN_LONG_LIMIT`).
 #[test]
 fn a_keep_is_let_run_longer_than_a_discard() {
     let limit = |asked: &Rebase, mutants: Mutants| {
