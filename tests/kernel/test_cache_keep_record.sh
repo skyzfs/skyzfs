@@ -217,14 +217,14 @@ ab_with() { # abort-rc
       rb_files() { c "files $1"; }
       rb_serve() { c "serve $1"; }
       rb_wait() { c "wait $1 $2 $3"; }
-      import_pool() { c import; }
+      import_pool() { c "import $*"; }
       export_pool() { c export; }
       kp_down() { c "down $1"; }
       kp_aborted kx_x )
     tr '\n' '|' < "$T/a/calls"
 }
-is "the abort, its header and files, a serve that stops, the copy-out" "$(ab_with 0)" \
-    "run kx_x_abort kp_abort|header kx_x-abort|files kx_x-abort|serve kx_x-2|wait kx_x-abort upload_state no_descent|import|export|down kx_x-2|"
+is "the abort, its header and files, a serve that stops, the copy-out from a read-only import" "$(ab_with 0)" \
+    "run kx_x_abort kp_abort|header kx_x-abort|files kx_x-abort|serve kx_x-2|wait kx_x-abort upload_state no_descent|import -o readonly=on|export|down kx_x-2|"
 is "... the copy-out's files" "$(cut -d' ' -f3 "$T/a/c/kx_x-copyout.sha256")|$(cat "$T/a/c/kx_x-copyout.rc")" "f|0"
 is "an abort that failed: nothing served" "$(ab_with 2)" "run kx_x_abort kp_abort|header kx_x-abort|files kx_x-abort|"
 

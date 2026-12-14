@@ -627,7 +627,8 @@ kp_kill_ready() {
     kp_header "$s-stop"
 }
 # S: before R3, or at the abort's point: the abort, its header and
-# files, a serve that stops (S-abort-wait.tsv) with the pool copied out.
+# files, a serve that stops (S-abort-wait.tsv) with the pool imported
+# read-only and copied out.
 kp_aborted() {
     local s=$1 rc=0 d=$WORK/ckeep-copyout
     kp_run "${s}_abort" kp_abort
@@ -637,7 +638,10 @@ kp_aborted() {
     SERVE_ARGS=(--lease-ttl-s 300)
     rb_serve "$s-2"
     rb_wait "$s-abort" upload_state no_descent "$RB_WAIT_S"
-    import_pool
+    # Read-only: a writable import writes the labels and a group, and the
+    # re-run's read is held against the stop's (run 49265771388: 5 of 256
+    # chunks differed in each row before R3, chunks 0 and 255 the labels').
+    import_pool -o readonly=on
     rm -rf "${d:?}"; mkdir -p "$d"
     cp -a "$MNT/." "$d/" 2> "$CDIR/$s-copyout.err" || rc=$?
     echo "$rc" > "$CDIR/$s-copyout.rc"
