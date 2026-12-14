@@ -205,14 +205,17 @@ kp_pool_sums() {
 # socket a killed serve left is not taken for it.
 kp_sock() { printf '%s/v-%x-%x/control' "$RUN" "$(stat -c %d "$VOL")" "$(stat -c %i "$VOL")"; }
 # yes|no LABEL: `scrub running=yes|no` on the volume's socket; the answer
-# in DIR/k/LABEL-tell.txt; one that does not echo is the rig's error.
-kp_tell() {
+# in DIR/k/LABEL-tell.txt; nonzero where the daemon did not echo it.
+kp_send() {
     local out rc=0
     out=$(printf 'skyzfs-control ?\nscrub running=%s\n' "$1" \
         | python3 -I "$HERE/publish_agent.py" raw "$(kp_sock)" "$CDIR/agent.tsv" "$2" 2>> "$CDIR/agent.err") || rc=$?
     printf '%s\n' "$out" > "$CDIR/$2-tell.txt"
-    [ "$rc" = 0 ] && [[ $out == *"scrub running=$1"* ]] \
-        || rig_error "the daemon did not take scrub running=$1 ($rc): $out"
+    [ "$rc" = 0 ] && [[ $out == *"scrub running=$1"* ]]
+}
+# yes|no LABEL: kp_send, and one the daemon did not take is the rig's error.
+kp_tell() {
+    kp_send "$1" "$2" || rig_error "the daemon did not take scrub running=$1: $(tr '\n' ' ' < "$CDIR/$2-tell.txt")"
 }
 # KEY FILE: the status's KEY in DIR/k/FILE.
 kp_key() { sed -n "s/^$1 //p" "$CDIR/$2" 2>/dev/null | head -n 1; }
@@ -224,9 +227,12 @@ kp_read_passed() {
     local label=$1 teller
     rb_status "$label-pass-pre"
     kp_tell yes "$label-yes"
-    ( while sleep "$KP_TELL_S"; do kp_tell yes "$label-again" > /dev/null 2>&1 || true; done ) &
+    # Told again in the background: by kp_send, so that no rig error is
+    # taken in a subshell, its output away from the recorder's.
+    ( exec > /dev/null 2>&1; while sleep "$KP_TELL_S"; do kp_send yes "$label-again" || true; done ) &
     teller=$!
     rb_read "$label"
+    pkill -P "$teller" 2>/dev/null || true
     kill "$teller" 2>/dev/null || true
     wait "$teller" 2>/dev/null || true
     kp_tell no "$label-no"
@@ -388,11 +394,12 @@ kp_rm_base() {
     log "$NAME: the old base $base deleted: $rc"
 }
 # LISTING BASE -> the key of BASE's commit object in MinIO's data
-# directory listing (`BUCKET/KEY/xl.meta` or `BUCKET/KEY`).
+# directory listing (`BUCKET/KEY/xl.meta` or `BUCKET/KEY`); a name not
+# under BUCKET is not the bucket's.
 kp_commit_key() {
     awk -v b="$2" -v bk="$S3_BUCKET" '{
         p = $0; sub(/\/xl\.meta$/, "", p); sub(/\/$/, "", p)
-        if (p ~ ("/commit/" b "$")) { i = index(p, bk "/"); if (i == 1) p = substr(p, length(bk) + 2); print p; exit }
+        if (index(p, bk "/") == 1 && p ~ ("/commit/" b "$")) { print substr(p, length(bk) + 2); exit }
     }' "$1"
 }
 # LABEL: three blocks (KP_AT_H, KP_AT_BOTH, KP_AT_HOLE) read from FILE,
