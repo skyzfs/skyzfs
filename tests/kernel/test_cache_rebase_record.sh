@@ -67,8 +67,11 @@ wait_with() { # at limit
     ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; rb_wait x upload_state no_descent "$2" )
     echo "$(tr '\n' ' ' < "$T/w/x-wait.tsv")|$(head -n 1 "$T/w/x-status.txt")"
 }
-is "the wait: the word come at the first read, the seconds it took, the status kept" "$(wait_with 1 10)" \
-    "seconds	0 limit	10 |upload_state no_descent"
+# SECONDS counts whole seconds: a first read that straddles one reads 1
+# (run 49267396679), so the seconds are 0 or 1 and the reads one.
+is "the wait: the word come at the first read, the seconds it took, the status kept" \
+    "$(wait_with 1 10 | sed -E 's/^seconds	[01] /seconds	0-1 /')|reads $(cat "$T/w/n")" \
+    "seconds	0-1 limit	10 |upload_state no_descent|reads 1"
 is "the wait: the word not come in its limit, none, the last status kept" "$(wait_with 100000 1)" \
     "seconds	none limit	1 |upload_state idle"
 rm -f "$T/w/n"; echo 100000 > "$T/w/at"
