@@ -813,7 +813,8 @@ where:
        other_writer) and the command that approves it, exit 2. --yes
        with --onto HEAD, the head the dry run printed, is the operator's
        statement that it is to be done, onto exactly that head. A keep
-       is let run 24 hours, a discard or an abort 15 minutes; a rebase
+       with --yes is let run 24 hours, a discard, an abort and a keep's
+       dry run 15 minutes; a rebase
        cut off is ended by the same command run again. --keep-local
        --abort --yes rolls a keep begun back while its held cuts are
        still there (skyzfsd rebase --keep-local --abort --yes): the

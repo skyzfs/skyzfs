@@ -1181,7 +1181,17 @@ fn a_keep_is_let_run_longer_than_a_discard() {
     };
     let none = Mutants::default();
     assert_eq!(limit(&asked_keep(Some(HEAD), true), none), [KEEP_LIMIT]);
-    assert_eq!(limit(&asked_keep(None, false), none), [KEEP_LIMIT]);
+    // A keep's dry run keeps the discard's limit: a hung one must not hold
+    // the agent's directory lock for a day.
+    assert_eq!(limit(&asked_keep(None, false), none), [SKYZFSD_LIMIT]);
+    assert_eq!(
+        limit(
+            &asked_keep(None, false),
+            Mutants(Mutants::DRY_RUN_LONG_LIMIT)
+        ),
+        [KEEP_LIMIT],
+        "the dry-run mutant is caught"
+    );
     assert_eq!(limit(&asked_abort(), none), [SKYZFSD_LIMIT]);
     assert_eq!(limit(&asked(Some(HEAD), true), none), [SKYZFSD_LIMIT]);
     assert!(KEEP_LIMIT > SKYZFSD_LIMIT);

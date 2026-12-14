@@ -61,7 +61,8 @@
 //! 4. Only then is `skyzfsd rebase --dir VOL --run-dir RUN
 //!    (--discard-local | --keep-local) --pool-exported=agent [--onto
 //!    HEAD] [--yes]` run (`PATH`, `skyzfsd` by default), within
-//!    [`SKYZFSD_LIMIT`] for a discard and [`KEEP_LIMIT`] for a keep: the
+//!    [`SKYZFSD_LIMIT`] for a discard, an abort and a keep's dry run and
+//!    [`KEEP_LIMIT`] for a keep with `--yes`: the
 //!    `=agent` form is the agent's statement that the pool is exported,
 //!    which `skyzfsd` records in `rebase.record`. The bare
 //!    `--pool-exported`, given to `skyzfsd` by hand, is the operator's
@@ -195,7 +196,8 @@ impl Kind {
 /// command ends it.
 pub const SKYZFSD_LIMIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long `skyzfsd rebase --keep-local` is let run: a keep fetches
+/// How long `skyzfsd rebase --keep-local --yes` is let run (a dry run, a
+/// discard and an abort keep [`SKYZFSD_LIMIT`]): a keep fetches
 /// every block the cache never held, which takes as long as the volume
 /// is large (an hour is about 100 GiB at 30 MB/s), so a discard's limit
 /// would cut most keeps off. Past it, it is killed, and the agent exits
@@ -230,6 +232,8 @@ impl Mutants {
     pub(crate) const APPROVE_NAMES_DISCARD: u16 = 1 << 8;
     /// A keep is run within [`SKYZFSD_LIMIT`], as a discard is.
     pub(crate) const KEEP_SHORT_LIMIT: u16 = 1 << 9;
+    /// A keep's dry run (no `--yes`) is run within [`KEEP_LIMIT`] too.
+    pub(crate) const DRY_RUN_LONG_LIMIT: u16 = 1 << 10;
 
     fn has(self, bit: u16) -> bool {
         self.0 & bit != 0
@@ -372,6 +376,8 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let limit = if mutants.has(Mutants::KEEP_SHORT_LIMIT) {
         SKYZFSD_LIMIT
+    } else if mutants.has(Mutants::DRY_RUN_LONG_LIMIT) && asked.kind == Kind::Keep && !asked.abort {
+        KEEP_LIMIT
     } else {
         limit_of(asked)
     };
@@ -426,10 +432,12 @@ fn exit_of(code: Option<i32>, mutants: Mutants) -> i32 {
 }
 
 /// How long `skyzfsd rebase` is let run for `asked`: [`KEEP_LIMIT`] for a
-/// keep, [`SKYZFSD_LIMIT`] for a discard or an abort.
+/// keep's real run (`--yes`), [`SKYZFSD_LIMIT`] for a discard, an abort
+/// and a keep's dry run (a hung dry run must not hold the agent's
+/// directory lock for a day).
 pub fn limit_of(asked: &Rebase) -> Duration {
-    match (asked.kind, asked.abort) {
-        (Kind::Keep, false) => KEEP_LIMIT,
+    match (asked.kind, asked.abort, asked.yes) {
+        (Kind::Keep, false, true) => KEEP_LIMIT,
         _ => SKYZFSD_LIMIT,
     }
 }
