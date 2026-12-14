@@ -42,6 +42,9 @@ for v in $HOLD_DEPTHS; do [[ $v =~ ^[1-9][0-9]*$ ]] || { echo "M39_HOLD_DEPTHS: 
 course_stall() {
     local d=$OUT/stall least bound depth
     mkdir -p "$d"
+    # Its legs write the source's head and its log device: the exported
+    # source is no longer what stop_src left (m39-course-wonly.sh).
+    SRC_DRAINED['m39']=0
     store_delay 0 > /dev/null 2>&1 || true
     least=$(least_bound "$d/probe.out") \
         || { phase_fail stall "the probe named no least bound: $(tail -n 2 "$d/probe.out")"; return 1; }

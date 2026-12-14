@@ -190,6 +190,46 @@ class Judge(unittest.TestCase):
         write(os.path.join(self.out, 'wonly-64', 'polls.jsonl'), ''.join(json.dumps(r) + '\n' for r in polls))
         self.assertTrue(self.verdict().startswith('ERROR case not reached'), self.verdict())
 
+    def test_a_write_held_only_up_to_the_stop_does_not_count(self):
+        # The lower edge: a status at down_ms or before, with a write
+        # held then, is the store up; the peak does not grow after it.
+        self.run_()
+        rows = [(T0, 4, 0), (DOWN - 1000, 4, 0), (DOWN, 4, 0), (DOWN + 60_000, 4, 2), (END, 4, 2)]
+        polls = [{'ms': ms, 's': {'cache_writes_held_max': str(wh), 'cache_past_bound': str(pb), 'held_max': '9',
+                                  'cache_writes_held': '2' if ms <= DOWN else '0'}}
+                 for ms, wh, pb in rows]
+        write(os.path.join(self.out, 'wonly-64', 'polls.jsonl'), ''.join(json.dumps(r) + '\n' for r in polls))
+        self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down writes_held_max '
+                                                  'grew 0, 0 statuses with a write held, past_bound grew 2'),
+                        self.verdict())
+
+    # -- a fresh leg's pool that does not import: the daemon's
+
+    def import_failed(self, depth=64, leg=None):
+        """A leg that ended at its import, as wonly_leg leaves it: no
+        writer, no outage, a few statuses, the serve stopped."""
+        d = self.run_(depth=depth, leg=dict({'import_failed': "cannot import 'm39': I/O error"}, **(leg or {})))
+        for k in ('writer_ms', 'down_ms', 'up_ms', 'back_ms', 'sync_rc', 'sync_ms', 'writer_rc', 'writer_end_ms',
+                  'final_sync_rc', 'scrub_rc', 'pool_health', 'pool_state', 'pool_errors', 'pool_scan'):
+            path = os.path.join(self.out, f'wonly-{d}', 'leg.tsv')
+            with open(path) as f:
+                kept = [ln for ln in f if not ln.startswith(k + '\t')]
+            write(path, ''.join(kept))
+        os.remove(os.path.join(self.out, f'wonly-{d}', 'writer.tsv'))
+        return d
+
+    def test_a_fresh_leg_that_does_not_import_fails(self):
+        self.import_failed()
+        self.assertEqual(self.verdict(), "FAILED the pool of the fresh leg did not import: cannot import 'm39': I/O error")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 1)
+
+    def test_a_leg_not_built_as_the_others_is_an_error_before_its_import(self):
+        self.import_failed(leg={'copied_objects': 899})
+        self.assertTrue(self.verdict().startswith("ERROR the leg's bucket holds 899 objects"), self.verdict())
+        self.import_failed(leg={'depth_ok': 0})
+        self.assertTrue(self.verdict().startswith('ERROR wrong depth'), self.verdict())
+
     def test_the_fallback_after_the_store_started_does_not_count(self):
         # past_bound grows between up_ms (docker start) and back_ms.
         self.run_()
@@ -274,6 +314,13 @@ class Judge(unittest.TestCase):
                                         'zpool import', 'zfs create')]
         self.assertEqual(order, sorted(order))
         self.assertIn('import-status.txt', leg)
+        # A plain import that fails is the daemon's: FAILED, not the rig's.
+        imp = leg[leg.index('zpool import'):]
+        imp = imp[:imp.index('\n    fi\n')]
+        self.assertIn("printf 'import_failed", imp)
+        self.assertNotIn('rig_error', imp)
+        self.assertNotIn('phase_fail', imp)
+        self.assertIn('wonly_abandon', imp)
         # Only a source exported and drained.
         self.assertIn('[ "${SRC_DRAINED[m39]:-}" = 1 ] ||', course)
         with open(os.path.join(HERE, 'm39-pilot.sh')) as f:
@@ -282,6 +329,12 @@ class Judge(unittest.TestCase):
         stop = stop[:stop.index('\n}\n')]
         self.assertIn('SRC_DRAINED[$p]=0\n    if drain ', stop)
         self.assertIn('[ "$rc" != 0 ] || SRC_DRAINED[$p]=1', stop)
+        # The stall course writes the source's head: the flag is cleared
+        # before it touches anything.
+        with open(os.path.join(HERE, 'm39-course-stall.sh')) as f:
+            stall = f.read()
+        stall = stall[stall.index('course_stall() {'):]
+        self.assertLess(stall.index("SRC_DRAINED['m39']=0"), stall.index('least_bound'))
 
     def test_grew(self):
         polls = [{'ms': 1, 's': {'k': '2'}}, {'ms': 5, 's': {'k': '3'}}, {'ms': 9, 's': {'k': '7'}}]

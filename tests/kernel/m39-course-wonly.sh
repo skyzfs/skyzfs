@@ -42,7 +42,8 @@
 #    128k, compression off). leg.tsv has the bucket, the source, the
 #    source's and the copy's objects and bytes, and the sums of the
 #    exported log device and of the leg's copy, which the judge holds
-#    the same across the legs. An import that fails keeps the import's
+#    the same across the legs. An import that fails is FAILED, a daemon
+#    finding (import_failed), not the rig's error: it keeps the import's
 #    words and the volume's status (import-status.txt).
 # 2. The writer (m39_course_wonly.py writer, which never reads): first a
 #    file of M39_WONLY_RAND_MB written in order, `zpool sync`, drained;
@@ -227,11 +228,14 @@ wonly_leg() {
     printf 'log_sha_leg\t%s\n' "$(sha256sum "$WONLY_LOG" | cut -d' ' -f1)" >> "$leg"
     ln -s "$DEV" "$WORK/wonly-devs/data"
     ln -s "$loop" "$WORK/wonly-devs/log"
+    # Everything the rig builds was checked before this (a source
+    # exported and drained, the bucket's copy, the log device's sum): a
+    # plain import that fails is the daemon's (FAILED), not the rig's.
     if ! lim 600 zpool import -d "$WORK/wonly-devs" -o cachefile=none m39 > "$d/import.txt" 2>&1; then
-        printf 'rig_error\tthe import: %s\n' "$(tail -n 1 "$d/import.txt")" >> "$leg"
+        printf 'import_failed\t%s\n' "$(tail -n 1 "$d/import.txt" | tr '\t' ' ')" >> "$leg"
         { echo "# skyzfsd status, after the import failed"; status "$cvol" "$RUN"; } > "$d/import-status.txt" 2>&1
-        poll_stop; serve_down; cleanup_wonly
-        phase_fail "$label" "import: $(tail -n 2 "$d/import.txt")"; return 1
+        log "$label: the pool did not import: $(tail -n 2 "$d/import.txt")"
+        wonly_abandon "$label" "$cvol" "$leg"; return 1
     fi
     printf 'freeing_start\t%s\n' "$(lim 30 zpool get -Hp -o value freeing m39 2>&1 | head -n 1)" >> "$leg"
     lim 120 zfs destroy -r m39/wonly > /dev/null 2>&1 || true

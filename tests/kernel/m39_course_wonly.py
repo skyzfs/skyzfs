@@ -45,6 +45,12 @@ in order (each has its test in test_m39_course_wonly.py):
   leg of OUT has too; a copy that differs from its source (objects,
   bytes, or the log device's sum); a source (name, objects, bytes, log
   device's sum) other than another leg's.
+- FAILED, and no rule below: a fresh leg's pool that did not import
+  (import_failed: the import's last words), once the rules above found
+  nothing (the lead's ruling on #281: the source exported cleanly and
+  drained, the copy as its source, the log device's sum as the exported
+  one, the depth as asked; the import is a plain one). The import's
+  words and the volume's status are in import.txt and import-status.txt.
 - FAILED (against the daemon): held_max at or above the depth (every tag
   taken: the pin held_max < depth); the pool not ONLINE and healthy
   after a scrub; not resumed: the `zpool sync` begun when the store
@@ -398,6 +404,7 @@ def facts(leg, polls, rows, built=None):
         'pool': mp.pool_problem(leg),
         'serve_rc': leg.get('serve_rc'),
         'down': down,
+        'import_failed': leg.get('import_failed'),
     }
 
 
@@ -408,12 +415,18 @@ def rules(f):
         errors.append('wrong depth')
     if f['rig_error']:
         errors.append(f['rig_error'])
-    if f['outage']:
-        errors.append(f['outage'])
     if f['disk']:
         errors.append(f['disk'])
     if f['built']:
         errors.append(f['built'])
+    if f['import_failed']:
+        # The rig's checks before it passed (the source exported and
+        # drained, the copy as its source, the log device's sum): a fresh
+        # leg's pool that does not import is the daemon's.
+        failures.append(f"the pool of the fresh leg did not import: {f['import_failed']}")
+        return errors, failures, True
+    if f['outage']:
+        errors.append(f['outage'])
     if f['wh'] is None or f['pb'] is None or f['hm'] is None:
         errors.append('no status read')
     if not f['writer']:
