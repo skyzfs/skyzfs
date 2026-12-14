@@ -692,6 +692,26 @@ class Sweep(HH):
         self.assertEqual((rc, v['chsweep']), (2, 'ERROR'))
 
 
+class Wording(unittest.TestCase):
+    """The rig's own words for chsweep: INFO for its throughput only, a
+    failed restore, file read or pgbench FAILED (m39_restore.py's
+    sweep_judge). Planted: "INFO, no verdict" in the workflow's or the
+    script's header."""
+
+    def test_chsweep_is_said_as_judged(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for path in (os.path.join(here, 'm39-restore.sh'),
+                     os.path.join(here, '..', '..', '.github', 'workflows',
+                                  'skyzfs-m39-restore.yml')):
+            with self.subTest(os.path.basename(path)):
+                with open(path, encoding='utf-8') as fh:
+                    text = ' '.join(ln.lstrip('# ').strip() for ln in fh)
+                self.assertNotIn('no verdict): chhalf', text)
+                self.assertNotIn('chsweep (INFO, no verdict)', text)
+                self.assertIn('INFO for its throughput', text)
+                self.assertIn('pgbench failed is FAILED', text)
+
+
 class Exit(Base):
     def test_codes(self):
         self.assertEqual(mr.exit_code(['PASS', 'FAILED', 'ERROR']), 1)
