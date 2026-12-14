@@ -22,13 +22,16 @@
 //! skyzfs-agent restore ...
 //! skyzfs-agent browse  ...
 //! skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-//!                      --discard-local [--onto HEAD --yes] [--skyzfsd PATH]
+//!                      (--discard-local | --keep-local) [--onto HEAD --yes]
+//!                      [--skyzfsd PATH]
+//! skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
+//!                      --keep-local --abort --yes [--skyzfsd PATH]
 //! ```
 //!
 //! `restore` and `browse` (M3.5) are [`crate::restore`]'s: their options,
 //! output, exit codes and test hooks are documented there. `rebase`
-//! (M3.8 Q8) is [`rebase`]'s: the pool's check, then `skyzfsd rebase`,
-//! whose status it maps onto its own codes.
+//! (M3.8 Q8; `--keep-local`, M3.10) is [`rebase`]'s: the pool's check,
+//! then `skyzfsd rebase`, whose status it maps onto its own codes.
 //!
 //! - `VOL` is the volume's directory, as `skyzfsd create` made it: the
 //!   agent reads the volume's id from its file `remote` ([`volume_id`]).
@@ -492,14 +495,15 @@ pub mod exit {
     /// record not saved, [`crate::record::UNDER_WAY_MAX`] publishes
     /// under way, a name `recover` does not find under way, a name
     /// `forget` does not find stopped `other`, no record for `forget`;
-    /// `rebase`: a publish under way in the record, `skyzfsd rebase`'s
-    /// error (its 1), or a status of it that is none of its own
-    /// ([`super::rebase`]).
+    /// `rebase`: a publish under way in the record (a discard or a keep;
+    /// not an abort), `skyzfsd rebase`'s error (its 1), or a status of it
+    /// that is none of its own ([`super::rebase`]).
     pub const ERROR: i32 = 1;
     /// The command line is not one the program takes; or refused by
     /// `skyzfsd rebase` (its 2: a dry run, an `--onto` that is not head,
     /// an unreadable row, a volume that is not `cache`, a rebase begun
-    /// onto another head; [`super::rebase`]).
+    /// onto another head or of the other kind, an abort with no keep
+    /// begun or past the giving up of its held cuts; [`super::rebase`]).
     pub const USAGE: i32 = 2;
     /// Given up.
     pub const ABANDONED: i32 = 3;
@@ -550,6 +554,21 @@ pub mod exit {
     /// so there is nothing to rebase. Nothing was done. Not passed
     /// through as 12, which is [`MOVED`] here.
     pub const NO_STOP: i32 = 16;
+    /// `rebase --keep-local` (M3.10): `skyzfsd rebase`'s 17 (`OLD_BASE`),
+    /// passed through with the same meaning: the volume's old base cannot
+    /// be read from object storage (collected, or unreadable), so the
+    /// absent blocks cannot be fetched. Before the keep began nothing was
+    /// changed (discard instead); while it fetched, its record is kept:
+    /// run it again once the cause is gone, or abort it
+    /// ([`super::rebase`]).
+    pub const OLD_BASE: i32 = 17;
+    /// `rebase --keep-local` (M3.10): `skyzfsd rebase`'s 18 (`NO_SPACE`),
+    /// passed through with the same meaning: the file system lacks the
+    /// free space the volume needs with every block present. Before the
+    /// keep began nothing was changed; while it fetched (ENOSPC), its
+    /// record is kept: make space and run it again, or abort it
+    /// ([`super::rebase`]).
+    pub const NO_SPACE: i32 = 18;
 }
 
 /// What the program is asked to do.
@@ -601,7 +620,7 @@ pub enum Command {
     Browse(Box<crate::restore::command::Restore>),
     /// The operator's way out of a `cache` volume's stop for want of a
     /// descent, through `skyzfsd rebase` once the pool is checked
-    /// exported (M3.8 Q8; [`rebase`]).
+    /// exported (M3.8 Q8, M3.10; [`rebase`]).
     Rebase(rebase::Rebase),
     /// Print the usage.
     Help,
@@ -721,7 +740,10 @@ usage:
                        [--skyzfsd PATH] [--run-dir RUN] [--hydrate[=MIB]]
   skyzfs-agent browse  as restore, without --log and --hydrate
   skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-                       --discard-local [--onto HEAD --yes] [--skyzfsd PATH]
+                       (--discard-local | --keep-local) [--onto HEAD --yes]
+                       [--skyzfsd PATH]
+  skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
+                       --keep-local --abort --yes [--skyzfsd PATH]
 where:
   VOL  the volume's directory, as skyzfsd create made it
   RUN  the run directory of skyzfsd serve (its --run-dir, /run/skyzfsd by
@@ -768,22 +790,35 @@ where:
        POOL is imported (recover --name T --give-up; the stop refuses each
        request, so it ends at once), copying out of the live pool what is
        to be kept; then export POOL, stop the daemon and detach. rebase
-       refuses while DIR holds a publish under way, and while any
-       imported pool is named POOL, has the pool GUID or the leaf GUID
-       the agent enrolled, or has DEV as a vdev (zpool list and zpool
-       status, each within a time limit: a read that fails or passes it
-       refuses too). Only then does it run skyzfsd rebase --dir VOL
-       --run-dir RUN --discard-local --pool-exported=agent: the
-       agent's statement that the pool is exported, which skyzfsd
+       refuses while DIR holds a publish under way (but for an abort),
+       and while any imported pool is named POOL, has the pool GUID or
+       the leaf GUID the agent enrolled, or has DEV as a vdev (zpool list
+       and zpool status, each within a time limit: a read that fails or
+       passes it refuses too). Only then does it run skyzfsd rebase
+       --dir VOL --run-dir RUN with the kind and --pool-exported=agent:
+       the agent's statement that the pool is exported, which skyzfsd
        records (the bare --pool-exported, given to skyzfsd by hand, is
-       the operator's). --discard-local gives up what this node holds
-       of the volume and object storage does not. Without --yes it is a
-       dry run: what skyzfsd read and what would be lost (head, the base,
-       the pending cut, the row, the lease, held_copies_bytes,
-       present_bytes) and the command that approves it, exit 2. --yes
+       the operator's). Exactly one kind: --discard-local gives up what
+       this node holds of the volume and object storage does not;
+       --keep-local keeps it, whole: every block the cache never held
+       is fetched from the old base, and the next serve's first cut,
+       whole, goes up as a child of head with exactly what this
+       volume's pool holds (no merge: head's own changes are not in it;
+       stop the other writer first, its lease refuses the first serve).
+       Without --yes it is a dry run: what skyzfsd read and what would
+       be lost or fetched (head, the base, the pending cut, the row, the
+       lease, held_copies_bytes, present_bytes; for a keep also
+       absent_bytes, first_cut_upload_bytes, free_needed_bytes,
+       free_found_bytes, chain_to_ancestor, history, liveness_warning,
+       other_writer) and the command that approves it, exit 2. --yes
        with --onto HEAD, the head the dry run printed, is the operator's
-       statement that it is to be done, onto exactly that head. PATH is
-       the skyzfsd program (skyzfsd by default)
+       statement that it is to be done, onto exactly that head. A keep
+       is let run 24 hours, a discard or an abort 15 minutes; a rebase
+       cut off is ended by the same command run again. --keep-local
+       --abort --yes rolls a keep begun back while its held cuts are
+       still there (skyzfsd rebase --keep-local --abort --yes): the
+       volume serves again and stops as before. PATH is the skyzfsd
+       program (skyzfsd by default)
 test hooks (a build with the feature test-hooks):
   --kill-at EFFECT:before|after[:N]  --trace-points FILE
   --assist-after-s S  --age-max-s S
@@ -815,8 +850,11 @@ exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       run, or refused by skyzfsd rebase, 6 record corrupt or another
       volume's, 8 as above, 14 the pool imported, or not read,
       15 skyzfsd rebase refused as held (its 5: a daemon or a device of
-      the volume), 16 nothing to rebase (its 12); skyzfsd rebase's
-      status is printed, and nothing was done on 2, 6, 8, 14, 15, 16";
+      the volume), 16 nothing to rebase (its 12), 17 a keep's old base
+      cannot be read (its 17), 18 not enough free space for a keep (its
+      18); skyzfsd rebase's status is printed, and nothing was done on
+      2, 6, 8, 14, 15, 16, nor on 17 and 18 before a keep began (once
+      it has, its record is kept: run it again, or abort)";
 
 /// Parse the arguments after the program's name. `hooks` says whether
 /// the build takes the test hooks.
@@ -919,7 +957,7 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 11] = [
+const FLAGS: [&str; 13] = [
     "give-up",
     "retry",
     "mount-early",
@@ -928,6 +966,8 @@ const FLAGS: [&str; 11] = [
     "keep-on-failure",
     "undo-done",
     "discard-local",
+    "keep-local",
+    "abort",
     "yes",
     "pool-exported",
     "hydrate",
@@ -1209,13 +1249,20 @@ impl Options {
                     .into(),
             ));
         }
-        // The only kind in this version, named so that a later kind
-        // (--keep-local) is not taken for it.
-        if !self.flag("discard-local")? {
-            return Err(Usage(
-                "rebase needs --discard-local, the only kind in this version".into(),
-            ));
-        }
+        // The kind is named, exactly one: neither is taken for the other.
+        let kind = match (self.flag("discard-local")?, self.flag("keep-local")?) {
+            (true, false) => rebase::Kind::Discard,
+            (false, true) => rebase::Kind::Keep,
+            (true, true) => {
+                return Err(Usage(
+                    "rebase takes --discard-local or --keep-local, not both".into(),
+                ))
+            }
+            (false, false) => {
+                return Err(Usage("rebase needs --discard-local or --keep-local".into()))
+            }
+        };
+        let abort = self.flag("abort")?;
         let onto =
             match self.optional("onto")? {
                 Some(head) => Some(skyzfs_control::unhex::<32>(&head).ok_or_else(|| {
@@ -1224,7 +1271,24 @@ impl Options {
                 None => None,
             };
         let yes = self.flag("yes")?;
-        if yes && onto.is_none() {
+        if abort {
+            if kind != rebase::Kind::Keep {
+                return Err(Usage(
+                    "--abort is only with --keep-local: a discard has no abort".into(),
+                ));
+            }
+            if !yes {
+                return Err(Usage(
+                    "--abort needs --yes: it rolls back the keep begun".into(),
+                ));
+            }
+            if onto.is_some() {
+                return Err(Usage(
+                    "--onto is not with --abort: the keep begun is rolled back, onto nothing"
+                        .into(),
+                ));
+            }
+        } else if yes && onto.is_none() {
             return Err(Usage(
                 "--yes needs --onto HEAD, the head the dry run printed".into(),
             ));
@@ -1235,6 +1299,8 @@ impl Options {
             device: self.required("device")?,
             pool: self.required("pool")?,
             dir: self.required("dir")?.into(),
+            kind,
+            abort,
             onto,
             yes,
             skyzfsd: self

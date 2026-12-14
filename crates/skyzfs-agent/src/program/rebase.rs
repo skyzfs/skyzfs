@@ -1,12 +1,20 @@
-//! `skyzfs-agent rebase` (M3.8 Q8; the M3 notes, "M3.8 Q8: the operator
-//! exit of the stop"): the operator's way out of a `cache` volume's stop
-//! for want of a descent (`no_descent`), through `skyzfsd rebase`, once
-//! the agent has checked what `skyzfsd` cannot see: that the volume's
-//! pool is exported.
+//! `skyzfs-agent rebase` (M3.8 Q8, M3.10): the operator's way out of a
+//! `cache` volume's stop for want of a descent (`no_descent`), through
+//! `skyzfsd rebase`, once the agent has checked what `skyzfsd` cannot
+//! see: that the volume's pool is exported. Two kinds, exactly one named:
+//! `--discard-local` (Q8: what this node holds and object storage does
+//! not is given up, and the volume becomes head's) and `--keep-local`
+//! (M3.10: the volume's content wins, whole; its next commit is a child
+//! of head whose tree is what this volume's pool holds). A keep begun
+//! and not past the giving up of its held cuts is rolled back by
+//! `--keep-local --abort --yes`.
 //!
 //! ```text
 //! skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-//!                     --discard-local [--onto HEAD --yes] [--skyzfsd PATH]
+//!                     (--discard-local | --keep-local) [--onto HEAD --yes]
+//!                     [--skyzfsd PATH]
+//! skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR
+//!                     --keep-local --abort --yes [--skyzfsd PATH]
 //! ```
 //!
 //! # What it checks, in this order
@@ -17,13 +25,21 @@
 //!    agent that changes it takes it: exit 8 ([`exit::HELD`]) while
 //!    `run` holds it. A record that is corrupt, or another volume's (its
 //!    volume is not the id in `VOL/remote`), exits 6 ([`exit::RECORD`]).
-//! 2. **No publish under way** in the record: one there exits 1
-//!    ([`exit::ERROR`]), naming each. Such a publish's snapshot may exist
-//!    only in the history the discard drops. The operator ends each one
-//!    first, while the volume still serves and the pool is imported, with
-//!    `skyzfs-agent recover --name T --give-up`: the stop refuses every
-//!    request of the daemon's (`refused stopped`), so the give-up looks
-//!    `snap/T` up and ends at once ("`recover` during the stop", below).
+//! 2. **No publish under way** in the record, for a discard and for a
+//!    keep: one there exits 1 ([`exit::ERROR`]), naming each. Such a
+//!    publish's snapshot may exist only in the history the discard drops;
+//!    a keep gives up the held cuts and the state its request counts in,
+//!    so it could never settle as asked (the M3.10 plan, "What stays
+//!    refused": a later package may carry publishes over). The operator
+//!    ends each one first, while the volume still serves and the pool is
+//!    imported, with `skyzfs-agent recover --name T --give-up`: the stop
+//!    refuses every request of the daemon's (`refused stopped`), so the
+//!    give-up looks `snap/T` up and ends at once ("`recover` during the
+//!    stop", below). **An abort is not refused for it**: the abort loses
+//!    nothing (it rolls the keep back to the volume as it was, held cuts
+//!    and all), and it is the way back to a volume that serves, where
+//!    the publish can be given up; refusing it would leave only
+//!    `skyzfsd` by hand.
 //! 3. **The pool's check** ([`imported_here`]): every imported pool is
 //!    read ([`Zfs::imported`]: `zpool list -H -p -o name,guid`, then each
 //!    pool's `zpool status -P` and `-P -g`, each within a read's time
@@ -40,13 +56,19 @@
 //!    enrollment (no first publish) is matched by name and path only, and
 //!    standard error says so. A pool found, or a read that fails or
 //!    passes its limit, exits 14 ([`exit::IMPORTED`]).
+//!    The pool is checked for an abort too: it is offline as the keep
+//!    is.
 //! 4. Only then is `skyzfsd rebase --dir VOL --run-dir RUN
-//!    --discard-local --pool-exported=agent [--onto HEAD] [--yes]` run
-//!    (`PATH`, `skyzfsd` by default), within [`SKYZFSD_LIMIT`]: the
+//!    (--discard-local | --keep-local) --pool-exported=agent [--onto
+//!    HEAD] [--yes]` run (`PATH`, `skyzfsd` by default), within
+//!    [`SKYZFSD_LIMIT`] for a discard and [`KEEP_LIMIT`] for a keep: the
 //!    `=agent` form is the agent's statement that the pool is exported,
 //!    which `skyzfsd` records in `rebase.record`. The bare
 //!    `--pool-exported`, given to `skyzfsd` by hand, is the operator's
-//!    statement, unchecked; the agent's form is the supported one.
+//!    statement, unchecked; the agent's form is the supported one. An
+//!    abort runs `skyzfsd rebase --dir VOL --run-dir RUN --keep-local
+//!    --abort --yes` within [`SKYZFSD_LIMIT`], as `skyzfsd`'s usage
+//!    names it: it writes no record, so it is asked no statement.
 //!
 //! # Its output and status
 //!
@@ -63,12 +85,20 @@
 //! Its status is mapped, not passed through ([`exit_of_skyzfsd`]):
 //! `skyzfsd`'s 5 and 12 are the agent's [`exit::PREMISE`] and
 //! [`exit::MOVED`], so they become 15 ([`exit::DAEMON_HELD`]) and 16
-//! ([`exit::NO_STOP`]); 0, 1 and 2 stay; any other status, a signal, a
-//! run past [`SKYZFSD_LIMIT`] or a program that cannot be run is 1. A
+//! ([`exit::NO_STOP`]); 0, 1 and 2 stay; 17 and 18, a keep's, stay with
+//! the same meaning ([`exit::OLD_BASE`]: the old base cannot be read;
+//! [`exit::NO_SPACE`]: not enough free space); any other status, a
+//! signal, a run past its limit or a program that cannot be run is 1. A
 //! dry run (no `--yes`) is `skyzfsd`'s 2, and so the agent's: what
 //! `skyzfsd` read and what a discard would lose (`held_copies_bytes`,
-//! `present_bytes`) is on standard output. A rebase cut off (1) is ended
-//! by the same command run again: each of its steps can be run again.
+//! `present_bytes`), or what a keep would fetch and cost
+//! (`absent_bytes`, `first_cut_upload_bytes`, `free_needed_bytes`,
+//! `free_found_bytes`, `chain_to_ancestor`, `history`,
+//! `liveness_warning`, `other_writer`), is on standard output. A rebase
+//! cut off (1, 17 or 18 once a keep has begun) is ended by the same
+//! command run again, or a keep's by its abort: each of its steps can be
+//! run again. `skyzfsd`'s output is read once it has ended, so a keep's
+//! `keep: batch N firm` lines come all at its end.
 //!
 //! # `recover` during the stop (open item (b))
 //!
@@ -123,37 +153,85 @@ pub struct Rebase {
     pub pool: String,
     /// `--dir`: the agent's directory of the volume.
     pub dir: PathBuf,
+    /// `--discard-local` or `--keep-local`, exactly one.
+    pub kind: Kind,
+    /// `--abort` (with `--keep-local` and `--yes` only, no `--onto`): the
+    /// keep begun is rolled back.
+    pub abort: bool,
     /// `--onto`: the head the dry run printed.
     pub onto: Option<[u8; 32]>,
-    /// `--yes`: the operator's statement that the discard is to be done.
+    /// `--yes`: the operator's statement that the rebase (or the abort)
+    /// is to be done.
     pub yes: bool,
     /// `--skyzfsd`: the daemon's program.
     pub skyzfsd: String,
 }
 
-/// How long `skyzfsd rebase` is let run: its look at object storage
-/// (30 s), its wait for the volume's lock (2 s) and the discard's steps,
-/// which rewrite the present map and deallocate the image. Past it, it
-/// is killed, and the agent exits 1: every step can be run again, so the
-/// same command ends it.
+/// The kind of rebase, as named on the command line and passed to
+/// `skyzfsd rebase` ([module docs](self)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `--discard-local` (M3.8 Q8): head's content wins.
+    Discard,
+    /// `--keep-local` (M3.10): the volume's content wins, whole.
+    Keep,
+}
+
+impl Kind {
+    /// Its option, as the agent and `skyzfsd` take it.
+    pub fn option(self) -> &'static str {
+        match self {
+            Kind::Discard => "--discard-local",
+            Kind::Keep => "--keep-local",
+        }
+    }
+}
+
+/// How long `skyzfsd rebase` is let run for a discard or an abort: its
+/// look at object storage (30 s), its wait for the volume's lock (2 s)
+/// and the discard's steps, which rewrite the present map and deallocate
+/// the image, or the abort's header and record. Past it, it is killed,
+/// and the agent exits 1: every step can be run again, so the same
+/// command ends it.
 pub const SKYZFSD_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// How long `skyzfsd rebase --keep-local` is let run: a keep fetches
+/// every block the cache never held, which takes as long as the volume
+/// is large (an hour is about 100 GiB at 30 MB/s), so a discard's limit
+/// would cut most keeps off. Past it, it is killed, and the agent exits
+/// 1: the keep's steps can be run again, and a re-run goes on from the
+/// blocks the last batch made firm (at most 1 GiB is fetched again).
+pub const KEEP_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Defects of [`rebase`] a test plants, one bit each, to see that a test
 /// catches it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Mutants(pub(crate) u8);
+pub(crate) struct Mutants(pub(crate) u16);
 
 impl Mutants {
     /// The pool's check is skipped.
-    pub(crate) const POOL_NOT_CHECKED: u8 = 1 << 0;
+    pub(crate) const POOL_NOT_CHECKED: u16 = 1 << 0;
     /// The pool is matched by its name and the device's path only.
-    pub(crate) const GUIDS_NOT_MATCHED: u8 = 1 << 1;
+    pub(crate) const GUIDS_NOT_MATCHED: u16 = 1 << 1;
     /// `skyzfsd rebase`'s status is passed through, not mapped.
-    pub(crate) const STATUS_PASSED_THROUGH: u8 = 1 << 2;
+    pub(crate) const STATUS_PASSED_THROUGH: u16 = 1 << 2;
     /// A publish under way is not refused.
-    pub(crate) const UNDER_WAY_TAKEN: u8 = 1 << 3;
+    pub(crate) const UNDER_WAY_TAKEN: u16 = 1 << 3;
+    /// The pool's check is skipped for a keep (and its abort) only.
+    pub(crate) const KEEP_POOL_NOT_CHECKED: u16 = 1 << 4;
+    /// A publish under way is not refused for a keep only.
+    pub(crate) const KEEP_UNDER_WAY_TAKEN: u16 = 1 << 5;
+    /// `skyzfsd`'s 17 and 18 are mapped to 1, as any other status.
+    pub(crate) const KEEP_STATUSES_AS_ERROR: u16 = 1 << 6;
+    /// `skyzfsd` is asked `--discard-local` whatever the kind.
+    pub(crate) const KIND_NOT_PASSED: u16 = 1 << 7;
+    /// The dry run's `approve` line names `--discard-local` whatever the
+    /// kind.
+    pub(crate) const APPROVE_NAMES_DISCARD: u16 = 1 << 8;
+    /// A keep is run within [`SKYZFSD_LIMIT`], as a discard is.
+    pub(crate) const KEEP_SHORT_LIMIT: u16 = 1 << 9;
 
-    fn has(self, bit: u8) -> bool {
+    fn has(self, bit: u16) -> bool {
         self.0 & bit != 0
     }
 }
@@ -190,6 +268,7 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
     let mut say = |text: &str| {
         let _ = writeln!(err, "skyzfs-agent: rebase: {text}");
     };
+    let keep_kind = asked.kind == Kind::Keep;
     let keep = match open(&asked.dir) {
         Ok(keep) => keep,
         Err(e) => {
@@ -220,13 +299,21 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
                     return exit::ERROR;
                 }
             }
-            if !record.under_way.is_empty() && !mutants.has(Mutants::UNDER_WAY_TAKEN) {
+            let taken = mutants.has(Mutants::UNDER_WAY_TAKEN)
+                || (keep_kind && mutants.has(Mutants::KEEP_UNDER_WAY_TAKEN));
+            if !record.under_way.is_empty() && !asked.abort && !taken {
                 let names: Vec<&str> = record.under_way.iter().map(|p| p.name.as_str()).collect();
+                let why = match asked.kind {
+                    Kind::Discard => "A discard may drop their snapshots",
+                    Kind::Keep => {
+                        "A keep gives up the held cuts and the state their requests count in, \
+                         so they could never settle as asked"
+                    }
+                };
                 say(&format!(
-                    "publishes under way: {}. A discard may drop their snapshots: give each up \
-                     first, while the volume still serves and its pool is imported \
-                     (skyzfs-agent recover --name T --give-up, with run stopped). Nothing was \
-                     done",
+                    "publishes under way: {}. {why}: give each up first, while the volume \
+                     still serves and its pool is imported (skyzfs-agent recover --name T \
+                     --give-up, with run stopped). Nothing was done",
                     names.join(", ")
                 ));
                 return exit::ERROR;
@@ -246,7 +333,9 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
             return exit::ERROR;
         }
     };
-    if !mutants.has(Mutants::POOL_NOT_CHECKED) {
+    if !(mutants.has(Mutants::POOL_NOT_CHECKED)
+        || (keep_kind && mutants.has(Mutants::KEEP_POOL_NOT_CHECKED)))
+    {
         if enrolled.is_none() {
             say(&format!(
                 "the record names no enrolled pool (no first publish): the pool is matched by \
@@ -279,9 +368,14 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
             return exit::IMPORTED;
         }
     }
-    let args = skyzfsd_args(asked);
+    let args = skyzfsd_args_with(asked, mutants);
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = match host.run(&asked.skyzfsd, &words, &[], SKYZFSD_LIMIT) {
+    let limit = if mutants.has(Mutants::KEEP_SHORT_LIMIT) {
+        SKYZFSD_LIMIT
+    } else {
+        limit_of(asked)
+    };
+    let output = match host.run(&asked.skyzfsd, &words, &[], limit) {
         Ok(output) => output,
         Err(e) => {
             say(&format!(
@@ -292,13 +386,14 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
             return exit::ERROR;
         }
     };
-    let _ = out.write_all(said_out(asked, &String::from_utf8_lossy(&output.stdout)).as_bytes());
+    let _ = out
+        .write_all(said_out(asked, &String::from_utf8_lossy(&output.stdout), mutants).as_bytes());
     let _ = out.flush();
     let _ = err.write_all(&output.stderr);
     let code = if mutants.has(Mutants::STATUS_PASSED_THROUGH) {
         output.code.unwrap_or(exit::ERROR)
     } else {
-        exit_of_skyzfsd(output.code)
+        exit_of(output.code, mutants)
     };
     let status = output
         .code
@@ -313,12 +408,29 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
 /// The agent's exit code for `skyzfsd rebase`'s status (`None`: ended by
 /// a signal; [module docs](self), "Its output and status").
 pub fn exit_of_skyzfsd(code: Option<i32>) -> i32 {
+    exit_of(code, Mutants::default())
+}
+
+/// [`exit_of_skyzfsd`] with `mutants` planted.
+fn exit_of(code: Option<i32>, mutants: Mutants) -> i32 {
+    let keep_statuses = !mutants.has(Mutants::KEEP_STATUSES_AS_ERROR);
     match code {
         Some(0) => exit::PUBLISHED,
         Some(2) => exit::USAGE,
         Some(5) => exit::DAEMON_HELD,
         Some(12) => exit::NO_STOP,
+        Some(17) if keep_statuses => exit::OLD_BASE,
+        Some(18) if keep_statuses => exit::NO_SPACE,
         _ => exit::ERROR,
+    }
+}
+
+/// How long `skyzfsd rebase` is let run for `asked`: [`KEEP_LIMIT`] for a
+/// keep, [`SKYZFSD_LIMIT`] for a discard or an abort.
+pub fn limit_of(asked: &Rebase) -> Duration {
+    match (asked.kind, asked.abort) {
+        (Kind::Keep, false) => KEEP_LIMIT,
+        _ => SKYZFSD_LIMIT,
     }
 }
 
@@ -364,15 +476,32 @@ pub fn imported_here(
 
 /// The arguments of `skyzfsd` for `asked`.
 pub fn skyzfsd_args(asked: &Rebase) -> Vec<String> {
+    skyzfsd_args_with(asked, Mutants::default())
+}
+
+/// [`skyzfsd_args`] with `mutants` planted.
+fn skyzfsd_args_with(asked: &Rebase, mutants: Mutants) -> Vec<String> {
+    let kind = if mutants.has(Mutants::KIND_NOT_PASSED) {
+        Kind::Discard
+    } else {
+        asked.kind
+    };
     let mut args = vec![
         "rebase".to_string(),
         "--dir".into(),
         asked.volume.to_string_lossy().into_owned(),
         "--run-dir".into(),
         asked.run.to_string_lossy().into_owned(),
-        "--discard-local".into(),
-        "--pool-exported=agent".into(),
+        kind.option().into(),
     ];
+    if asked.abort {
+        // As `skyzfsd`'s usage names the abort: it writes no record, so
+        // it is asked no statement, and it is onto nothing.
+        args.push("--abort".into());
+        args.push("--yes".into());
+        return args;
+    }
+    args.push("--pool-exported=agent".into());
     if let Some(onto) = asked.onto {
         args.push("--onto".into());
         args.push(hex(&onto));
@@ -384,8 +513,13 @@ pub fn skyzfsd_args(asked: &Rebase) -> Vec<String> {
 }
 
 /// `skyzfsd rebase`'s standard output, its `approve` line naming this
-/// command, onto the head of its `head` line.
-fn said_out(asked: &Rebase, text: &str) -> String {
+/// command, of the kind asked, onto the head of its `head` line.
+fn said_out(asked: &Rebase, text: &str, mutants: Mutants) -> String {
+    let kind = if mutants.has(Mutants::APPROVE_NAMES_DISCARD) {
+        Kind::Discard
+    } else {
+        asked.kind
+    };
     let head = text.lines().find_map(|l| l.strip_prefix("head "));
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -393,12 +527,13 @@ fn said_out(asked: &Rebase, text: &str) -> String {
             (true, Some(head)) => {
                 let mut approve = format!(
                     "approve skyzfs-agent rebase --volume {} --run {} --device {} --pool {} \
-                     --dir {} --discard-local --onto {head} --yes",
+                     --dir {} {} --onto {head} --yes",
                     asked.volume.display(),
                     asked.run.display(),
                     asked.device,
                     asked.pool,
                     asked.dir.display(),
+                    kind.option(),
                 );
                 if asked.skyzfsd != "skyzfsd" {
                     approve.push_str(&format!(" --skyzfsd {}", asked.skyzfsd));

@@ -5254,6 +5254,8 @@ fn rebase_is_parsed_with_its_options() {
             device: "/dev/ublkb0".into(),
             pool: "tank".into(),
             dir: "/d".into(),
+            kind: rebase::Kind::Discard,
+            abort: false,
             onto: Some([0xab; 32]),
             yes: true,
             skyzfsd: "/bin/skyzfsd".into(),
@@ -5267,13 +5269,18 @@ fn rebase_is_parsed_with_its_options() {
             device: "/dev/ublkb0".into(),
             pool: "tank".into(),
             dir: "/d".into(),
+            kind: rebase::Kind::Discard,
+            abort: false,
             onto: None,
             yes: false,
             skyzfsd: "skyzfsd".into(),
         }))
     );
     for (line, says) in [
-        (format!("rebase {COMMON}"), "--discard-local"),
+        (
+            format!("rebase {COMMON}"),
+            "--discard-local or --keep-local",
+        ),
         (
             format!("rebase {COMMON} --discard-local --yes"),
             "--yes needs --onto HEAD",
@@ -5311,4 +5318,95 @@ fn rebase_is_parsed_with_its_options() {
     assert!(USAGE.contains("14 the pool imported"));
     assert!(USAGE.contains("15 skyzfsd rebase refused as held"));
     assert!(USAGE.contains("16 nothing to rebase"));
+}
+
+/// `rebase --keep-local` (M3.10): exactly one kind, `--keep-local` taken
+/// with `--onto` and `--yes` as `--discard-local` is; `--abort` only with
+/// `--keep-local` and `--yes`, and never with `--onto`. The usage names
+/// both forms and the codes 17 and 18.
+#[test]
+fn rebase_keep_local_is_parsed_with_its_options() {
+    let head = "ab".repeat(32);
+    let keep = |onto, yes, abort| {
+        Ok(Command::Rebase(rebase::Rebase {
+            volume: "/v".into(),
+            run: "/r".into(),
+            device: "/dev/ublkb0".into(),
+            pool: "tank".into(),
+            dir: "/d".into(),
+            kind: rebase::Kind::Keep,
+            abort,
+            onto,
+            yes,
+            skyzfsd: "skyzfsd".into(),
+        }))
+    };
+    assert_eq!(
+        parse(
+            &args(&format!("rebase {COMMON} --keep-local --onto {head} --yes")),
+            false
+        ),
+        keep(Some([0xab; 32]), true, false)
+    );
+    assert_eq!(
+        parse(&args(&format!("rebase {COMMON} --keep-local")), false),
+        keep(None, false, false)
+    );
+    assert_eq!(
+        parse(
+            &args(&format!("rebase {COMMON} --keep-local --abort --yes")),
+            false
+        ),
+        keep(None, true, true)
+    );
+    for (line, says) in [
+        (
+            format!("rebase {COMMON} --discard-local --keep-local"),
+            "--discard-local or --keep-local, not both",
+        ),
+        (
+            format!("rebase {COMMON} --keep-local --discard-local --onto {head} --yes"),
+            "not both",
+        ),
+        (
+            format!("rebase {COMMON} --keep-local --yes"),
+            "--yes needs --onto HEAD",
+        ),
+        (
+            format!("rebase {COMMON} --keep-local --abort"),
+            "--abort needs --yes",
+        ),
+        (
+            format!("rebase {COMMON} --keep-local --abort --onto {head} --yes"),
+            "--onto is not with --abort",
+        ),
+        (
+            format!("rebase {COMMON} --discard-local --abort --yes"),
+            "--abort is only with --keep-local",
+        ),
+        (
+            format!("rebase {COMMON} --abort --yes"),
+            "--discard-local or --keep-local",
+        ),
+        (
+            format!("rebase {COMMON} --keep-local --pool-exported=agent"),
+            "the agent checks that the pool is exported",
+        ),
+        (
+            format!("rebase {COMMON} --keep-local --abort=1 --yes"),
+            "--abort takes no value",
+        ),
+        (
+            format!("publish {COMMON} --keep-local"),
+            "publish takes no option --keep-local",
+        ),
+    ] {
+        let why = refused(&line, false);
+        assert!(why.contains(says), "{line}: {why}");
+    }
+    assert!(USAGE.contains("(--discard-local | --keep-local) [--onto HEAD --yes]"));
+    assert!(USAGE.contains("--keep-local --abort --yes [--skyzfsd PATH]"));
+    assert!(USAGE.contains("17 a keep's old base"));
+    assert!(USAGE.contains("18 not enough free space for a keep"));
+    assert_eq!((exit::OLD_BASE, exit::NO_SPACE), (17, 18));
 }

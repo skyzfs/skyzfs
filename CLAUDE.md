@@ -472,7 +472,15 @@ there, and the user decides when it merges.
   `abort` (with `--abort`), refusing (2) a point the rebase asked never
   reaches, and `rebase --plant keep-base-early|keep-evict-early|
   keep-copies-first|keep-no-slot-check|keep-no-refusal` (keep only). The
-  M3 notes' "M3.10 part 1: as built" has the rest.
+  M3 notes' "M3.10 part 1: as built" has the rest. Since M3.10 (part 2)
+  `skyzfs-agent rebase` takes `--keep-local` too, and `--keep-local
+  --abort --yes`: the same lock (8), record (6), publish-under-way (1;
+  not for an abort) and pool checks (14) as the discard, then `skyzfsd
+  rebase --keep-local --pool-exported=agent` (an abort: `--keep-local
+  --abort --yes`), its 17 and 18 passed through as the agent's 17
+  (`OLD_BASE`) and 18 (`NO_SPACE`); a keep is let run 24 h, a discard
+  or an abort 15 min. The agent adds no test hook: rigs drive the
+  daemon's `--kill-at-rebase` and `--plant` on `skyzfsd` itself.
   Since M3.9's preparation status is version 28 (`SKYZST28`, 1816
   bytes; 24 to 27 still read): the counts of fills passed through at
   ENOSPC and of the reads answered from them (`cache_enospc_passed`,

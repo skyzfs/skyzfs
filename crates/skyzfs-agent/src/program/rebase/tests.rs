@@ -2,8 +2,9 @@
 //! world ([`FakeZfs`], [`Zfs::imported`]), the record in memory
 //! ([`MemKeep`]), and `skyzfsd` on the fake host, whose runs are
 //! recorded. Each check has a planted defect ([`Mutants`]) that a test
-//! here catches. Open items (b) and (c) of the plan are pinned at the
-//! end: `recover` during the stop, and `run` with no daemon.
+//! here catches. Open items (b) and (c) of the plan are pinned after the
+//! discard's tests: `recover` during the stop, and `run` with no daemon.
+//! `--keep-local` (M3.10) and its abort are pinned at the end.
 
 use std::cell::RefCell;
 use std::io;
@@ -54,9 +55,28 @@ fn asked(onto: Option<[u8; 32]>, yes: bool) -> Rebase {
         device: FAKE_DEVICE_PATH.into(),
         pool: POOL.into(),
         dir: "/d".into(),
+        kind: Kind::Discard,
+        abort: false,
         onto,
         yes,
         skyzfsd: "skyzfsd".into(),
+    }
+}
+
+/// `--keep-local`, as [`asked`].
+fn asked_keep(onto: Option<[u8; 32]>, yes: bool) -> Rebase {
+    Rebase {
+        kind: Kind::Keep,
+        ..asked(onto, yes)
+    }
+}
+
+/// `--keep-local --abort --yes`.
+fn asked_abort() -> Rebase {
+    Rebase {
+        kind: Kind::Keep,
+        abort: true,
+        ..asked(None, true)
     }
 }
 
@@ -143,13 +163,26 @@ fn run(world: &Rc<RefCell<World>>, keep: &MemKeep, host: Fake, asked: &Rebase) -
 
 /// A refusal before `skyzfsd`: its exit and words, and no `skyzfsd` run.
 fn refused(world: &Rc<RefCell<World>>, keep: &MemKeep, code: i32, says: &str) -> Ran {
-    let asked = asked(Some(HEAD), true);
-    let ran = run(world, keep, answering(&asked, 0, ""), &asked);
+    refused_as(&asked(Some(HEAD), true), world, keep, code, says)
+}
+
+/// [`refused`] for `asked`: and nothing done, the record's bytes as they
+/// were.
+fn refused_as(
+    asked: &Rebase,
+    world: &Rc<RefCell<World>>,
+    keep: &MemKeep,
+    code: i32,
+    says: &str,
+) -> Ran {
+    let before = keep.0.borrow().record.clone();
+    let ran = run(world, keep, answering(asked, 0, ""), asked);
     assert_eq!(ran.code, code, "{}", ran.err);
     assert!(ran.err.contains(says), "{says}: {}", ran.err);
     assert!(ran.err.contains("Nothing was done"), "{}", ran.err);
     assert!(ran.host.is_empty(), "skyzfsd ran: {:?}", ran.host);
     assert!(ran.out.is_empty(), "{}", ran.out);
+    assert_eq!(keep.0.borrow().record, before, "the record changed");
     ran
 }
 
@@ -240,12 +273,24 @@ fn skyzfsd_s_status_is_mapped_onto_the_agent_s() {
         exit::MOVED,
         exit::BARRED,
     ];
-    for new in [exit::IMPORTED, exit::DAEMON_HELD, exit::NO_STOP] {
+    for new in [
+        exit::IMPORTED,
+        exit::DAEMON_HELD,
+        exit::NO_STOP,
+        exit::OLD_BASE,
+        exit::NO_SPACE,
+    ] {
         assert!(!agent.contains(&new), "{new}");
     }
     assert_eq!(
-        (exit::IMPORTED, exit::DAEMON_HELD, exit::NO_STOP),
-        (14, 15, 16)
+        (
+            exit::IMPORTED,
+            exit::DAEMON_HELD,
+            exit::NO_STOP,
+            exit::OLD_BASE,
+            exit::NO_SPACE
+        ),
+        (14, 15, 16, 17, 18)
     );
 
     let asked = asked(Some(HEAD), true);
@@ -760,4 +805,392 @@ fn run_with_no_daemon_fails_each_round_and_takes_nothing() {
         panic!("{record:?}");
     };
     assert!(record.under_way.is_empty());
+}
+
+// `--keep-local` (M3.10) and its abort.
+
+/// A record of the volume, enrolled, with a publish under way named
+/// `name`.
+fn with_under_way(name: &str) -> Record {
+    let mut record = enrolled();
+    record.under_way.push(Publish {
+        name: name.into(),
+        count: crate::record::Count {
+            attachment: [2; 16],
+            state: [1; 16],
+            after: 1,
+            load_guid: 3,
+        },
+        phase: crate::record::Phase::Intent,
+        held: false,
+        attempts: 0,
+        stalls: 0,
+        begun_ms: 1,
+        person: None,
+    });
+    record
+}
+
+/// A keep asks `skyzfsd rebase --keep-local` with the agent's statement,
+/// `--onto` and `--yes` as given; an abort asks `--keep-local --abort
+/// --yes`, as `skyzfsd`'s usage names it, with no statement and no
+/// `--onto`. Mutant: the kind not passed (a keep asked as a discard,
+/// which would drop what the keep keeps).
+#[test]
+fn a_keep_and_its_abort_ask_skyzfsd_for_a_keep() {
+    let base = ["rebase", "--dir", "/v", "--run-dir", "/r", "--keep-local"];
+    let head = hex(&HEAD);
+    let mut full: Vec<&str> = base.to_vec();
+    full.extend(["--pool-exported=agent", "--onto", &head, "--yes"]);
+    assert_eq!(skyzfsd_args(&asked_keep(Some(HEAD), true)), full);
+    let mut dry: Vec<&str> = base.to_vec();
+    dry.push("--pool-exported=agent");
+    assert_eq!(skyzfsd_args(&asked_keep(None, false)), dry);
+    let mut abort: Vec<&str> = base.to_vec();
+    abort.extend(["--abort", "--yes"]);
+    assert_eq!(skyzfsd_args(&asked_abort()), abort);
+
+    let asked = asked_keep(Some(HEAD), true);
+    let ran = run(
+        &exported(),
+        &keep_of(Some(&enrolled())),
+        answering(&asked, 0, "rebased\n"),
+        &asked,
+    );
+    assert_eq!(ran.code, exit::PUBLISHED, "{}", ran.err);
+    assert_eq!(ran.host, [words(&asked)]);
+    assert!(ran.host[0].contains(" --keep-local "), "{:?}", ran.host);
+    assert!(!ran.host[0].contains("--discard-local"), "{:?}", ran.host);
+
+    for asked in [asked_keep(Some(HEAD), true), asked_abort()] {
+        let mutant = run_with(
+            &exported(),
+            &keep_of(Some(&enrolled())),
+            answering(&asked, 0, ""),
+            &asked,
+            Mutants(Mutants::KIND_NOT_PASSED),
+        );
+        assert!(
+            mutant.host[0].contains("--discard-local"),
+            "{:?}",
+            mutant.host
+        );
+        assert_ne!(mutant.host, [words(&asked)], "the mutant is caught");
+    }
+}
+
+/// Every status of `skyzfsd rebase` for a keep and for its abort, mapped
+/// as the discard's are (Q8's table) and 17 and 18 passed through with
+/// the same meaning, for a discard too (`skyzfsd`'s one table). Mutant:
+/// 17 and 18 mapped to 1, as any other status.
+#[test]
+fn a_keep_s_statuses_are_mapped_and_17_and_18_passed_through() {
+    let cases = [
+        (Some(0), exit::PUBLISHED),
+        (Some(1), exit::ERROR),
+        (Some(2), exit::USAGE),
+        (Some(5), exit::DAEMON_HELD),
+        (Some(12), exit::NO_STOP),
+        (Some(17), exit::OLD_BASE),
+        (Some(18), exit::NO_SPACE),
+        (Some(3), exit::ERROR),
+        (Some(13), exit::ERROR),
+        (Some(14), exit::ERROR),
+        (Some(16), exit::ERROR),
+        (Some(19), exit::ERROR),
+        (None, exit::ERROR),
+    ];
+    for asked in [
+        asked_keep(Some(HEAD), true),
+        asked_keep(None, false),
+        asked_abort(),
+        asked(Some(HEAD), true),
+    ] {
+        for (status, code) in cases {
+            assert_eq!(exit_of_skyzfsd(status), code, "{status:?}");
+            let mut answer = output(status.unwrap_or(0), "rebased\n", "skyzfsd: rebase: why\n");
+            answer.code = status;
+            let mut host = Fake::default();
+            host.give(&words(&asked), Ok(answer));
+            let ran = run(&exported(), &keep_of(Some(&enrolled())), host, &asked);
+            assert_eq!(ran.code, code, "{asked:?} {status:?}: {}", ran.err);
+            assert_eq!(ran.host, [words(&asked)]);
+            assert_eq!(ran.out, "rebased\n");
+            let said = status.map_or("a signal".to_string(), |s| format!("status {s}"));
+            assert!(
+                ran.err.ends_with(&format!(
+                    "skyzfsd: rebase: why\nskyzfs-agent: rebase: skyzfsd rebase exited with \
+                     {said} (agent exit {code})\n"
+                )),
+                "{}",
+                ran.err
+            );
+        }
+    }
+    let asked = asked_keep(Some(HEAD), true);
+    for status in [17, 18] {
+        let ran = run_with(
+            &exported(),
+            &keep_of(Some(&enrolled())),
+            answering(&asked, status, ""),
+            &asked,
+            Mutants(Mutants::KEEP_STATUSES_AS_ERROR),
+        );
+        assert_eq!(ran.code, exit::ERROR, "the mutant maps {status} to 1");
+        assert_ne!(ran.code, exit_of_skyzfsd(Some(status)), "and is caught");
+    }
+}
+
+/// A keep, and its abort, with the volume's pool imported, or the pools
+/// unread: 14, `skyzfsd` never run, the record as it was. Mutant: the
+/// pool's check skipped for a keep (a discard still refuses).
+#[test]
+fn a_keep_with_the_pool_imported_is_refused_and_skyzfsd_not_run() {
+    for asked in [asked_keep(Some(HEAD), true), asked_abort()] {
+        let world = World::new(Mode::Idle);
+        let keep = keep_of(Some(&enrolled()));
+        refused_as(
+            &asked,
+            &world,
+            &keep,
+            exit::IMPORTED,
+            "the volume's pool is imported",
+        );
+        assert_eq!(world.borrow().imported_reads, 1);
+
+        let world = exported();
+        world.borrow_mut().others = vec![other("renamed", POOL_GUID, &[("/dev/sdz", 9)])];
+        refused_as(
+            &asked,
+            &world,
+            &keep,
+            exit::IMPORTED,
+            "it has the enrolled pool GUID",
+        );
+        let world = exported();
+        world.borrow_mut().others =
+            vec![other("elsewhere", 5, &[("/dev/disk/by-id/u", LEAF_GUID)])];
+        refused_as(
+            &asked,
+            &world,
+            &keep,
+            exit::IMPORTED,
+            "it has the enrolled leaf GUID",
+        );
+
+        let world = exported();
+        world.borrow_mut().imported_fails = Some(ZfsError::NotRun("zpool list: timed out".into()));
+        refused_as(
+            &asked,
+            &world,
+            &keep,
+            exit::IMPORTED,
+            "the imported pools could not be read",
+        );
+
+        let world = World::new(Mode::Idle);
+        let mutant = run_with(
+            &world,
+            &keep,
+            answering(&asked, 0, ""),
+            &asked,
+            Mutants(Mutants::KEEP_POOL_NOT_CHECKED),
+        );
+        assert_eq!(mutant.code, exit::PUBLISHED);
+        assert_eq!(mutant.host, [words(&asked)], "the mutant ran skyzfsd");
+    }
+    let discard = asked(Some(HEAD), true);
+    let ran = run_with(
+        &World::new(Mode::Idle),
+        &keep_of(Some(&enrolled())),
+        answering(&discard, 0, ""),
+        &discard,
+        Mutants(Mutants::KEEP_POOL_NOT_CHECKED),
+    );
+    assert_eq!(ran.code, exit::IMPORTED, "the mutant is the keep's only");
+}
+
+/// A keep with a publish under way in the record: 1, naming it and why,
+/// no pool read, no `skyzfsd` run, the record as it was. Mutant: not
+/// refused for a keep (a discard still refuses).
+#[test]
+fn a_keep_with_a_publish_under_way_is_refused() {
+    let world = exported();
+    let keep = keep_of(Some(&with_under_way("skz-a")));
+    let kept = asked_keep(Some(HEAD), true);
+    let ran = refused_as(
+        &kept,
+        &world,
+        &keep,
+        exit::ERROR,
+        "publishes under way: skz-a. A keep gives up the held cuts",
+    );
+    assert!(
+        ran.err.contains("recover --name T --give-up"),
+        "{}",
+        ran.err
+    );
+    assert_eq!(world.borrow().imported_reads, 0);
+    let dry = asked_keep(None, false);
+    refused_as(&dry, &world, &keep, exit::ERROR, "publishes under way");
+
+    let ran = run_with(
+        &world,
+        &keep,
+        answering(&kept, 0, ""),
+        &kept,
+        Mutants(Mutants::KEEP_UNDER_WAY_TAKEN),
+    );
+    assert_eq!(ran.code, exit::PUBLISHED);
+    assert_eq!(ran.host, [words(&kept)], "the mutant ran skyzfsd");
+    let discard = asked(Some(HEAD), true);
+    let ran = run_with(
+        &world,
+        &keep,
+        answering(&discard, 0, ""),
+        &discard,
+        Mutants(Mutants::KEEP_UNDER_WAY_TAKEN),
+    );
+    assert_eq!(ran.code, exit::ERROR, "the mutant is the keep's only");
+    assert!(ran.host.is_empty());
+}
+
+/// An abort is not refused for a publish under way: it loses nothing,
+/// and it is the way back to a volume that serves, where the publish can
+/// be given up. `skyzfsd` is asked the abort; the record is left as it
+/// was, the publish in it.
+#[test]
+fn an_abort_is_not_refused_for_a_publish_under_way() {
+    let world = exported();
+    let keep = keep_of(Some(&with_under_way("skz-a")));
+    let before = keep.0.borrow().record.clone();
+    let asked = asked_abort();
+    let ran = run(&world, &keep, answering(&asked, 0, "aborted\n"), &asked);
+    assert_eq!(ran.code, exit::PUBLISHED, "{}", ran.err);
+    assert_eq!(ran.host, [words(&asked)]);
+    assert_eq!(world.borrow().imported_reads, 1, "the pool was checked");
+    assert_eq!(keep.0.borrow().record, before);
+}
+
+/// A keep's directory held: 8; a record corrupt or another volume's: 6;
+/// none runs anything.
+#[test]
+fn a_keep_s_record_directory_is_held_and_judged_first() {
+    for asked in [asked_keep(Some(HEAD), true), asked_abort()] {
+        let world = exported();
+        let (out, err) = (Shared::default(), Shared::default());
+        let mut host = Fake::default();
+        let code = rebase::<MemKeep, _, _>(
+            &asked,
+            || Ok(VOLUME),
+            |dir: &Path| Err(OpenError::Held(dir.to_path_buf())),
+            &mut FakeZfs(world.clone()),
+            &mut host,
+            &mut out.clone(),
+            &mut err.clone(),
+        );
+        assert_eq!(code, exit::HELD, "{}", err.text());
+        assert!(host.ran.is_empty());
+        assert_eq!(world.borrow().imported_reads, 0);
+
+        let keep = MemKeep::default();
+        keep.0.borrow_mut().record = Some(b"not a record".to_vec());
+        refused_as(&asked, &world, &keep, exit::RECORD, "corrupt");
+        let keep = keep_of(Some(&Record::new([7; 16])));
+        refused_as(
+            &asked,
+            &world,
+            &keep,
+            exit::RECORD,
+            "the record is of the volume",
+        );
+    }
+}
+
+/// A keep's dry run: `skyzfsd`'s lines as it printed them, the keep's
+/// own among them, its `approve` line naming the agent's command with
+/// `--keep-local`, exit 2. Mutant: the approval names `--discard-local`.
+#[test]
+fn a_keep_s_dry_run_passes_through_and_approves_a_keep() {
+    let head = hex(&HEAD);
+    let dry = format!(
+        "head {head}\nhead_parent none\nbase {}\npending none\nrow absent\nlease none\n\
+         held_copies_bytes 4096\npresent_bytes 8192\nabsent_bytes 1048576\n\
+         first_cut_upload_bytes 1056768\nfree_needed_bytes 9000000\nfree_found_bytes unknown\n\
+         chain_to_ancestor none within 1024 commits of each\nhistory head does not descend\n\
+         liveness_warning the first cut is whole\nother_writer stop it first\n\
+         approve skyzfsd rebase --dir /v --run-dir /r --keep-local --pool-exported=agent \
+         --onto {head} --yes\n",
+        hex(&[1; 32])
+    );
+    let (before, _) = dry.split_once("approve").expect("approve");
+    let approve = format!(
+        "approve skyzfs-agent rebase --volume /v --run /r --device /dev/ublkb0 --pool tank \
+         --dir /d --keep-local --onto {head} --yes\n"
+    );
+    for onto in [None, Some(HEAD)] {
+        let asked = asked_keep(onto, false);
+        let ran = run(
+            &exported(),
+            &keep_of(Some(&enrolled())),
+            answering(&asked, 2, &dry),
+            &asked,
+        );
+        assert_eq!(ran.code, exit::USAGE, "{}", ran.err);
+        assert_eq!(ran.out, format!("{before}{approve}"));
+        assert!(
+            ran.err.contains("exited with status 2 (agent exit 2)"),
+            "{}",
+            ran.err
+        );
+    }
+    let asked = asked_keep(None, false);
+    let mutant = run_with(
+        &exported(),
+        &keep_of(Some(&enrolled())),
+        answering(&asked, 2, &dry),
+        &asked,
+        Mutants(Mutants::APPROVE_NAMES_DISCARD),
+    );
+    assert_ne!(
+        mutant.out,
+        format!("{before}{approve}"),
+        "the mutant is caught"
+    );
+}
+
+/// A keep is let run [`KEEP_LIMIT`], a discard and an abort
+/// [`SKYZFSD_LIMIT`]. Mutant: a keep within the discard's limit.
+#[test]
+fn a_keep_is_let_run_longer_than_a_discard() {
+    let limit = |asked: &Rebase, mutants: Mutants| {
+        let mut host = answering(asked, 0, "");
+        let (out, err) = (Shared::default(), Shared::default());
+        let keep = keep_of(Some(&enrolled()));
+        rebase_with(
+            asked,
+            || Ok(VOLUME),
+            |_: &Path| Ok(keep.clone()),
+            &mut FakeZfs(exported()),
+            &mut host,
+            &mut out.clone(),
+            &mut err.clone(),
+            mutants,
+        );
+        host.ran.iter().map(|r| r.limit).collect::<Vec<_>>()
+    };
+    let none = Mutants::default();
+    assert_eq!(limit(&asked_keep(Some(HEAD), true), none), [KEEP_LIMIT]);
+    assert_eq!(limit(&asked_keep(None, false), none), [KEEP_LIMIT]);
+    assert_eq!(limit(&asked_abort(), none), [SKYZFSD_LIMIT]);
+    assert_eq!(limit(&asked(Some(HEAD), true), none), [SKYZFSD_LIMIT]);
+    assert!(KEEP_LIMIT > SKYZFSD_LIMIT);
+    assert_eq!(
+        limit(
+            &asked_keep(Some(HEAD), true),
+            Mutants(Mutants::KEEP_SHORT_LIMIT)
+        ),
+        [SKYZFSD_LIMIT],
+        "the mutant is caught"
+    );
 }
