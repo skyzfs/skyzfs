@@ -514,10 +514,21 @@ def judge_kept(f, label, fs, prefix, what):
 
 def judge_dev(f, label, fs, base, size, read, prefix, what):
     """READ (whole) head's but for the written chunks, whose other blocks
-    (PREFIX-C.bin) are head's -> (verdict, detail)."""
+    (PREFIX-C.bin) are head's -> (verdict, detail).
+
+    The written chunks are read first: a chunk the device refused, or one
+    whose other blocks are not head's, is the daemon's answer and FAILED
+    even where READ is no evidence (Missing), as device_chunk splits a
+    chunk's read; READ's Missing is ERROR only where the chunks show
+    nothing wrong."""
     skip = written_chunks(f, label)
-    v, d = hc.held_to_base(f, read, base, size, what, skip=skip)
     _, others, unread, _ = kept_in(f, label, fs, prefix)
+    try:
+        v, d = hc.held_to_base(f, read, base, size, what, skip=skip)
+    except Missing as e:
+        if not unread and not others:
+            raise
+        v, d = 'ERROR', f'{what}: the whole read is no evidence ({e})'
     wrong = []
     if unread:
         wrong.append(f'{len(unread)} written chunks not read back: {unread_said(unread)}')

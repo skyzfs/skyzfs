@@ -454,6 +454,36 @@ class ChunkRead(Base):
         self.c.wb(f'xfs-m-restart-chunk-{c}.bin', with_writes(c, WRITES)[:4096])
         self.assertIn(f'4096 bytes of {MIB}', self.assertPin('xfs_m_restart', 'FAILED', 1))
 
+    def test_a_refused_chunk_fails_with_no_whole_read(self):
+        # The whole read left no status (Missing) and a written chunk was
+        # refused by the device: the device's answer is FAILED, not hidden
+        # behind the rig's ERROR. Planted: the whole read judged first.
+        c = WRITES[1][0] // 256
+        self.c.drop('xfs-m-read.rc')
+        self.chunk_read('xfs-m-chunk', c, 1, self.EIO)
+        d = self.assertPin('xfs_m_blocks', 'FAILED', 1)
+        self.assertIn('written chunks not read back', d)
+        self.assertIn('the whole read is no evidence', d)
+
+    def test_a_chunk_not_heads_fails_with_no_whole_read(self):
+        c = WRITES[0][0] // 256
+        data = bytearray(with_writes(c, WRITES))
+        mine = {b for b, _ in WRITES}
+        j = next(j for j in range(256) if c * 256 + j not in mine)
+        data[j * 4096] ^= 1
+        self.c.wb(f'ext4-m-chunk-{c}.bin', bytes(data))
+        self.c.drop('ext4-m-read.tsv')
+        detail = self.assertPin('ext4_m_blocks', 'FAILED', 1)
+        self.assertIn('not head\'s', detail)
+
+    def test_the_whole_read_no_evidence_alone_is_an_error(self):
+        # No chunk shows anything wrong: the rig's fault stays ERROR.
+        # Planted: the Missing swallowed.
+        self.c.drop('xfs-m-read.rc')
+        detail = self.assertPin('xfs_m_blocks', 'ERROR', 2)
+        self.assertEqual("no xfs-m-read.rc: the read's end was not recorded",
+                         detail)
+
     def test_a_written_chunk_read_with_no_status_is_an_error(self):
         c = WRITES[0][0] // 256
         self.c.drop(f'ext4-m-chunk-{c}.rc')
@@ -513,6 +543,31 @@ class Control(Base):
             self.c.wb(f'ext4-mc-chunk-{c}.bin', with_writes(c, [x for x in WRITES if x[1] != 'present']))
         self.assertIn('(under --plant hydrate-overwrites) FAILED', self.assertPin('ext4_mc_writes_kept', 'INFO'))
         self.assertIn('not caught by its own fault', self.assertPin('ctl_overwrites', 'FAILED', 1))
+
+    def test_caught_with_an_unread_chunk_holding_no_asked_write(self):
+        # The fill went over the asked writes, and a chunk that holds only
+        # a present write was refused: the control is still CAUGHT, since
+        # the unread chunk holds no write the walk had asked for.
+        # Planted: any unread chunk taken as blinding the control.
+        c = WRITES[0][0] // 256
+        self.assertNotIn(c, {b // 256 for b, k in WRITES if k == 'asked'})
+        self.c.w(f'ext4-mc-chunk-{c}.rc', '1\n')
+        self.c.w(f'ext4-mc-chunk-{c}.err', ChunkRead.EIO)
+        d = self.assertPin('ctl_overwrites', 'CAUGHT', 0)
+        self.assertIn('caught by ext4_mc_writes_kept: 3 writes', d)
+
+    def test_not_caught_when_only_unasked_chunks_are_unread(self):
+        # The asked writes kept, and only a chunk without an asked write
+        # refused: writes_kept FAILED, but not by the fill over an asked
+        # write. Planted: an unread chunk taken as the plant's loss, or as
+        # not known (ERROR).
+        for c in WCHUNKS:
+            self.c.wb(f'ext4-mc-chunk-{c}.bin', with_writes(c, WRITES))
+        c = WRITES[0][0] // 256
+        self.c.w(f'ext4-mc-chunk-{c}.rc', '1\n')
+        self.c.w(f'ext4-mc-chunk-{c}.err', ChunkRead.EIO)
+        d = self.assertPin('ctl_overwrites', 'FAILED', 1)
+        self.assertIn('not caught by its own fault', d)
 
     def test_an_asked_write_holding_neither_is_not_caught(self):
         # An asked write lost to bytes that are not head's is not the fill.
