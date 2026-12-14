@@ -147,6 +147,13 @@ is "... a row with no cut: the rig's error" "$(head -c 9 "$T/rig-error.txt")" ri
 is "kkeep-blocks' cycles after the first: the rollback, then the row; kkeep's: the rollback alone" \
     "$(sed -n '/^kp_blocks_cycle() {$/,/^}$/p' "$SCRIPT" | grep -cE '^        kp_rollback "\$\{p\}s1"$|^        kp_row_head "\$\{p\}s1-row"$') $(grep -c 'kp_row_head' "$SCRIPT")" "2 2"
 
+# kkeep's first upload: watched from the serve's start, beside the read,
+# the import, the scrub and the write, and waited for after them (run
+# 49314467810: read after them, the status had two uploads).
+is "kkeep's first upload watched from kk2's start, waited for after the write" \
+    "$(sed -n '/^kp_kkeep_cycle() {$/,/^}$/p' "$SCRIPT" | grep -nE '^    (rb_serve kk2|rb_wait_at_least kk-first uploaded 1 "\$\(\(2 \* KP_FIRST_S\)\)" &|first=\$!|rb_read kk-read|rb_write kk-d 4|wait "\$first" \|\| rig_error .*)$' | cut -d: -f2 | cut -c5-16 | tr '\n' '|')" \
+    'rb_serve kk2|rb_wait_at_l|first=$!|rb_read kk-r|rb_write kk-|wait "$first|'
+
 # What the helps offer.
 feat_with() { # skyzfsd-help agent-help [skyzfsd-rc]
     rm -rf "${T:?}/f"; mkdir -p "$T/f"; : > "$T/rig-error.txt"

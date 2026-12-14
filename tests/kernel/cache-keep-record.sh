@@ -45,9 +45,11 @@
 #    course's own, each on a volume of S1's: the dry run (kk_dry_run, a
 #    refusal: its directory read before and after), node B's read of H
 #    (kk-head), the keep (keep.*), the header and files after it; served:
-#    the device read whole (kk-read), the pool imported, its files and its
-#    snapshot kk1 read (pool-after, snap-after), a scrub, a write, the
-#    first cut (kk-first-wait.tsv on uploaded), the export, the drain,
+#    the first upload watched from the serve's start (kk-first-wait.tsv on
+#    uploaded, beside the steps after it), the device read whole
+#    (kk-read), the pool imported, its files and its snapshot kk1 read
+#    (pool-after, snap-after), a scrub, a write, that watch's end, the
+#    export, the drain,
 #    node B's log (log.txt); the serve stopped; node B's log from H, by a
 #    ref made while head was H (snap/kk-h: rolled back to it and then to
 #    where head was, h-log.txt); volume-name.txt and snap.txt for node B's
@@ -519,7 +521,7 @@ kp_end() { DAEMON_GONE=1; }
 
 # PREFIX [PLANT]: a cycle of kkeep on a volume of S1's.
 kp_kkeep_cycle() {
-    local p=$1 plant=() h sr=kk-stop-read
+    local p=$1 plant=() h sr=kk-stop-read first
     [ -z "${2:-}" ] || plant=(--plant "$2")
     [ -z "$p" ] || sr=${p}stop-read
     [ "$KP_CYCLES" = 0 ] || kp_rollback "${p}s1"
@@ -563,6 +565,12 @@ kp_kkeep_cycle() {
     rb_files kept
     SERVE_ARGS=(--lease-ttl-s 300)
     rb_serve kk2
+    # The first upload watched from the serve's start, beside the steps
+    # below: read after them, two uploads had come between two reads and
+    # which was first was not seen (run 49314467810: uploaded 2,
+    # uploaded_whole 1, the last rule delta).
+    rb_wait_at_least kk-first uploaded 1 "$((2 * KP_FIRST_S))" &
+    first=$!
     rb_read kk-read
     import_pool
     kp_pool_sums pool-after
@@ -574,7 +582,7 @@ kp_kkeep_cycle() {
     lim 60 zpool status "$POOL" > "$CDIR/scrub-status.txt" 2>&1 || true
     rb_write kk-d 4
     z 60 zpool sync "$POOL"
-    rb_wait_at_least kk-first uploaded 1 "$KP_FIRST_S"
+    wait "$first" || rig_error "the wait for kkeep's first upload ended $?"
     export_pool
     drain kk-rest.txt idle 1
     mv "$RDIR/kk-rest.txt" "$CDIR/"
