@@ -506,10 +506,11 @@ def guarded_base(f):
 
 # --- The refusals. ---
 
-def judge_refusal(f, label, premise=None):
-    """A refusal of REFUSALS -> its line. PREMISE: a line of the state the
-    refusal needs; where it is not ok, the refusal is not reached."""
-    want, words, ran = REFUSALS[label]
+def judge_refusal(f, label, premise=None, table=None):
+    """A refusal of REFUSALS (or TABLE, of the same form) -> its line.
+    PREMISE: a line of the state the refusal needs; where it is not ok, the
+    refusal is not reached."""
+    want, words, ran = (REFUSALS if table is None else table)[label]
     if premise is not None and premise[1] not in ('ok', 'INFO'):
         return label, 'ERROR', f'not reached: {premise[0]} reads {premise[1]}'
     rc = f.rc(f'{label}.rc')
@@ -1176,9 +1177,10 @@ def judge_kill_state(f, p, approved, killed):
                        f'record {"there" if "rebase.record" in s1 else "removed"}, allocated {a} of length {f.size}')
 
 
-def judge_start(f, label, premise):
-    """A start that must refuse with 13: judge_refusal's, and no device added."""
-    line = judge_refusal(f, label, premise)
+def judge_start(f, label, premise, table=None):
+    """A start that must refuse with 13: judge_refusal's (of TABLE where
+    given), and no device added."""
+    line = judge_refusal(f, label, premise, table)
     if line[1] != 'ok':
         return line
     pre, post = f.text(f'{label}-dev-pre.txt'), f.text(f'{label}-dev-post.txt')

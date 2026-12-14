@@ -242,6 +242,9 @@ CSTART_NAMED="cstart cstartc"
 # Q8), by name only: crebase leaves a suspended pool, so it runs last in
 # its job, and neither is in the cache rig's default list.
 CREBASE_NAMED="crebase crebasec"
+# The keep of a stopped cache volume, `skyzfsd rebase --keep-local`, with
+# its controls (cache-keep-record.sh, the cache rig, M3.10), by name only.
+CKEEP_NAMED="kkeep kkeep-blocks kkeep-kills kkeep-refuse kkeep-rule kkeep-cost"
 # Hydration and promotion of a cache volume, the kills at the promotion's
 # steps and the controls (cache-hyd-record.sh, the cache rig, M3.7), by
 # name only: not in the cache rig's default list until they have run stable.
@@ -254,7 +257,7 @@ CHYDB_NAMED="chydm chydl chydu"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CHYD_NAMED $CHYDB_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CKEEP_NAMED $CHYD_NAMED $CHYDB_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -306,6 +309,8 @@ fi
 . "$HERE/cache-start-record.sh"
 # shellcheck source=tests/kernel/cache-rebase-record.sh
 . "$HERE/cache-rebase-record.sh"
+# shellcheck source=tests/kernel/cache-keep-record.sh
+. "$HERE/cache-keep-record.sh"
 # shellcheck source=tests/kernel/cache-hyd-record.sh
 . "$HERE/cache-hyd-record.sh"
 # shellcheck source=tests/kernel/cache-hydm-record.sh
@@ -2616,6 +2621,10 @@ record() {
         # A volume of CT_VDEV_MB: the ballast, the writers and the room the
         # floor at CT_D takes (cache-tags-record.sh).
         chtags|chtagsc) VDEV_MB=$CT_VDEV_MB ;;
+        # A volume a kill point; kkeep-cost's first seed is its 1 GiB rows'
+        # (cache-keep-record.sh).
+        kkeep-kills) VDEV_MB=$KP_KILLS_MB ;;
+        kkeep-cost) VDEV_MB=$KP_COST_1G_MB ;;
     esac
     if [ "$1" = stray ]; then begin "$1" delay-end; else begin "$1"; fi
     "rec_$1"

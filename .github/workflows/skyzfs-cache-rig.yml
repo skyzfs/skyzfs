@@ -244,6 +244,28 @@ name: skyzfs-cache-rig
 # for byte outside the labels, and imported read-only with each nudge
 # file's digest.
 #
+# The courses kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule
+# and kkeep-cost (M3.10, `skyzfsd rebase --keep-local`, by name only;
+# tests/kernel/cache-keep-record.sh, judged by
+# tests/kernel/cache_keep_check.py): a cache volume stopped by node B's
+# commit, its device read whole with its misses passed through, then
+# kept: the dry run's figures, the header after the keep, the device
+# read as before, the pool's files, its snapshot and a scrub, the first
+# cut whole onto the approved head, node B's import (kkeep); blocks that
+# head changed and the volume never held, overwrote, or held as a hole,
+# read as the volume's after the keep and after the passes with no whole
+# cut committed (kkeep-blocks); the keep killed at each of its points,
+# a start refused with 13, the abort before R3 and its refusal past it,
+# the re-run reading as the stop, and K2 failing on demand with the old
+# base deleted (kkeep-kills); every refusal with the directory unchanged
+# byte for byte, no space (18) and ENOSPC inside K2 (kkeep-refuse); head
+# moved after the keep and a rollback after a lost advance (kkeep-rule);
+# and the first cut's cost at 1 and 8 GiB, idle and under a writer
+# (kkeep-cost, INFO only). Each control is a `--plant` of #285's; the
+# agent's own refusals wait for the agent's `--keep-local`. kkeep-kills
+# and kkeep-cost each run in a job of their own (the plan splits the
+# recordings: KEEP_OWN_JOB below), named after the course.
+#
 # Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
 # feature or a daemon without the uploads. Read the summary's table, not
 # the colour.
@@ -348,6 +370,8 @@ jobs:
       - run: bash tests/kernel/test_cache_start_record.sh
       - run: python3 tests/kernel/test_cache_rebase_check.py -v
       - run: bash tests/kernel/test_cache_rebase_record.sh
+      - run: python3 tests/kernel/test_cache_keep_check.py -v
+      - run: bash tests/kernel/test_cache_keep_record.sh
       - run: python3 tests/kernel/test_cache_hyd_check.py -v
       - run: bash tests/kernel/test_cache_hyd_record.sh
       - run: python3 tests/kernel/test_cache_hydm_check.py -v
@@ -362,11 +386,18 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       images: ${{ steps.plan.outputs.images }}
+      jobs: ${{ steps.plan.outputs.jobs }}
     steps:
       - id: plan
         env:
           IMAGES: ${{ inputs.images || '' }}
           EVENT: ${{ github.event_name }}
+          RECORDINGS: ${{ inputs.recordings || '' }}
+          # The courses that run in a job of their own, each with its
+          # limit in minutes (kkeep-kills: ten points and K2, a volume
+          # each; kkeep-cost: a second seed of 8 GiB and four keeps; they
+          # took 5 and 12 minutes in runs 49277216808 and 49265771388).
+          KEEP_OWN_JOB: '{"kkeep-kills": 60, "kkeep-cost": 60}'
         run: |
           if [ -n "$IMAGES" ]; then i=$IMAGES
           elif [ "$EVENT" = push ]; then i='["ubuntu-26.04"]'
@@ -377,16 +408,32 @@ jobs:
           ok = {"ubuntu-26.04", "ubuntu-24.04", "ubuntu-26.04-arm", "ubuntu-24.04-arm"}
           assert isinstance(v, list) and v and len(set(v)) == len(v) and all(x in ok for x in v), v' "$i"
           echo "images=$i" >> "$GITHUB_OUTPUT"
+          # One job an image for the recordings given (or the default
+          # list), and one an image for each course of KEEP_OWN_JOB given;
+          # the default list's job is not run where every course given
+          # has a job of its own.
+          python3 -c 'import json, os, sys
+          images, own = json.loads(sys.argv[1]), json.loads(os.environ["KEEP_OWN_JOB"])
+          given = os.environ["RECORDINGS"].split()
+          rest = [r for r in given if r not in own]
+          jobs = []
+          for image in images:
+              if not given or rest:
+                  jobs.append({"image": image, "set": "main", "recs": " ".join(rest), "minutes": 120})
+              for r in given:
+                  if r in own:
+                      jobs.append({"image": image, "set": r, "recs": r, "minutes": own[r]})
+          print("jobs=" + json.dumps(jobs))' "$i" >> "$GITHUB_OUTPUT"
 
   record:
-    name: cache volume, ${{ matrix.image }}
+    name: cache volume, ${{ matrix.image }}${{ matrix.set != 'main' && format(', {0}', matrix.set) || '' }}
     needs: plan
     runs-on: ${{ matrix.image }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(needs.plan.outputs.images) }}
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
     steps:
       - uses: actions/checkout@v6
       - name: Package mirrors
@@ -450,7 +497,7 @@ jobs:
         run: cargo build --locked -p skyzfs-nodeb
       - name: Seed, cache volume, kill at each point, clones, node B
         env:
-          RECORDINGS: ${{ inputs.recordings || '' }}
+          RECORDINGS: ${{ matrix.recs }}
           DAEMON_REF: ${{ inputs.daemon_ref || '' }}
         run: |
           read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu}"
@@ -477,7 +524,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: cache-rig-${{ matrix.image }}
+          name: cache-rig-${{ matrix.image }}${{ matrix.set != 'main' && format('-{0}', matrix.set) || '' }}
           path: |
             cache-out/
             !cache-out/**/w-*/clone.img
