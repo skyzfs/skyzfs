@@ -27,7 +27,8 @@ in order (each has its test in test_m39_course_wonly.py):
 - ERROR (the rig's own): a serve at another depth than asked; the rig's
   own error (rig_error); the store down under 600 s; no status read; no
   writer counts; a writer that ended other than 0 or met ENOSPC of the
-  pool (the pool too small: the rig's sizing).
+  pool (the pool too small: the rig's sizing); the runner disk under
+  the guard at the leg's end (free_end under guard_bytes).
 - FAILED (against the daemon): held_max at or above the depth (every tag
   taken: the pin held_max < depth); the pool not ONLINE and healthy
   after a scrub; not resumed: the `zpool sync` begun when the store
@@ -35,18 +36,17 @@ in order (each has its test in test_m39_course_wonly.py):
   wrote nothing after the store's return, or did not stop within 600 s
   when told, or the final `zpool sync` failed; a write error other than
   ENOSPC; serve not ending 0 at its SIGTERM.
-- INFO "not reached: reads stall first": the case not reached (below) at
-  a depth other than 64, where reads waited for the store while it was
-  down (cache_reads_waiting above 0 between down_ms and up_ms) and
-  nothing above is ERROR or FAILED: the pool stalled on a read before a
-  write was held. Neither a pass nor an error. At depth 64 the case not
-  reached stays ERROR whatever waited.
-- ERROR "case not reached": cache_writes_held_max or cache_past_bound
-  did not grow while the store was down (from the last status read at
-  or before down_ms to the last at or before up_ms): a run that held no
-  write past the bound with the store down shows nothing of the course,
-  never a pass, even where it held writes after the store came back;
-  after an ERROR or FAILED it is said too.
+- ERROR "case not reached", at every depth: no write held, or no entry
+  into the fallback, while the store was down. The window runs from the
+  last status read at or before down_ms to the last at or before up_ms.
+  A write held is cache_writes_held_max growing there, or a status in
+  (down_ms, up_ms] with cache_writes_held above 0 (the peak is since
+  serving began, and a higher one with the store up would hide later
+  holds); the fallback is cache_past_bound growing there. A run that held
+  no write past the bound with the store down shows nothing of the
+  course, never a pass, even where it held writes after the store came
+  back; the reads that waited for the store then are said in its words.
+  After an ERROR or FAILED it is said too.
 - PASS otherwise.
 """
 import argparse
@@ -324,6 +324,9 @@ def facts(leg, polls, rows):
         'rw_down': mp.max_num([r for r in polls if down is not None and up is not None
                                and down < r.get('ms', 0) <= up], 'cache_reads_waiting'),
         'wh_down': grew(polls, 'cache_writes_held_max', down, up),
+        'held_polls': sum(1 for r in polls if down is not None and up is not None and down < r.get('ms', 0) <= up
+                          and (mp.num(r.get('s', {}).get('cache_writes_held')) or 0) > 0),
+        'disk': mp.disk_short(leg),
         'pb_down': grew(polls, 'cache_past_bound', down, up),
         'writer': bool(rows),
         'writer_rc': leg.get('writer_rc'),
@@ -351,6 +354,8 @@ def rules(f):
         errors.append(f['rig_error'])
     if f['outage']:
         errors.append(f['outage'])
+    if f['disk']:
+        errors.append(f['disk'])
     if f['wh'] is None or f['pb'] is None or f['hm'] is None:
         errors.append('no status read')
     if not f['writer']:
@@ -381,21 +386,20 @@ def rules(f):
         failures.append(f"{f['errors']} write errors (last: {f['last_error']})")
     if f['serve_rc'] != '0':
         failures.append(f"serve ended {f['serve_rc'] or 'n/a'} at its SIGTERM")
-    reached = bool(f['wh_down']) and bool(f['pb_down'])
+    reached = bool(f['wh_down'] or f['held_polls']) and bool(f['pb_down'])
     return errors, failures, reached
 
 
 def verdict(f):
     errors, failures, reached = rules(f)
-    missed = (f"case not reached (with the store down writes_held_max grew {mp.fmt(f['wh_down'])} and "
-              f"past_bound {mp.fmt(f['pb_down'])}; at the end {mp.fmt(f['wh'])} and {mp.fmt(f['pb'])})")
+    missed = (f"case not reached (with the store down writes_held_max grew {mp.fmt(f['wh_down'])}, "
+              f"{f['held_polls']} statuses with a write held, past_bound grew {mp.fmt(f['pb_down'])}; at the end "
+              f"{mp.fmt(f['wh'])} and {mp.fmt(f['pb'])}; reads waiting for the store, at most "
+              f"{mp.fmt(f['rw_down'])})")
     if reached:
         return mp.verdict_words(errors, failures)
     if errors or failures:
         return mp.verdict_words(errors, failures) + '; and ' + missed
-    if f['depth'] != 64 and f['rw_down']:
-        return (f"INFO not reached: reads stall first ({f['rw_down']} reads waited for the store while it "
-                f"was down; {missed})")
     return 'ERROR ' + missed
 
 
@@ -439,7 +443,8 @@ def runs(out):
             'held_max': mp.fmt(f['hm']),
             'writes_held_max': mp.fmt(f['wh']),
             'past_bound': mp.fmt(f['pb']),
-            'held / past bound with the store down': f"+{mp.fmt(f['wh_down'])} / +{mp.fmt(f['pb_down'])}",
+            'held / past bound with the store down': (f"+{mp.fmt(f['wh_down'])} ({f['held_polls']} s held) / "
+                                                      f"+{mp.fmt(f['pb_down'])}"),
             'reads waiting (max, store down)': mp.fmt(f['rw_down']),
             'holds seen': ','.join(holds) or 'none',
             'oldest hold ms (seen / longest)': f"{mp.fmt(mp.max_num(polls, 'cache_held_oldest_ms'))} / "

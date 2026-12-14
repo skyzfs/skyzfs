@@ -686,6 +686,9 @@ leg_end() {
     printf 'serve_rc\t%s\n' "$(cat "$OUT/serve-$1.rc" 2> /dev/null)" >> "$3"
     lim 60 "$SKYZFSD" detach --dir "$2" --run-dir "$RUN" > "$d/detach.txt" 2>&1 || rc=$?
     printf 'detach_rc\t%s\n' "$rc" >> "$3"
+    # The disk guard: the judges read a leg that ends under it as the
+    # rig's own error (m39_pilot.py disk_short), never the daemon's.
+    printf 'free_end\t%s\nguard_bytes\t%s\n' "$(free_bytes)" $((GUARD_GB << 30)) >> "$3"
     dfline "after-$1"
     [ "$rc" = 0 ]
 }

@@ -156,11 +156,41 @@ class Stall(unittest.TestCase):
         self.run_(leg={'depth_ok': 0, 'pool_health': 'SUSPENDED'})
         self.assertTrue(self.verdict().startswith('ERROR'), self.verdict())
 
-    def test_the_info_run_is_info_and_says_what_the_rules_read(self):
-        self.run_(label='info', depth=256, leg={'pool_health': 'DEGRADED'})
-        v = self.verdict('info')
-        self.assertTrue(v.startswith('INFO'), v)
-        self.assertIn('FAILED the pool is DEGRADED', v)
+    # -- the info run (the least bound, no warm-up): only "no hold
+    #    reached" is INFO there (the lead's ruling on #281)
+
+    def test_the_info_run_with_no_hold_reads_pass_with_the_info(self):
+        self.run_(label='info', depth=256, held=(0, 0, 9))
+        self.assertEqual(self.verdict('info'), 'PASS (INFO: no hold reached)')
+
+    def test_the_info_run_with_a_pool_not_healthy_fails(self):
+        self.run_(label='info', depth=256, held=(0, 0, 9), leg={'pool_health': 'DEGRADED'})
+        self.assertEqual(self.verdict('info'), 'FAILED the pool is DEGRADED')
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'stall']), 1)
+
+    def test_the_info_run_with_held_max_at_the_depth_fails(self):
+        self.run_(label='info', depth=256, held=(0, 0, 256))
+        self.assertEqual(self.verdict('info'), 'FAILED held_max reached the depth (256 of 256)')
+
+    def test_the_info_run_with_a_pgbench_failure_fails(self):
+        self.run_(label='info', depth=256, held=(0, 0, 9), pgbench_tail=['number of failed transactions: 1 (0.000%)'])
+        self.assertEqual(self.verdict('info'), 'FAILED 1 failed transactions')
+
+    def test_the_info_run_with_a_serve_not_ending_0_fails(self):
+        self.run_(label='info', depth=256, held=(0, 0, 9), leg={'serve_rc': 11})
+        self.assertEqual(self.verdict('info'), 'FAILED serve ended 11 at its SIGTERM')
+
+    def test_the_info_run_with_a_late_resume_fails(self):
+        self.run_(label='info', depth=256, held=(0, 0, 9), zero_to=BACK + 10_000)
+        self.assertEqual(self.verdict('info'), 'FAILED tpcb resumed 11.0 s after the store, over 10 s')
+
+    def test_the_disk_under_the_guard_at_the_end_is_the_rigs_error(self):
+        self.run_(label='warm-1', leg={'free_end': 1 << 30, 'guard_bytes': 6 << 30, 'pool_health': 'SUSPENDED'})
+        self.run_(label='warm-2', leg={'free_end': 6 << 30, 'guard_bytes': 6 << 30})
+        self.assertEqual(self.verdict('warm-1'), 'ERROR the runner disk had 1.0 GiB free at the leg\'s end, '
+                                                 'under the guard of 6 GiB')
+        self.assertEqual(self.verdict('warm-2'), 'PASS')
 
     def test_the_figures(self):
         self.run_()

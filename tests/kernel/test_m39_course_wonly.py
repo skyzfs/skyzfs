@@ -99,21 +99,23 @@ class Judge(unittest.TestCase):
 
     def test_no_held_write_is_case_not_reached(self):
         self.run_(held=(0, 1, 30))
-        self.assertEqual(self.verdict(), 'ERROR case not reached (with the store down writes_held_max grew 0 '
-                                         'and past_bound 1; at the end 0 and 1)')
+        self.assertEqual(self.verdict(), 'ERROR case not reached (with the store down writes_held_max grew 0, '
+                                         '0 statuses with a write held, past_bound grew 1; at the end 0 and 1; '
+                                         'reads waiting for the store, at most 2)')
 
     def test_no_fallback_is_case_not_reached(self):
         self.run_(held=(5, 0, 30))
-        self.assertEqual(self.verdict(), 'ERROR case not reached (with the store down writes_held_max grew 5 '
-                                         'and past_bound 0; at the end 5 and 0)')
+        self.assertEqual(self.verdict(), 'ERROR case not reached (with the store down writes_held_max grew 5, '
+                                         '1 statuses with a write held, past_bound grew 0; at the end 5 and 0; '
+                                         'reads waiting for the store, at most 2)')
 
     def test_holds_only_after_the_store_came_back_are_case_not_reached(self):
         # The pool stalled on a read with the store down, and held its
         # writes past the bound only once the store answered again.
         self.run_(hold_at=BACK + 10_000)
         self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down '
-                                                  'writes_held_max grew 0 and past_bound 0; at the end 5 and 1)'),
-                        self.verdict())
+                                                  'writes_held_max grew 0, 0 statuses with a write held, '
+                                                  'past_bound grew 0; at the end 5 and 1'), self.verdict())
 
     def test_holds_from_before_the_outage_do_not_count(self):
         self.run_(hold_at=DOWN - 1000)
@@ -127,52 +129,68 @@ class Judge(unittest.TestCase):
                                'cache_reads_waiting': str(r[3] if len(r) > 3 else 0)}}) + '\n'
             for r in rows))
 
-    # -- the INFO "not reached: reads stall first" (depth other than 64)
+    # -- a case not reached is ERROR at every depth (the lead's ruling on
+    #    #281), the reads that waited said in its words
 
     def stalled(self, depth, reads_at=DOWN + 30_000, leg=None):
         self.run_(depth=depth, leg=leg)
         self.polls_at([(T0, 0, 0), (reads_at, 0, 0, 1), (UP - 1000, 0, 0), (END, 2, 5)], depth=depth)
 
-    def test_reads_stalling_first_at_256_is_info(self):
-        self.stalled(256)
-        v = self.verdict(256)
-        self.assertTrue(v.startswith('INFO not reached: reads stall first (1 reads waited'), v)
+    def test_reads_stalling_first_is_an_error_at_every_depth(self):
+        for depth in (32, 64, 128, 256):
+            self.stalled(depth)
+            v = self.verdict(depth)
+            self.assertTrue(v.startswith('ERROR case not reached'), (depth, v))
+            self.assertIn('reads waiting for the store, at most 1)', v)
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 0)
-
-    def test_reads_stalling_first_at_64_stays_an_error(self):
-        self.stalled(64)
-        self.assertTrue(self.verdict(64).startswith('ERROR case not reached'), self.verdict(64))
-
-    def test_not_reached_at_256_with_no_read_waiting_is_an_error(self):
-        self.run_(depth=256)
-        self.polls_at([(T0, 0, 0), (UP - 1000, 0, 0), (END, 2, 5)], depth=256)
-        self.assertTrue(self.verdict(256).startswith('ERROR case not reached'), self.verdict(256))
-
-    def test_a_read_waiting_before_the_outage_is_no_stall(self):
-        self.stalled(256, reads_at=DOWN - 1000)
-        self.assertTrue(self.verdict(256).startswith('ERROR case not reached'), self.verdict(256))
+            self.assertEqual(mp.main(['judge', self.out, '--course', 'wonly']), 2)
 
     def test_a_failure_with_reads_stalling_stays_failed(self):
         self.stalled(256, leg={'serve_rc': 11})
         self.assertTrue(self.verdict(256).startswith('FAILED serve ended 11'), self.verdict(256))
 
-    def test_an_error_with_reads_stalling_stays_an_error(self):
-        self.stalled(256, leg={'depth_ok': 0})
-        self.assertTrue(self.verdict(256).startswith('ERROR wrong depth'), self.verdict(256))
+    def test_the_disk_under_the_guard_at_the_end_is_the_rigs_error(self):
+        self.run_(depth=64, leg={'free_end': (5 << 30) + 1, 'guard_bytes': 6 << 30, 'serve_rc': 11})
+        self.run_(depth=256, leg={'free_end': 6 << 30, 'guard_bytes': 6 << 30})
+        self.assertTrue(self.verdict(64).startswith('ERROR the runner disk had 5.0 GiB free'), self.verdict(64))
+        self.assertEqual(self.verdict(256), 'PASS')
+
+    # -- the window: the store down, from down_ms to up_ms
 
     def test_a_write_held_before_the_outage_does_not_count(self):
         self.run_()
         self.polls_at([(T0, 0, 0), (DOWN - 1000, 4, 0), (DOWN + 60_000, 4, 2), (END, 4, 2)])
         self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down writes_held_max '
-                                                  'grew 0 and past_bound 2'), self.verdict())
+                                                  'grew 0, 0 statuses with a write held, past_bound grew 2'),
+                        self.verdict())
+
+    def test_a_write_held_with_the_store_down_under_an_earlier_peak_counts(self):
+        # writes_held_max peaked at 4 with the store up; with it down a
+        # write is held (cache_writes_held 2) and the peak does not move.
+        self.run_()
+        rows = [(T0, 0, 0), (DOWN - 1000, 4, 0), (DOWN + 60_000, 4, 2), (END, 4, 2)]
+        polls = [{'ms': ms, 's': {'cache_writes_held_max': str(wh), 'cache_past_bound': str(pb), 'held_max': '9',
+                                  'cache_writes_held': '2' if ms == DOWN + 60_000 else '0'}}
+                 for ms, wh, pb in rows]
+        write(os.path.join(self.out, 'wonly-64', 'polls.jsonl'), ''.join(json.dumps(r) + '\n' for r in polls))
+        self.assertEqual(self.verdict(), 'PASS')
+
+    def test_a_write_held_only_after_the_store_started_does_not_count(self):
+        self.run_()
+        rows = [(T0, 4, 0), (DOWN + 60_000, 4, 2), (UP + 1000, 4, 2), (END, 4, 2)]
+        polls = [{'ms': ms, 's': {'cache_writes_held_max': str(wh), 'cache_past_bound': str(pb), 'held_max': '9',
+                                  'cache_writes_held': '2' if ms > UP else '0'}}
+                 for ms, wh, pb in rows]
+        write(os.path.join(self.out, 'wonly-64', 'polls.jsonl'), ''.join(json.dumps(r) + '\n' for r in polls))
+        self.assertTrue(self.verdict().startswith('ERROR case not reached'), self.verdict())
 
     def test_the_fallback_after_the_store_started_does_not_count(self):
         # past_bound grows between up_ms (docker start) and back_ms.
         self.run_()
         self.polls_at([(T0, 0, 0), (DOWN + 60_000, 4, 0), (UP + 1000, 4, 1), (END, 4, 1)])
         self.assertTrue(self.verdict().startswith('ERROR case not reached (with the store down writes_held_max '
-                                                  'grew 4 and past_bound 0'), self.verdict())
+                                                  'grew 4, 0 statuses with a write held, past_bound grew 0'),
+                        self.verdict())
 
     def test_grew(self):
         polls = [{'ms': 1, 's': {'k': '2'}}, {'ms': 5, 's': {'k': '3'}}, {'ms': 9, 's': {'k': '7'}}]
@@ -183,8 +201,9 @@ class Judge(unittest.TestCase):
 
     def test_case_not_reached_is_said_after_a_failure(self):
         self.run_(held=(0, 0, 30), leg={'pool_health': 'SUSPENDED'})
-        self.assertEqual(self.verdict(), 'FAILED the pool is SUSPENDED; and case not reached (with the store '
-                                         'down writes_held_max grew 0 and past_bound 0; at the end 0 and 0)')
+        self.assertTrue(self.verdict().startswith('FAILED the pool is SUSPENDED; and case not reached (with the '
+                                                  'store down writes_held_max grew 0, 0 statuses with a write '
+                                                  'held, past_bound grew 0; at the end 0 and 0'), self.verdict())
 
     def test_a_wrong_depth_is_an_error(self):
         self.run_(leg={'depth_status': 256, 'depth_ok': 0})
@@ -267,7 +286,7 @@ class Judge(unittest.TestCase):
         r = cw.runs(self.out)[0]
         self.assertEqual(r['write MiB/s (up / down / back)'], '100.0 / 16.7 / 40.0')
         self.assertEqual(r['holds seen'], 'enospc')
-        self.assertEqual(r['held / past bound with the store down'], '+5 / +1')
+        self.assertEqual(r['held / past bound with the store down'], '+5 (1 s held) / +1')
         self.assertEqual(r['reads waiting (max, store down)'], '2')
         self.assertEqual(r['first hold after the stop'], '120 s')
         self.assertEqual(r['oldest hold ms (seen / longest)'], '500000 / 740000')

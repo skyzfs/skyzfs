@@ -176,6 +176,11 @@ class Figures(unittest.TestCase):
         self.assertIn('599 s', mp.outage_short({'down_ms': '0', 'up_ms': '599000'}))
         self.assertIn('not recorded', mp.outage_short({'down_ms': '0'}))
 
+    def test_the_disk_guard(self):
+        self.assertIsNone(mp.disk_short({'free_end': str(6 << 30), 'guard_bytes': str(6 << 30)}))
+        self.assertIn('5.0 GiB free', mp.disk_short({'free_end': str(5 << 30), 'guard_bytes': str(6 << 30)}))
+        self.assertIsNone(mp.disk_short({'guard_bytes': str(6 << 30)}))
+
     def test_verdict_words_error_before_failed_before_pass(self):
         self.assertEqual(mp.verdict_words(['e'], ['f']), 'ERROR e')
         self.assertEqual(mp.verdict_words([], ['f', 'g']), 'FAILED f; g')

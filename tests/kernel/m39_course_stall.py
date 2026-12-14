@@ -9,7 +9,9 @@ hold.pgbench (progress every second, time-stamped).
 The rules, in order (each has its test in test_m39_course_stall.py):
 - ERROR (the rig's own, not a verdict): a serve at another depth than
   asked (depth_ok not 1); the rig's own error (rig_error); the store down
-  under 600 s; no status read; no pgbench output or no progress line.
+  under 600 s; no status read; no pgbench output or no progress line;
+  the runner disk under the guard at the leg's end (free_end under
+  guard_bytes: M39_GUARD_GB free under WORK).
 - FAILED (against the daemon): the pool not ONLINE and healthy; tpcb not
   resumed within 10 s of the store's return (the end of the first
   progress second with a transaction after back_ms, less back_ms); a
@@ -19,8 +21,10 @@ The rules, in order (each has its test in test_m39_course_stall.py):
   at its SIGTERM.
 - PASS otherwise. No hold reached (cache_writes_held_max and
   cache_past_bound both 0) is INFO, said after PASS, never an ERROR.
-- The run `info` (the least bound, no warm-up) reads INFO, with what the
-  rules above would have said.
+- The run `info` (the least bound, no warm-up) is judged by the same
+  rules (the lead's ruling on #281): only "no hold reached" is INFO
+  there, as in every run; an unhealthy pool, held_max at the depth, a
+  pgbench failure, a serve not ending 0 and a late resume are FAILED.
 """
 import os
 import sys
@@ -76,6 +80,7 @@ def facts(leg, polls, pg):
         'depth_ok': leg.get('depth_ok'),
         'rig_error': leg.get('rig_error'),
         'outage': mp.outage_short(leg),
+        'disk': mp.disk_short(leg),
         'wh': mp.last_num(polls, 'cache_writes_held_max'),
         'pb': mp.last_num(polls, 'cache_past_bound'),
         'hm': mp.last_num(polls, 'held_max'),
@@ -99,6 +104,8 @@ def rules(f):
         errors.append(f['rig_error'])
     if f['outage']:
         errors.append(f['outage'])
+    if f['disk']:
+        errors.append(f['disk'])
     if f['wh'] is None or f['pb'] is None or f['hm'] is None:
         errors.append('no status read')
     if not f['pg'] or not f['prog']:
@@ -124,10 +131,7 @@ def verdict(f):
     passed = 'PASS'
     if f['wh'] == 0 and f['pb'] == 0:
         passed = 'PASS (INFO: no hold reached)'
-    words = mp.verdict_words(errors, failures, passed)
-    if f['kind'] == 'info':
-        return f'INFO (the least bound, no warm-up; the rules would read: {words})'
-    return words
+    return mp.verdict_words(errors, failures, passed)
 
 
 def runs(out):

@@ -412,6 +412,17 @@ def outage_short(leg, least_s=600):
     return None
 
 
+def disk_short(leg):
+    """The rig's own error where the free bytes under WORK at the leg's
+    end (free_end, read by leg_end in m39-pilot.sh) were under the guard
+    (guard_bytes, M39_GUARD_GB): a full runner disk is never charged to
+    the daemon. None where they were not, or were not recorded."""
+    free, guard = num(leg.get('free_end')), num(leg.get('guard_bytes'))
+    if free is None or guard is None or free >= guard:
+        return None
+    return f'the runner disk had {free / GIB:.1f} GiB free at the leg\'s end, under the guard of {guard / GIB:.0f} GiB'
+
+
 def verdict_words(errors, failures, passed='PASS'):
     """ERROR before FAILED before passed; the reasons after the word."""
     if errors:
