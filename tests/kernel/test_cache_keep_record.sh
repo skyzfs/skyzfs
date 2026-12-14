@@ -266,6 +266,22 @@ rm -rf "${T:?}/k2"; mkdir -p "$T/k2/c"; : > "$T/k2/calls"; : > "$T/rig-error.txt
 is "K2 on demand: the kill at fetch:1, the stop's base deleted, the re-run, with the plant" "$(tr '\n' '|' < "$T/k2/calls")" \
     "volume ctl-copies-first-k2|move ctl-copies-first-k2-h $((3 << 20))|stop ctl-copies-first-k2-stop ctl-copies-first-k2-1|down ctl-copies-first-k2-1|header ctl-copies-first-k2-stop|run ctl-copies-first-k2_kill kp_skz --onto hK --yes --kill-at-rebase fetch:1 --plant keep-copies-first|rm ctl-copies-first-k2-removed $B|run ctl-copies-first-k2_rerun kp_skz --onto hK --yes --plant keep-copies-first|files ctl-copies-first-k2|header ctl-copies-first-k2|"
 
+# The volumes' file system: crebase's size with the reserve and two
+# volumes more, for the keep's need (the volume, its copies' bound, the
+# reserve twice).
+rm -rf "${T:?}/fs"; mkdir -p "$T/fs"
+( src; CDIR=$T/fs; VDEV_MB=1024
+  rb_fs_size() { printf 'dirty_data_max\t1646960640\nreserve_mb\t4712\nfs_mb\t9832\n' > "$CDIR/fs-size.tsv"; }
+  kp_fs_down() { :; }
+  truncate() { echo "$2" > "$T/fs/size"; }
+  losetup() { return 1; }
+  rig_error() { echo "rig_error: $*" >> "$T/rig-error.txt"; return 1; }
+  kp_fs_up 2>/dev/null )
+is "the file system for 1 GiB: 9832 + 4712 + 2048 + 1024 MiB, past run 49260636389's need of 11374678016 bytes" \
+    "$(cat "$T/fs/size")|$([ $(( $(sed 's/M$//' "$T/fs/size") << 20 )) -gt $((11374678016 + (1024 << 20) * 4)) ] && echo past)" "17616M|past"
+is "kkeep-cost's 8 GiB file system sized by the seed's VDEV_MB" \
+    "$(sed -n '/^kp_kkeep_cost() {$/,/^}$/p' "$SCRIPT" | grep -cE '^            kp_fs_up$')" 1
+
 # The course: the keep not offered: nothing run; offered: the file
 # system, the seed, the course, the end.
 course_with() { # course keep-offered
@@ -321,9 +337,11 @@ is "... the kills' and the cost's volumes" \
     "$(grep -cE '^        kkeep-kills\) VDEV_MB=\$KP_KILLS_MB ;;$|^        kkeep-cost\) VDEV_MB=\$KP_COST_1G_MB ;;$' "$CUT")" 2
 is "cache_check.py hands them to their check" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(" ".join(c.KEEP_COURSES))' "$HERE")" "$CK_NAMED"
-is "the workflow runs the tests, says them by name only" \
-    "$(grep -c 'run: python3 tests/kernel/test_cache_keep_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_keep_record.sh$' "$WF") $(grep -c "The keep's, by name (kkeep-kills and kkeep-cost each in a job of its own): $CK_NAMED\. By name: " "$WF")" \
-    "1 1 1"
+# The input's description is read by other courses' tests ([a-z ] only
+# after "By name:"): the courses are named in the header's comment.
+is "the workflow runs the tests, names them in its header and not in the input's description" \
+    "$(grep -c 'run: python3 tests/kernel/test_cache_keep_check.py -v$' "$WF") $(grep -c 'run: bash tests/kernel/test_cache_keep_record.sh$' "$WF") $(grep -c "^# The courses kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule\$" "$WF")$(grep -c 'kkeep' <(grep 'description: "courses' "$WF"))" \
+    "1 1 10"
 
 # The plan's jobs, by the workflow's own step.
 cat > "$T/jobs.py" <<'EOF'

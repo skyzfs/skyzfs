@@ -288,10 +288,17 @@ kp_fs_down() {
     rm -f "$KP_FS.img"
 }
 kp_fs_up() {
-    local loop fs_mb=${1:-}
+    local loop fs_mb=${1:-} reserve_mb
     if [ -z "$fs_mb" ]; then
+        # The keep asks for the volume whole, its copies' bound (a 256th
+        # of it, 256 MiB at least) and its state, plus the reserve and
+        # the headroom (the reserve again): crebase's size, with the
+        # reserve and two volumes more (run 49260636389: 1 GiB needed
+        # 11374678016 bytes, crebase's size gave 9564237824).
         rb_fs_size
-        fs_mb=$(sed -n 's/^fs_mb\t//p' "$CDIR/fs-size.tsv")
+        reserve_mb=$(sed -n 's/^reserve_mb\t//p' "$CDIR/fs-size.tsv")
+        fs_mb=$(($(sed -n 's/^fs_mb\t//p' "$CDIR/fs-size.tsv") + reserve_mb + 2 * VDEV_MB + 1024))
+        echo "keep_fs_mb	$fs_mb" >> "$CDIR/fs-size.tsv"
     fi
     kp_fs_down
     AFTER_DETACH=kp_fs_down
@@ -877,8 +884,10 @@ kp_kkeep_cost() {
     for size in 1g 8g; do
         if [ "$size" = 8g ]; then
             mb=$VDEV_MB
+            # The second seed sets NAME and VDEV_MB, which the rows and the
+            # file system's size read.
             kp_seed_other 8g "$KP_COST_8G_MB"
-            kp_fs_up $(( (KP_COST_8G_MB * 4) + 6144 ))
+            kp_fs_up
         fi
         for load in idle load; do
             kp_cost_row "kc_${size}_$load" $((VDEV_MB << 20)) "$load"
