@@ -94,6 +94,50 @@ is "kkeep-refuse: a fresh volume in the stop after the control, before ENOSPC's 
     "$(sed -n '/^kp_kkeep_refuse() {$/,/^}$/p' "$SCRIPT" | grep -nE '^    (kp_volume kr2|kp_stop kr2-stop kr2-1|kp_run kr_enospc-kill .*)$|rb_refuse ctl-refuse ' | cut -d: -f2 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
     "rb_refuse kp_volume kp_stop kp_run "
 
+# The agent: kkeep's keep goes through it where it offers --keep-local.
+keeper_with() { # agent-offered
+    rm -rf "${T:?}/kpr"; mkdir -p "$T/kpr/c" "$T/kpr/work"
+    printf '%s agent:keep-local\n' "$1" > "$T/kpr/c/features.txt"
+    printf '#!/bin/sh\necho "agent $*"\n' > "$T/kpr/agent"; printf '#!/bin/sh\necho "skyzfsd $*"\n' > "$T/kpr/skyzfsd"
+    chmod +x "$T/kpr/agent" "$T/kpr/skyzfsd"
+    ( src; CDIR=$T/kpr/c; CUT_AGENT=$T/kpr/agent; SKYZFSD=$T/kpr/skyzfsd; WORK=$T/kpr/work
+      VOL=V; RUN=R; DEV=D; POOL=P; kp_keeper --onto hH --yes ) | sed "s|$T/kpr/||g"
+}
+is "kkeep's keep through the agent, its record in ckeep-agkk" "$(keeper_with offered)" \
+    "agent rebase --volume V --run R --device D --pool P --dir work/ckeep-agkk --skyzfsd skyzfsd --keep-local --onto hH --yes"
+is "... skyzfsd's own where the agent offers none" "$(keeper_with missing)" \
+    "skyzfsd rebase --dir V --run-dir R --keep-local --pool-exported --onto hH --yes"
+is "kkeep's dry run and keep are the keeper's" \
+    "$(sed -n '/^kp_kkeep_cycle() {$/,/^}$/p;/^kp_kkeep() {$/,/^}$/p' "$SCRIPT" | grep -cE '^    rb_refuse kk_dry_run kp_keeper$|^    kp_run keep kp_keeper --onto "\$h" --yes$')" 2
+
+# The agent's refusals: held (15), under way (1), then with the pool
+# imported each check in the order 8, 6, 1, 14 shown before the next.
+rm -rf "${T:?}/ar"; mkdir -p "$T/ar/c" "$T/ar/work"; : > "$T/ar/calls"
+( src; CDIR=$T/ar/c; WORK=$T/ar/work
+  c() { echo "$*" >> "$T/ar/calls"; }
+  rb_refuse() { c "refuse $*"; [ "$1" != ka_order_held ] || c "lock $(cat "$CDIR/ka-lock-held.txt")"; }
+  import_pool() { c import; }
+  export_pool() { c export; }
+  kp_agent_refusals hH )
+is "the agent's refusals in order, the third record corrupt and its lock held" \
+    "$(tr '\n' '|' < "$T/ar/calls")|$(cat "$T/ar/work/ckeep-ag3/record")" \
+    "refuse ka_held kp_agent 1 --keep-local --onto hH --yes|refuse kr_under_way kp_agent 2 --keep-local --onto hH --yes|import|refuse kr_imported kp_agent 1 --keep-local --onto hH --yes|refuse ka_order_under_way kp_agent 2 --keep-local --onto hH --yes|refuse ka_order_corrupt kp_agent 3 --keep-local --onto hH --yes|refuse ka_order_held kp_agent 3 --keep-local --onto hH --yes|lock held|export||not a record"
+is "kkeep-refuse: ag2's publish under way before the stop; the agent's refusals with the server live; the lock with none; the abort under way on this volume; ENOSPC's dry run before its kill" \
+    "$(sed -n '/^kp_kkeep_refuse() {$/,/^}$/p' "$SCRIPT" | grep -oE '^ +(kp_publish 2|rb_move kr-h "|kp_stop kr-stop kr1|if kp_offered agent:keep-local; then kp_agent_refusals|kp_down kr1|rb_refuse kr_lock|kp_run kr_auw-kill|kp_run kr_abort_under_way kp_agent 2 --keep-local --abort --yes|kp_volume kr2|rb_refuse kr_enospc-dry|kp_run kr_enospc-kill)' | sed 's/^ *//' | tr '\n' '|')" \
+    "kp_publish 2|rb_move kr-h \"|kp_stop kr-stop kr1|if kp_offered agent:keep-local; then kp_agent_refusals|kp_down kr1|rb_refuse kr_lock|kp_run kr_auw-kill|kp_run kr_abort_under_way kp_agent 2 --keep-local --abort --yes|kp_volume kr2|rb_refuse kr_enospc-dry|kp_run kr_enospc-kill|"
+is "... the locks taken as a daemon and an agent take them, whether taken in kr- and ka-lock-held.txt" \
+    "$(sed -n '/^kp_kkeep_refuse() {$/,/^}$/p;/^kp_agent_refusals() {$/,/^}$/p' "$SCRIPT" | grep -cE '^    if flock -x -n "\$fd"; then echo held > "\$CDIR/k[ra]-lock-held.txt"; else echo "not taken" > "\$CDIR/k[ra]-lock-held.txt"; fi$')" 2
+
+# The rollback: node B's row named head again after it (run 49288173105:
+# the row named the commit from before, and every upload read head_moved).
+rm -rf "${T:?}/rl"; mkdir -p "$T/rl/c"; : > "$T/rl/calls"
+( src; CDIR=$T/rl/c
+  rb_nb() { echo "nb $*" >> "$T/rl/calls"; }
+  rb_move() { echo "move $*" >> "$T/rl/calls"; }
+  kp_rollback s1 )
+is "the rollback to kp-s1, then a commit that the row names" "$(tr '\n' '|' < "$T/rl/calls")" \
+    "nb s1-rolled.txt rollback --snapshot kp-s1|move s1-row $(((3 << 20) + (512 << 10)))|"
+
 # What the helps offer.
 feat_with() { # skyzfsd-help agent-help [skyzfsd-rc]
     rm -rf "${T:?}/f"; mkdir -p "$T/f"; : > "$T/rig-error.txt"
@@ -212,6 +256,7 @@ row_with() { # point [abort-rc rerun-rc]
       kp_run() { c "run $*"; local rc=0; case $1 in *-pre|*_kill) rc=137 ;; *_abort) rc=$AB ;; *_rerun) rc=$RR ;; esac; echo "$rc" > "$CDIR/$1.rc"; }
       rb_refuse() { c "refuse $*"; echo "$RR" > "$CDIR/$1.rc"; }
       rb_start_13() { c "start $1"; }
+      rb_files() { c "files $1"; }
       kp_aborted() { c "aborted $1"; }
       rb_serve() { c "serve $1"; }
       rb_read() { c "read $1"; }
@@ -219,8 +264,13 @@ row_with() { # point [abort-rc rerun-rc]
       kp_kill_row "$1" )
     tr '\n' '|' < "$T/k/calls"
 }
-is "before R3 (fetch:1): the stop, the kill, a start, the abort, the re-run, its read" "$(row_with fetch:1)" \
-    "ready kx_fetch_1|run kx_fetch_1_kill kp_skz --onto hH --yes --kill-at-rebase fetch:1|start kx_fetch_1_start|aborted kx_fetch_1|run kx_fetch_1_rerun kp_skz --onto hH --yes|serve kx_fetch_1-3|read kx_fetch_1-read|down kx_fetch_1-3|"
+is "before R3 (fetch:1): the stop, the kill, a start, the abort; killed again, another head refused, the re-run, its read" \
+    "$(row_with fetch:1)" \
+    "ready kx_fetch_1|run kx_fetch_1_kill kp_skz --onto hH --yes --kill-at-rebase fetch:1|start kx_fetch_1_start|aborted kx_fetch_1|run kx_fetch_1_kill2 kp_skz --onto hH --yes --kill-at-rebase fetch:1|files kx_fetch_1-resume|refuse kx_fetch_1_other_onto kp_skz --onto $(printf 'a%.0s' {1..64}) --yes|run kx_fetch_1_rerun kp_skz --onto hH --yes|serve kx_fetch_1-3|read kx_fetch_1-read|down kx_fetch_1-3|"
+for p in record begun firm batch:1; do
+    is "... $p too: killed again at its point before the re-run" "$(row_with "$p" | cut -d'|' -f5,6)" \
+        "run kx_${p//:/_}_kill2 kp_skz --onto hH --yes --kill-at-rebase $p|files kx_${p//:/_}-resume"
+done
 is "R3 on (token): the abort refused, the re-run" "$(row_with token)" \
     "ready kx_token|run kx_token_kill kp_skz --onto hH --yes --kill-at-rebase token|start kx_token_start|refuse kx_token_abort kp_abort|run kx_token_rerun kp_skz --onto hH --yes|serve kx_token-3|read kx_token-read|down kx_token-3|"
 is "done (removed): no start, the re-run a refusal with 12, then the read" "$(row_with removed 0 12)" \
@@ -389,10 +439,10 @@ plan_with() { # recordings images
 }
 is "the plan: the default list, one job an image" "$(plan_with "" '["ubuntu-26.04","ubuntu-26.04-arm"]')" \
     "ubuntu-26.04:main::120 ubuntu-26.04-arm:main::120"
-is "... the keep's courses: the kills and the cost each in a job of its own, 240 minutes" \
+is "... the keep's courses: the kills and the cost each in a job of its own, 60 minutes" \
     "$(plan_with "kkeep kkeep-kills kkeep-refuse kkeep-cost" '["ubuntu-26.04"]')" \
-    "ubuntu-26.04:main:kkeep,kkeep-refuse:120 ubuntu-26.04:kkeep-kills:kkeep-kills:240 ubuntu-26.04:kkeep-cost:kkeep-cost:240"
-is "... the kills alone: no main job" "$(plan_with "kkeep-kills" '["ubuntu-26.04"]')" "ubuntu-26.04:kkeep-kills:kkeep-kills:240"
+    "ubuntu-26.04:main:kkeep,kkeep-refuse:120 ubuntu-26.04:kkeep-kills:kkeep-kills:60 ubuntu-26.04:kkeep-cost:kkeep-cost:60"
+is "... the kills alone: no main job" "$(plan_with "kkeep-kills" '["ubuntu-26.04"]')" "ubuntu-26.04:kkeep-kills:kkeep-kills:60"
 is "the job's limit, its recordings and its artifact by the plan" \
     "$(grep -cE '^    timeout-minutes: \$\{\{ matrix.minutes \}\}$|^          RECORDINGS: \$\{\{ matrix.recs \}\}$|^        include: \$\{\{ fromJSON\(needs.plan.outputs.jobs\) \}\}$|name: cache-rig-\$\{\{ matrix.image \}\}\$\{\{ matrix.set != .main. && format\(.-\{0\}., matrix.set\) \|\| .. \}\}$' "$WF")" 4
 

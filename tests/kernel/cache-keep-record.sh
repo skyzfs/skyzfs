@@ -14,12 +14,13 @@
 # (under_store, UNDER_OPT, UNDER_GIVE_SED). Called by name (rec_kkeep,
 # rec_kkeep-blocks, ...: bash takes a `-` in a function's name).
 #
-# #285 is the daemon's part: `skyzfsd rebase --keep-local`. The agent's
-# `rebase --keep-local` is part 2 and not there yet, so every keep here is
-# skyzfsd's own, run with the pool exported and the device detached
-# (`--pool-exported`, the operator's form), and the agent's own refusals
-# (pool imported, a publish under way) are recorded only where the
-# agent's help offers `--keep-local` (features.txt; the check says
+# #285 is the daemon's part: `skyzfsd rebase --keep-local`; #286 the
+# agent's `rebase --keep-local`. kkeep's dry run and keep go through the
+# agent, as an operator runs them; the other courses drive skyzfsd
+# itself, with the pool exported and the device detached
+# (`--pool-exported`, the operator's form), for its kill points and
+# plants, which only skyzfsd has. The agent's own refusals are recorded
+# where its help offers `--keep-local` (features.txt; the check says
 # WAITING otherwise).
 #
 # Each course begins with the seed (cache_seed, with one 4 KiB block of
@@ -85,8 +86,11 @@
 #    start (kx_S_start, 13), before R3 the abort (kx_S_abort, its header
 #    and files) and a serve (kx_S-abort-wait.tsv on no_descent) with the
 #    pool copied out (kx_S-copyout.*), at R3 or past it the abort refused
-#    (kx_S_abort), the re-run (kx_S_rerun; after the record's removal a
-#    refusal with 12) and the device read whole in a serve (kx_S-read).
+#    (kx_S_abort); before R3 the keep then killed at the point again
+#    (kx_S_kill2, files-kx_S-resume.txt: the begun record the re-run takes
+#    up) and a re-run onto another head (kx_S_other_onto, KP_OTHER_ONTO:
+#    2, nothing changed); the re-run (kx_S_rerun; after the record's removal a refusal
+#    with 12) and the device read whole in a serve (kx_S-read).
 #    At `abort`: a keep killed at begun, the abort killed at its point,
 #    a start, the abort again, a serve and a copy-out. kills.txt: the
 #    points run. Then K2 on demand (k2): a keep killed at fetch:1, the
@@ -106,12 +110,20 @@
 #    record kept; the filler removed and the keep aborted), kr_other_mode
 #    (a keep killed at begun, then a discard; aborted), kr_abort_past (a
 #    keep killed at copies, then the abort; the re-run ends it), and
-#    kr_old_base last
+#    kr_lock (the volume's lock held by the rig with no server: 5);
+#    through the agent (#286), with serve kr1 live: ka_held (15),
+#    kr_under_way (1: record ag2 holds a publish under way, made on serve
+#    kr0 with the store down), and with the pool imported kr_imported
+#    (14), then the order 8, 6, 1, 14 where two hold: ka_order_under_way
+#    (1 before 14), ka_order_corrupt (record ag3 corrupt: 6 before 14),
+#    ka_order_held (ag3's directory locked by the rig: 8 before 6); after
+#    kr_lock, kr_abort_under_way (a keep killed at begun, then the agent's
+#    abort with ag2's publish under way: not refused, 0; ag2's record is
+#    this volume's); before kr_enospc's kill its dry run (kr_enospc-dry,
+#    the absent bytes the filler must leave short); kr_old_base last
 #    (node B's commit, the old base's commit object deleted, the keep:
-#    17 at K0). The agent's two (kr_imported, kr_under_way) are not
-#    recorded: the agent offers no `--keep-local` yet, and the check
-#    says WAITING; once it does, they read ERROR until this course
-#    records them.
+#    17 at K0). The agent's are recorded where its help offers
+#    `--keep-local` (features.txt).
 # 5. kkeep-rule: the keep onto H (ru_keep), node B's commit again
 #    (ru-moved), a serve that must stop again (ru-wait); the keep onto
 #    that head (ru2_keep), the ref snap/ru-h2, a serve killed at swap:1
@@ -158,6 +170,8 @@ KP_ENOSPC_LEFT_MB=${CUT_KP_ENOSPC_LEFT_MB:-8}
 KP_COST_STOP_S=120
 KP_COST_8G_MB=8192
 # The points of kkeep-kills, in the keep's order (the check's KILLS).
+# A head no keep is begun onto, for the re-run that names another.
+KP_OTHER_ONTO=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 KP_KILLS="record begun fetch:1 firm batch:1 copies token rebased removed abort"
 # The plants (the check's PLANTS).
 KP_PLANTS="keep-base-early keep-evict-early keep-copies-first keep-no-refusal"
@@ -185,7 +199,32 @@ done
 
 # skyzfsd's keep of the volume at VOL, with ARGS.
 kp_skz() { "$SKYZFSD" rebase --dir "$VOL" --run-dir "$RUN" --keep-local --pool-exported "$@"; }
+# N ARGS: the agent's rebase of the volume at VOL, its record in
+# WORK/ckeep-agN (made where missing), with ARGS (the kind among them).
+kp_agent() {
+    local d=$WORK/ckeep-ag$1
+    shift
+    mkdir -p "$d"
+    "$CUT_AGENT" rebase --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$d" \
+        --skyzfsd "$SKYZFSD" "$@"
+}
+# N SECONDS: a publish by the agent of record WORK/ckeep-agN, within
+# SECONDS (agN-publish.*), and the record after it (agN-record.txt).
+kp_publish() {
+    local rc=0
+    mkdir -p "$WORK/ckeep-ag$1"
+    timeout $(($2 + 300)) "$CUT_AGENT" publish --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" \
+        --dir "$WORK/ckeep-ag$1" --limit-s "$2" > "$CDIR/ag$1-publish.out" 2> "$CDIR/ag$1-publish.err" || rc=$?
+    echo "$rc" > "$CDIR/ag$1-publish.rc"
+    timeout 60 "$CUT_AGENT" record --dir "$WORK/ckeep-ag$1" > "$CDIR/ag$1-record.txt" 2>&1 || true
+}
 # skyzfsd's abort of the keep begun at VOL, with ARGS.
+# ARGS: kkeep's keep as an operator runs it: through the agent (its
+# record in WORK/ckeep-agkk), or skyzfsd's own where the agent offers no
+# --keep-local (a build from before #286).
+kp_keeper() {
+    if kp_offered agent:keep-local; then kp_agent kk --keep-local "$@"; else kp_skz "$@"; fi
+}
 kp_abort() { "$SKYZFSD" rebase --dir "$VOL" --run-dir "$RUN" --keep-local --abort --yes "$@"; }
 # LABEL COMMAND...: a run that may change the directory: its line in
 # LABEL.cmd, its output in LABEL.out and LABEL.err, its status in
@@ -398,9 +437,14 @@ kp_down() {
 }
 # LABEL: the ref snap/LABEL made of head.
 kp_ref() { rb_nb "$1-ref.txt" copy-ref --ref head --to "snap/$1" || rig_error "node B could not copy head to snap/$1"; }
-# LABEL: head rolled back to S1 (snap/kp-s1).
+# LABEL: head rolled back to S1 (snap/kp-s1). The refs row still names
+# the commit before the rollback, so a volume made onto head now could
+# never commit a cut (head's commit not the row's: upload_checked
+# head_moved, run 49288173105): node B commits onto it once more, in the
+# boot area, so that the row names head again (LABEL-row-moved.txt).
 kp_rollback() {
     rb_nb "$1-rolled.txt" rollback --snapshot kp-s1 || rig_error "node B's rollback to kp-s1 ended $(cat "$CDIR/$1-rolled.txt.rc")"
+    rb_move "$1-row" "$KP_AT_HOLE"
 }
 # LABEL BASE: the old base BASE's commit object deleted from the bucket
 # (its key found in the bucket's listing, CUT_S3_LIST; the delete and a
@@ -496,9 +540,10 @@ kp_kkeep_cycle() {
         kp_down "${p}kk2"
         return 0
     fi
-    rb_refuse kk_dry_run kp_skz
+    # As an operator runs it: the dry run, then the keep.
+    rb_refuse kk_dry_run kp_keeper
     rb_read_head kk-head
-    kp_run keep kp_skz --onto "$h" --yes
+    kp_run keep kp_keeper --onto "$h" --yes
     kp_header kept
     rb_files kept
     SERVE_ARGS=(--lease-ttl-s 300)
@@ -711,6 +756,15 @@ kp_kill_row() {
         r3_on) rb_refuse "${s}_abort" kp_abort ;;
     esac
     [ "$phase" != abort ] || return 0
+    if [ "$phase" = before_r3 ]; then
+        # The abort's arm is done: the keep killed at P again, so that the
+        # re-run below takes up a begun record (its directory before it:
+        # files-S-resume.txt).
+        kp_run "${s}_kill2" kp_skz --onto "$KP_H" --yes --kill-at-rebase "$p"
+        rb_files "$s-resume"
+        # A re-run that names another head is refused (2) and changes nothing.
+        rb_refuse "${s}_other_onto" kp_skz --onto "$KP_OTHER_ONTO" --yes
+    fi
     if [ "$phase" = "done" ]; then
         rb_refuse "${s}_rerun" kp_skz --onto "$KP_H" --yes
     else
@@ -760,14 +814,68 @@ kp_kkeep_kills() {
 # LABEL -> the dry run's free space needed, and its head, from LABEL.out.
 kp_needed() { sed -n 's/^free_needed_bytes \([0-9][0-9]*\)$/\1/p' "$CDIR/$1.out" | head -n 1; }
 kp_dry_head() { sed -n 's/^head \([0-9a-f]\{64\}\)$/\1/p' "$CDIR/$1.out" | head -n 1; }
+# The agent's refusals of a keep (#286), with serve K live and the pool
+# exported: its record WORK/ckeep-ag1 empty, ag2 holding a publish under
+# way, ag3 a corrupt record. Lock first: the checks run 8, 6, 1, 14, each
+# shown before the next where both hold; the daemon's lock is the
+# agent's 15.
+kp_agent_refusals() {
+    local h=$1 fd
+    rb_refuse ka_held kp_agent 1 --keep-local --onto "$h" --yes
+    rb_refuse kr_under_way kp_agent 2 --keep-local --onto "$h" --yes
+    mkdir -p "$WORK/ckeep-ag3"
+    printf 'not a record\n' > "$WORK/ckeep-ag3/record"
+    import_pool
+    rb_refuse kr_imported kp_agent 1 --keep-local --onto "$h" --yes
+    rb_refuse ka_order_under_way kp_agent 2 --keep-local --onto "$h" --yes
+    rb_refuse ka_order_corrupt kp_agent 3 --keep-local --onto "$h" --yes
+    # The record's directory taken as an agent takes it (flock on its
+    # lock file), with the record corrupt and the pool imported.
+    : >> "$WORK/ckeep-ag3/lock"
+    exec {fd}< "$WORK/ckeep-ag3/lock"
+    if flock -x -n "$fd"; then echo held > "$CDIR/ka-lock-held.txt"; else echo "not taken" > "$CDIR/ka-lock-held.txt"; fi
+    rb_refuse ka_order_held kp_agent 3 --keep-local --onto "$h" --yes
+    exec {fd}<&-
+    export_pool
+}
 kp_kkeep_refuse() {
-    local h needed d=$WORK/ckeep-complete v
+    local h needed d=$WORK/ckeep-complete v fd
     kp_volume kr
+    if kp_offered agent:keep-local; then
+        # A publish under way in the agent's record ag2: asked while the
+        # volume descends, with the store down past its limit.
+        SERVE_ARGS=(--lease-ttl-s 300)
+        rb_serve kr0
+        import_pool
+        rb_write kr-0 2
+        z 60 zpool sync "$POOL"
+        under_store down
+        kp_publish 2 "$RB_UNDER_WAY_S"
+        under_store up
+        export_pool
+        kp_down kr0
+    fi
     rb_move kr-h "$KP_AT_H"
     h=$(rb_head kr-h-moved.txt)
     kp_stop kr-stop kr1
     rb_refuse kr_held kp_skz --onto "$h" --yes
+    if kp_offered agent:keep-local; then kp_agent_refusals "$h"; fi
     kp_down kr1
+    # The volume's lock held with no server: as a daemon takes it.
+    exec {fd}< "$VOL/lock"
+    if flock -x -n "$fd"; then echo held > "$CDIR/kr-lock-held.txt"; else echo "not taken" > "$CDIR/kr-lock-held.txt"; fi
+    rb_refuse kr_lock kp_skz --onto "$h" --yes
+    exec {fd}<&-
+    if kp_offered agent:keep-local; then
+        # The abort through the agent whose record (ag2, of this volume)
+        # holds a publish under way: not refused (the lead's ruling, #286).
+        kp_run kr_auw-kill kp_skz --onto "$h" --yes --kill-at-rebase begun
+        kp_rc_is kr_auw-kill 137
+        kp_run kr_abort_under_way kp_agent 2 --keep-local --abort --yes
+        rb_files kr_abort_under_way
+        kp_header kr_abort_under_way
+        [ ! -e "$VOL/rebase.record" ] || { kp_run kr_auw-abort kp_abort; kp_rc_is kr_auw-abort 0; }
+    fi
     # A complete volume.
     rm -rf "${d:?}"
     timeout 90 "$SKYZFSD" create --dir "$d" --size $((64 << 20)) --run-dir "$RUN" > "$CDIR/complete-create.log" 2>&1 \
@@ -805,6 +913,9 @@ kp_kkeep_refuse() {
     kp_stop kr2-stop kr2-1
     kp_down kr2-1
     # ENOSPC inside K2.
+    # The dry run first: what the keep has to fetch, against which the
+    # check holds the filler's free bytes (kr_enospc-dry.out).
+    rb_refuse kr_enospc-dry kp_skz
     kp_run kr_enospc-kill kp_skz --onto "$h" --yes --kill-at-rebase fetch:1
     kp_rc_is kr_enospc-kill 137
     kp_fill kr_enospc $((KP_ENOSPC_LEFT_MB << 20))
@@ -817,8 +928,7 @@ kp_kkeep_refuse() {
     kp_run kr_other_mode-kill kp_skz --onto "$h" --yes --kill-at-rebase begun
     kp_rc_is kr_other_mode-kill 137
     rb_refuse kr_other_mode "$SKYZFSD" rebase --dir "$VOL" --run-dir "$RUN" --discard-local --pool-exported --onto "$h" --yes
-    kp_run kr_other_mode-abort kp_abort
-    kp_rc_is kr_other_mode-abort 0
+    [ ! -e "$VOL/rebase.record" ] || { kp_run kr_other_mode-abort kp_abort; kp_rc_is kr_other_mode-abort 0; }
     # The abort past R3; the re-run ends the keep.
     kp_run kr_abort_past-kill kp_skz --onto "$h" --yes --kill-at-rebase copies
     kp_rc_is kr_abort_past-kill 137

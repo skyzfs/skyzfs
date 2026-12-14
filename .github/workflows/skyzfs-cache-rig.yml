@@ -395,8 +395,9 @@ jobs:
           RECORDINGS: ${{ inputs.recordings || '' }}
           # The courses that run in a job of their own, each with its
           # limit in minutes (kkeep-kills: ten points and K2, a volume
-          # each; kkeep-cost: a second seed of 8 GiB and four keeps).
-          KEEP_OWN_JOB: '{"kkeep-kills": 240, "kkeep-cost": 240}'
+          # each; kkeep-cost: a second seed of 8 GiB and four keeps; they
+          # took 5 and 12 minutes in runs 49277216808 and 49265771388).
+          KEEP_OWN_JOB: '{"kkeep-kills": 60, "kkeep-cost": 60}'
         run: |
           if [ -n "$IMAGES" ]; then i=$IMAGES
           elif [ "$EVENT" = push ]; then i='["ubuntu-26.04"]'
