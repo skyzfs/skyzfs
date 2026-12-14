@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::*;
+use skyzfs_local::inplace::rebase::{Mode, Point};
 
 fn args(line: &str) -> Vec<String> {
     line.split_whitespace().map(String::from).collect()
@@ -46,6 +47,8 @@ fn the_exit_statuses_are_the_agreed_numbers() {
         (Exit::StopForced, 11),
         (Exit::NoStop, 12),
         (Exit::RebaseBegun, 13),
+        (Exit::OldBase, 17),
+        (Exit::NoSpace, 18),
     ];
     let table = HELP
         .split_once("Exit statuses:")
@@ -65,6 +68,8 @@ fn the_exit_statuses_are_the_agreed_numbers() {
     assert!(HELP.contains("10 refused, another holder has the volume's lease"));
     assert!(HELP.contains("12 rebase refused: head descends from the volume's base"));
     assert!(HELP.contains("13 serve refused: a rebase of the volume has begun"));
+    assert!(HELP.contains("17 rebase --keep-local: the old base cannot be read"));
+    assert!(HELP.contains("18 rebase --keep-local: not enough free space"));
 }
 
 /// `rebase` (M3.8 Q8): `--discard-local` and `--pool-exported` are
@@ -86,10 +91,13 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
         rebasing("rebase --dir /v/a --discard-local --pool-exported"),
         Rebasing {
             volume: volume.clone(),
+            mode: Mode::Discard,
             stated: Stated::Operator,
             onto: None,
             yes: false,
+            abort: false,
             kill_at: None,
+            plants: Vec::new(),
         }
     );
     assert_eq!(
@@ -102,10 +110,13 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
                 run_dir: "/r".into(),
                 ..volume.clone()
             },
+            mode: Mode::Discard,
             stated: Stated::Agent,
             onto: Some([0x4e; 32]),
             yes: true,
+            abort: false,
             kill_at: None,
+            plants: Vec::new(),
         }
     );
     assert_eq!(
@@ -119,7 +130,7 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
     for (line, error) in [
         (
             "rebase --dir /v/a --pool-exported".to_string(),
-            UsageError::Missing("--discard-local"),
+            UsageError::Missing("--discard-local or --keep-local"),
         ),
         (
             "rebase --dir /v/a --discard-local".to_string(),
@@ -154,7 +165,16 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
         ),
         (
             "rebase --dir /v/a --discard-local --pool-exported --keep-local".to_string(),
-            UsageError::Unknown("--keep-local".into()),
+            UsageError::Refused(
+                "--discard-local and --keep-local: one or the other, not both".into(),
+            ),
+        ),
+        (
+            "rebase --dir /v/a --discard-local --pool-exported --abort --yes".to_string(),
+            UsageError::Value(
+                "--abort".into(),
+                "only with --keep-local: a discard has no abort",
+            ),
         ),
     ] {
         assert_eq!(plain(&line), Err(error), "{line}");
@@ -167,7 +187,9 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
     for step in Step::ALL {
         let hooked_line = format!("{line} --kill-at-rebase {}", step.name());
         match hooked(&hooked_line) {
-            Ok(Command::Rebase(rebasing)) => assert_eq!(rebasing.kill_at, Some(step)),
+            Ok(Command::Rebase(rebasing)) => {
+                assert_eq!(rebasing.kill_at, Some(Point::Step(step)))
+            }
             other => panic!("{hooked_line}: {other:?}"),
         }
         assert_eq!(
@@ -184,10 +206,150 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
         hooked(&format!("{line} --kill-at-rebase pin")),
         Err(UsageError::Value(
             "--kill-at-rebase".into(),
-            "not record, begun, token, slots, map, punch or removed"
+            "not record, begun, token, slots, map, punch, removed, fetch:N, firm, batch:N, \
+             copies, rebased or abort"
         ))
     );
     assert!(HELP.contains("--pool-exported=agent, which skyzfs-agent passes"));
+}
+
+/// `rebase --keep-local` (M3.10): the same statement and approval as a
+/// discard; `--abort` with `--keep-local` and `--yes` only, no `--onto`
+/// and no statement needed; each kill point of a keep, of an abort and
+/// of a discard by name, and only where that rebase reaches it (else
+/// refused, so a rig's kill is never silently not made); the plants,
+/// each by name, for a keep only. Mutants: a point taken where it never
+/// occurs; a plant parsed as another; a hook taken by the default build.
+#[test]
+fn rebase_keeps_aborts_and_takes_the_keeps_hooks() {
+    use skyzfs_local::inplace::rebase::keep::Plant;
+    let head = "4e".repeat(32);
+    let parsed = |line: &str| match hooked(line) {
+        Ok(Command::Rebase(rebasing)) => rebasing,
+        other => panic!("{line}: {other:?}"),
+    };
+    let keep = format!("rebase --dir /v/a --keep-local --pool-exported=agent --onto {head} --yes");
+    let rebasing = parsed(&keep);
+    assert_eq!(rebasing.mode, Mode::Keep);
+    assert_eq!(rebasing.stated, Stated::Agent);
+    assert_eq!(rebasing.onto, Some([0x4e; 32]));
+    assert!(rebasing.yes && !rebasing.abort);
+    let dry = parsed("rebase --dir /v/a --keep-local --pool-exported");
+    assert_eq!((dry.mode, dry.yes, dry.onto), (Mode::Keep, false, None));
+    let abort = parsed("rebase --dir /v/a --keep-local --abort --yes");
+    assert!(abort.abort && abort.yes);
+    assert_eq!(abort.mode, Mode::Keep);
+    for (line, error) in [
+        (
+            "rebase --dir /v/a --keep-local --abort".to_string(),
+            UsageError::Value(
+                "--abort".into(),
+                "needs --yes: it rolls back the keep begun",
+            ),
+        ),
+        (
+            format!("rebase --dir /v/a --keep-local --abort --onto {head} --yes"),
+            UsageError::Value(
+                "--onto".into(),
+                "not with --abort: the keep begun is rolled back, onto nothing",
+            ),
+        ),
+        (
+            "rebase --dir /v/a --keep-local".to_string(),
+            UsageError::Missing("--pool-exported"),
+        ),
+        (
+            "rebase --dir /v/a --keep-local --pool-exported --yes".to_string(),
+            UsageError::Value(
+                "--yes".into(),
+                "needs --onto HEAD, the head the dry run printed",
+            ),
+        ),
+    ] {
+        assert_eq!(hooked(&line), Err(error.clone()), "{line}");
+        assert_eq!(plain(&line), Err(error), "{line}");
+    }
+    // The kill points: each where it occurs, refused where it does not.
+    let discard = format!("rebase --dir /v/a --discard-local --pool-exported --onto {head} --yes");
+    let abort_line = "rebase --dir /v/a --keep-local --abort --yes".to_string();
+    let names = [
+        "record", "begun", "token", "slots", "map", "punch", "removed", "fetch:1", "fetch:30",
+        "firm", "batch:2", "copies", "rebased", "abort",
+    ];
+    for (line, mode, aborting) in [
+        (&keep, Mode::Keep, false),
+        (&discard, Mode::Discard, false),
+        (&abort_line, Mode::Keep, true),
+    ] {
+        for name in names {
+            let point = Point::named(name).expect("a point");
+            assert_eq!(point.name(), name);
+            let hooked_line = format!("{line} --kill-at-rebase {name}");
+            let occurs = match (mode, aborting) {
+                (_, true) => ["abort", "removed"].contains(&name),
+                (Mode::Discard, _) => [
+                    "record", "begun", "token", "slots", "map", "punch", "removed",
+                ]
+                .contains(&name),
+                (Mode::Keep, _) => !["slots", "map", "punch", "abort"].contains(&name),
+            };
+            match hooked(&hooked_line) {
+                Ok(Command::Rebase(rebasing)) if occurs => {
+                    assert_eq!(rebasing.kill_at, Some(point), "{hooked_line}")
+                }
+                Err(UsageError::Refused(why)) if !occurs => {
+                    assert!(why.contains("never reaches it"), "{why}")
+                }
+                other => panic!("{hooked_line}: {other:?}"),
+            }
+            assert_eq!(
+                plain(&hooked_line),
+                Err(UsageError::TestOnly("--kill-at-rebase".into()))
+            );
+        }
+    }
+    for bad in ["fetch:0", "fetch:", "batch:x", "fetch", "firm:1"] {
+        assert!(
+            matches!(
+                hooked(&format!("{keep} --kill-at-rebase {bad}")),
+                Err(UsageError::Value(..))
+            ),
+            "{bad}"
+        );
+    }
+    for words in [
+        "record|begun|fetch:N|firm|batch:N|copies|token",
+        "rebased|removed] (with --keep-local)",
+        "abort|removed] (with --keep-local --abort)",
+    ] {
+        assert!(HOOKS_USAGE.contains(words), "{words}");
+    }
+    // The plants: each by name, more than one, a keep's only.
+    for plant in Plant::ALL {
+        let line = format!("{keep} --plant {}", plant.name());
+        assert_eq!(parsed(&line).plants, vec![plant]);
+        assert!(HOOKS_USAGE.contains(plant.name()), "{plant:?}");
+        assert_eq!(plain(&line), Err(UsageError::TestOnly("--plant".into())));
+        for other in [&discard, &abort_line] {
+            assert!(matches!(
+                hooked(&format!("{other} --plant {}", plant.name())),
+                Err(UsageError::Refused(_))
+            ));
+        }
+    }
+    assert_eq!(
+        parsed(&format!(
+            "{keep} --plant keep-no-slot-check --plant keep-base-early"
+        ))
+        .plants,
+        vec![Plant::NoSlotCheck, Plant::BaseEarly]
+    );
+    assert!(matches!(
+        hooked(&format!("{keep} --plant keep-nothing")),
+        Err(UsageError::Value(..))
+    ));
+    assert!(USAGE.contains("skyzfsd rebase --dir DIR --keep-local --abort --yes"));
+    assert!(HELP.contains("keep: batch N firm"));
 }
 
 /// `demote` (M3.7): the directory, a bound in bytes and the run

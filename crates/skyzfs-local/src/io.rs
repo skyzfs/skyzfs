@@ -304,6 +304,16 @@ pub trait File {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// The bytes the file system has allocated to the file: what a
+    /// write into them takes no more space for (M3.10, `rebase
+    /// --keep-local`'s free-space figure). Unix: `st_blocks` times 512.
+    /// Fails with [`io::ErrorKind::Unsupported`] where the platform
+    /// cannot say, which is this default: the caller then counts none,
+    /// which asks for more free space, not less.
+    fn allocated(&self) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// The file's length in bytes.
     fn len(&self) -> io::Result<u64>;
 

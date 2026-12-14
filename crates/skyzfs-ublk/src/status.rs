@@ -1182,6 +1182,7 @@ impl UploadShown {
             ),
             UploadStateShown::NoDescent => format!(
                 "no descent: {}; the way out is `skyzfsd rebase` (or `skyzfs-agent rebase`), \
+                 --discard-local to take head's content or --keep-local to keep this volume's, \
                  with the volume stopped and its pool exported",
                 self.why.said()
             ),

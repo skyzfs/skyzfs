@@ -1372,7 +1372,8 @@ fn a_file_of_the_twenty_second_version_is_read_without_the_base_or_the_eviction(
         value(&lines, "upload"),
         Some(
             "no descent: head does not descend from the base; the way out is `skyzfsd rebase` \
-             (or `skyzfs-agent rebase`), with the volume stopped and its pool exported"
+             (or `skyzfs-agent rebase`), --discard-local to take head's content or \
+             --keep-local to keep this volume's, with the volume stopped and its pool exported"
         )
     );
 }

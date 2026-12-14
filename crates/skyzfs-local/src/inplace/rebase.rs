@@ -1,8 +1,9 @@
 //! The operator's exit of the stop (M3.8 Q8, `skyzfsd rebase
-//! --discard-local`): what a rebase does to the volume's directory, with
-//! the volume offline (no daemon, no device). The checks that come
-//! before (the lock, the device, head's descent, the operator's
-//! approval) are the daemon's (`skyzfsd`'s `rebase.rs`).
+//! --discard-local`; M3.10, `--keep-local`, in [`keep`]): what a rebase
+//! does to the volume's directory, with the volume offline (no daemon,
+//! no device). The checks that come before (the lock, the device, head's
+//! descent, the operator's approval) are the daemon's (`skyzfsd`'s
+//! `rebase.rs`).
 //!
 //! A `cache` volume whose head does not descend from its present map's
 //! base stops its uploads and its eviction (`Descent::None`). Discarding
@@ -15,14 +16,22 @@
 //! pending cut, the approved head and row, and who stated the pool
 //! exported. A re-run that finds it finishes the rebase with the record's
 //! head and row, whatever head is now, and a start that finds it is
-//! refused ([`super::OpenError::RebaseBegun`]). Little endian,
-//! [`RECORD_LEN`] bytes:
+//! refused ([`super::OpenError::RebaseBegun`]). Little endian. A discard
+//! writes version 1, [`RECORD_LEN`] bytes, so that a daemon from before
+//! M3.10 still reads it; a keep writes version 2, [`RECORD_LEN_KEEP`]
+//! bytes: version 1's first 228 bytes with mode 2, then the start token
+//! (`volume.start`'s content) as R1 found it, zero where none could be
+//! read, at 228..244, and the CRC-32C of bytes 0 to 243 at 244..248.
+//! This reader reads both, each by its own version and length; a version
+//! 2 record of mode 1, or a version 1 record of mode 2, is refused, and
+//! a reader of version 1 alone (a daemon from before M3.10) refuses a
+//! version 2 record on its length. Version 1:
 //!
 //! | bytes | what |
 //! |---|---|
 //! | 0..8 | the magic, `SKZREBAS` |
-//! | 8..12 | the version, 1 |
-//! | 12 | the mode: 1 discard |
+//! | 8..12 | the version, 1 (2: a keep's, above) |
+//! | 12 | the mode: 1 discard (2 keep, version 2 only) |
 //! | 13 | who stated the pool exported: 1 the agent, 2 the operator |
 //! | 14 | 1 where an old pending cut is named, else 0 |
 //! | 15 | 1 where the old pending cut's token is named, else 0 |
@@ -94,11 +103,27 @@ pub const REBASE_NAME: &str = "rebase.record";
 /// What the record is written under before it is renamed.
 pub const REBASE_NEW_NAME: &str = "rebase.record.new";
 
-/// The record's length.
+/// The record's length, version 1 (a discard's).
 pub const RECORD_LEN: usize = 232;
+
+/// The record's length, version 2 (a keep's, M3.10).
+pub const RECORD_LEN_KEEP: usize = 248;
 
 const MAGIC: [u8; 8] = *b"SKZREBAS";
 const RECORD_VERSION: u32 = 1;
+const RECORD_VERSION_KEEP: u32 = 2;
+
+/// The versions this daemon reads.
+const VERSIONS_READ: [u32; 2] = [RECORD_VERSION, RECORD_VERSION_KEEP];
+
+/// The length of a record of `version`.
+fn record_len(version: u32) -> usize {
+    if version == RECORD_VERSION_KEEP {
+        RECORD_LEN_KEEP
+    } else {
+        RECORD_LEN
+    }
+}
 
 /// What a rebase does with the local history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,12 +131,16 @@ pub enum Mode {
     /// `--discard-local`: the present blocks and the held cuts are
     /// dropped.
     Discard,
+    /// `--keep-local` (M3.10): the volume's content is kept whole and
+    /// becomes a child of the approved head ([`keep`]).
+    Keep,
 }
 
 impl Mode {
     fn code(self) -> u8 {
         match self {
             Mode::Discard => 1,
+            Mode::Keep => 2,
         }
     }
 
@@ -119,6 +148,15 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Discard => "discard-local",
+            Mode::Keep => "keep-local",
+        }
+    }
+
+    /// The record's version a rebase of this mode writes.
+    fn version(self) -> u32 {
+        match self {
+            Mode::Discard => RECORD_VERSION,
+            Mode::Keep => RECORD_VERSION_KEEP,
         }
     }
 }
@@ -166,6 +204,11 @@ pub struct Record {
     pub approved: Approved,
     /// Who stated the pool exported.
     pub stated: Stated,
+    /// A keep's start token as R1 found it (`volume.start`), `None`
+    /// where none could be read: while the file still holds it, step R3
+    /// has not begun, and `--abort` may roll the keep back (M3.10). A
+    /// discard records none.
+    pub start: Option<[u8; 16]>,
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
@@ -195,11 +238,14 @@ fn cut_at(bytes: &[u8], at: usize) -> CommittedCut {
 }
 
 impl Record {
-    /// Its bytes ([module docs](self)).
-    pub fn encode(&self) -> [u8; RECORD_LEN] {
-        let mut bytes = [0u8; RECORD_LEN];
+    /// Its bytes ([module docs](self)): version 1 for a discard,
+    /// version 2 for a keep.
+    pub fn encode(&self) -> Vec<u8> {
+        let version = self.mode.version();
+        let len = record_len(version);
+        let mut bytes = vec![0u8; len];
         bytes[0..8].copy_from_slice(&MAGIC);
-        bytes[8..12].copy_from_slice(&RECORD_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
         bytes[12] = self.mode.code();
         bytes[13] = self.stated.code();
         bytes[16..32].copy_from_slice(&self.identity);
@@ -225,36 +271,59 @@ impl Record {
                 bytes[212..228].copy_from_slice(&token);
             }
         }
-        let sum = crc32c::crc32c(&bytes[..RECORD_LEN - 4]);
-        bytes[RECORD_LEN - 4..].copy_from_slice(&sum.to_le_bytes());
+        if version == RECORD_VERSION_KEEP {
+            if let Some(start) = self.start {
+                bytes[228..244].copy_from_slice(&start);
+            }
+        }
+        let sum = crc32c::crc32c(&bytes[..len - 4]);
+        bytes[len - 4..].copy_from_slice(&sum.to_le_bytes());
         bytes
     }
 
     /// The record in `bytes`, refused unless they are exactly what
-    /// [`Record::encode`] writes.
+    /// [`Record::encode`] writes, of either version.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() != RECORD_LEN {
+        Self::decode_versions(bytes, &VERSIONS_READ)
+    }
+
+    /// [`Record::decode`], by a reader of the versions `known` only: the
+    /// tests read so as a daemon from before M3.10 does (version 1), which
+    /// the rigs cannot hold.
+    pub(crate) fn decode_versions(bytes: &[u8], known: &[u32]) -> Result<Self, String> {
+        let lens: Vec<usize> = known.iter().map(|&v| record_len(v)).collect();
+        if !lens.contains(&bytes.len()) {
+            let lens: Vec<String> = lens.iter().map(ToString::to_string).collect();
             return Err(format!(
-                "{} bytes, and a record is {RECORD_LEN}",
-                bytes.len()
+                "{} bytes, and a record is {}",
+                bytes.len(),
+                lens.join(" or ")
             ));
         }
         if bytes[0..8] != MAGIC {
             return Err("no magic".into());
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
-        if version != RECORD_VERSION {
+        if !known.contains(&version) {
             return Err(format!(
-                "version {version}, and this daemon reads version {RECORD_VERSION}"
+                "version {version}, and this daemon reads versions {known:?}"
             ));
         }
-        let sum = u32::from_le_bytes(bytes[RECORD_LEN - 4..].try_into().unwrap_or([0; 4]));
-        if crc32c::crc32c(&bytes[..RECORD_LEN - 4]) != sum {
+        let len = record_len(version);
+        if bytes.len() != len {
+            return Err(format!(
+                "{} bytes, and a record of version {version} is {len}",
+                bytes.len()
+            ));
+        }
+        let sum = u32::from_le_bytes(bytes[len - 4..].try_into().unwrap_or([0; 4]));
+        if crc32c::crc32c(&bytes[..len - 4]) != sum {
             return Err("its checksum does not hold".into());
         }
-        let mode = match bytes[12] {
-            1 => Mode::Discard,
-            other => return Err(format!("mode {other}")),
+        let mode = match (bytes[12], version) {
+            (1, RECORD_VERSION) => Mode::Discard,
+            (2, RECORD_VERSION_KEEP) => Mode::Keep,
+            (other, _) => return Err(format!("mode {other} in a record of version {version}")),
         };
         let stated = match bytes[13] {
             1 => Stated::Agent,
@@ -298,9 +367,17 @@ impl Record {
                 return Err(format!("bytes in {from}..{to}, which it leaves zero"));
             }
         }
+        let start = match mode {
+            Mode::Discard => None,
+            Mode::Keep => {
+                let token: [u8; 16] = bytes[228..244].try_into().unwrap_or([0; 16]);
+                (token != [0; 16]).then_some(token)
+            }
+        };
         Ok(Self {
             identity: bytes[16..32].try_into().unwrap_or([0; 16]),
             mode,
+            start,
             old_base: bytes[32..64].try_into().unwrap_or([0; 32]),
             old_pending,
             approved: Approved {
@@ -321,12 +398,12 @@ pub fn read_record<D: Dir>(dir: &D) -> Result<Option<Record>, String> {
         Err(e) => return Err(format!("{REBASE_NAME}: {e}")),
     };
     let len = file.len().map_err(|e| format!("{REBASE_NAME}: {e}"))?;
-    if len != RECORD_LEN as u64 {
+    if len != RECORD_LEN as u64 && len != RECORD_LEN_KEEP as u64 {
         return Err(format!(
-            "{REBASE_NAME}: {len} bytes, and a record is {RECORD_LEN}"
+            "{REBASE_NAME}: {len} bytes, and a record is {RECORD_LEN} or {RECORD_LEN_KEEP}"
         ));
     }
-    let mut bytes = [0u8; RECORD_LEN];
+    let mut bytes = vec![0u8; len as usize];
     file.read_at(0, &mut bytes)
         .map_err(|e| format!("{REBASE_NAME}: {e}"))?;
     Record::decode(&bytes)
@@ -334,9 +411,9 @@ pub fn read_record<D: Dir>(dir: &D) -> Result<Option<Record>, String> {
         .map_err(|e| format!("{REBASE_NAME}: {e}"))
 }
 
-/// A kill point of the rebase ([module docs](self)): the step just
-/// done. `skyzfsd rebase --kill-at-rebase STEP` (test hooks only) kills
-/// the daemon there.
+/// A kill point of the rebase ([module docs](self), and [`keep`] for a
+/// keep's): the step just done. `skyzfsd rebase --kill-at-rebase STEP`
+/// (test hooks only) kills the daemon there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// R1: the record is written.
@@ -346,18 +423,30 @@ pub enum Step {
     /// R3: the new start token is written and the copies removed.
     Token,
     /// R4's first half: the slots' pages are written and synced, the
-    /// header not yet.
+    /// header not yet (a discard's only).
     Slots,
-    /// R4: the header is marked rebased.
+    /// R4: the header is marked rebased (a discard's only).
     Map,
-    /// R5: the image is punched.
+    /// R5: the image is punched (a discard's only).
     Punch,
-    /// R6: the record is removed.
+    /// R6 (a keep's R6'): the record is removed.
     Removed,
+    /// A keep's F, inside its first run: the image synced and the set of
+    /// marks taken before that sync made firm in memory, the map's pages
+    /// not yet written.
+    Firm,
+    /// A keep's R3, between the new start token and the removal of the
+    /// copies.
+    Copies,
+    /// A keep's K3: the header marked rebased, synced.
+    Rebased,
+    /// A keep's `--abort`: the header written back and synced, the
+    /// record not yet removed.
+    Abort,
 }
 
 impl Step {
-    /// Every step, in the order a rebase takes them.
+    /// Every step of a discard, in the order it takes them.
     pub const ALL: [Step; 7] = [
         Step::Record,
         Step::Begun,
@@ -366,6 +455,36 @@ impl Step {
         Step::Map,
         Step::Punch,
         Step::Removed,
+    ];
+
+    /// The named steps of a keep, in the order it takes them (and
+    /// `fetch:N`, `batch:N` in K2: [`Point`]); `slots`, `map` and `punch`
+    /// do not occur in a keep.
+    pub const KEEP: [Step; 7] = [
+        Step::Record,
+        Step::Begun,
+        Step::Firm,
+        Step::Copies,
+        Step::Token,
+        Step::Rebased,
+        Step::Removed,
+    ];
+
+    /// The steps of a keep's `--abort`.
+    pub const ABORT: [Step; 2] = [Step::Abort, Step::Removed];
+
+    const EVERY: [Step; 11] = [
+        Step::Record,
+        Step::Begun,
+        Step::Token,
+        Step::Slots,
+        Step::Map,
+        Step::Punch,
+        Step::Removed,
+        Step::Firm,
+        Step::Copies,
+        Step::Rebased,
+        Step::Abort,
     ];
 
     /// Its name, as `--kill-at-rebase` takes it.
@@ -378,12 +497,69 @@ impl Step {
             Step::Map => "map",
             Step::Punch => "punch",
             Step::Removed => "removed",
+            Step::Firm => "firm",
+            Step::Copies => "copies",
+            Step::Rebased => "rebased",
+            Step::Abort => "abort",
         }
     }
 
     /// The step of `name`.
     pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|step| step.name() == name)
+        Self::EVERY.into_iter().find(|step| step.name() == name)
+    }
+}
+
+/// A point a rebase reaches, which a kill point names
+/// (`--kill-at-rebase`): a step, or in a keep's K2 the end of its Nth
+/// fetch of this run (`fetch:N`, its image written and its blocks
+/// marked tentative) or of its Nth F (`batch:N`, the map synced and the
+/// line `keep: batch N firm` said), N counted from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Point {
+    /// A step.
+    Step(Step),
+    /// The Nth fetch of a keep's K2 in this run, written and marked.
+    Fetch(u64),
+    /// The Nth F of a keep in this run, done.
+    Batch(u64),
+}
+
+impl Point {
+    /// The point of `name`: a step's name, `fetch:N` or `batch:N` with
+    /// N at least 1.
+    pub fn named(name: &str) -> Option<Self> {
+        if let Some(step) = Step::named(name) {
+            return Some(Point::Step(step));
+        }
+        let (kind, n) = name.split_once(':')?;
+        let n: u64 = n.parse().ok().filter(|n| *n > 0)?;
+        match kind {
+            "fetch" => Some(Point::Fetch(n)),
+            "batch" => Some(Point::Batch(n)),
+            _ => None,
+        }
+    }
+
+    /// Its name, as `--kill-at-rebase` takes it.
+    pub fn name(self) -> String {
+        match self {
+            Point::Step(step) => step.name().to_string(),
+            Point::Fetch(n) => format!("fetch:{n}"),
+            Point::Batch(n) => format!("batch:{n}"),
+        }
+    }
+
+    /// Whether a rebase of `mode` (with `abort`, a keep's abort) can
+    /// reach this point.
+    pub fn occurs_in(self, mode: Mode, abort: bool) -> bool {
+        match (self, mode, abort) {
+            (Point::Step(step), _, true) => Step::ABORT.contains(&step),
+            (Point::Step(step), Mode::Discard, false) => Step::ALL.contains(&step),
+            (Point::Step(step), Mode::Keep, false) => Step::KEEP.contains(&step),
+            (Point::Fetch(_) | Point::Batch(_), Mode::Keep, false) => true,
+            (Point::Fetch(_) | Point::Batch(_), _, _) => false,
+        }
     }
 }
 
@@ -498,6 +674,14 @@ pub(crate) fn finish_with<D: Dir>(
     reached: Reached<'_>,
     mutants: RebaseMutants,
 ) -> Result<Discarded, String> {
+    if record.mode != Mode::Discard {
+        // A keep's record is ended by a keep only (M3.10): a discard of
+        // it would drop what the keep was asked to keep.
+        return Err(format!(
+            "{REBASE_NAME} is a {}'s, not a discard's",
+            record.mode.name()
+        ));
+    }
     let volume = Volume::read(dir).map_err(|e| e.to_string())?;
     if volume.identity != record.identity {
         return Err(format!(
@@ -625,6 +809,8 @@ pub(crate) fn finish_with<D: Dir>(
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+pub mod keep;
 
 #[cfg(test)]
 mod tests;

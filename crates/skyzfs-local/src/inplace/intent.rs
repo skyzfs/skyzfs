@@ -617,6 +617,31 @@ fn whole(page: &[u8]) -> bool {
     crc32c::crc32c(&page[..SUM_AT]) == sum
 }
 
+/// The defect `rebase --plant keep-evict-early` plants (M3.10; test
+/// hooks only): the intent map in `dir` is kept under start token
+/// `token` (its header's token rewritten, resealed, synced), so that the
+/// start after a keep takes it up, with the regions it names now, rather
+/// than beginning a new state with every region named. Nothing where
+/// there is no map, or its header is not whole.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn keep_under<D: crate::io::Dir>(dir: &D, token: [u8; 16]) -> std::io::Result<()> {
+    use crate::io::File as _;
+    let mut file = match dir.open(INTENT_NAME) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut header = vec![0u8; PAGE];
+    file.read_at(0, &mut header)?;
+    if header[..8] != MAGIC || !whole(&header) {
+        return Ok(());
+    }
+    header[48..64].copy_from_slice(&token);
+    seal(&mut header);
+    file.write_at(0, &header)?;
+    file.sync()
+}
+
 /// Put a page's checksum in place.
 fn seal(page: &mut [u8]) {
     let sum = crc32c::crc32c(&page[..SUM_AT]);

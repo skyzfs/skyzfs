@@ -2029,6 +2029,20 @@ impl File for SimFile {
         state.free.ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
 
+    /// The sectors that hold content now (written, and not deallocated
+    /// since), each [`SECTOR`] bytes.
+    fn allocated(&self) -> io::Result<u64> {
+        let state = self.disk.lock();
+        self.check(&state)?;
+        let inode = state.inodes.get(&self.inode).ok_or_else(gone)?;
+        let held = inode
+            .sectors
+            .values()
+            .filter(|sector| sector.current().is_some())
+            .count() as u64;
+        Ok(held * SECTOR)
+    }
+
     /// The file's pages leave the cache: what a failed sync left only
     /// there is gone, as [`SimDisk::drop_caches`] does for every file;
     /// unsynced versions stay, as dirty pages do (and count). With

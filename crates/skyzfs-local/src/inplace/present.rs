@@ -1172,6 +1172,13 @@ impl PresentMap {
             .or_else(|| self.slots.iter().position(|s| s.chunk == FREE))
     }
 
+    /// Whether every block of the volume is present and no mark is
+    /// tentative: what `rebase --keep-local` checks before its step K3
+    /// (M3.10).
+    pub(crate) fn all_present_firm(&self) -> bool {
+        self.present == self.shape.blocks && self.tentative.is_empty()
+    }
+
     /// Whether a tentative mark waits to be made firm.
     pub(crate) fn has_tentative(&self) -> bool {
         !self.tentative.is_empty()

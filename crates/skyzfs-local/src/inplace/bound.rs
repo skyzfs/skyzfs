@@ -58,6 +58,35 @@ pub fn floor(dirty_data_max: u64) -> u64 {
         .saturating_mul(FLOOR_REGION)
 }
 
+/// N3's count of a `cache` volume of `size` bytes with every block
+/// present: its image in whole chunks, the copies' bound
+/// (`default_bound`, or `copies_len`, the copies file's
+/// length, where more) and `state`, the state's bytes (the present map,
+/// the intent map and [`SMALL_FILES`]). What hydration needs room for
+/// (M3.7), and what `rebase --keep-local` (M3.10, step K1) reads offline
+/// with the same terms: one function, so that the two cannot differ.
+pub fn whole_volume_bytes(size: u64, copies_len: u64, state: u64) -> u64 {
+    // The present map's chunk: 256 blocks of 4 KiB.
+    let chunk = super::present::CHUNK_BLOCKS * skyzfs_blk::BLOCK_SIZE;
+    let image = size.div_ceil(chunk).saturating_mul(chunk);
+    let copies = super::state::default_bound(size).max(copies_len);
+    image.saturating_add(copies).saturating_add(state)
+}
+
+/// The free bytes `rebase --keep-local` asks of the file system before
+/// it fetches every absent block (M3.10, step K1): `whole` (as
+/// [`whole_volume_bytes`] counts it) less what the image has `allocated`
+/// already, plus the `reserve` (the floor) and hydration's headroom above
+/// it (the reserve again, at least
+/// [`HYDRATE_HEADROOM`](super::HYDRATE_HEADROOM)): the copies' bound is
+/// what the first whole cut needs under writes.
+pub fn keep_free_needed(whole: u64, allocated: u64, reserve: u64) -> u64 {
+    whole
+        .saturating_sub(allocated)
+        .saturating_add(reserve)
+        .saturating_add(reserve.max(super::HYDRATE_HEADROOM))
+}
+
 /// The terms of the least bound of a volume ([`least`]), in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Least {

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use skyzfs_ublk::lifecycle::Control;
@@ -52,10 +53,19 @@ fn run(command: &Command) -> Output {
         Command::Rebase(rebasing) => match Now::read() {
             Ok(now) => skyzfsd::rebase::rebase(
                 rebasing,
-                &mut kernel(),
-                now.boot,
-                skyzfsd::rebase::look_within,
-                &mut skyzfsd::rebase::reached(rebasing.kill_at),
+                skyzfsd::rebase::Run {
+                    control: &mut kernel(),
+                    boot: now.boot,
+                    storage: &mut skyzfsd::rebase::InStorage,
+                    // Where it cannot be read, the volume file's.
+                    dirty_data_max: skyzfsd::bound::read_dirty_data_max(Path::new(
+                        skyzfsd::bound::DIRTY_DATA_MAX,
+                    ))
+                    .ok(),
+                    batch_bytes: skyzfs_local::inplace::rebase::keep::KEEP_BATCH,
+                    say: &mut |line: &str| skyzfsd::to_stderr(&format!("{line}\n")),
+                    reached: &mut skyzfsd::rebase::reached(rebasing.kill_at),
+                },
             ),
             Err(e) => failed(format!("reading the boot id: {e}")),
         },
