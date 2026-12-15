@@ -4313,6 +4313,7 @@ dependencies = [
  "skynbd-format",
  "skynbd-refs",
  "skynbd-store",
+ "skynbd-stream",
  "skynbd-types",
  "skyzfs-local",
  "skyzfs-upload",

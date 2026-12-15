@@ -7,6 +7,7 @@
 //!                   --snapshot T [--hole OFF:LEN]...
 //! skyzfs-nodeb refs --endpoint URL --bucket B --volume NAME
 //! skyzfs-nodeb get  --endpoint URL --bucket B --volume NAME --ref REF --out FILE
+//! skyzfs-nodeb get  --endpoint URL --bucket B --volume NAME --commit HEX --out FILE
 //! skyzfs-nodeb row  --endpoint URL --bucket B --volume NAME
 //! skyzfs-nodeb bucket --endpoint URL --bucket B --volume NAME
 //! skyzfs-nodeb lease --endpoint URL --bucket B --volume NAME --holder H --ttl-s N
@@ -16,11 +17,13 @@
 //! skyzfs-nodeb snap-row --endpoint URL --bucket B --volume NAME --snapshot T [--out FILE]
 //! skyzfs-nodeb move-snap --endpoint URL --bucket B --volume NAME --snapshot T --to REF
 //! skyzfs-nodeb rollback --endpoint URL --bucket B --volume NAME --snapshot T
-//! skyzfs-nodeb log  --endpoint URL --bucket B --volume NAME
+//! skyzfs-nodeb log  --endpoint URL --bucket B --volume NAME [--from HEX]
 //! skyzfs-nodeb copy-ref --endpoint URL --bucket B --volume NAME --ref REF --to NAME2
 //! skyzfs-nodeb pins --endpoint URL --bucket B --volume NAME --ref REF
 //! skyzfs-nodeb clone-of --endpoint URL --bucket B --volume NAME
 //! skyzfs-nodeb put-manifest --endpoint URL --bucket B --volume NAME --snapshot T --file FILE
+//! skyzfs-nodeb map  --endpoint URL --bucket B --volume NAME --commit HEX
+//! skyzfs-nodeb decode-refs --file FILE
 //! ```
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
@@ -34,7 +37,15 @@
 //!   discard), commits, and takes the engine's snapshot `T`, which is
 //!   the ref `snap/T`. The volume must not exist yet.
 //! - `refs`: lists the volume's refs, one per line: name, commit, generation.
-//! - `get`: reads the ref's content into FILE, sparse where it is zeros.
+//! - `get`: reads the ref's content into FILE, sparse where it is zeros,
+//!   and prints `read REF HEX SIZE`. With `--commit HEX` (64 hex
+//!   digits; M4.T0a, the efficiency harness) in place of `--ref`, it
+//!   reads the commit of that hash, whatever ref names it or none, by
+//!   `Engine::open_at_commit`, which checks the commit and every node
+//!   against their names, into the same image, and prints `read commit
+//!   HEX SIZE`; where the commit object is not in the bucket under the
+//!   volume's prefix, `commit none HEX` and 3. `get` takes exactly one
+//!   of `--ref` and `--commit`.
 //! - `row` (M2.T3, the daemon's uploads): head's commit and generation,
 //!   `head HEX GEN` or `head none`, then the cut's row that the daemon's
 //!   uploader writes with each head swap (the meta row `skyzfs/cut`,
@@ -120,7 +131,11 @@
 //!   parents until a commit has none, at most [`LOG_LIMIT`] commits;
 //!   `commit none` where there is no head. Each commit's bytes must
 //!   hash to its name; a commit not there, that does not decode or does
-//!   not hash to its name ends with 4, after the lines before it.
+//!   not hash to its name ends with 4, after the lines before it. With
+//!   `--from HEX` (M4.T0a) the log starts at the commit HEX instead of
+//!   head, with the same lines and checks: a commit whose head swap was
+//!   refused, which no ref names, is read with its parent from its own
+//!   object. A HEX not there ends with 4 and no line.
 //! - `copy-ref` (M3.1c): makes the ref NAME2, which must not be there,
 //!   name the commit that REF names, in one transaction, and prints
 //!   `ref copied REF NAME2 HEX`: the rig keeps a cache volume's base
@@ -141,6 +156,16 @@
 //!   `manifest put LEN BLAKE3`: the course spoils a published manifest
 //!   and puts it back. Where T has no row that reads, `snaprow none` or
 //!   the unreadable row's line, and 3.
+//! - `map` (M4.T0a): the ranges whose content the commit HEX changed
+//!   against its parent, read-only, from the public tree; the lines,
+//!   the two rules and the exit codes are in `map.rs`.
+//! - `decode-refs` (M4.T0a): decodes FILE, a body of the refs object as
+//!   a PUT carries it (the efficiency harness's proxy keeps them), with
+//!   the engine's codec, and needs no store: `ref NAME HEX GEN` for each
+//!   ref, `pin NAME HOLDER` for each pin, `meta KEY LEN BLAKE3` for each
+//!   meta row (its value's length and hash), in the body's order, then
+//!   `owner HOLDER EPOCH EXPIRES_UNIX_MS` or `owner none`. A body that
+//!   does not decode ends with 4.
 //!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
@@ -156,13 +181,15 @@
 //! Exit 0: done. Exit 6: `--expect-row` did not hold, `snap/T`
 //! moved under `move-snap`, head moved under `rollback`, or
 //! `copy-ref`'s NAME2 is there. Exit 3: `get`, `move-snap`, `rollback`
-//! or `copy-ref` found no such ref. Exit 4: `log` could not read a
-//! commit, or `get` found
-//! the ref and the bucket does not hold its content: an object it needs
-//! is not there, does not decode, or is corrupt. For the rig that is a
-//! verdict against what put the volume there, not its own error. Exit
-//! 2: anything else (a usage error, a store that does not answer, the
-//! local file), the rig's own error.
+//! or `copy-ref` found no such ref, or `get --commit` or `map` no such
+//! commit. Exit 4: `log` could not read a commit, `get` found the ref
+//! or the commit and the bucket does not hold its content (an object it
+//! needs is not there, does not decode, or is corrupt), `map` could not
+//! read a tree or found that its two rules disagree, or `decode-refs`
+//! could not decode the body. For the rig that is a verdict against
+//! what put the volume there, not its own error. Exit 2: anything else
+//! (a usage error, a store that does not answer, the local file, a
+//! clone given to `map`), the rig's own error.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
@@ -173,6 +200,8 @@ use skynbd_format::CommitKind;
 use skynbd_refs::{LeaseOutcome, ObjectRefStore, RefOp, RefStore, TxnOutcome};
 use skynbd_store::{ObjectStore, S3Store};
 use skynbd_types::VolumeId;
+
+mod map;
 
 const BLOCK: usize = 4096;
 /// Commit after this much written, so that the engine's memory stays bounded.
@@ -199,6 +228,10 @@ struct Args {
     expect_row: Option<String>,
     to: String,
     file: String,
+    /// `--commit HEX` of `get` and `map` (M4.T0a).
+    commit: Option<[u8; 32]>,
+    /// `--from HEX` of `log` (M4.T0a).
+    from: Option<[u8; 32]>,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -227,8 +260,17 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--expect-row" => a.expect_row = Some(v),
             "--to" => a.to = v,
             "--file" => a.file = v,
+            "--commit" => a.commit = Some(commit_hash("--commit", &v)?),
+            "--from" => a.from = Some(commit_hash("--from", &v)?),
             _ => return Err(format!("unknown option {k}")),
         }
+    }
+    if a.cmd == "decode-refs" {
+        // A body read from a file: no store (M4.T0a).
+        if a.file.is_empty() {
+            return Err("decode-refs needs --file".to_string());
+        }
+        return Ok(a);
     }
     for (name, v) in [
         ("--endpoint", &a.endpoint),
@@ -241,7 +283,14 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     }
     let need: &[(&str, &String)] = match a.cmd.as_str() {
         "put" => &[("--image", &a.image), ("--snapshot", &a.snapshot)],
-        "get" => &[("--ref", &a.reference), ("--out", &a.out)],
+        "get" => {
+            if a.reference.is_empty() == a.commit.is_none() {
+                return Err("get needs exactly one of --ref and --commit".to_string());
+            }
+            &[("--out", &a.out)]
+        }
+        "map" if a.commit.is_none() => return Err("map needs --commit".to_string()),
+        "map" => &[],
         "refs" | "row" | "bucket" => &[],
         "lease" => &[("--holder", &a.holder), ("--ttl-s", &a.ttl_s)],
         "release" => &[("--holder", &a.holder)],
@@ -797,6 +846,17 @@ fn number(name: &str, v: &str) -> Result<u64, String> {
     v.parse().map_err(|_| format!("{name} {v}: not a number"))
 }
 
+/// A commit's name on the command line: 64 hex digits.
+fn commit_hash(name: &str, v: &str) -> Result<[u8; 32], String> {
+    if v.len() != 64 {
+        return Err(format!("{name} {v}: not 64 hex digits"));
+    }
+    unhex(v)
+        .map_err(|e| format!("{name} {e}"))?
+        .try_into()
+        .map_err(|_| format!("{name} {v}: not 64 hex digits"))
+}
+
 fn unhex(h: &str) -> Result<Vec<u8>, String> {
     if !h.len().is_multiple_of(2) || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("{h}: not hex"));
@@ -1227,6 +1287,54 @@ async fn get_ref<S: ObjectStore + Clone + 'static>(
         Err(e) => return Err(format!("open {reference}: {e}")),
     };
     let size = eng.size();
+    Ok(match write_image(&eng, out_path).await? {
+        None => Got::Read(rv.commit, size),
+        Some(why) => Got::Unreadable(why),
+    })
+}
+
+/// `get --commit` on any store (M4.T0a): the content of the commit
+/// named `commit` into `out`, read by its hash and not through a ref.
+/// Absent where the commit object is not under the volume's prefix.
+async fn get_commit<S: ObjectStore + Clone + 'static>(
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    vol: VolumeId,
+    commit: [u8; 32],
+    out_path: &str,
+) -> Result<Got, String> {
+    // The volume's own prefix, where every commit the volume made is
+    // (a clone's base commit is under its base's, and reads as absent).
+    let key = skynbd_engine::keys::commit(vol, &commit);
+    if !store
+        .exists(&key)
+        .await
+        .map_err(|e| format!("exists {key}: {e}"))?
+    {
+        return Ok(Got::Absent);
+    }
+    let what = format!("commit {}", hex(&commit));
+    let eng = match Engine::open_at_commit(store, refs, vol, commit, EngineConfig::default()).await
+    {
+        Ok(e) => e,
+        Err(e) if about_content(&e) => return Ok(Got::Unreadable(format!("open {what}: {e}"))),
+        Err(e) => return Err(format!("open {what}: {e}")),
+    };
+    let size = eng.size();
+    Ok(match write_image(&eng, out_path).await? {
+        None => Got::Read(commit, size),
+        Some(why) => Got::Unreadable(why),
+    })
+}
+
+/// The engine's content into `out_path`, a file of the volume's size,
+/// sparse where the content is zeros: None, or why the bucket's content
+/// could not be read. Err is the rig's own error.
+async fn write_image<S: ObjectStore + Clone + 'static, R: RefStore>(
+    eng: &Engine<S, R>,
+    out_path: &str,
+) -> Result<Option<String>, String> {
+    let size = eng.size();
     let mut out = std::fs::File::create(out_path).map_err(|e| format!("{out_path}: {e}"))?;
     out.set_len(size).map_err(|e| format!("{out_path}: {e}"))?;
     let mut at = 0u64;
@@ -1234,16 +1342,11 @@ async fn get_ref<S: ObjectStore + Clone + 'static>(
         let n = (size - at).min(READ_CHUNK);
         let b = match eng.read(at, n).await {
             Ok(b) => b,
-            Err(e) if about_content(&e) => {
-                return Ok(Got::Unreadable(format!("read at {at}: {e}")))
-            }
+            Err(e) if about_content(&e) => return Ok(Some(format!("read at {at}: {e}"))),
             Err(e) => return Err(format!("read at {at}: {e}")),
         };
         if b.len() as u64 != n {
-            return Ok(Got::Unreadable(format!(
-                "read at {at}: {} bytes, not {n}",
-                b.len()
-            )));
+            return Ok(Some(format!("read at {at}: {} bytes, not {n}", b.len())));
         }
         if b.iter().any(|&x| x != 0) {
             out.seek(SeekFrom::Start(at))
@@ -1253,12 +1356,37 @@ async fn get_ref<S: ObjectStore + Clone + 'static>(
         at += n;
     }
     out.sync_all().map_err(|e| format!("{out_path}: {e}"))?;
-    Ok(Got::Read(rv.commit, size))
+    Ok(None)
+}
+
+/// `get --commit`'s line on stdout, if any, and its exit code.
+fn get_commit_said(commit: &[u8; 32], g: &Got) -> (Option<String>, u8) {
+    let line = match g {
+        Got::Read(c, size) => Some(format!("read\tcommit\t{}\t{size}", hex(c))),
+        Got::Absent => Some(format!("commit\tnone\t{}", hex(commit))),
+        Got::Unreadable(_) => None,
+    };
+    (line, exit_code(g))
 }
 
 /// -> the exit code.
 async fn get(a: &Args) -> Result<u8, String> {
     let (store, refs) = open(a).await?;
+    if let Some(c) = a.commit {
+        let g = get_commit(store, refs, volume_id(&a.volume), c, &a.out).await?;
+        if let Got::Unreadable(e) = &g {
+            eprintln!(
+                "skyzfs-nodeb: commit {} of volume {}: {e}",
+                hex(&c),
+                a.volume
+            );
+        }
+        let (line, code) = get_commit_said(&c, &g);
+        if let Some(line) = line {
+            println!("{line}");
+        }
+        return Ok(code);
+    }
     let g = get_ref(store, refs, volume_id(&a.volume), &a.reference, &a.out).await?;
     match &g {
         Got::Absent => eprintln!(
@@ -1306,16 +1434,27 @@ async fn log_on<S: ObjectStore + Clone + 'static>(
     refs: &ObjectRefStore<S>,
     vol: VolumeId,
 ) -> Result<Log, String> {
-    use skynbd_format::{Codec, Commit};
-    let mut commits = Vec::new();
-    let mut next = refs
+    let head = refs
         .get(vol, "head")
         .await
         .map_err(|e| format!("refs: {e}"))?
         .map(|v| v.commit);
+    log_from(store, vol, head).await
+}
+
+/// `log --from` (M4.T0a): the commit `from` and its ancestors, read
+/// and checked as `log` reads head's, whatever ref names them or none.
+async fn log_from<S: ObjectStore>(
+    store: &S,
+    vol: VolumeId,
+    from: Option<[u8; 32]>,
+) -> Result<Log, String> {
+    use skynbd_format::{Codec, Commit};
+    let mut commits = Vec::new();
+    let mut next = from;
     while let Some(hash) = next {
         if commits.len() >= LOG_LIMIT {
-            return Err(format!("more than {LOG_LIMIT} commits below head"));
+            return Err(format!("more than {LOG_LIMIT} commits in the log"));
         }
         let key = skynbd_engine::keys::commit(vol, &hash);
         let bytes = match store.get(&key, None).await {
@@ -1360,22 +1499,39 @@ async fn log_on<S: ObjectStore + Clone + 'static>(
     })
 }
 
+/// `log`'s read: from head, or from `from` (`--from`).
+async fn log_of<S: ObjectStore + Clone + 'static>(
+    store: &S,
+    refs: &ObjectRefStore<S>,
+    vol: VolumeId,
+    from: Option<[u8; 32]>,
+) -> Result<Log, String> {
+    match from {
+        None => log_on(store, refs, vol).await,
+        Some(from) => log_from(store, vol, Some(from)).await,
+    }
+}
+
+/// `log`'s lines on stdout and its exit code.
+fn log_said(got: &Log) -> (Vec<String>, u8) {
+    let mut lines: Vec<String> = got.commits.iter().map(logged_line).collect();
+    if got.commits.is_empty() && got.unreadable.is_none() {
+        lines.push("commit\tnone".to_string());
+    }
+    (lines, if got.unreadable.is_none() { 0 } else { 4 })
+}
+
 async fn log(a: &Args) -> Result<u8, String> {
     let (store, refs) = open(a).await?;
-    let got = log_on(&store, &refs, volume_id(&a.volume)).await?;
-    if got.commits.is_empty() && got.unreadable.is_none() {
-        println!("commit\tnone");
+    let got = log_of(&store, &refs, volume_id(&a.volume), a.from).await?;
+    let (lines, code) = log_said(&got);
+    for l in lines {
+        println!("{l}");
     }
-    for c in &got.commits {
-        println!("{}", logged_line(c));
+    if let Some(why) = &got.unreadable {
+        eprintln!("skyzfs-nodeb: log of {}: {why}", a.volume);
     }
-    Ok(match got.unreadable {
-        None => 0,
-        Some(why) => {
-            eprintln!("skyzfs-nodeb: log of {}: {why}", a.volume);
-            4
-        }
-    })
+    Ok(code)
 }
 
 /// What `copy-ref` did.
@@ -1557,13 +1713,57 @@ async fn put_manifest(a: &Args) -> Result<u8, String> {
     Ok(code)
 }
 
+/// `decode-refs`' lines for a body of the refs object (M4.T0a), as a
+/// PUT carries it: Err where it does not decode.
+fn decode_refs_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
+    use skynbd_format::{Codec, RefsObject};
+    let o = RefsObject::decode(bytes).map_err(|e| format!("not a refs object: {e}"))?;
+    let mut lines = Vec::with_capacity(o.refs.len() + o.pins.len() + o.meta.len() + 1);
+    for (name, commit, generation) in &o.refs {
+        lines.push(format!("ref\t{name}\t{}\t{generation}", hex(commit)));
+    }
+    for (name, holder) in &o.pins {
+        lines.push(format!("pin\t{name}\t{holder}"));
+    }
+    for (key, value) in &o.meta {
+        lines.push(format!(
+            "meta\t{key}\t{}\t{}",
+            value.len(),
+            blake3::hash(value).to_hex()
+        ));
+    }
+    lines.push(match &o.owner {
+        Some((holder, epoch, expires)) => format!("owner\t{holder}\t{epoch}\t{expires}"),
+        None => "owner\tnone".to_string(),
+    });
+    Ok(lines)
+}
+
+/// `decode-refs` -> the exit code: 0 decoded, 4 a body that does not
+/// decode; a file that cannot be read is the rig's own error.
+fn decode_refs(a: &Args) -> Result<u8, String> {
+    let bytes = std::fs::read(&a.file).map_err(|e| format!("{}: {e}", a.file))?;
+    match decode_refs_lines(&bytes) {
+        Ok(lines) => {
+            for l in lines {
+                println!("{l}");
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("skyzfs-nodeb: {}: {e}", a.file);
+            Ok(4)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest|decode-refs|map (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1584,6 +1784,8 @@ async fn main() -> ExitCode {
         "pins" => pins(&a).await.map(|()| 0),
         "clone-of" => clone_of(&a).await.map(|()| 0),
         "put-manifest" => put_manifest(&a).await,
+        "decode-refs" => decode_refs(&a),
+        "map" => map::map(&a).await,
         _ => get(&a).await,
     };
     match r {
@@ -3420,5 +3622,431 @@ mod tests {
         let h = blake3::hash(b"vol1");
         let want = u128::from_be_bytes(h.as_bytes()[..16].try_into().unwrap_or([0; 16]));
         assert_eq!(volume_id("vol1").0, ulid::Ulid::from(want));
+    }
+
+    // ---- M4.T0a: get --commit, log --from, decode-refs (plan §4, §3).
+
+    /// A volume of 1 MiB and three commits, each writing block 0 with
+    /// another byte (1, 2, 3): the commits, oldest first.
+    async fn three_commits(
+        name: &str,
+    ) -> (
+        skynbd_store::MemoryStore,
+        Arc<ObjectRefStore<skynbd_store::MemoryStore>>,
+        VolumeId,
+        [[u8; 32]; 3],
+    ) {
+        let store = skynbd_store::MemoryStore::new();
+        let refs = Arc::new(ObjectRefStore::new(store.clone()));
+        let vol = volume_id(name);
+        let mut eng = Engine::create_volume(
+            store.clone(),
+            Arc::clone(&refs),
+            vol,
+            1 << 20,
+            EngineConfig::default(),
+        )
+        .await
+        .expect("create");
+        let mut c = [[0u8; 32]; 3];
+        for (i, slot) in c.iter_mut().enumerate() {
+            eng.write(0, &[i as u8 + 1; BLOCK]).expect("write");
+            *slot = eng.commit(CommitKind::Flush).await.expect("commit");
+        }
+        (store, refs, vol, c)
+    }
+
+    fn out_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("skyzfs-nodeb-{name}-{}.img", std::process::id()))
+    }
+
+    /// Plan §4, test 1: `--commit` of the middle commit reads the middle
+    /// content, not head's, into an image of the volume's size.
+    #[tokio::test]
+    async fn get_commit_reads_that_commit_and_not_head() {
+        let (store, refs, vol, c) = three_commits("getc-middle").await;
+        assert_eq!(named(&refs, vol, "head").await, Some(c[2]));
+        let out = out_file("getc-middle");
+        let path = out.to_str().expect("path");
+        let got = get_commit(store, refs, vol, c[1], path).await.expect("get");
+        assert_eq!(got, Got::Read(c[1], 1 << 20));
+        let image = std::fs::read(&out).expect("image");
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(image.len(), 1 << 20);
+        assert!(image[..BLOCK].iter().all(|&b| b == 2));
+        assert!(image[BLOCK..].iter().all(|&b| b == 0));
+        assert_eq!(
+            get_commit_said(&c[1], &got),
+            (
+                Some(format!("read\tcommit\t{}\t{}", hex(&c[1]), 1 << 20)),
+                0
+            )
+        );
+    }
+
+    /// Plan §4, test 2: a commit that is not in the bucket gives 3.
+    #[tokio::test]
+    async fn get_commit_of_an_unknown_hash_is_3() {
+        let (store, refs, vol, _) = three_commits("getc-unknown").await;
+        let out = out_file("getc-unknown");
+        let unknown = [0xabu8; 32];
+        let got = get_commit(store, refs, vol, unknown, out.to_str().expect("path"))
+            .await
+            .expect("get");
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(got, Got::Absent);
+        assert_eq!(
+            get_commit_said(&unknown, &got),
+            (Some(format!("commit\tnone\t{}", hex(&unknown))), 3)
+        );
+    }
+
+    /// Plan §4, test 3: a commit object whose bytes were altered gives 4.
+    #[tokio::test]
+    async fn get_commit_of_altered_bytes_is_4() {
+        let (store, refs, vol, c) = three_commits("getc-altered").await;
+        let key = skynbd_engine::keys::commit(vol, &c[1]);
+        let mut b = store.get(&key, None).await.expect("get").to_vec();
+        let last = b.len() - 1;
+        b[last] ^= 0x01;
+        store.put(&key, b.into()).await.expect("put");
+        let out = out_file("getc-altered");
+        let got = get_commit(store, refs, vol, c[1], out.to_str().expect("path"))
+            .await
+            .expect("get");
+        let _ = std::fs::remove_file(&out);
+        assert!(matches!(got, Got::Unreadable(_)), "{got:?}");
+        assert_eq!(get_commit_said(&c[1], &got), (None, 4));
+    }
+
+    /// Plan §4, test 4: a segment below the commit that is gone gives 4.
+    #[tokio::test]
+    async fn get_commit_with_a_segment_gone_is_4() {
+        use skynbd_format::{Codec, Commit};
+        let (store, refs, vol, c) = three_commits("getc-noseg").await;
+        let b = store
+            .get(&skynbd_engine::keys::commit(vol, &c[1]), None)
+            .await
+            .expect("get");
+        let commit = Commit::decode(&b).expect("decode");
+        assert!(!commit.segments.is_empty());
+        for s in &commit.segments {
+            store
+                .delete(&skynbd_engine::keys::segment(vol, s.id))
+                .await
+                .expect("delete");
+        }
+        let out = out_file("getc-noseg");
+        let got = get_commit(store, refs, vol, c[1], out.to_str().expect("path"))
+            .await
+            .expect("get");
+        let _ = std::fs::remove_file(&out);
+        assert!(
+            matches!(got, Got::Unreadable(ref e) if e.starts_with("read at ")),
+            "{got:?}"
+        );
+        assert_eq!(exit_code(&got), 4);
+    }
+
+    /// Plan §4, test 5: `get` takes exactly one of `--ref` and
+    /// `--commit`, and `--commit` is 64 hex digits; `map` needs
+    /// `--commit`, `log` takes `--from` as a hash.
+    #[test]
+    fn get_commit_map_and_log_from_parse_their_hashes() {
+        let base = "--endpoint http://x --bucket b --volume v";
+        let h = "0123456789abcdef".repeat(4);
+        let a = parse(&args(&format!("get {base} --commit {h} --out o"))).expect("parse");
+        assert_eq!(a.commit.map(|c| hex(&c)), Some(h.clone()));
+        assert!(parse(&args(&format!(
+            "get {base} --ref head --commit {h} --out o"
+        )))
+        .is_err());
+        assert!(parse(&args(&format!("get {base} --out o"))).is_err());
+        assert!(parse(&args(&format!("get {base} --commit {h}"))).is_err());
+        for bad in [&h[..62], &h[..63], &format!("{h}00")[..], "zz", ""] {
+            assert!(
+                parse(&args(&format!("get {base} --commit {bad} --out o"))).is_err(),
+                "--commit {bad}"
+            );
+            assert!(
+                parse(&args(&format!("log {base} --from {bad}"))).is_err(),
+                "--from {bad}"
+            );
+        }
+        let upper = h.to_uppercase();
+        assert_eq!(
+            parse(&args(&format!("get {base} --commit {upper} --out o")))
+                .expect("parse")
+                .commit,
+            parse(&args(&format!("get {base} --commit {h} --out o")))
+                .expect("parse")
+                .commit
+        );
+        assert!(parse(&args(&format!("map {base} --commit {h}"))).is_ok());
+        assert!(parse(&args(&format!("map {base}"))).is_err());
+        assert!(parse(&args(&format!("map --commit {h}"))).is_err());
+        let a = parse(&args(&format!("log {base} --from {h}"))).expect("parse");
+        assert_eq!(a.from.map(|c| hex(&c)), Some(h.clone()));
+        assert_eq!(
+            parse(&args(&format!("log {base}"))).expect("parse").from,
+            None
+        );
+    }
+
+    /// `log --from` reads a commit below head and its ancestors, in the
+    /// lines `log` gives for them.
+    #[tokio::test]
+    async fn log_from_starts_at_the_commit_named() {
+        let (store, refs, vol, c) = three_commits("logfrom").await;
+        let whole = log_on(&store, &refs, vol).await.expect("log");
+        assert_eq!(whole.commits[0].commit, c[2]);
+        let got = log_from(&store, vol, Some(c[1])).await.expect("log");
+        assert_eq!(got.unreadable, None);
+        assert_eq!(got.commits[0].commit, c[1]);
+        assert_eq!(got.commits[0].parent, Some(c[0]));
+        assert_eq!(got.commits[..], whole.commits[1..]);
+        assert_eq!(
+            logged_line(&got.commits[0]),
+            format!("commit\t{}\t{}\tnone\t0", hex(&c[1]), hex(&c[0]))
+        );
+    }
+
+    /// The plan's orphan (§3, §7): a commit whose head swap was refused
+    /// is never on head's log; `log --from` reads it, with its parent
+    /// from its own object.
+    #[tokio::test]
+    async fn log_from_reads_an_orphan_commit_that_log_does_not() {
+        let (store, _, vol, c) = three_commits("logfrom-orphan").await;
+        let open = || async {
+            Engine::open_ref(
+                store.clone(),
+                Arc::new(ObjectRefStore::new(store.clone())),
+                vol,
+                "head",
+                EngineConfig::default(),
+            )
+            .await
+            .expect("open")
+        };
+        let (mut winner, mut loser) = (open().await, open().await);
+        winner.write(0, &[8; BLOCK]).expect("write");
+        let won = winner.commit(CommitKind::Flush).await.expect("commit");
+        let before = store
+            .list(&format!(
+                "{}commit/",
+                skynbd_engine::keys::volume_prefix(vol)
+            ))
+            .await
+            .expect("list");
+        loser.write(BLOCK as u64, &[9; BLOCK]).expect("write");
+        assert!(loser.commit(CommitKind::Flush).await.is_err());
+        let after = store
+            .list(&format!(
+                "{}commit/",
+                skynbd_engine::keys::volume_prefix(vol)
+            ))
+            .await
+            .expect("list");
+        let orphans: Vec<&String> = after.iter().filter(|k| !before.contains(k)).collect();
+        assert_eq!(orphans.len(), 1, "{orphans:?}");
+        let name = orphans[0].rsplit('/').next().expect("hash");
+        let orphan: [u8; 32] = unhex(name).expect("hex").try_into().expect("32 bytes");
+        let fresh = ObjectRefStore::new(store.clone());
+        let head = log_on(&store, &fresh, vol).await.expect("log");
+        assert_eq!(head.commits[0].commit, won);
+        assert!(head.commits.iter().all(|l| l.commit != orphan));
+        let got = log_from(&store, vol, Some(orphan)).await.expect("log");
+        assert_eq!(got.unreadable, None);
+        assert_eq!(got.commits[0].commit, orphan);
+        assert_eq!(got.commits[0].parent, Some(c[2]));
+        assert_eq!(got.commits[1..], head.commits[1..]);
+    }
+
+    /// `log` reads from head without `--from` and from the commit named
+    /// with it; its lines and exit code.
+    #[tokio::test]
+    async fn log_takes_its_start_from_from() {
+        let (store, refs, vol, c) = three_commits("logfrom-of").await;
+        let head = log_of(&store, &refs, vol, None).await.expect("log");
+        assert_eq!(head.commits[0].commit, c[2]);
+        let from = log_of(&store, &refs, vol, Some(c[0])).await.expect("log");
+        assert_eq!(from.commits[0].commit, c[0]);
+        let (lines, code) = log_said(&from);
+        assert_eq!(code, 0);
+        assert_eq!(lines[0], logged_line(&from.commits[0]));
+        assert_eq!(lines.len(), from.commits.len());
+        let gone = log_of(&store, &refs, vol, Some([0xcd; 32]))
+            .await
+            .expect("log");
+        assert_eq!(log_said(&gone), (vec![], 4));
+        let empty = Log {
+            commits: vec![],
+            unreadable: None,
+        };
+        assert_eq!(log_said(&empty), (vec!["commit\tnone".to_string()], 0));
+    }
+
+    /// `log --from` of a hash not in the bucket, or of bytes of another
+    /// hash, reads nothing and says why (exit 4).
+    #[tokio::test]
+    async fn log_from_a_commit_it_cannot_read_is_unreadable() {
+        let (store, _, vol, c) = three_commits("logfrom-gone").await;
+        let got = log_from(&store, vol, Some([0xcd; 32])).await.expect("log");
+        assert!(got.commits.is_empty());
+        assert!(got.unreadable.expect("why").contains("is not there"));
+        let key = skynbd_engine::keys::commit(vol, &c[1]);
+        let theirs = store
+            .get(&skynbd_engine::keys::commit(vol, &c[0]), None)
+            .await
+            .expect("get");
+        store.put(&key, theirs).await.expect("put");
+        let got = log_from(&store, vol, Some(c[1])).await.expect("log");
+        assert!(got.commits.is_empty());
+        assert!(got
+            .unreadable
+            .expect("why")
+            .contains("bytes of another hash"));
+    }
+
+    fn a_refs_object() -> skynbd_format::RefsObject {
+        skynbd_format::RefsObject {
+            refs: vec![
+                ("head".into(), [0x11; 32], 7),
+                ("snap/t".into(), [0x22; 32], 2),
+            ],
+            pins: vec![("snap/t".into(), "clone:c1".into())],
+            meta: vec![
+                ("skyzfs/cut".into(), vec![1, 2, 3]),
+                ("skyzfs/snap/t".into(), vec![]),
+            ],
+            owner: Some(("node-a:m1".into(), 4, 1_700_000_000_123)),
+        }
+    }
+
+    /// `decode-refs` prints every row of the body, in its order, with
+    /// each meta row's length and BLAKE3.
+    #[test]
+    fn decode_refs_prints_every_row() {
+        use skynbd_format::Codec;
+        let body = a_refs_object().encode().expect("encode");
+        let lines = decode_refs_lines(&body).expect("decode");
+        assert_eq!(
+            lines,
+            vec![
+                format!("ref\thead\t{}\t7", hex(&[0x11; 32])),
+                format!("ref\tsnap/t\t{}\t2", hex(&[0x22; 32])),
+                "pin\tsnap/t\tclone:c1".to_string(),
+                format!("meta\tskyzfs/cut\t3\t{}", blake3::hash(&[1, 2, 3]).to_hex()),
+                format!("meta\tskyzfs/snap/t\t0\t{}", blake3::hash(&[]).to_hex()),
+                "owner\tnode-a:m1\t4\t1700000000123".to_string(),
+            ]
+        );
+        let none = skynbd_format::RefsObject {
+            owner: None,
+            ..a_refs_object()
+        };
+        let lines = decode_refs_lines(&none.encode().expect("encode")).expect("decode");
+        assert_eq!(lines.last().map(String::as_str), Some("owner\tnone"));
+    }
+
+    /// A body that does not decode (cut short, another magic, not a
+    /// body at all) is refused, which `decode-refs` ends with 4.
+    #[test]
+    fn decode_refs_refuses_what_does_not_decode() {
+        use skynbd_format::Codec;
+        let body = a_refs_object().encode().expect("encode");
+        for bad in [
+            &body[..body.len() / 2],
+            &body[..4],
+            &b""[..],
+            &b"not a refs object at all"[..],
+            &skynbd_format::CloneBase {
+                base_vol: volume_id("x"),
+                base_commit: [0; 32],
+                created_at_ms: 0,
+            }
+            .encode()
+            .expect("encode")[..],
+        ] {
+            assert!(decode_refs_lines(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The body the refs store PUTs, read from the bucket as the proxy
+    /// keeps it: every ref, pin and meta row, and the lease.
+    #[tokio::test]
+    async fn decode_refs_reads_the_body_the_refs_store_puts() {
+        let (store, refs, vol, _) = put_small("decode-refs").await;
+        let ops = vec![
+            RefOp::Pin {
+                name: "snap/t".into(),
+                holder: "clone:c1".into(),
+            },
+            RefOp::MetaPut {
+                key: ROW_KEY.into(),
+                value: vec![5; 66],
+            },
+        ];
+        assert_eq!(
+            refs.transact(vol, ops).await.expect("transact"),
+            TxnOutcome::Committed
+        );
+        let LeaseOutcome::Acquired(l) = refs
+            .lease_acquire(vol, "node-a", 30_000)
+            .await
+            .expect("lease")
+        else {
+            panic!("lease held");
+        };
+        let body = store
+            .get(&skynbd_refs::refs_key(vol), None)
+            .await
+            .expect("refs object");
+        let lines = decode_refs_lines(&body).expect("decode");
+        for (name, v) in refs.list(vol).await.expect("list") {
+            let want = format!("ref\t{name}\t{}\t{}", hex(&v.commit), v.generation);
+            assert!(lines.contains(&want), "{want} not in {lines:?}");
+        }
+        assert!(lines.contains(&"pin\tsnap/t\tclone:c1".to_string()));
+        assert!(lines.contains(&format!(
+            "meta\t{ROW_KEY}\t66\t{}",
+            blake3::hash(&[5; 66]).to_hex()
+        )));
+        assert_eq!(
+            lines.last(),
+            Some(&format!("owner\tnode-a\t{}\t{}", l.epoch, l.expires_at_ms))
+        );
+    }
+
+    /// `decode-refs` on a file: 0 for a body, 4 for one that does not
+    /// decode, the rig's own error for a file that is not there.
+    #[test]
+    fn decode_refs_ends_with_0_or_4() {
+        use skynbd_format::Codec;
+        let dir = std::env::temp_dir().join(format!("skyzfs-nodeb-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let good = dir.join("good.bin");
+        let bad = dir.join("bad.bin");
+        std::fs::write(&good, a_refs_object().encode().expect("encode")).expect("write");
+        std::fs::write(&bad, b"cut sh").expect("write");
+        let with = |f: &std::path::Path| {
+            parse(&args(&format!("decode-refs --file {}", f.display()))).expect("parse")
+        };
+        assert_eq!(decode_refs(&with(&good)), Ok(0));
+        assert_eq!(decode_refs(&with(&bad)), Ok(4));
+        assert!(decode_refs(&with(&dir.join("absent.bin"))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `decode-refs` needs `--file` and no store.
+    #[test]
+    fn decode_refs_takes_a_file_and_no_store() {
+        let a = parse(&args("decode-refs --file body.bin")).expect("parse");
+        assert_eq!(a.file, "body.bin");
+        assert!(parse(&args("decode-refs")).is_err());
+        assert!(parse(&args(
+            "decode-refs --endpoint http://x --bucket b --volume v --file f"
+        ))
+        .is_ok());
     }
 }
