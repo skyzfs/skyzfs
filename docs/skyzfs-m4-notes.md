@@ -2,7 +2,7 @@
 
 Design §9's M4 row: *discard tracking, live-only upload, garbage collection and retention, encryption by default, dirty-data sizing in the agent, second object API, many pools on one node, metrics.* Exit: bytes uploaded per cut within 1.5 times the live bytes ZFS reports; a seven-day soak with a snapshot every minute and no leak in the store; twenty pools on one node without a stalled second. Size L.
 
-This note decomposes the row into work packages, orders them, says how each exit criterion is shown on GitHub Actions, and lists what only the owner can decide. It changes no criterion: the three restatements it proposes (Q1, Q2, Q3 below) wait for the owner and the review.
+This note decomposes the row into work packages, orders them, says how each exit criterion is shown on GitHub Actions, and lists what only the owner can decide. It changes no criterion: the restatements it proposes (Q1 and Q2 below) wait for the review and, for the soak, the owner.
 
 ## What is already there, and what is carried in
 
