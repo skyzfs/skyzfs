@@ -1,0 +1,1084 @@
+#!/usr/bin/env python3
+"""The efficiency harness's judge (M4.T0b; docs/skyzfs-m4-t0-plan.md §3, §5 to §8).
+
+    eff_check.py commit DIR HEX IMAGE [--verify]   one window commit's facts, while its copy is on disk
+    eff_check.py judge DIR                          the pins, the controls, the ratios -> exit 0, 1 or 2
+    eff_check.py listing PAGE.xml...                ListObjectsV2 pages -> KEY<TAB>SIZE lines
+
+What the recording (eff-record.sh) leaves in DIR, all tab-separated:
+
+- put-log.tsv: the counting proxy's lines (put_count.py) and its total.
+- refs-key.txt: the refs object's key. refs-bodies/SEQ.bin (and
+  SEQ.incomplete): the refs PUTs' bodies. refs-decoded/SEQ.tsv and
+  SEQ.rc: `skyzfs-nodeb decode-refs` of each body and its exit code.
+- commits.tsv: for every commit object PUT `ok`, the first line of
+  `skyzfs-nodeb log --from HEX` (`commit HEX PARENT GROUP EPOCH`), or
+  `unreadable HEX`: a commit's parent read from its own object.
+- c0.txt: head's commit when the window opened. k.txt: K. log.tsv:
+  `skyzfs-nodeb log` once the run was drained (head down).
+- map/HEX.tsv and map/HEX.rc: `skyzfs-nodeb map --commit HEX`, for the
+  window's commits and the one below them.
+- get/HEX.txt and get/HEX.rc, zdbc/HEX.txt, zdb/HEX.txt and zdb/HEX.rc:
+  the copy read back by hash, `zdb -C` and `zdb -bbbbb` on it. The
+  subcommand `commit` reads them with the image, before the image is
+  deleted, and writes facts/HEX.json.
+- listing.tsv: KEY SIZE of every object under the volume's prefix after
+  the drain. status-open.txt, status-close.txt: `skyzfsd status`.
+- lost-phase.txt: present when the ctl_lost phase ran.
+- info.tsv: NAME VALUE [NOTE] lines the recording measured (param_*,
+  aged_*, proxy_cost_*, seed_*), copied into the results as INFO.
+
+Writes results.tsv (NAME VERDICT VALUE DETAIL), cuts.tsv and summary.md.
+Exit 0: every pin PASS and every control CAUGHT, the ratios INFO; 1: a
+pin FAIL or a control MISSED (a verdict); 2: the rig's own error.
+"""
+import copy
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import replay_check  # noqa: E402
+
+# Gate G6 (docs/skyzfs-m4-notes.md) sets this to 1.5; until then every ratio is INFO.
+RATIO_LIMIT = None
+LABEL_FRONT = 4 << 20                  # the two front labels and the boot block
+LABEL_BACK = 512 << 10                 # the two back labels
+CUT_ROW = 'skyzfs/cut'
+PUBLISH_META = ('skyzfs/snap/', 'skyzfs/pin/')
+KINDS = ('segment', 'node', 'commit', 'refs', 'other')
+EMPTY = {'refs': {}, 'pins': frozenset(), 'meta': {}, 'owner': None}
+
+
+class RigError(Exception):
+    """The rig's own error: exit 2, never a verdict."""
+
+
+# ------------------------------------------------------------- reading
+def read_lines(path):
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [ln.rstrip('\n') for ln in f if ln.strip() and not ln.startswith('#')]
+
+
+def read_text(path, default=None):
+    if not os.path.exists(path):
+        return default
+    with open(path) as f:
+        return f.read()
+
+
+PUT_COLS = ('seq', 'ns_begin', 'ns_end', 'method', 'key', 'offered', 'received', 'wire', 'status', 'outcome',
+            'if_match', 'etag')
+
+
+def read_put_log(path):
+    """put-log.tsv -> (requests sorted by seq, the total line or None)."""
+    reqs, total = [], None
+    for ln in read_lines(path):
+        w = ln.split('\t')
+        if w[0] == 'total':
+            if len(w) != 5:
+                raise RigError(f'a total line the judge cannot read: {ln[:120]}')
+            total = tuple(int(x) for x in w[1:])
+            continue
+        if len(w) != len(PUT_COLS):
+            raise RigError(f'a proxy line the judge cannot read: {ln[:120]}')
+        r = dict(zip(PUT_COLS, w))
+        for k in ('seq', 'ns_begin', 'ns_end', 'offered', 'received', 'wire'):
+            r[k] = int(r[k])
+        reqs.append(r)
+    reqs.sort(key=lambda r: r['seq'])
+    seqs = [r['seq'] for r in reqs]
+    if len(set(seqs)) != len(seqs):
+        raise RigError('two proxy lines with one seq')
+    return reqs, total
+
+
+def decoded_state(lines):
+    """`decode-refs` lines -> the refs object's state."""
+    st = {'refs': {}, 'pins': set(), 'meta': {}, 'owner': None}
+    for ln in lines:
+        w = ln.split('\t')
+        if w[0] == 'ref' and len(w) == 4:
+            st['refs'][w[1]] = (w[2], int(w[3]))
+        elif w[0] == 'pin' and len(w) == 3:
+            st['pins'].add((w[1], w[2]))
+        elif w[0] == 'meta' and len(w) == 4:
+            st['meta'][w[1]] = (int(w[2]), w[3])
+        elif w[0] == 'owner':
+            st['owner'] = None if w[1:] == ['none'] else tuple(w[1:])
+        else:
+            raise RigError(f'a decode-refs line the judge cannot read: {ln[:120]}')
+    st['pins'] = frozenset(st['pins'])
+    return st
+
+
+def parse_log(lines):
+    """`skyzfs-nodeb log` lines -> [(hex, parent or None, group, epoch)], head first."""
+    out = []
+    for ln in lines:
+        w = ln.split('\t')
+        if w[:2] == ['commit', 'none']:
+            continue
+        if w[0] != 'commit' or len(w) != 5:
+            raise RigError(f'a log line the judge cannot read: {ln[:120]}')
+        out.append((w[1], None if w[2] == 'none' else w[2], w[3], int(w[4])))
+    return out
+
+
+def parse_map(text):
+    """`map` lines -> runs, parent, segments, counts."""
+    m = {'runs': [], 'parent': None, 'segments': [], 'seg_count': None, 'seg_bytes': None, 'map_data': None}
+    for ln in text.splitlines():
+        w = ln.split('\t')
+        if w[0] == 'extent' and len(w) == 4 and w[3] in ('data', 'zero'):
+            m['runs'].append((int(w[1]), int(w[2]), w[3]))
+        elif w[0] == 'parent' and len(w) == 2:
+            m['parent'] = None if w[1] == 'none' else w[1]
+        elif w[0] == 'segment' and len(w) == 3:
+            m['segments'].append((w[1], int(w[2])))
+        elif w[0] == 'segments' and len(w) == 3:
+            m['seg_count'], m['seg_bytes'] = int(w[1]), int(w[2])
+        elif w[0] == 'map_data_bytes' and len(w) == 2:
+            m['map_data'] = int(w[1])
+        elif ln.strip():
+            raise RigError(f'a map line the judge cannot read: {ln[:120]}')
+    if m['seg_count'] is None or m['map_data'] is None:
+        raise RigError('a map without its segments or map_data_bytes line')
+    if len(m['segments']) != m['seg_count'] or sum(s[1] for s in m['segments']) != m['seg_bytes']:
+        raise RigError('a map whose segment lines do not sum to its segments line')
+    return m
+
+
+def parse_status(text):
+    out = {}
+    for ln in (text or '').splitlines():
+        w = ln.split(None, 1)
+        if len(w) == 2:
+            out[w[0]] = w[1].strip()
+    return out
+
+
+def listing_from_xml(pages):
+    """ListObjectsV2 answers -> [(key, size)]."""
+    out = []
+    for page in pages:
+        root = ET.fromstring(page)
+        ns = ''
+        if root.tag.startswith('{'):
+            ns = root.tag.split('}')[0] + '}'
+        for c in root.iter(f'{ns}Contents'):
+            out.append((c.find(f'{ns}Key').text, int(c.find(f'{ns}Size').text)))
+    return out
+
+
+# --------------------------------------------------------- the kinds
+def kind_of(key, prefix, refs_key):
+    if key == refs_key:
+        return 'refs'
+    rest = key[len(prefix):] if key.startswith(prefix) else None
+    if rest is not None:
+        for p, k in (('seg/', 'segment'), ('node/', 'node'), ('commit/', 'commit')):
+            if rest.startswith(p):
+                return k
+    return 'other'
+
+
+def norm_etag(e):
+    return (e or '').strip().strip('"')
+
+
+# ------------------------------------------------- the refs PUTs, by body
+def refs_puts(run):
+    return [r for r in run['puts'] if r['method'] == 'PUT' and r['key'] == run['refs_key']]
+
+
+def diff_class(base, body):
+    """What a refs body changed against its base -> (class, base head, new head)."""
+    bh = base['refs'].get('head', (None, 0))[0]
+    nh = body['refs'].get('head', (None, 0))[0]
+    names = set(base['refs']) | set(body['refs'])
+    other_refs = {n for n in names if n != 'head' and base['refs'].get(n) != body['refs'].get(n)}
+    keys = set(base['meta']) | set(body['meta'])
+    meta = {k for k in keys if base['meta'].get(k) != body['meta'].get(k)}
+    publish = (any(n.startswith('snap/') for n in other_refs) or base['pins'] != body['pins']
+               or any(k.startswith(PUBLISH_META) for k in meta))
+    weird = ({n for n in other_refs if not n.startswith('snap/')}
+             or {k for k in meta if k != CUT_ROW and not k.startswith(PUBLISH_META)})
+    owner = base['owner'] != body['owner']
+    if weird:
+        return 'unclassified', bh, nh
+    if bh != nh:
+        return ('unclassified' if publish else 'swap'), bh, nh
+    if publish and CUT_ROW not in meta:
+        return 'publish', bh, nh
+    if owner and not publish and CUT_ROW not in meta:
+        return 'lease', bh, nh
+    return 'unclassified', bh, nh
+
+
+def commit_puts(run):
+    """Commit hex -> the seq of its first ok commit-object PUT."""
+    out = {}
+    for r in run['puts']:
+        if r['method'] == 'PUT' and r['outcome'] == 'ok' and \
+                kind_of(r['key'], run['prefix'], run['refs_key']) == 'commit':
+            out.setdefault(r['key'].rsplit('/', 1)[-1], r['seq'])
+    return out
+
+
+def classify(run, base_rule='etag'):
+    """Each refs PUT -> {seq: {kind, base_head, new_head, base_seq}}, each against its base: the latest ok
+    body before it whose ETag is its If-Match (where none is before it, the latest in the log; where none is
+    in the log, the rig's error), the empty state for If-None-Match: *. base_rule 'seq' is ctl_seq_base's
+    wrong rule: the last ok body before it in seq order."""
+    out = {}
+    puts = refs_puts(run)
+    last_ok = None
+    before = {}                                # ETag -> seq of the latest ok PUT so far
+    anywhere = {}                              # ETag -> seq of the latest ok PUT in the log
+    for r in puts:
+        if r['outcome'] == 'ok':
+            anywhere[norm_etag(r['etag'])] = r['seq']
+    commit_ok = commit_puts(run)
+    for r in puts:
+        seq = r['seq']
+        body = run['decoded'].get(seq)
+        if base_rule == 'seq':
+            base_seq = last_ok
+            base = run['decoded'].get(base_seq) if base_seq is not None else EMPTY
+        elif r['if_match'] == '*none*':
+            base_seq, base = None, EMPTY
+        else:
+            want = norm_etag(r['if_match'])
+            base_seq = before.get(want, anywhere.get(want))
+            if r['if_match'] == '-' or base_seq is None:
+                raise RigError(f"the refs PUT seq {seq} names If-Match {r['if_match']}, which no ok PUT of the "
+                               'refs key in the log answered: a write that did not pass the proxy, or a lost line')
+            base = run['decoded'].get(base_seq)
+        if seq in run['incomplete'] or body is None or base is None:
+            c = {'kind': 'unclassifiable', 'base_head': None, 'new_head': None}
+        else:
+            k, bh, nh = diff_class(base, body)
+            if k == 'swap' and nh not in commit_ok:
+                k = 'unclassified'             # head moved to a commit never PUT (window_same_cuts holds the order)
+            c = {'kind': k, 'base_head': bh, 'new_head': nh}
+        c['base_seq'] = base_seq
+        out[seq] = c
+        if r['outcome'] == 'ok':
+            last_ok = seq
+            before[norm_etag(r['etag'])] = seq
+    return out
+
+
+def swaps_of(run, cls):
+    """Commit hex -> the seq of its swap: the first ok refs PUT whose head names it."""
+    out = {}
+    for r in refs_puts(run):
+        c = cls[r['seq']]
+        if r['outcome'] == 'ok' and c['kind'] == 'swap':
+            out.setdefault(c['new_head'], r['seq'])
+    return out
+
+
+def first_refs_after_commit(run):
+    """ctl_first_refs_swap's wrong rule: commit hex -> the first ok refs PUT after its commit PUT."""
+    oks = [r['seq'] for r in refs_puts(run) if r['outcome'] == 'ok']
+    out = {}
+    for h, s in commit_puts(run).items():
+        after = next((x for x in oks if x > s), None)
+        if after is not None:
+            out[h] = after
+    return out
+
+
+def prev_ok(run, seq):
+    """The seq of the last ok refs PUT before seq, or None."""
+    return max((r['seq'] for r in refs_puts(run) if r['outcome'] == 'ok' and r['seq'] < seq), default=None)
+
+
+# ---------------------------------------------------------- the window
+def window_of(run):
+    """The window c1..cK from log and c0 -> list of hex, oldest first."""
+    chain = list(reversed(run['log']))         # oldest first
+    hexes = [c[0] for c in chain]
+    if run['c0'] not in hexes:
+        raise RigError(f"c0 {run['c0'][:16]} is not on head's chain")
+    i = hexes.index(run['c0'])
+    w = chain[i + 1:i + 1 + run['k']]
+    if len(w) < run['k']:
+        raise RigError(f"head's chain holds {len(w)} commits above c0, not K={run['k']}")
+    for prev, c in zip(chain[i:], w):
+        if c[1] != prev[0]:
+            raise RigError(f'the log is not a chain at {c[0][:16]}')
+    epochs = {c[3] for c in chain[i:i + 1 + run['k']]}
+    if len(epochs) != 1:
+        raise RigError(f'a change of epoch inside the window: {sorted(epochs)} (a restart or a take-over)')
+    return [c[0] for c in w]
+
+
+def attribute(run, cls, swaps, window, exclude=('lease', 'publish')):
+    """Each window commit's PUTs: from the request after its predecessor's swap to its own swap, less the
+    refs PUTs of a class in exclude -> {hex: [put]}, and the not-a-cut refs PUTs inside the window."""
+    bounds = [run['c0']] + window
+    out, beside = {}, []
+    for prev, cur in zip(bounds, bounds[1:]):
+        if prev not in swaps or cur not in swaps:
+            raise RigError(f'no ok swap in the log for {(prev if prev not in swaps else cur)[:16]}')
+        lo, hi = swaps[prev], swaps[cur]
+        out[cur] = []
+        for r in run['puts']:
+            if r['method'] != 'PUT' or not lo < r['seq'] <= hi:
+                continue
+            if r['key'] == run['refs_key'] and cls[r['seq']]['kind'] in exclude:
+                beside.append(r)
+                continue
+            out[cur].append(r)
+    return out, beside
+
+
+def segments_named(run, window):
+    return {sid for h in window for sid, _ in run['maps'][h]['segments']}
+
+
+def u_of(run, puts, named):
+    """One cut's U by kind, lost and orphan bytes."""
+    u = {k: 0 for k in KINDS}
+    lost = orphan = orphan_commits = 0
+    unclass = [0, 0]
+    for r in puts:
+        k = kind_of(r['key'], run['prefix'], run['refs_key'])
+        u[k] += r['offered']
+        if k == 'refs' and run['cls'].get(r['seq'], {}).get('kind') == 'unclassifiable':
+            unclass[0] += 1
+            unclass[1] += r['offered']
+            lost += r['offered']
+        elif r['outcome'] != 'ok':
+            lost += r['offered']
+        elif k == 'segment' and r['key'].rsplit('/', 1)[-1] not in named:
+            orphan += r['offered']
+        elif k == 'commit' and r['key'].rsplit('/', 1)[-1] not in run['window_set']:
+            orphan_commits += 1
+            lost += r['offered']
+    return {'u': u, 'total': sum(u.values()), 'lost': lost, 'orphan': orphan, 'orphan_commits': orphan_commits,
+            'unclass': unclass}
+
+
+# ------------------------------------------------------------- the pins
+def pin_segments(run, window):
+    """u_segments_match: each segment a window commit names has an ok PUT whose received is its length."""
+    by_key = {}
+    for r in run['puts']:
+        if r['method'] == 'PUT' and r['outcome'] == 'ok':
+            by_key.setdefault(r['key'], []).append(r['received'])
+    for h in window:
+        for sid, ln in run['maps'][h]['segments']:
+            got = by_key.get(f"{run['prefix']}seg/{sid}", [])
+            if ln not in got:
+                return False, f'commit {h[:16]} segment {sid}: length {ln}, ok PUTs of it received {got[:4]}'
+    n = sum(len(run['maps'][h]['segments']) for h in window)
+    return True, f'{n} segments of {len(window)} commits'
+
+
+def pin_listing(run):
+    """u_listing_match: each listed size is the last ok PUT of its key; no listed key without a PUT."""
+    last, total = {}, 0
+    for r in run['puts']:
+        if r['method'] == 'PUT' and r['outcome'] == 'ok':
+            last[r['key']] = r['received']
+            total += r['received']
+    listed = 0
+    for key, size in run['listing']:
+        listed += size
+        if key not in last:
+            return False, f'{key} is listed and no PUT of it is in the log'
+        if last[key] != size:
+            return False, f'{key} is listed at {size} bytes, its last ok PUT received {last[key]}'
+    if listed > total:
+        return False, f'the listing holds {listed} bytes, more than the {total} the ok PUTs received'
+    return True, f"{len(run['listing'])} keys, {listed} bytes listed of {total} PUT"
+
+
+def pin_total(run):
+    puts = [r for r in run['puts'] if r['method'] == 'PUT']
+    mine = (len(puts), sum(r['offered'] for r in puts), sum(r['received'] for r in puts),
+            sum(r['wire'] for r in puts))
+    if run['total'] is None:
+        raise RigError('the proxy wrote no total line: it did not end on SIGTERM')
+    return run['total'] == mine, f"proxy {run['total']}, judge {mine}"
+
+
+def pin_one_swap(run, cls, swap_pick, window, charged, parents=None):
+    """u_one_swap_per_commit (plan §3). parents: commit -> parent, read from each commit's own object
+    (commits.tsv, `log --from`); the plant of the orphan fixture passes log's instead."""
+    parents = run['commits'] if parents is None else parents
+    for h in window:
+        oks = [r['seq'] for r in refs_puts(run) if r['outcome'] == 'ok' and cls[r['seq']]['kind'] == 'swap'
+               and cls[r['seq']]['new_head'] == h]
+        if len(oks) != 1:
+            return False, f'commit {h[:16]} has {len(oks)} ok swaps'
+        s = swap_pick.get(h)
+        if s is None or cls[s]['kind'] != 'swap' or cls[s]['new_head'] != h:
+            got = cls.get(s, {}).get('kind') if s is not None else None
+            return False, f'the swap taken for {h[:16]} (seq {s}) is a {got}, not a swap to it'
+    for r in charged:
+        if r['key'] != run['refs_key']:
+            continue
+        c = cls[r['seq']]
+        if c['kind'] == 'unclassifiable':
+            continue
+        if c['kind'] != 'swap':
+            return False, f"the refs PUT seq {r['seq']} ({r['outcome']}) is charged to a cut and is a {c['kind']}"
+        parent = parents.get(c['new_head'], 'unreadable')
+        if parent == 'unreadable':
+            return False, f"the refs PUT seq {r['seq']} moves head to {c['new_head'][:16]}, whose object is unread"
+        if parent != c['base_head']:
+            return False, (f"the refs PUT seq {r['seq']} ({r['outcome']}) moves head from "
+                           f"{str(c['base_head'])[:16]} to {c['new_head'][:16]}, whose parent is {str(parent)[:16]}")
+    bad = [s for s, c in cls.items() if c['kind'] == 'unclassified']
+    if bad:
+        return False, f'{len(bad)} refs PUTs unclassified, the first seq {min(bad)}'
+    return True, f'{len(window)} swaps, {sum(1 for r in charged if r["key"] == run["refs_key"])} refs PUTs charged'
+
+
+def pin_refs_chain(run):
+    oks = [r for r in refs_puts(run) if r['outcome'] == 'ok']
+    for prev, cur in zip(oks, oks[1:]):
+        if norm_etag(cur['if_match']) != norm_etag(prev['etag']):
+            return False, f"the ok refs PUT seq {cur['seq']} names If-Match {cur['if_match']}, not seq " \
+                          f"{prev['seq']}'s ETag {prev['etag']}"
+    return True, f'{len(oks)} ok refs PUTs in order'
+
+
+def pin_same_cuts(run, window, swaps, l_list):
+    lo, hi = swaps.get(run['c0']), swaps.get(window[-1])
+    if lo is None or hi is None:
+        return False, 'c0 or cK has no swap'
+    moves = []
+    for r in refs_puts(run):
+        c = run['cls'][r['seq']]
+        if r['outcome'] == 'ok' and c['kind'] == 'swap' and lo < r['seq'] <= hi:
+            moves.append(c['new_head'])
+    if moves != window:
+        return False, f'the head transitions ({len(moves)}) are not log\'s c1..cK ({len(window)})'
+    if l_list != window:
+        return False, "L's commits are not log's c1..cK"
+    commit_ok = commit_puts(run)
+    for h in window:
+        if not commit_ok.get(h, hi + 1) < swaps[h]:
+            return False, f'commit {h[:16]} has no ok commit PUT before its swap'
+    return True, f'{len(window)} commits'
+
+
+def seg_after_commit(run, window):
+    """The rig's error: a segment of commit N PUT after commit/<N>."""
+    commit_ok = commit_puts(run)
+    for h in window:
+        names = {f"{run['prefix']}seg/{sid}" for sid, _ in run['maps'][h]['segments']}
+        for r in run['puts']:
+            if r['method'] == 'PUT' and r['key'] in names and r['seq'] > commit_ok.get(h, 1 << 62):
+                raise RigError(f"a segment of commit {h[:16]} was PUT (seq {r['seq']}) after its commit object")
+
+
+def pin_map_agree(run, window):
+    for h in window:
+        if run['maps'][h]['rc'] != 0:
+            return False, f"map of {h[:16]} ended with {run['maps'][h]['rc']}: {run['maps'][h].get('err', '')}"
+    return True, f'{len(window)} commits'
+
+
+def pin_map_within(run, window, maps=None):
+    maps = maps or run['maps']
+    for h in window:
+        m = maps[h]
+        data = sum(ln for _, ln, k in m['runs'] if k == 'data')
+        if data > m['seg_bytes']:
+            return False, f'commit {h[:16]}: map data {data} > segments {m["seg_bytes"]}'
+    return True, 'map_data_bytes <= segments BYTES for every commit'
+
+
+def pin_l_within(run, window, ls=None):
+    for h in window:
+        f = run['facts'][h]
+        lv = f['l'] if ls is None else ls[h]
+        if lv > f['map']:
+            return False, f'commit {h[:16]}: L {lv} > map {f["map"]}'
+    return True, f'{len(window)} commits'
+
+
+def pin_offsets(run, window):
+    n = 0
+    for h in window:
+        f = run['facts'][h]
+        if not f['vdev_clause']:
+            return False, f'commit {h[:16]}: L counts a DVA of vdev {f["vdev_clause_bad"]}, not the data vdev'
+        if f['verified']:
+            v = f['verify']
+            if v['bad'] or v['copies'] != f['dvas_nonzil'] or v['copies'] == 0:
+                return False, (f"commit {h[:16]}: {v['bad']} of {v['copies']} copies fail their checksum at "
+                               f"off + {replay_check.DVA_OFFSET:#x}; L counts {f['dvas_nonzil']} non-ZIL DVAs")
+            n += 1
+    if n == 0:
+        return False, 'no commit was verified'
+    return True, f'{n} commits verified at off + {replay_check.DVA_OFFSET:#x}'
+
+
+def pin_from_bucket(run, window):
+    for h in window:
+        if not run['facts'][h]['from_bucket']:
+            return False, f'the image of {h[:16]} is not `get --commit` naming it'
+    return True, f'{len(window)} images read back by hash'
+
+
+def pin_zdb(run, window):
+    for h in window:
+        f = run['facts'][h]
+        if f['zdb_verdict']:
+            return False, f'commit {h[:16]}: {f["zdb_verdict"]}'
+    return True, f'{len(window)} traversals, leak check clean on the data vdev'
+
+
+def pin_lost(run, cls, swaps, window):
+    """u_lost_attributed: the two faults of the ctl_lost phase, after cK's swap."""
+    if not run['lost_phase']:
+        raise RigError('the ctl_lost phase did not run (no lost-phase.txt)')
+    hi = swaps[window[-1]]
+    bad = [r for r in run['puts'] if r['method'] == 'PUT' and r['seq'] > hi and r['outcome'] != 'ok'
+           and kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment']
+    ab = [r for r in bad if r['outcome'] == 'aborted']
+    rf = [r for r in bad if r['outcome'] == 'refused']
+    if len(ab) != 1 or len(rf) != 1 or len(bad) != 2:
+        return False, f'{len(ab)} aborted and {len(rf)} refused segment PUTs after cK, not one each', 0
+    a, f = ab[0], rf[0]
+    if not 0 < a['received'] < a['offered']:
+        return False, f"the aborted PUT received {a['received']} of {a['offered']}", 0
+    if f['received'] != f['offered'] or f['status'] != '503':
+        return False, f"the refused PUT received {f['received']} of {f['offered']}, status {f['status']}", 0
+    oks = sorted((s, h) for h, s in swaps.items() if s > hi)
+    per = {}
+    for x in (a, f):
+        after = [h for s, h in oks if s > x['seq']]
+        if not after:
+            return False, f"no swap after the faulted PUT seq {x['seq']}: its cut never committed", 0
+        per.setdefault(after[0], []).append(x)
+        retry = [r for r in run['puts'] if r['method'] == 'PUT' and r['key'] == x['key'] and r['seq'] > x['seq']
+                 and r['outcome'] == 'ok' and r['received'] == x['offered']]
+        if not retry:
+            return False, f"the SDK's retry of {x['key']} is not ok in the log", 0
+    total = 0
+    for h, xs in per.items():
+        prev = max(s for s in swaps.values() if s < swaps[h])
+        puts = [r for r in run['puts'] if r['method'] == 'PUT' and prev < r['seq'] <= swaps[h]
+                and not (r['key'] == run['refs_key'] and cls[r['seq']]['kind'] in ('lease', 'publish'))]
+        lost = sum(r['offered'] for r in puts if r['outcome'] != 'ok')
+        want = sum(x['offered'] for x in xs)
+        if lost != want:
+            return False, f'the cut {h[:16]} is charged {lost} lost bytes, the faults offered {want}', 0
+        total += lost
+    return True, (f"aborted {a['received']}/{a['offered']}, refused {f['received']}/{f['offered']}, both charged "
+                  f"to the cut in progress, both retried ok"), total
+
+
+# ------------------------------------------------- one commit's facts
+def vdev_ids(text):
+    """`zdb -C` -> (data vdev id, log vdev id), from the top-level children of vdev_tree: each child's own
+    keys are the lines at the indentation of the first line under its `children[N]:`."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == 'vdev_tree:'), None)
+    if start is None:
+        raise RigError('zdb -C printed no vdev_tree')
+
+    def depth(ln):
+        return len(ln) - len(ln.lstrip())
+    base = depth(lines[start])
+    kids, i = [], start + 1
+    top = None
+    while i < len(lines) and depth(lines[i]) > base:
+        ln = lines[i]
+        if re.match(r'children\[\d+\]:$', ln.strip()) and (top is None or depth(ln) == top):
+            top = depth(ln)
+            kid, j = {}, i + 1
+            own = depth(lines[j]) if j < len(lines) else 0
+            while j < len(lines) and depth(lines[j]) > top:
+                if depth(lines[j]) == own and ':' in lines[j]:
+                    k, v = lines[j].strip().split(':', 1)
+                    kid.setdefault(k, v.strip())
+                j += 1
+            kids.append(kid)
+            i = j
+            continue
+        i += 1
+    data = [int(c['id']) for c in kids if c.get('is_log') == '0' and 'id' in c]
+    log = [int(c['id']) for c in kids if c.get('is_log') == '1' and 'id' in c]
+    if len(data) != 1 or len(log) != 1 or len(kids) != 2:
+        raise RigError(f'zdb -C shows {len(data)} data vdevs, {len(log)} log vdevs and {len(kids)} children, '
+                       'not one of each')
+    return data[0], log[0]
+
+
+LEAK_RE = re.compile(r'leaked space: vdev (\d+), offset (0x[0-9a-f]+), size (\d+)')
+
+
+def merge(ranges):
+    out = []
+    for lo, hi in sorted(ranges):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [tuple(x) for x in out]
+
+
+def overlap(a, b):
+    """Bytes of the intersection of two sorted, merged lists of [lo, hi): a sweep."""
+    i = j = n = 0
+    while i < len(a) and j < len(b):
+        lo, hi = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        if lo < hi:
+            n += hi - lo
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return n
+
+
+def counted_dvas(bps, data_vdev, filt=True):
+    """The DVAs L counts: (vdev, device range, is ZIL) of every copy, filtered to the data vdev."""
+    out = []
+    for bp in bps:
+        for v, off, asize in bp['dvas']:
+            if filt and v != data_vdev:
+                continue
+            out.append((v, off + replay_check.DVA_OFFSET, off + replay_check.DVA_OFFSET + asize,
+                        bp['type'] == 'ZIL intent log'))
+    return out
+
+
+def filtered_bps(bps, data_vdev):
+    out = []
+    for bp in bps:
+        d = [x for x in bp['dvas'] if x[0] == data_vdev]
+        if d:
+            b = dict(bp)
+            b['dvas'] = d
+            out.append(b)
+    return out
+
+
+def verify_copies(image, bps, offset):
+    """replay_check.bad_copies with DVA_OFFSET taken as offset (ctl_offset plants 0)."""
+    keep = replay_check.DVA_OFFSET
+    replay_check.DVA_OFFSET = offset
+    try:
+        return replay_check.bad_copies(image, bps)
+    finally:
+        replay_check.DVA_OFFSET = keep
+
+
+def commit_facts(dirn, h, image, verify):
+    """The facts of commit h, its image on disk -> dict (written to facts/h.json)."""
+    get_rc = int((read_text(os.path.join(dirn, 'get', f'{h}.rc'), '2') or '2').strip())
+    get_txt = read_text(os.path.join(dirn, 'get', f'{h}.txt'), '')
+    if get_rc == 3:
+        raise RigError(f'get --commit {h[:16]} found no commit: GC (none runs on main), or a wrong hash')
+    if get_rc != 0:
+        raise RigError(f'get --commit {h[:16]} ended with {get_rc}: {get_txt.strip()[-200:]}')
+    m = re.search(r'^read\tcommit\t([0-9a-f]{64})\t(\d+)$', get_txt, re.M)
+    from_bucket = bool(m and m.group(1) == h and os.path.exists(image)
+                       and os.path.getsize(image) == int(m.group(2)))
+    size = int(m.group(2)) if m else os.path.getsize(image)
+    mp = parse_map(read_text(os.path.join(dirn, 'map', f'{h}.tsv'), ''))
+    data_vdev, log_vdev = vdev_ids(read_text(os.path.join(dirn, 'zdbc', f'{h}.txt'), ''))
+    zrc = int((read_text(os.path.join(dirn, 'zdb', f'{h}.rc'), '2') or '2').strip())
+    text = read_text(os.path.join(dirn, 'zdb', f'{h}.txt'), '')
+    if zrc in replay_check.RIG_RC or (zrc >= 128 and zrc != 134):
+        raise RigError(f'zdb -bbbbb on {h[:16]}: exit {zrc}: {text.strip()[-200:]}')
+    b = replay_check.zdb_blocks(text)
+    if b['unread']:
+        raise RigError(f'zdb printed a block pointer the judge cannot read: {b["unread"][0]}')
+    if b['bp_count'] is None or b['ganged_count'] is None:
+        raise RigError(f'zdb printed no block counts for {h[:16]}')
+    if len(b['bps']) + b['embedded'] != b['bp_count']:
+        raise RigError(f"the list of block pointers of {h[:16]} is not complete: {len(b['bps'])} + "
+                       f"{b['embedded']} embedded, zdb counted {b['bp_count']}")
+    if b['ganged'] or b['ganged_count']:
+        raise RigError(f"{b['ganged_count']} ganged blocks in {h[:16]}: read the members from the gang header "
+                       '(plan §6, Q-6)')
+    leaks = [(int(v), int(o, 16), int(n)) for v, o, n in LEAK_RE.findall(text)]
+    zdb_verdict = ''
+    if zrc == 134:
+        zdb_verdict = 'zdb aborted (signal 6) on the copy'
+    elif zrc:
+        if any(v == data_vdev for v, _, _ in leaks):
+            zdb_verdict = f'zdb reports {sum(1 for x in leaks if x[0] == data_vdev)} leaks on the data vdev'
+        elif not leaks:
+            said = [ln.strip()[:160] for ln in text.splitlines() if re.search(r'rror|leak|mismatch|!=', ln)][:2]
+            zdb_verdict = f'zdb exit {zrc}: ' + ' | '.join(said)
+    dv = counted_dvas(b['bps'], data_vdev)
+    alloc = merge((lo, hi) for _, lo, hi, _ in dv)
+    runs = merge((o, o + n) for o, n, _ in mp['runs'])
+    lbl = merge([(0, LABEL_FRONT), (max(0, size - LABEL_BACK), size)])
+    facts = {
+        'commit': h, 'size': size, 'data_vdev': data_vdev, 'log_vdev': log_vdev,
+        'l': overlap(runs, alloc), 'alloc': sum(hi - lo for lo, hi in alloc), 'map': sum(hi - lo for lo, hi in runs),
+        'map_data': mp['map_data'], 'label': overlap(runs, lbl), 'ganged': b['ganged_count'],
+        'bps': len(b['bps']), 'dvas': len(dv), 'dvas_nonzil': sum(1 for x in dv if not x[3]),
+        'log_vdev_dvas': sum(1 for bp in b['bps'] for v, _, _ in bp['dvas'] if v == log_vdev),
+        'leaks_data': sum(1 for x in leaks if x[0] == data_vdev),
+        'leaks_log': sum(1 for x in leaks if x[0] == log_vdev),
+        'zdb_rc': zrc, 'zdb_verdict': zdb_verdict, 'from_bucket': from_bucket, 'verified': bool(verify),
+        'vdev_clause': all(v == data_vdev for v, _, _, _ in dv),
+        'vdev_clause_bad': next((v for v, _, _, _ in dv if v != data_vdev), None),
+    }
+    # ctl_logvdev: the filter off, with the log vdev's DVAs in the list
+    # (relabelled copies of data-vdev blocks where the list has none).
+    plant = b['bps']
+    if not facts['log_vdev_dvas']:
+        extra = []
+        for bp in b['bps'][:8]:
+            x = dict(bp)
+            x['dvas'] = [(log_vdev, off, asz) for _, off, asz in bp['dvas']]
+            x['type'] = 'ZIL intent log'
+            extra.append(x)
+        plant = b['bps'] + extra
+    pv = counted_dvas(plant, data_vdev, filt=False)
+    facts['ctl_logvdev_caught'] = not all(v == data_vdev for v, _, _, _ in pv)
+    if verify:
+        fb = filtered_bps(b['bps'], data_vdev)
+        for bp in fb:
+            if bp['type'] == 'ZIL intent log':
+                continue
+            if bp['checksum'] != 'fletcher4' or not bp['little_endian']:
+                raise RigError(f'a block whose checksum the judge cannot compute: {bp["line"]}')
+        c, bad = verify_copies(image, fb, replay_check.DVA_OFFSET)
+        facts['verify'] = {'copies': c['copies'], 'bad': len(bad), 'first_bad': bad[0] if bad else None}
+        c0, bad0 = verify_copies(image, fb, 0)
+        facts['ctl_offset'] = {'copies': c0['copies'], 'bad': len(bad0)}
+    return facts
+
+
+# ------------------------------------------------------------ the judge
+def load(dirn):
+    puts, total = read_put_log(os.path.join(dirn, 'put-log.tsv'))
+    refs_key = (read_text(os.path.join(dirn, 'refs-key.txt'), '') or '').strip()
+    if not refs_key.endswith('/refs'):
+        raise RigError(f'refs-key.txt names {refs_key!r}, not a refs key')
+    run = {'dir': dirn, 'puts': puts, 'total': total, 'refs_key': refs_key, 'prefix': refs_key[:-len('refs')]}
+    unsup = [r for r in puts if r['outcome'] == 'unsupported']
+    if unsup:
+        raise RigError(f"the proxy could not carry {len(unsup)} requests (502 unsupported), the first seq "
+                       f"{unsup[0]['seq']}")
+    run['decoded'], run['incomplete'] = {}, set()
+    bodies = os.path.join(dirn, 'refs-bodies')
+    for r in refs_puts(run):
+        s = r['seq']
+        if not os.path.exists(os.path.join(bodies, f'{s}.bin')):
+            raise RigError(f'the body of refs PUT seq {s} was not kept')
+        if os.path.exists(os.path.join(bodies, f'{s}.incomplete')) or r['received'] < r['offered']:
+            run['incomplete'].add(s)
+        rc = (read_text(os.path.join(dirn, 'refs-decoded', f'{s}.rc'), '') or '').strip()
+        if rc == '0':
+            run['decoded'][s] = decoded_state(read_lines(os.path.join(dirn, 'refs-decoded', f'{s}.tsv')))
+        elif rc == '4':
+            run['decoded'][s] = None
+        else:
+            raise RigError(f'decode-refs of seq {s} ended with {rc or "nothing"}')
+    run['commits'] = {}
+    for ln in read_lines(os.path.join(dirn, 'commits.tsv')):
+        w = ln.split('\t')
+        if w[0] == 'unreadable' and len(w) == 2:
+            run['commits'][w[1]] = 'unreadable'
+        elif w[0] == 'commit' and len(w) == 5:
+            run['commits'][w[1]] = None if w[2] == 'none' else w[2]
+        else:
+            raise RigError(f'a commits.tsv line the judge cannot read: {ln[:120]}')
+    run['log'] = parse_log(read_lines(os.path.join(dirn, 'log.tsv')))
+    run['c0'] = (read_text(os.path.join(dirn, 'c0.txt'), '') or '').strip()
+    run['k'] = int((read_text(os.path.join(dirn, 'k.txt'), '0') or '0').strip())
+    if run['k'] < 1:
+        raise RigError('k.txt names no K')
+    run['maps'], run['facts'] = {}, {}
+    for name in os.listdir(os.path.join(dirn, 'map')) if os.path.isdir(os.path.join(dirn, 'map')) else []:
+        if name.endswith('.rc'):
+            h = name[:-3]
+            rc = int(read_text(os.path.join(dirn, 'map', name)).strip())
+            text = read_text(os.path.join(dirn, 'map', f'{h}.tsv'), '')
+            m = parse_map(text) if rc == 0 else {'runs': [], 'segments': [], 'seg_bytes': 0, 'map_data': 0}
+            m['rc'] = rc
+            m['err'] = (read_text(os.path.join(dirn, 'map', f'{h}.err'), '') or '').strip()[-200:]
+            run['maps'][h] = m
+    fd = os.path.join(dirn, 'facts')
+    for name in os.listdir(fd) if os.path.isdir(fd) else []:
+        if name.endswith('.json'):
+            with open(os.path.join(fd, name)) as f:
+                run['facts'][name[:-5]] = json.load(f)
+    lst = os.path.join(dirn, 'listing.tsv')
+    if not os.path.exists(lst):
+        raise RigError('no listing.tsv')
+    run['listing'] = [(w[0], int(w[1])) for w in (ln.split('\t') for ln in read_lines(lst))]
+    run['status_open'] = parse_status(read_text(os.path.join(dirn, 'status-open.txt'), ''))
+    run['status_close'] = parse_status(read_text(os.path.join(dirn, 'status-close.txt'), ''))
+    run['lost_phase'] = os.path.exists(os.path.join(dirn, 'lost-phase.txt'))
+    run['info'] = [ln.split('\t') for ln in read_lines(os.path.join(dirn, 'info.tsv'))]
+    return run
+
+
+def judge(run):
+    """-> (rows, cuts rows, exit code). Rows: (name, verdict, value, detail)."""
+    rows = []
+
+    def pin(name, ok_detail):
+        ok, detail = ok_detail
+        rows.append((name, 'PASS' if ok else 'FAIL', '', detail))
+        return ok
+
+    def control(name, caught, detail):
+        rows.append((name, 'CAUGHT' if caught else 'MISSED', '', detail))
+
+    window = window_of(run)
+    run['window_set'] = set(window)
+    for h in window:
+        if h not in run['maps']:
+            raise RigError(f'no map of window commit {h[:16]}')
+        if run['maps'][h]['rc'] == 0 and h not in run['facts']:
+            raise RigError(f'no facts of window commit {h[:16]}')
+        if run['maps'][h]['rc'] == 3:
+            raise RigError(f'map found no commit {h[:16]}: GC (none runs on main), or a wrong hash')
+    cls = classify(run)
+    run['cls'] = cls
+    publish = [s for s, c in cls.items() if c['kind'] == 'publish']
+    if publish:
+        raise RigError(f'{len(publish)} publish PUTs of the refs key, and no agent runs')
+    swaps = swaps_of(run, cls)
+    seg_after_commit(run, window)
+    per, beside = attribute(run, cls, swaps, window)
+    named = segments_named(run, window)
+    cuts = {h: u_of(run, per[h], named) for h in window}
+    charged = [r for h in window for r in per[h]]
+    maps_ok = all(run['maps'][h]['rc'] == 0 for h in window)
+
+    pin('u_segments_match', pin_segments(run, window) if maps_ok else (False, 'a map failed'))
+    pin('u_listing_match', pin_listing(run))
+    pin('u_total_match', pin_total(run))
+    pin('map_rules_agree', pin_map_agree(run, window))
+    pin('map_within_segments', pin_map_within(run, window) if maps_ok else (False, 'a map failed'))
+    have_facts = all(h in run['facts'] for h in window)
+    pin('l_within_map', pin_l_within(run, window) if have_facts else (False, 'a commit has no facts'))
+    pin('u_one_swap_per_commit', pin_one_swap(run, cls, swaps, window, charged))
+    pin('l_offsets_verified', pin_offsets(run, window) if have_facts else (False, 'a commit has no facts'))
+    pin('refs_chain', pin_refs_chain(run))
+    l_list = [h for h in window if h in run['facts']]
+    pin('window_same_cuts', pin_same_cuts(run, window, swaps, l_list))
+    pin('l_from_bucket', pin_from_bucket(run, window) if have_facts else (False, 'a commit has no facts'))
+    pin('zdb_leak_check', pin_zdb(run, window) if have_facts else (False, 'a commit has no facts'))
+    ok, detail, _ = pin_lost(run, cls, swaps, window)
+    pin('u_lost_attributed', (ok, detail))
+
+    # ---- the controls, on altered copies of the run's own files
+    alt = copy.deepcopy(run)
+    seg_lines = [r for r in alt['puts'] if r['method'] == 'PUT' and r['outcome'] == 'ok'
+                 and kind_of(r['key'], alt['prefix'], alt['refs_key']) == 'segment'
+                 and r['key'].rsplit('/', 1)[-1] in named]
+    if len(seg_lines) < 2:
+        raise RigError('the window holds fewer than two segment PUTs: ctl_miscount has nothing to alter')
+    gone = seg_lines[0]
+    alt['puts'] = [r for r in alt['puts'] if r is not gone and not (r['key'] == gone['key'] and r['method'] == 'PUT')]
+    seg_lines[-1]['received'] += 4096
+    seg_lines[-1]['offered'] += 4096
+    a1, _ = pin_segments(alt, window)
+    a2, _ = pin_listing(alt)
+    control('ctl_miscount', not a1 and not a2,
+            f'u_segments_match {"FAIL" if not a1 else "PASS"}, u_listing_match {"FAIL" if not a2 else "PASS"}')
+
+    alt_maps = copy.deepcopy(run['maps'])
+    chain = [run['c0']] + window
+    for prev, cur in zip(chain, chain[1:]):
+        if prev in run['maps'] and run['maps'][prev]['rc'] == 0:
+            alt_maps[cur]['runs'] = run['maps'][cur]['runs'] + run['maps'][prev]['runs']
+    ok, _ = pin_map_within(run, window, alt_maps)
+    control('ctl_oldmap', not ok, 'Map(N) with Map(N-1) added: map_within_segments ' + ('PASS' if ok else 'FAIL'))
+
+    if have_facts:
+        ok, _ = pin_l_within(run, window, {h: run['facts'][h]['alloc'] for h in window})
+        control('ctl_whole', not ok, 'L(N) taken as alloc(N): l_within_map ' + ('PASS' if ok else 'FAIL'))
+    else:
+        control('ctl_whole', False, 'not run: a commit has no facts')
+
+    ok, _ = pin_same_cuts(run, window, swaps, l_list[1:] + l_list[:1])
+    control('ctl_shift', not ok, "L's commits shifted by one: window_same_cuts " + ('PASS' if ok else 'FAIL'))
+
+    renewals = [r for r in refs_puts(run) if swaps.get(run['c0'], 0) < r['seq'] <= swaps.get(window[-1], 0)
+                and cls[r['seq']]['kind'] == 'lease']
+    if not renewals:
+        raise RigError('no lease renewal inside the window: ctl_renewal_in_cut cannot be judged')
+    per2, _ = attribute(run, cls, swaps, window, exclude=('publish',))
+    ok, _ = pin_one_swap(run, cls, swaps, window, [r for h in window for r in per2[h]])
+    control('ctl_renewal_in_cut', not ok,
+            f'{len(renewals)} renewals charged to their cuts: u_one_swap_per_commit ' + ('PASS' if ok else 'FAIL'))
+
+    wrong = first_refs_after_commit(run)
+    applies = [h for h in window if wrong.get(h) is not None and wrong[h] != swaps.get(h)]
+    if applies:
+        ok, _ = pin_one_swap(run, cls, {**swaps, **{h: wrong[h] for h in applies}}, window, charged)
+        control('ctl_first_refs_swap', not ok, f'a renewal fell between commit/<N> and its swap at {len(applies)} '
+                'commits: u_one_swap_per_commit ' + ('PASS' if ok else 'FAIL'))
+    else:
+        rows.append(('ctl_first_refs_swap', 'NOT APPLICABLE', '',
+                     'no renewal fell between a commit PUT and its swap in this run (the fixtures judge it)'))
+
+    lo, hi = swaps.get(run['c0'], 0), swaps.get(window[-1], 0)
+    reverse = [r for r in refs_puts(run) if r['outcome'] != 'ok' and lo < r['seq'] <= hi
+               and cls[r['seq']]['kind'] == 'lease' and cls[r['seq']]['base_seq'] != prev_ok(run, r['seq'])]
+    if reverse:
+        cls_seq = classify(run, base_rule='seq')
+        per3, _ = attribute(run, cls_seq, swaps, window)
+        ok, _ = pin_one_swap(run, cls_seq, swaps, window, [r for h in window for r in per3[h]])
+        control('ctl_seq_base', not ok, f'{len(reverse)} renewals refused after a swap won, classified against the '
+                'last ok body in seq order: u_one_swap_per_commit ' + ('PASS' if ok else 'FAIL'))
+    else:
+        rows.append(('ctl_seq_base', 'NOT APPLICABLE', '',
+                     'no renewal was refused after a swap won in this run (the fixtures judge it)'))
+
+    if have_facts:
+        ver = [h for h in window if run['facts'][h]['verified']]
+        caught = bool(ver) and all(run['facts'][h]['ctl_offset']['bad'] > 0 for h in ver)
+        control('ctl_offset', caught, f'DVA_OFFSET taken as 0 on {len(ver)} verified commits: the checksum clause '
+                + ('fails' if caught else 'passes on one'))
+        caught = all(run['facts'][h]['ctl_logvdev_caught'] for h in window)
+        control('ctl_logvdev', caught, 'the vdev filter off, log-vdev DVAs in the list: the vdev clause '
+                + ('fails' if caught else 'passes on one'))
+    else:
+        control('ctl_offset', False, 'not run: a commit has no facts')
+        control('ctl_logvdev', False, 'not run: a commit has no facts')
+
+    # ---- the figures
+    su = {k: sum(cuts[h]['u'][k] for h in window) for k in KINDS}
+    U = sum(su.values())
+    lost = sum(cuts[h]['lost'] for h in window)
+    orphan = sum(cuts[h]['orphan'] for h in window)
+    L = sum(run['facts'][h]['l'] for h in window) if have_facts else 0
+    alloc = sum(run['facts'][h]['alloc'] for h in window) if have_facts else 0
+    info = [('u_total', U, 'offered bytes of every PUT charged to the window')]
+    info += [(f'u_{k}', su[k], '') for k in KINDS]
+    info += [('u_lost', lost, 'PUTs not ok, unclassifiable refs bodies and orphan commit objects'),
+             ('u_orphan', orphan, 'ok segment PUTs no window commit names'),
+             ('orphan_commits', sum(cuts[h]['orphan_commits'] for h in window), 'commit objects of a lost swap'),
+             ('refs_unclassifiable', f"{sum(cuts[h]['unclass'][0] for h in window)} "
+              f"{sum(cuts[h]['unclass'][1] for h in window)}", 'count, bytes (in U as lost: an upper bound)'),
+             ('u_dead_in_commit', sum(run['maps'][h]['seg_bytes'] - run['maps'][h]['map_data'] for h in window),
+              "segment bytes of the window's commits that their maps do not reach"),
+             ('u_received_total', sum(r['received'] for h in window for r in per[h]), ''),
+             ('u_wire_total', sum(r['wire'] for h in window for r in per[h]), ''),
+             ('not_a_cut_lease', sum(r['offered'] for r in beside if cls[r['seq']]['kind'] == 'lease'),
+              'lease renewals inside the window, beside U'),
+             ('not_a_cut_publish', sum(r['offered'] for r in beside if cls[r['seq']]['kind'] == 'publish'), ''),
+             ('l_total', L, ''), ('map_total', sum(run['facts'][h]['map'] for h in window) if have_facts else 0, ''),
+             ('alloc_mean', alloc // max(1, len(window)), ''),
+             ('label_total', sum(run['facts'][h]['label'] for h in window) if have_facts else 0,
+              'map bytes in the labels and boot block: in U, never in L'),
+             ('ganged_max', max((run['facts'][h]['ganged'] for h in window), default=0) if have_facts else 0, ''),
+             ('zdb_leak_logvdev', sum(run['facts'][h]['leaks_log'] for h in window) if have_facts else 0,
+              "leaks zdb reports only on the stand-in log device: the rig's matter"),
+             ('window_k', len(window), f'c1 {window[0][:16]} .. cK {window[-1][:16]}')]
+    so, sc = run['status_open'], run['status_close']
+    for key in ('cuts', 'cuts_replaced', 'cuts_abandoned', 'uploaded', 'upload_cuts_lost'):
+        if key in so and key in sc and so[key].isdigit() and sc[key].isdigit():
+            info.append((f'window_{key}', int(sc[key]) - int(so[key]), 'between the status reads at the window'))
+    for name, value, note in info:
+        rows.append((name, 'INFO', value, note))
+
+    def ratio(name, num, den, note):
+        if den <= 0:
+            rows.append((name, 'INFO', 'n/a', f'{note}; the denominator is 0'))
+            return
+        v = num / den
+        verdict = 'INFO' if RATIO_LIMIT is None or name != 'ratio_window' else ('PASS' if v <= RATIO_LIMIT else 'FAIL')
+        rows.append((name, verdict, f'{v:.3f}', f'{note} over K={len(window)} commits'))
+    ratio('ratio_window', U, L, 'ΣU / ΣL')
+    ratio('ratio_no_lost', U - lost - orphan, L, '(ΣU - lost - orphan) / ΣL')
+    ratio('ratio_alloc', U, alloc, 'ΣU / Σalloc, the trivial ratio, not the criterion')
+    seed = [x for x in run['info'] if x and x[0] == 'ratio_seed']
+    if not seed:
+        rows.append(('ratio_seed', 'NOT MEASURED', '', 'the recording measured no seed (plan §7, Q-3)'))
+    for x in run['info']:
+        rows.append((x[0], 'INFO', x[1] if len(x) > 1 else '', x[2] if len(x) > 2 else ''))
+
+    cut_rows = []
+    for h in window:
+        f = run['facts'].get(h, {})
+        lease = sum(r['offered'] for r in beside if cls[r['seq']]['kind'] == 'lease'
+                    and swaps[chain[chain.index(h) - 1]] < r['seq'] <= swaps[h])
+        p = run['commits'].get(h)
+        grp = next((c[2] for c in run['log'] if c[0] == h), '')
+        cut_rows.append([h, p or 'none', grp] + [cuts[h]['u'][k] for k in KINDS]
+                        + [cuts[h]['lost'], cuts[h]['orphan'], lease, f.get('map', ''), f.get('l', ''),
+                           f.get('alloc', ''), f.get('label', ''), f.get('ganged', '')])
+    bad = any(v in ('FAIL', 'MISSED') for _, v, _, _ in rows)
+    return rows, cut_rows, 1 if bad else 0
+
+
+CUT_COLS = ['commit', 'parent', 'group'] + [f'u_{k}' for k in KINDS] + ['u_lost', 'u_orphan', 'lease', 'map', 'l',
+                                                                        'alloc', 'label', 'ganged']
+
+
+def write_out(dirn, rows, cut_rows, code, why=''):
+    with open(os.path.join(dirn, 'results.tsv'), 'w') as f:
+        for r in rows:
+            f.write('\t'.join(str(x) for x in r) + '\n')
+    with open(os.path.join(dirn, 'cuts.tsv'), 'w') as f:
+        f.write('\t'.join(CUT_COLS) + '\n')
+        for r in cut_rows:
+            f.write('\t'.join(str(x) for x in r) + '\n')
+    head = {0: 'every pin PASS, every control CAUGHT; the ratios are INFO (the baseline)',
+            1: 'a verdict: a pin FAIL or a control MISSED', 2: f"the rig's own error, not a verdict: {why}"}[code]
+    with open(os.path.join(dirn, 'summary.md'), 'w') as f:
+        f.write(f'Exit {code}: {head}.\n\n')
+        if rows:
+            f.write('| line | verdict | value | detail |\n|---|---|---|---|\n')
+            for r in rows:
+                f.write('| ' + ' | '.join(str(x).replace('|', '/') for x in r) + ' |\n')
+
+
+def main(argv):
+    if len(argv) >= 4 and argv[0] == 'commit':
+        try:
+            facts = commit_facts(argv[1], argv[2], argv[3], '--verify' in argv[4:])
+        except RigError as e:
+            print(f'eff_check: rig error: {e}', file=sys.stderr)
+            return 2
+        os.makedirs(os.path.join(argv[1], 'facts'), exist_ok=True)
+        with open(os.path.join(argv[1], 'facts', f'{argv[2]}.json'), 'w') as f:
+            json.dump(facts, f, indent=1, default=str)
+        print(f"facts {argv[2]} l {facts['l']} map {facts['map']} alloc {facts['alloc']}")
+        return 0
+    if len(argv) == 2 and argv[0] == 'judge':
+        try:
+            run = load(argv[1])
+            rows, cut_rows, code = judge(run)
+        except RigError as e:
+            print(f'eff_check: rig error: {e}', file=sys.stderr)
+            write_out(argv[1], [('rig_error', 'ERROR', '', str(e))], [], 2, str(e))
+            return 2
+        write_out(argv[1], rows, cut_rows, code)
+        for r in rows:
+            print('\t'.join(str(x) for x in r))
+        return code
+    if len(argv) >= 2 and argv[0] == 'listing':
+        pages = []
+        for p in argv[1:]:
+            with open(p, 'rb') as f:
+                pages.append(f.read())
+        for k, s in listing_from_xml(pages):
+            print(f'{k}\t{s}')
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
