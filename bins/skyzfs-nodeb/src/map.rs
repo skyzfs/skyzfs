@@ -23,6 +23,8 @@
 //! ```text
 //! extent OFF LEN data|zero     (one per run, sorted)
 //! parent HEX|none
+//! segment ID LEN               (one per segment N introduced, in the
+//!                               commit's order; its key is seg/ID: M4.T0b)
 //! segments COUNT BYTES         (the segments N introduced, from the commit)
 //! map_data_bytes N             (the bytes of the data runs)
 //! ```
@@ -66,6 +68,8 @@ pub(crate) struct Mapped {
     /// The segments the commit introduced: their count and bytes.
     pub(crate) segments: usize,
     pub(crate) segment_bytes: u64,
+    /// Each segment the commit introduced, in its order: id and length.
+    pub(crate) segment_list: Vec<(SegmentId, u64)>,
 }
 
 impl Mapped {
@@ -282,6 +286,7 @@ pub(crate) async fn map_on<S: ObjectStore>(
         parent: c.parent,
         segments: c.segments.len(),
         segment_bytes: c.segments.iter().map(|s| s.len).sum(),
+        segment_list: c.segments.iter().map(|s| (s.id, s.len)).collect(),
     }))
 }
 
@@ -368,6 +373,9 @@ pub(crate) fn map_said(commit: &[u8; 32], got: &MapGot) -> (Vec<String>, Option<
                 "parent\t{}",
                 m.parent.map_or("none".to_string(), |p| hex(&p))
             ));
+            for (id, len) in &m.segment_list {
+                lines.push(format!("segment\t{id}\t{len}"));
+            }
             lines.push(format!("segments\t{}\t{}", m.segments, m.segment_bytes));
             lines.push(format!("map_data_bytes\t{}", m.data_bytes()));
             (lines, None, 0)
@@ -632,6 +640,21 @@ mod tests {
             ]
         );
         assert_eq!(m.segments, c.segments.len());
+        // The harness's u_segments_match (plan §3) reads each segment's
+        // key and length from these lines, the failed attempt's included.
+        let (lines, _, _) = map_said(&next, &MapGot::Map(m));
+        let listed: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("segment\t"))
+            .collect();
+        assert_eq!(listed.len(), c.segments.len());
+        for s in &c.segments {
+            let want = format!("segment\t{}\t{}", s.id, s.len);
+            assert!(lines.contains(&want), "{want} not in {lines:?}");
+            assert!(skynbd_engine::keys::segment(vol, s.id).ends_with(&format!("seg/{}", s.id)));
+        }
+        let at = |p: &str| lines.iter().position(|l| l.starts_with(p)).expect(p);
+        assert!(at("parent\t") < at("segment\t") && at("segment\t") < at("segments\t"));
     }
 
     /// Plan §5, test 3: a write across a 128 MiB shard boundary is two
