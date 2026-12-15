@@ -113,6 +113,7 @@ jobs:
       # The efficiency harness's proxy and judge (M4.T0b).
       - run: python3 tests/kernel/test_put_count.py
       - run: python3 tests/kernel/test_eff_check.py
+      - run: python3 tests/kernel/test_churn.py
       # The M3.8a probes' helpers and judge (tests/obs: no rig starts on them).
       - run: python3 tests/obs/test_m38a_probe.py
       - run: python3 tests/bench/test_skz_time.py
