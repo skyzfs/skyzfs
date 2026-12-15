@@ -21,7 +21,7 @@ tt=$(mktemp -d)
 # A stand-in left running by a failed check would keep this test's output
 # open: it is ended with the test.
 trap 'pkill -f "^/bin/bash $tt/agent " 2>/dev/null; rm -rf -- "$tt"' EXIT
-fns="skz_agent_check skz_stamp skz_agent_start skz_agent_stop"
+fns="skz_agent_rate skz_agent_check skz_stamp skz_agent_start skz_agent_stop"
 # The functions, each from its first line to the "}" that ends it.
 for f in $fns; do
     awk -v f="$f" '$0 ~ "^" f "\\(\\) \\{" { on = 1 } on { print } on && /^}/ { exit }' "$script"
@@ -60,6 +60,7 @@ setup() {
     SKZ_AGENT=1; SKZ_AGENT_KEEP=2; SKZ_AGENT_BIN=$tt/agent; SKZ_AGENT_PID=""; SKZ_AGENT_DIR=$WORK/skz-agent
     SKZ_UP=1; SKZ_UPLOAD=1; SNAP_MODES=none; SKZ_DIR=$WORK/vol; SKZ_RUN=$WORK/run; SKZ_DEV=/dev/ublkb3
     ZFS_POOL=tbpool; TOPO=zfs-skyzfsd; SKZ_AGENT_EVERY=60
+    SKZ_AGENT_RATE_EVERY=""; SKZ_AGENT_TRACE=""; SKZ_AGENT_HOOKS_BIN=""
     TB_SKZ_AGENT_REF=abc; TB_SKYZFSD_REF=abc
     rm -f "$tt/agent-args" "$tt/die" "$tt/term-rc"; : > "$tt/log"
 }
@@ -144,6 +145,43 @@ check "stop: under set -e, an agent that has ended is still read" \
     'grep -qx "agent_exit 1" "$OUT/zfs-skyzfsd.skzinfo" && [ "$(cat "$tt/through-ended" 2>/dev/null)" = through ]'
 check "the agent's tick is the criterion's minute, and the row is told it" \
     'grep -qx "SKZ_AGENT_EVERY=60" "$script" && grep -q "TB_ROW_AGENT_EVERY=\"\$SKZ_AGENT_EVERY\"" "$script"'
+
+# --- the rate measurement (M4.T0a): another tick, and the take's trace
+rate() { SKZ_AGENT_RATE_EVERY=$1; SKZ_AGENT_EVERY=60; skz_agent_rate 2> "$tt/err"; echo "$? $SKZ_AGENT_EVERY"; }
+setup
+check "rate: unset leaves the criterion's minute" '[ "$(rate "")" = "0 60" ]'
+check "rate: a whole number of seconds from 1 is the tick" '[ "$(rate 1)" = "0 1" ] && [ "$(rate 15)" = "0 15" ]'
+check "rate: 0, a fraction, a word and a leading zero are refused, the tick left" \
+    '(for v in 0 1.5 x 01; do [ "$(rate "$v")" = "1 60" ] || exit 1; done) && grep -q "TB_SKZ_AGENT_RATE_EVERY_S is a whole number" "$tt/err"'
+check "rate: the script sets the tick from it after the criterion's minute, and refuses a bad one" \
+    '[ "$(grep -n -x "SKZ_AGENT_EVERY=60" "$script" | cut -d: -f1)" -lt "$(grep -n -x "skz_agent_rate || exit 64" "$script" | cut -d: -f1)" ]'
+setup; SKZ_AGENT=""; SKZ_AGENT_RATE_EVERY=1
+check "check: a rate tick without the agent refused" '[ "$(agent_check)" = 1 ] && grep -q "TB_SKZ_AGENT_TRACE need TB_SKZ_AGENT=1" "$tt/err"'
+setup; SKZ_AGENT=""; SKZ_AGENT_TRACE=1
+check "check: a trace without the agent refused" '[ "$(agent_check)" = 1 ] && grep -q "TB_SKZ_AGENT_TRACE need TB_SKZ_AGENT=1" "$tt/err"'
+setup; SKZ_AGENT_RATE_EVERY=1; SKZ_AGENT_EVERY=1
+check "check: a rate tick with the agent as asked" '[ "$(agent_check)" = 0 ] && [ ! -s "$tt/err" ]'
+setup; SKZ_AGENT_TRACE=1; SKZ_AGENT_HOOKS_BIN=$tt/agent
+check "check: a trace (a test-hooks build) refused at the criterion's minute" \
+    '[ "$(agent_check)" = 1 ] && grep -q "TB_SKZ_AGENT_TRACE=1 is for a rate tick" "$tt/err"'
+setup; SKZ_AGENT_RATE_EVERY=1; SKZ_AGENT_EVERY=1; SKZ_AGENT_TRACE=1; SKZ_AGENT_HOOKS_BIN=$tt/no-such-agent
+check "check: a trace refused with no test-hooks build" \
+    '[ "$(agent_check)" = 1 ] && grep -q "TB_SKZ_AGENT_HOOKS_BIN" "$tt/err"'
+printf '#!/bin/bash\necho hooks >> "%s/which"\nexec "%s/agent" "$@"\n' "$tt" "$tt" > "$tt/agent-hooks"
+chmod +x "$tt/agent-hooks"
+setup; SKZ_AGENT_RATE_EVERY=1; SKZ_AGENT_EVERY=1; SKZ_AGENT_TRACE=1; SKZ_AGENT_HOOKS_BIN=$tt/agent-hooks; rm -f "$tt/which"
+check "check: a trace at a rate tick with a test-hooks build" '[ "$(agent_check)" = 0 ]'
+skz_agent_start
+check "start: a traced agent is the test-hooks build, at the rate tick, its trace in the row's output" \
+    '[ "$(head -n 1 "$tt/agent-args")" = "run --volume $WORK/vol --run $WORK/run --device /dev/ublkb3 --pool tbpool --dir $WORK/skz-agent --keep 2 --every-s 1 --trace-points $OUT/skz-agent.trace" ] && [ "$(cat "$tt/which")" = hooks ]'
+check "start: the record says the tick and the trace" \
+    '[ "$(cat "$OUT/zfs-skyzfsd.skzinfo")" = "agent keep 2 every_s 1 build abc trace 1" ]'
+skz_agent_stop
+setup; SKZ_AGENT_RATE_EVERY=1; SKZ_AGENT_EVERY=1; SKZ_AGENT_HOOKS_BIN=$tt/agent-hooks; rm -f "$tt/which"
+skz_agent_start
+check "start: a rate tick without the trace runs the release build, with no trace" \
+    '[ "$(head -n 1 "$tt/agent-args")" = "run --volume $WORK/vol --run $WORK/run --device /dev/ublkb3 --pool tbpool --dir $WORK/skz-agent --keep 2 --every-s 1" ] && [ ! -e "$tt/which" ] && [ "$(cat "$OUT/zfs-skyzfsd.skzinfo")" = "agent keep 2 every_s 1 build abc" ]'
+skz_agent_stop
 
 # --- nothing started where not asked
 setup; SKZ_AGENT=""

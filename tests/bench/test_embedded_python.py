@@ -453,6 +453,79 @@ class Embedded(unittest.TestCase):
         self.assertNotIn('NO VERDICT', one.stdout)
         self.assertIn('The judge of a snapshot every minute against none (M2.T4) is in the summary of the job', one.stdout)
 
+    def test_the_agents_rounds_at_a_rate_tick(self):
+        """M4.T0a, the soak's rate measurement: a row with the agent says
+        its rounds' times in the window (mean, the median, the 90th
+        percentile, the longest), the ticks they skipped, the latest
+        start, the rounds that began a publish, and, where the agent ran
+        with --trace-points, how long each `zfs snapshot -r` of a publish
+        begun in the window took (`take before` to `take after`); the
+        summary gives every such row in one table of information, which
+        judges nothing; and a row at another tick than 60 s gets no
+        verdict of M2.T4's judge (b)."""
+        out = ('999.0 round 1 ok took_ms=50 late_ms=0 skipped=0 begun=t0 under_way=1 synced=0 bound=0\n'
+               '1000.5 round 2 ok took_ms=1000 late_ms=0 skipped=0 begun=t1 under_way=1 synced=0 bound=0\n'
+               '1003.0 round 3 ok took_ms=2400 late_ms=100 skipped=2 begun=t2 under_way=2 synced=0 bound=0\n'
+               '1004.0 round 4 failed took_ms=600 late_ms=400 skipped=0 begun=- under_way=8 synced=0 bound=0\n'
+               '1005.0 round 5 ok took_ms=1000 late_ms=0 skipped=1 begun=t3 under_way=1 synced=0 bound=0\n'
+               '1006.0 snap/t1 ' + 'c' * 64 + '\n'
+               '1700.0 round 6 ok took_ms=9000 late_ms=0 skipped=9 begun=t9 under_way=0 synced=0 bound=0\n')
+        # CLOCK_MONOTONIC ns, tab-separated: ns, effect, side, name. t0
+        # and t9 were begun outside the window; t2's take ran twice.
+        trace = ('100000000\ttake\tbefore\tt0\n900000000\ttake\tafter\tt0\n'
+                 '1000000000\tintent\tbefore\tt1\n'
+                 '2000000000\ttake\tbefore\tt1\n2370000000\ttake\tafter\tt1\n'
+                 '3000000000\ttake\tbefore\tt2\n3940000000\ttake\tafter\tt2\n'
+                 '4000000000\ttake\tbefore\tt2\n4500000000\ttake\tafter\tt2\n'
+                 '5000000000\ttake\tbefore\tt3\n'          # not ended: not counted
+                 '6000000000\ttake\tbefore\tt9\n9000000000\ttake\tafter\tt9\n'
+                 'torn line\n')
+        devs = 'dev pool 0 0 0 0 0 0 0 0\ndev origin 0 0 0 0 0 0 0 0\n'
+        looks = {'.before': devs + 'clock now 1\n', '.after': devs + 'clock now 2\n',
+                 '.pgbench': 'tps = 3001.5 (without initial connection time)\n',
+                 '.window': 'start 1000.0 agents 1\nend 1600.0 agents 1\n'}
+        env = {'TB_ROW_AGENT': '1', 'TB_ROW_AGENT_KEEP': '2', 'TB_ROW_AGENT_EVERY': '1'}
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
+                f.write(out)
+            with open(os.path.join(d, 'skz-agent.err'), 'w') as f:
+                f.write('')
+            r = self.row(d, looks, env)
+            a = r['agent']
+            self.assertEqual(a['every_s'], 1)
+            self.assertEqual(a['rounds'], 4)
+            self.assertEqual(a['took_ms_max'], 2400)
+            self.assertEqual(a['took_ms_mean'], 1250.0)
+            self.assertEqual((a['took_ms_p50'], a['took_ms_p90']), (1000, 2400))
+            self.assertEqual(a['skipped'], 3)
+            self.assertEqual(a['late_ms_max'], 400)
+            self.assertEqual(a['rounds_begun'], 3)
+            self.assertEqual(a['ticks_in_window'], 600)
+            # no trace: no take figures
+            self.assertNotIn('take_ms_n', a)
+            with open(os.path.join(d, 'skz-agent.trace'), 'w') as f:
+                f.write(trace)
+            r = self.row(d, looks, env)
+            a = r['agent']
+            self.assertEqual(a['take_ms_n'], 3)
+            self.assertEqual(a['take_ms_max'], 940.0)
+            self.assertEqual(a['take_ms_mean'], 603.3)
+            os.makedirs(os.path.join(d, 'out', '1'))
+            r['latency'] = {'p999_ms': 12.5, 'p99_ms': 4.0, 'p50_ms': 2.0, 'max_ms': 80.0, 'min_tps_1s': 100,
+                            'stalled_s': 0}
+            with open(os.path.join(d, 'out', '1', 'tpcb-zfs-skyzfsd.json'), 'w') as f:
+                json.dump(r, f)
+            p = subprocess.run(['bash', SCRIPT, 'summarize', os.path.join(d, 'out')], capture_output=True,
+                               text=True, timeout=120)
+            one = self.summarize_one_run(os.path.join(d, 'out', '1'))
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        self.assertIn("### The agent's rounds (M4.T0a; information, judges nothing)", p.stdout)
+        self.assertIn('| tpcb | zfs-skyzfsd [x] | 1 | 2 | 600 | 4 | 1 | 0 | 3 | 1 | 1250 | 1000 | 2400 | 2400 | 3 | '
+                      '400 | 3 | 603 | 940 | 3002 |', p.stdout)
+        self.assertIn("its agent's tick was 1 s, not 60 s", p.stdout)
+        self.assertEqual(one.returncode, 0, one.stderr[-2000:])
+        self.assertIn("### The agent's rounds (M4.T0a; information, judges nothing)", one.stdout)
+
     def test_a_row_after_a_failed_row_says_so(self):
         # The workflow sets TB_EARLIER_FAILED on the rows of a sequence
         # after one that failed (M1.T24).
