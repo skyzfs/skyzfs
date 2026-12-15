@@ -49,6 +49,12 @@ rc=0; bash "$SCRIPT" "$T/out" > /dev/null 2>&1 || rc=$?
 # pipefail the writer's broken pipe ends the script with no word.
 is "node B's log is not piped" "$(grep -cE 'nodeb log[^>]*\|' "$SCRIPT")" 0
 
+# MinIO's keys are in the environment before node B's first call at the
+# script's top level (node B refuses to start without them).
+first_call=$(grep -nE '^(nodeb |[A-Z_]+=\$\((nodeb|head_commit|above_of))' "$SCRIPT" | head -n 1 | cut -d: -f1)
+keys_at=$(grep -n '^export AWS_ACCESS_KEY_ID=' "$SCRIPT" | head -n 1 | cut -d: -f1)
+is "the keys exported before node B's first call" "$([ -n "$keys_at" ] && [ "$keys_at" -lt "$first_call" ] && echo yes)" yes
+
 # The workflow's wiring: the probe, the inputs passed on, the artifact.
 is "workflow: the probe runs --probe" "$(grep -c 'bash tests/kernel/eff-record.sh --probe' "$WF")" 1
 for v in EFF_K EFF_RATE_MIB EFF_SNAP_S EFF_VOL_GIB EFF_AUTOTRIM EFF_VERIFY_ALL EFF_SKYZFSD EFF_NODEB; do

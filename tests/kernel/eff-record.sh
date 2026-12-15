@@ -226,7 +226,12 @@ done
 # ---- MinIO, the proxy, the volume
 bash "$HERE/../bench/minio.sh" up "$WORK/minio-data" "$BUCKET" > "$OUT/minio.log" 2>&1 \
     || rig_error "MinIO did not come up: $(tail -n 2 "$OUT/minio.log")"
-VOLID=$(nodeb clone-of | sed -n 's/^volume\t//p')
+# MinIO's local keys, not secrets; node B and the daemon read them here.
+export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1
+rc=0
+nodeb clone-of > "$OUT/clone-of.txt" 2>&1 || rc=$?
+[ "$rc" = 0 ] || rig_error "node B's clone-of ended with $rc: $(tail -n 1 "$OUT/clone-of.txt")"
+VOLID=$(sed -n 's/^volume\t//p' "$OUT/clone-of.txt")
 [ -n "$VOLID" ] || rig_error "node B named no volume id for $VOLNAME"
 REFS_KEY="skynbd/v1/$VOLID/refs"
 echo "$REFS_KEY" > "$OUT/refs-key.txt"
@@ -237,7 +242,6 @@ PROXY_PID=$!
 for _ in $(seq 1 50); do grep -q '^listening ' "$OUT/proxy.out" && break; sleep 0.2; done
 grep -q '^listening ' "$OUT/proxy.out" || rig_error "the proxy did not listen: $(tail -n 2 "$OUT/proxy.err")"
 mkdir -p "$RUN"
-export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1
 timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VOL_GIB << 30)) --run-dir "$RUN" \
     --endpoint "http://127.0.0.1:$PORT" --bucket "$BUCKET" --volume "$VOLNAME" > "$OUT/create.log" 2>&1 \
     || rig_error "skyzfsd create failed: $(tail -n 2 "$OUT/create.log")"
