@@ -55,6 +55,12 @@ first_call=$(grep -nE '^(nodeb |[A-Z_]+=\$\((nodeb|head_commit|above_of))' "$SCR
 keys_at=$(grep -n '^export AWS_ACCESS_KEY_ID=' "$SCRIPT" | head -n 1 | cut -d: -f1)
 is "the keys exported before node B's first call" "$([ -n "$keys_at" ] && [ "$keys_at" -lt "$first_call" ] && echo yes)" yes
 
+# The PUT log, which the workflow keeps compressed only, is compressed by
+# the exit trap too, so a run that ends with the rig's error keeps it.
+is "the exit trap compresses the PUT log" \
+    "$(sed -n '/^cleanup() {/,/^}/p' "$SCRIPT" | grep -c 'for f in put-log.tsv churn-aging.tsv; do .*gzip -kf')" 1
+is "the workflow leaves the plain PUT log out" "$(grep -c '!eff-out/put-log.tsv' "$WF")" 1
+
 # The workflow's wiring: the probe, the inputs passed on, the artifact.
 is "workflow: the probe runs --probe" "$(grep -c 'bash tests/kernel/eff-record.sh --probe' "$WF")" 1
 for v in EFF_K EFF_RATE_MIB EFF_SNAP_S EFF_VOL_GIB EFF_AUTOTRIM EFF_VERIFY_ALL EFF_SKYZFSD EFF_NODEB; do

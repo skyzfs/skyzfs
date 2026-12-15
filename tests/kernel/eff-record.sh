@@ -198,6 +198,8 @@ cleanup() {
     [ ! -d "$VOL" ] || lim 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN" > /dev/null 2>&1
     [ -z "$PROXY_PID" ] || { kill -TERM "$PROXY_PID"; wait "$PROXY_PID"; } 2>/dev/null
     [ -z "$LOOP" ] || losetup -d "$LOOP" 2>/dev/null
+    # The workflow keeps these two compressed only: kept on any exit.
+    for f in put-log.tsv churn-aging.tsv; do [ ! -f "$OUT/$f" ] || gzip -kf "$OUT/$f"; done
     exit "$rc"
 }
 trap cleanup EXIT
@@ -355,7 +357,13 @@ for _ in $(seq 1 900); do
     [ -n "$above" ] && [ "$above" -ge "$K" ] && break
     sleep 2
 done
-[ -n "$above" ] && [ "$above" -ge "$K" ] || rig_error "head's chain holds ${above:-no} commits above c0 after 30 minutes"
+if ! { [ -n "$above" ] && [ "$above" -ge "$K" ]; }; then
+    # Not a verdict: no ratio over K commits can be read. What the
+    # uploader did meanwhile says why.
+    status status-close.txt
+    up=$(awk '$1 ~ /^(cuts|uploaded|cuts_replaced|cuts_abandoned|upload_cuts_lost|upload_errors|upload_state)$/ {printf "%s %s, ", $1, $2}' "$OUT/status-close.txt")
+    rig_error "head's chain holds ${above:-no} commits above c0 after 30 minutes (${up%, })"
+fi
 status status-close.txt
 info window_seconds $((SECONDS - w0))
 
