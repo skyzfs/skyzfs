@@ -58,7 +58,7 @@ class Embedded(unittest.TestCase):
         p = subprocess.run(['python3', '-I', prog, base, 'zfs-skyzfsd', 'tpcb', '60', 'none', '0',
                             base + '.nolog', base + '.nofsync', 'x', '8', '0', HERE],
                            capture_output=True, text=True, timeout=60,
-                           env={**os.environ, **(env or {})})
+                           env={**os.environ, 'TB_ROW_HERE': HERE, **(env or {})})
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         return json.loads(p.stdout)
 
@@ -504,10 +504,39 @@ class Embedded(unittest.TestCase):
             self.assertEqual(a['ticks_in_window'], 600)
             # Codex P2 on #297: the round running at the window's end (begun
             # at 1599.5, stamped at 1601) is said apart, the next one not
-            self.assertEqual(a['took_ms_in_flight_at_end'], 1500)
+            self.assertEqual((a['in_flight_at_end'], a['took_ms_in_flight_at_end']), ('took', 1500))
             with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
                 f.write(''.join(x for x in out.splitlines(True) if not x.startswith('1601.0 ')))
-            self.assertIsNone(self.row(d, looks, env)['agent']['took_ms_in_flight_at_end'])
+            none = self.row(d, looks, env)['agent']
+            self.assertEqual((none['in_flight_at_end'], none['took_ms_in_flight_at_end']), ('none', None))
+            # The second P2 on #297: the row is written while the agent
+            # runs, and the line of the round in flight may not have come.
+            # The row says `not read`, not `none`; the summary, run once the
+            # agent has ended, reads the complete log beside the row again.
+            early = os.path.join(d, 'early')
+            os.makedirs(os.path.join(early, 'out', '1'))
+            with open(os.path.join(early, 'skz-agent.out'), 'w') as f:
+                f.write(''.join(x for x in out.splitlines(True) if float(x.split()[0]) <= 1600.0))
+            with open(os.path.join(early, 'skz-agent.err'), 'w') as f:
+                f.write('')
+            unread = self.row(early, looks, env)
+            self.assertEqual((unread['agent']['in_flight_at_end'], unread['agent']['took_ms_in_flight_at_end']),
+                             ('not read', None))
+            unread['latency'] = {'p999_ms': 12.5, 'p99_ms': 4.0, 'p50_ms': 2.0, 'max_ms': 80.0, 'min_tps_1s': 100,
+                                 'stalled_s': 0}
+            row_dir = os.path.join(early, 'out', '1')
+            with open(os.path.join(row_dir, 'tpcb-zfs-skyzfsd.json'), 'w') as f:
+                json.dump(unread, f)
+            ran = lambda: subprocess.run(['bash', SCRIPT, 'summarize', os.path.join(early, 'out')],  # noqa: E731
+                                         capture_output=True, text=True, timeout=120)
+            before = ran()
+            self.assertEqual(before.returncode, 0, before.stderr[-2000:])
+            self.assertIn('| 400 | not read | n/a | n/a | n/a |', before.stdout)
+            with open(os.path.join(row_dir, 'skz-agent.out'), 'w') as f:
+                f.write(out)
+            later = ran()
+            self.assertEqual(later.returncode, 0, later.stderr[-2000:])
+            self.assertIn('| 400 | 1500 | n/a | n/a | n/a |', later.stdout)
             with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
                 f.write(out)
             # no trace: no take figures

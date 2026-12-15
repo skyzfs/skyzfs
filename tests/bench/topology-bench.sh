@@ -513,6 +513,7 @@ for p in sorted(glob.glob(os.path.join(out, '**', '*.json'), recursive=True)):
     # rows ran in on their machine. None outside a sequence.
     d = os.path.basename(os.path.dirname(p))
     r['_seq'] = int(d) if d.isdigit() else None
+    r['_dir'] = os.path.dirname(p)
     runs.append(r)
 order = ['nocache', 'baseline', 'twovol', 'twovol-origin', 'twovol-hydrated', 'bcache', 'opencas',
          'zfs', 'zfs-plain', 'zfs-l2arc', 'zfs-slog', 'zfs-slog-l2arc', 'zfs-slog-rcache',
@@ -963,21 +964,31 @@ if rated:
           'completed in it (a round line is stamped as its round ends), `begun` those that began a publish, `published` the `snap/` lines; `took` is each round\'s '
           '`took_ms` (mean, median, 90th percentile, longest), `skipped` the sum of the ticks the rounds ran past, '
           '`late` the longest `late_ms`; `in flight` the `took_ms` of the round still running at the window\'s end '
-          '(the first stamped after it, begun before it; n/a where there was none), which the other figures '
-          'leave out; `takes` the `zfs snapshot -r` calls of the publishes begun in the window, '
+          '(the first round stamped after it, begun before it), read from the log once the agent has ended; `none` '
+          'where the next round began after the end, `not read` where no round line came after the end; the other '
+          'figures leave it out; `takes` the `zfs snapshot -r` calls of the publishes begun in the window, '
           'from the trace (`--trace-points`, TB_SKZ_AGENT_TRACE=1; n/a without it), ms.\n')
     print('| workload | row | tick s | keep | ticks | rounds | failed | bound | begun | published | took mean | '
           'took p50 | took p90 | took longest | skipped | late longest | in flight | takes | take mean | take longest | tps |')
     print('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+    import agent_rate
     for r in sorted(rated, key=lambda r: (r['_seq'] is None, r['_seq'] or 0)):
         a = r['agent']
         def g(k, f='.0f'):
             v = a.get(k)
             return 'n/a' if v is None else format(v, f)
+        # The row was written while the agent still ran: its round in
+        # flight is read again from the log, complete by now (Codex P2
+        # on #297).
+        log_ = os.path.join(r['_dir'], 'skz-agent.out')
+        if 'window' in r and os.path.exists(log_):
+            a['in_flight_at_end'], a['took_ms_in_flight_at_end'] = agent_rate.in_flight(log_, r['window']['end'])
+        flight = a.get('in_flight_at_end') or 'n/a'
+        flight = g('took_ms_in_flight_at_end', 'd') if flight == 'took' else flight
         print(f"| {r['workload']} | {label(r)} | {a['every_s']} | {a['keep']} | {g('ticks_in_window', 'd')} | "
               f"{a['rounds']} | {a['rounds_failed']} | {a['rounds_bound']} | {g('rounds_begun', 'd')} | "
               f"{a['published']} | {g('took_ms_mean')} | {g('took_ms_p50')} | {g('took_ms_p90')} | "
-              f"{g('took_ms_max')} | {g('skipped', 'd')} | {g('late_ms_max')} | {g('took_ms_in_flight_at_end', 'd')} | "
+              f"{g('took_ms_max')} | {g('skipped', 'd')} | {g('late_ms_max')} | {flight} | "
               f"{g('take_ms_n', 'd')} | "
               f"{g('take_ms_mean')} | {g('take_ms_max')} | {r['tps'] or 0:.0f} |")
 # Snapshots during the window. Phases of one topology ran on the same
@@ -3141,7 +3152,7 @@ run_workload() { # topology workload [snapshot mode]
     # daemon), whatever the knob says.
     case $topo in zfs-loop|zfs-ublk|zfs-skyzfsd) i=0 ;; *) i=$ORIGIN_DELAY_MS ;; esac
     TB_ROW_SLOWED="$([ -z "$SKZ_UP" ] || { [ "$SYSCALLS" != 1 ] || printf 'TB_SYSCALLS '; [ "$PERF_RECORD" != 1 ] || printf 'TB_PERF_RECORD'; })" \
-    TB_ROW_MEM_LIMIT="$MEM_LIMIT" TB_ROW_AGENT="$([ -z "$SKZ_UP" ] || echo "$SKZ_AGENT")" TB_ROW_AGENT_KEEP="$SKZ_AGENT_KEEP" TB_ROW_AGENT_EVERY="$SKZ_AGENT_EVERY" \
+    TB_ROW_MEM_LIMIT="$MEM_LIMIT" TB_ROW_AGENT="$([ -z "$SKZ_UP" ] || echo "$SKZ_AGENT")" TB_ROW_AGENT_KEEP="$SKZ_AGENT_KEEP" TB_ROW_AGENT_EVERY="$SKZ_AGENT_EVERY" TB_ROW_HERE="$HERE" \
     python3 - "$OUT/$tag" "$topo" "$wl" "$DURATION" "$mode" "$SNAP_INTERVAL" "$plog" "$OUT/$topo.fsync" "$LABEL" "$CLIENTS" "$i" "$SKZ_TIME_DIR" > "$OUT/$tag.json" <<'PY'
 import collections, glob, json, os, re, sys
 sys.path.insert(0, sys.argv[12])
@@ -3265,29 +3276,14 @@ if os.environ.get('TB_ROW_AGENT') == '1':
             'rounds_begun': len(begun),
             'ticks_in_window': int((win['end'] - win['start']) // every) if every > 0 else None,
         })
-        # A round line is stamped when the round ends, so the rounds above
-        # are those that completed in the window (as M2.T4's counts are).
-        # The round still running at the window's end is the first one
-        # stamped after it, where its start (stamp less took_ms) is before
-        # the end: its took_ms, so that a slow one is not lost (Codex P2
-        # on #297). None where the next round began after the end.
-        after = []
-        try:
-            for line in open(os.path.join(d_, 'skz-agent.out'), errors='replace'):
-                ts, _, rest = line.rstrip('\n').partition(' ')
-                try:
-                    t = float(ts)
-                except ValueError:
-                    continue
-                if t > win['end'] and rest.startswith('round '):
-                    after.append((t, rest.split()))
-        except OSError:
-            pass
-        nxt = min(after, key=lambda x: x[0], default=None)
-        if nxt and num(nxt[1], 'took_ms') is not None and nxt[0] - num(nxt[1], 'took_ms') / 1000 < win['end']:
-            ag['took_ms_in_flight_at_end'] = num(nxt[1], 'took_ms')
-        else:
-            ag['took_ms_in_flight_at_end'] = None
+        # The rounds above are those that completed in the window; the
+        # round still running at its end, as far as the log shows it now
+        # (tests/bench/agent_rate.py; the summary reads the log again).
+        sys.path.insert(0, os.environ['TB_ROW_HERE'])
+        import agent_rate
+        state, ms_ = agent_rate.in_flight(os.path.join(d_, 'skz-agent.out'), win['end'])
+        ag['in_flight_at_end'] = state
+        ag['took_ms_in_flight_at_end'] = ms_
         # Each `zfs snapshot -r` of a publish begun in the window, where
         # the agent ran with --trace-points (TB_SKZ_AGENT_TRACE): from
         # `take before` to the `take after` that follows it.
