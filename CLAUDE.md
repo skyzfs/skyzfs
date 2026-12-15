@@ -29,7 +29,8 @@ Read these before changing anything:
 
 ## Sessions and branches
 
-Four long-lived sessions work on this project. Each pushes only to its
+Three long-lived sessions work on this project, and the lead starts a
+reviewer subagent for each review. Each pushes only to its
 own branch, and every work package reaches `main` through a pull
 request. Until 2026-12-15 the integration branch was `zfs-topology`; it was
 merged into `main` that day (skyzfs/skyzfs#290) and is kept only as history:
@@ -40,8 +41,11 @@ nobody pushes to it or opens a pull request into it any more.
 | skyzfs lead | Plans work packages, merges pull requests, owns `docs/skyzfs-design.md` and `docs/skyzfs-impl-notes.md` | its own branch; `main` is the integration and release branch |
 | skyzfs coding | Implements work packages | `skyzfs-coding` |
 | skyzfs testing | CI, test rigs and benchmarks, and running them | `skyzfs-testing` |
-| skyzfs review | Reviews pull requests and posts its findings on them. Does not change product code | none |
 
+- **Review is a subagent, not a session.** The lead starts a `reviewer`
+  subagent once per pull request head (or per delta since the last
+  verdict). It posts its findings on the pull request and sends the lead
+  a digest; it does not change product code.
 - The sessions may run on different models, and the user may change a
   session's model at any time (the lead runs on a mid-size model and
   consults a larger one only for tricky design items and decisions).
@@ -67,11 +71,12 @@ Codex, and other people can take part.
    follows `.github/pull_request_template.md`. GraphQL is not available
    in cloud sessions, so use the REST API:
    `gh api repos/skyzfs/skyzfs/pulls -f title=... -f head=<branch> -f base=main -F body=@file`.
-   Then ask the review session for a review, with the link, the head
-   and what you want judged in particular, and send the lead a digest.
-3. **Review.** Codex reviews on its own. The review session posts its
+   Then send the lead a digest with the link, the head and what you
+   want judged in particular; the lead starts the reviewer.
+3. **Review.** Codex reviews on its own. The reviewer posts its
    findings on the pull request itself, most severe first, says which
-   ones block the merge, and sends the author and the lead a digest. The
+   ones block the merge, and sends the lead a digest, which the lead
+   passes to the author as a pointer. The
    author answers every finding on the pull request, from whoever it
    comes: fix it with a new commit, or say why not; answer Codex on its
    thread and resolve what is settled (GraphQL is not available, so
@@ -79,8 +84,8 @@ Codex, and other people can take part.
    threads and `gh api -X POST
    repos/skyzfs/skyzfs/pulls/N/ccr/comments/COMMENT_ID/resolve` resolves
    one; write the number and id literally, one call per thread; never
-   resolve a reviewer's open finding); then ask the reviewer for the
-   next look. Check a finding against the code before acting on it, a
+   resolve a reviewer's open finding); then tell the lead, who
+   starts the next review. Check a finding against the code before acting on it, a
    bot's above all. Do not force-push a branch that is under review.
 4. **Merge.** When the review says it can merge, CI is green on the
    head and every blocking finding is settled, the author sends the lead
@@ -103,11 +108,11 @@ has been vetted (below).
 
 **A design is vetted by review.** A change to `docs/skyzfs-design.md`, a
 design note (`docs/skyzfs-m3-notes.md`) or a decision (§10.1) is sent to
-the review session before anyone builds on it, as a digest with the commit
-and the question to judge. The review session posts its findings in a
+a reviewer before anyone builds on it, as a digest with the commit
+and the question to judge. The reviewer posts its findings in a
 comment on the commit or in a pull request and says which ones block;
 the lead answers each (change the text, or say why not) and tells the
-review session what changed. A design decision that the user made is
+reviewer what changed. A design decision that the user made is
 recorded at once and vetted afterwards, and the findings go to the user
 when they question the decision itself. Implementation notes that only
 record what was built or measured are not vetted this way.
@@ -122,9 +127,10 @@ it and does not repeat it.
   answered, ready to merge, blocked), and what needs a decision from
   the one you write to. No pasted description, review or log; give the
   link to the comment or the run.
-- **Who is told what.** The author tells the reviewer when there is
-  something to look at, and the reviewer tells the author the verdict.
-  The lead gets a digest when a pull request opens, when a review has a
+- **Who is told what.** The author tells the lead when there is
+  something to look at, and the lead starts the reviewer and passes
+  the verdict to the author. The lead gets a digest when a pull
+  request opens, when a review has a
   blocking finding or a question of design, and when it is ready to
   merge. Measurements that the design rests on (a benchmark round, a
   rig's first run on something new) still go to the lead in full, as
