@@ -444,8 +444,8 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     an upgrade is whole and writes v2; a downgrade to a daemon from before
     F1 stops uploads and is unsupported.
   - Status is version 28 now (`SKYZST28`, below; 24 to 27 are still read).
-    What the older versions added: Status is version 17 (M2.4e, 1032
-    bytes; version 16 is still read, with no holes) with
+    What the older versions added: version 17 (M2.4e, 1032
+    bytes; version 16 is still read, with no holes) added
     `intent_header_sync`, the header's syncs and times, and the hole set's
     keys (`cut_holes`, `cut_hole_chunks`, `upload_zero_blocks`). M2.4e
     records the image's holes when a state begins, so that until the
@@ -462,12 +462,12 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     segment PUT, or after the Nth commit's swap and before its release,
     with one line on stderr), which the upload courses use instead of
     timing.
-  - Since M3.8 step 4b it also has `serve --kill-at-evict
+  - Since M3.8 step 4b the test-hooks build also has `serve --kill-at-evict
     mark:N|page:N|sync:N|punch:N` (SIGKILL inside the Nth eviction of a
     bounded `cache` volume, after its marks' clear, its page write or its
     map sync, or after the Nth chunk's punch, with one line on stderr),
     for a restart in the middle of an eviction.
-  - Since M3.8 step 4c it also has `serve --plant
+  - Since M3.8 step 4c the test-hooks build also has `serve --plant
     hold-error|no-fallback|no-evict|no-wake|punch-first`, one rule of the
     holds or of eviction broken on purpose so that a rig shows its check
     catches it (a hold fails the write and the volume; no write goes past
