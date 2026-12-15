@@ -31,8 +31,27 @@ is "check: at the need" "$(rc_of EFF_WORK="$T/w" EFF_TEST_AVAIL="$need4")" 0
 is "check: a byte under the need is the rig's error" "$(rc_of EFF_WORK="$T/w" EFF_TEST_AVAIL=$((need4 - 1)))" 2
 # The paths under WORK are set in the script's own shell (a pipeline's
 # subshell left them unset in the first run on a runner).
-is "check: the volume's path under WORK" "$(EFF_WORK="$T/w" EFF_TEST_AVAIL="$need4" bash "$SCRIPT" --check "$T/out" 2> /dev/null | grep '^vol ')" "vol $T/w/vol"
-is "check: the disk line kept" "$(grep -c "^disk_work $T/w " "$T/out/disk.txt")" 1
+# WORK is a new directory of the run's own under EFF_WORK: what was there
+# stays (the review of #303: a caller's directory was deleted as root).
+mkdir -p "$T/w/earlier-run"; echo keep > "$T/w/earlier-run/sentinel"
+vol=$(EFF_WORK="$T/w" EFF_TEST_AVAIL="$need4" bash "$SCRIPT" --check "$T/out" 2> /dev/null | sed -n 's/^vol //p')
+case "$vol" in "$T"/w/skz-eff.*/vol) ok=yes ;; *) ok="$vol" ;; esac
+is "check: the volume's path under a new WORK in EFF_WORK" "$ok" yes
+is "check: the new WORK is empty" "$(find "${vol%/vol}" -mindepth 1 | wc -l)" 0
+is "check: what was in EFF_WORK stays" "$(cat "$T/w/earlier-run/sentinel")" keep
+is "check: the disk lines kept" "$(grep -c -e "^disk_base $T/w " -e "^work ${vol%/vol}\$" "$T/out/disk.txt")" 2
+is "no rm -rf of a work directory" "$(grep -cE 'rm -rf "\$\{?(WORK|BASE)' "$SCRIPT")" 0
+
+# The orphan lookup takes every commit object PUT ok in the run, before
+# the window's opening too (the review of #303).
+eval "$(sed -n '/^commit_puts() {/p' "$SCRIPT")"
+printf '%s\n' "1	5	6	PUT	skynbd/v1/V/commit/aa11	500	500	600	200	ok	-	-" \
+    "2	7	8	PUT	skynbd/v1/V/commit/bb22	500	250	300	-	aborted	-	-" \
+    "3	9	9	PUT	skynbd/v1/V/seg/S1	5	5	5	200	ok	-	-" \
+    "4	10	11	PUT	skynbd/v1/V/commit/cc33	500	500	600	200	ok	-	-" \
+    "5	12	13	GET	skynbd/v1/V/commit/dd44	0	0	0	200	ok	-	-" \
+    "total	4	0	0	0" > "$T/put-log.tsv"
+is "commit_puts: every ok commit PUT, none other" "$(commit_puts "$T/put-log.tsv" | tr '\n' ' ')" "aa11 cc33 "
 is "check: 2 GiB at its need" "$(rc_of EFF_WORK="$T/w" EFF_VOL_GIB=2 EFF_TEST_AVAIL="$need2")" 0
 
 # The arguments: each out of its range is a usage error, 64.

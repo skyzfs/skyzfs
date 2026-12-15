@@ -16,9 +16,11 @@
 # (skyzfs-nodeb), EFF_K (20), EFF_RATE_MIB (6), EFF_SNAP_S (5),
 # EFF_VOL_GIB (4, a power of two), EFF_VOL_WHY (why that size),
 # EFF_AUTOTRIM (on|off), EFF_VERIFY_ALL (0|1), EFF_SEED (1), EFF_AGING_MULT
-# (2), EFF_AGING_MAX_S (1500), EFF_SEED_PHASE (1), EFF_WORK (default: a
-# directory on the mounted filesystem with the most free space). MinIO is
-# started here on WORK (tests/bench/minio.sh) with its local keys.
+# (2), EFF_AGING_MAX_S (1500), EFF_SEED_PHASE (1), EFF_WORK (default: the
+# mounted filesystem with the most free space). The run makes its own new
+# directory WORK there (skz-eff.XXXXXX) and deletes nothing that was
+# there. MinIO is started on WORK (tests/bench/minio.sh) with its local
+# keys.
 #
 # The disk a run needs: vol x (0.7 + aging multiple) + 1 GiB for MinIO
 # (the fill, the aging and the window, all kept: no GC on main), 2 x vol
@@ -96,35 +98,43 @@ fits_vol_gib() {
     echo "$best"
 }
 
-# WORK (where MinIO's data and the volume go) and whether it has room.
+# BASE (the directory the run's own WORK is made in: EFF_WORK, or the
+# filesystem with the most free space) and whether it has room.
 check_disk() {
     local avail target need
     if [ -n "${EFF_WORK:-}" ]; then
-        WORK=$EFF_WORK
-        mkdir -p "$WORK"
+        BASE=$EFF_WORK
+        mkdir -p "$BASE"
         # EFF_TEST_AVAIL stands in for df's figure in test_eff_record.sh.
-        avail=${EFF_TEST_AVAIL:-$(df -B1 --output=avail "$WORK" | tail -n 1 | tr -d ' ')}
+        avail=${EFF_TEST_AVAIL:-$(df -B1 --output=avail "$BASE" | tail -n 1 | tr -d ' ')}
     else
         read -r avail target < <(largest_fs)
-        WORK=${target%/}/skz-eff
+        BASE=${target%/}
     fi
     need=$(need_bytes "$VOL_GIB" "$AGING_MULT")
-    echo "disk_work $WORK avail $avail need $need vol_gib $VOL_GIB"
+    echo "disk_base $BASE avail $avail need $need vol_gib $VOL_GIB"
     if [ "$avail" -lt "$need" ]; then
-        echo "eff-record.sh: $WORK has $avail bytes free, a run of $VOL_GIB GiB needs $need" >&2
+        echo "eff-record.sh: $BASE has $avail bytes free, a run of $VOL_GIB GiB needs $need" >&2
         exit 2
     fi
 }
 
-# Sets WORK and the paths under it in this shell (not in a pipeline's
-# subshell: the paths are used after it), and keeps the check's line.
+# Sets WORK, a new directory of this run's own under BASE (nothing that
+# was there is touched or deleted), and the paths under it, in this
+# shell (not in a pipeline's subshell: the paths are used after it), and
+# keeps the check's lines.
 work_paths() {
     check_disk > "$OUT/disk.txt"
+    WORK=$(mktemp -d "$BASE/skz-eff.XXXXXX")
+    echo "work $WORK" >> "$OUT/disk.txt"
     cat "$OUT/disk.txt"
     VOL=$WORK/vol
     RUN=$WORK/run
     ZDIR=$WORK/zdb
 }
+# PUT-LOG -> the hash of every commit object PUT ok in the whole run
+# (an orphan's lookup must not miss one PUT before the window's clock).
+commit_puts() { awk -F'\t' '$4 == "PUT" && $10 == "ok" && $5 ~ /\/commit\/[0-9a-f]+$/ { n = split($5, p, "/"); print p[n] }' "$1" | sort -u; }
 
 probe() {
     local avail target
@@ -173,7 +183,6 @@ wait_for() {
     done
     return 124
 }
-now_ns() { python3 -c 'import time; print(time.monotonic_ns())'; }
 # node B's log of head's chain, whole, into WORK/log-now.tsv. Never piped
 # into a reader that stops early (head, awk's exit): under pipefail the
 # writer's broken pipe would end the script with no word.
@@ -214,7 +223,7 @@ user=$(sed -n 's/^zfs-\([0-9]*\.[0-9]*\).*/\1/p' "$OUT/zfs-version.txt" | head -
 kmod=$(sed -n 's/^zfs-kmod-\([0-9]*\.[0-9]*\).*/\1/p' "$OUT/zfs-version.txt" | head -n 1)
 [ -n "$user" ] && [ "$user" = "$kmod" ] || { echo "zfs userland $user and module $kmod differ" >&2; exit 64; }
 timeout 60 zpool export -f "$POOL" 2>/dev/null || true
-rm -rf "${WORK:?}"; mkdir -p "$WORK" "$ZDIR" "$OUT/map" "$OUT/get" "$OUT/zdb" "$OUT/zdbc" "$OUT/refs-decoded"
+mkdir -p "$ZDIR" "$OUT/map" "$OUT/get" "$OUT/zdb" "$OUT/zdbc" "$OUT/refs-decoded"
 
 for kv in "vol_gib $VOL_GIB" "vol_why $VOL_WHY" "autotrim $AUTOTRIM" "k $K" "rate_mib $RATE" "snap_s $SNAP_S" \
     "seed $SEED" "aging_mult $AGING_MULT" "aging_max_s $AGING_MAX_S" "fill 0.70, band 0.65 to 0.75" \
@@ -350,7 +359,6 @@ C0=$(head_commit)
 echo "$C0" > "$OUT/c0.txt"
 echo "$K" > "$OUT/k.txt"
 status status-open.txt
-OPEN_NS=$(now_ns)
 w0=$SECONDS
 for _ in $(seq 1 900); do
     above=$(above_of "$C0")
@@ -461,8 +469,7 @@ for f in "$OUT"/refs-bodies/*.bin; do
 done
 cp "$OUT/log.tsv" "$OUT/commits.tsv"
 cp "$OUT/log.tsv" "$WORK/chain.tsv"
-awk -F'\t' -v t="$OPEN_NS" '$4 == "PUT" && $10 == "ok" && $5 ~ /\/commit\/[0-9a-f]+$/ && $2 >= t {
-    n = split($5, p, "/"); print p[n] }' "$OUT/put-log.tsv" | sort -u | while read -r h; do
+commit_puts "$OUT/put-log.tsv" | while read -r h; do
     grep -q "^commit	$h	" "$WORK/chain.tsv" && continue
     rc=0
     nodeb log --from "$h" > "$WORK/log-from.tsv" 2> /dev/null || rc=$?
