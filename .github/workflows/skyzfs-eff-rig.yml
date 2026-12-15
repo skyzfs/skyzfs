@@ -67,6 +67,8 @@ on:
       - tests/kernel/test_put_count.py
       - tests/kernel/churn.py
       - tests/kernel/test_churn.py
+      - tests/kernel/replay_check.py
+      - bins/skyzfs-nodeb/**
       - .github/workflows/skyzfs-eff-rig.yml
   push:
     branches: ['skyzfs-testing*']
