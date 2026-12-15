@@ -504,8 +504,11 @@ mod tests {
             .expect("the manifest, its first attempt failed");
         let f = meter.figures();
         assert_eq!(f.sdk_counting, SdkCounting::Tagged);
-        assert_eq!(f.sdk_extra_cut, 1000, "{f:?}");
+        assert_eq!(f.sdk_extra_cut, 0, "staged until the cut closes: {f:?}");
         assert_eq!(f.sdk_extra_not_a_cut, 300 + 50, "{f:?}");
+        meter.close(crate::Outcome::Committed { cut: Some(1) });
+        let f = meter.figures();
+        assert_eq!(f.sdk_extra_cut, 1000, "{f:?}");
         assert_eq!(f.put_bytes, [1000, 0, 0, 300, 50], "offered once per call");
         let seen = seen.lock().expect("the log");
         for (path, body) in [

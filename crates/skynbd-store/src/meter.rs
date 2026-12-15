@@ -30,9 +30,14 @@
 //! `sum(put_bytes) = sum(committed) + lost_resent + lost_cut + abandoned
 //! + not_a_cut_lease + not_a_cut_publish + in_flight`,
 //!
-//! with `in_flight` the bytes of the open ledger. The SDK's own resends
-//! (an attempt of one call sent again below this boundary) are counted
-//! apart ([`Meter::sdk_resent`]) and are outside that sum.
+//! with `in_flight` the bytes of the open ledger, kept as a running sum
+//! (a look at the figures walks nothing). The SDK's own resends (an
+//! attempt of one call sent again below this boundary) are counted apart
+//! ([`Meter::sdk_resent`]) and are outside that sum. A cut view's resends
+//! are staged in the open ledger and charged to `sdk_extra_cut` at its
+//! close, with the attempt's own bytes, so that a window of closed cuts
+//! holds no resend of a cut still open; the lease's and the publishes'
+//! are counted at once.
 //!
 //! The kinds are told by the key: which function tells them is given to
 //! [`Meter::new`], since this crate knows no key scheme (the daemon gives
@@ -187,7 +192,8 @@ pub struct Figures {
     /// The publish view's bytes.
     pub not_a_cut_publish: u64,
     /// The SDK's resends of the cut view's PUTs: the bodies of attempts
-    /// after the first of one call.
+    /// after the first of one call, charged when the cut's attempt is
+    /// closed ([`Meter::sdk_resent`]).
     pub sdk_extra_cut: u64,
     /// The SDK's resends of the lease and publish views' PUTs.
     pub sdk_extra_not_a_cut: u64,
@@ -232,10 +238,23 @@ struct Ledger {
     keys: BTreeMap<String, (KeyKind, Vec<u64>)>,
     /// The bytes of `put_if`s that lost their race.
     races: u64,
+    /// The bytes of `keys` and `races`, kept as they change: the bytes in
+    /// flight, read without a walk.
+    bytes: u64,
+    /// The SDK's resends of the attempt's PUTs, charged at the close.
+    sdk_extra: u64,
+    /// The walks of `keys` (tests: a look at the figures makes none).
+    #[cfg(test)]
+    walks: std::sync::atomic::AtomicU64,
 }
 
 impl Ledger {
-    fn bytes(&self) -> u64 {
+    /// The bytes of `keys` and `races`, by a walk of every key: the check
+    /// of the running sum at a close.
+    fn recount(&self) -> u64 {
+        #[cfg(test)]
+        self.walks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.races
             + self
                 .keys
@@ -298,13 +317,16 @@ impl Meter {
         match view {
             View::Lease => state.figures.not_a_cut_lease += bytes,
             View::Publish => state.figures.not_a_cut_publish += bytes,
-            View::Cut => state
-                .ledger
-                .keys
-                .entry(key.to_string())
-                .or_insert_with(|| (kind, Vec::new()))
-                .1
-                .push(bytes),
+            View::Cut => {
+                let ledger = &mut state.ledger;
+                ledger.bytes += bytes;
+                ledger
+                    .keys
+                    .entry(key.to_string())
+                    .or_insert_with(|| (kind, Vec::new()))
+                    .1
+                    .push(bytes);
+            }
         }
     }
 
@@ -338,7 +360,9 @@ impl Meter {
     pub fn close(&self, outcome: Outcome) {
         let mut state = self.state();
         let ledger = std::mem::take(&mut state.ledger);
+        debug_assert_eq!(ledger.bytes, ledger.recount(), "the running sum");
         let f = &mut state.figures;
+        f.sdk_extra_cut += ledger.sdk_extra;
         f.lost_resent += ledger.races;
         let mut cut_bytes = [0u64; KINDS];
         for (_, (kind, mut sizes)) in ledger.keys {
@@ -360,11 +384,13 @@ impl Meter {
     }
 
     /// The SDK sent a PUT's body of `bytes` again, for a call of a view
-    /// whose PUTs are part of a cut where `cut`.
+    /// whose PUTs are part of a cut where `cut`: staged in the open
+    /// ledger and charged to `sdk_extra_cut` at its close, or counted at
+    /// once in `sdk_extra_not_a_cut`.
     pub fn sdk_resent(&self, cut: bool, bytes: u64) {
         let mut state = self.state();
         if cut {
-            state.figures.sdk_extra_cut += bytes;
+            state.ledger.sdk_extra += bytes;
         } else {
             state.figures.sdk_extra_not_a_cut += bytes;
         }
@@ -379,7 +405,7 @@ impl Meter {
     pub fn figures(&self) -> Figures {
         let state = self.state();
         Figures {
-            in_flight: state.ledger.bytes(),
+            in_flight: state.ledger.bytes,
             ..state.figures
         }
     }

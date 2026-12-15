@@ -338,7 +338,7 @@
 //! | 1920 | 8 | `not_a_cut_lease_bytes`: the lease's PUTs (take, renewals, release); not part of a cut |
 //! | 1928 | 8 | `not_a_cut_publish_bytes`: the publishes' and retires' PUTs; not part of a cut |
 //! | 1936 | 8 | reserved: written 0, not decoded, not printed and not exposed. It was to hold the bytes of the held cuts a mismatch abandons, which are never PUT and are not in the criterion's U; no call reports a held cut's size, so the field was dropped before any release wrote it (M4.1, the plan's §7). The fields after it keep their places |
-//! | 1944 | 8 | `put_bytes_sdk_extra_cut`: the bodies the AWS SDK sent again below the store for a cut's PUT (attempts after the first of one call). Not in `put_bytes_*` |
+//! | 1944 | 8 | `put_bytes_sdk_extra_cut`: the bodies the AWS SDK sent again below the store for a cut's PUT (attempts after the first of one call), charged when the cut's attempt ends, with its own bytes: a cut still under way shows none here. Not in `put_bytes_*` |
 //! | 1952 | 8 | `put_bytes_sdk_extra_not_a_cut`: the same for the lease's and the publishes' PUTs |
 //! | 1960 | 8 | `put_sdk_interceptor`: how the SDK's resends are counted: 0 not counted (the two fields above stay 0, and the SDK may have sent up to three times what the store was handed); 1 counted and told apart by caller; 2 counted and not told apart (every resend in `put_bytes_sdk_extra_cut`, an upper bound). Any other value is read as "not said" |
 //! | 1968 | 8 | `last_cut`: the last cut this daemon's uploader committed, its number in its cut state; 0 before the first. Sampled: a cut committed and followed by another between two writes of the file is never seen here |

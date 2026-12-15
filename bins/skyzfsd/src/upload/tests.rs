@@ -2222,9 +2222,11 @@ fn the_views_count_on_one_meter_each_as_its_own() {
     assert_eq!(f.put_total(), f.partitioned());
     assert_eq!(
         (f.sdk_extra_cut, f.sdk_extra_not_a_cut),
-        (100, lease + 50),
-        "each resend by its view"
+        (0, lease + 50),
+        "each resend by its view, the cut's at its close"
     );
+    views.meter.close(skynbd_store::Outcome::LostCut);
+    assert_eq!(views.meter.figures().sdk_extra_cut, 100);
     assert_eq!(f.sdk_counting, skynbd_store::SdkCounting::Tagged);
     assert_eq!(
         (cut.view(), publish.view()),

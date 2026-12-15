@@ -209,7 +209,13 @@ async fn the_lease_and_the_publishes_are_not_in_the_ledger() {
     partitioned(&f);
 }
 
-/// The SDK's resends are counted beside the partition, not in it.
+/// The SDK's resends are counted beside the partition, not in it. A cut
+/// view's resend is staged with the open attempt and shows in
+/// `sdk_extra_cut` only when the attempt closes, whatever its outcome,
+/// so that a window of closed cuts holds no resend of a cut still open;
+/// the others' resends show at once.
+///
+/// Plant: a cut's resend counted at once.
 #[test]
 fn resends_are_outside_the_partition() {
     let meter = Meter::new(kind);
@@ -217,7 +223,19 @@ fn resends_are_outside_the_partition() {
     meter.sdk_resent(false, 4);
     meter.sdk_counting(SdkCounting::Tagged);
     let f = meter.figures();
+    assert_eq!(
+        (f.sdk_extra_cut, f.sdk_extra_not_a_cut),
+        (0, 4),
+        "the cut's resend waits for its close"
+    );
+    partitioned(&f);
+    meter.close(Outcome::LostCut);
+    meter.sdk_resent(true, 5);
+    let f = meter.figures();
     assert_eq!((f.sdk_extra_cut, f.sdk_extra_not_a_cut), (10, 4));
+    meter.close(Outcome::Committed { cut: Some(1) });
+    let f = meter.figures();
+    assert_eq!(f.sdk_extra_cut, 15, "and the next attempt's at its own");
     assert_eq!(f.sdk_counting.code(), 1);
     assert_eq!(f.put_total(), 0);
     partitioned(&f);
@@ -276,5 +294,49 @@ fn a_put_dropped_in_flight_is_counted() {
     meter.close(Outcome::LostCut);
     let f = meter.figures();
     assert_eq!((f.lost_cut, f.in_flight, f.lost_resent), (130, 0, 0));
+    partitioned(&f);
+}
+
+/// The walks of the open ledger's keys so far.
+fn walks(meter: &Meter) -> u64 {
+    meter
+        .state()
+        .ledger
+        .walks
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A look at the figures walks nothing: the bytes in flight are a running
+/// sum, kept by each PUT and each lost race, so that a status post on
+/// every turn of a seed's upload, its ledger of thousands of keys open,
+/// costs the same as on an empty one. The close checks the sum by one
+/// walk.
+///
+/// Plant: `in_flight` recounted from the keys at each look.
+#[tokio::test]
+async fn a_look_at_the_figures_walks_no_key() {
+    let meter = Meter::new(kind);
+    let cut = meter.view(MemoryStore::new(), View::Cut);
+    let mut offered = 0;
+    for n in 0..2000u64 {
+        let size = 1 + n % 7;
+        cut.put(&format!("v/seg/{n}"), bytes(size as usize))
+            .await
+            .expect("put");
+        offered += size;
+        assert_eq!(meter.figures().in_flight, offered);
+    }
+    cut.put_if("v/refs", bytes(40), Precondition::IfMatch("none".into()))
+        .await
+        .expect_err("a lost race");
+    offered += 40;
+    for _ in 0..100 {
+        partitioned(&meter.figures());
+    }
+    assert_eq!(meter.figures().in_flight, offered);
+    assert_eq!(walks(&meter), 0, "no look walked the keys");
+    meter.close(Outcome::Committed { cut: Some(1) });
+    let f = meter.figures();
+    assert_eq!((f.in_flight, f.lost_resent), (0, 40));
     partitioned(&f);
 }
