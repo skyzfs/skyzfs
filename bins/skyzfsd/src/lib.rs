@@ -41,6 +41,8 @@ pub mod demote;
 pub mod depth;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod kill;
+#[cfg(unix)]
+pub mod metrics;
 pub mod rebase;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod record;

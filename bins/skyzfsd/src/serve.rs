@@ -1535,6 +1535,13 @@ fn run(serve: &Serve) -> Result<Exit, String> {
             statfs_kind,
         )?;
     }
+    // The metrics endpoint (M4.1 part B), bound before the store is
+    // opened or a device touched: one that cannot listen refuses the
+    // serve with nothing to undo. It answers once the status thread runs.
+    let metrics_bound = match &serve.metrics {
+        Some(at) => Some(crate::metrics::bind(at, records.volume_run_dir())?),
+        None => None,
+    };
     let wake = Wake::new().map_err(|e| format!("an event descriptor: {e}"))?;
     let flags = Arc::new(Flags::default());
 
@@ -1978,12 +1985,28 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                             start_ms: start_ms.load(Ordering::SeqCst),
                             shown: *shown,
                         };
-                        status::write(&path, &status)
+                        // Kept for the metrics endpoint, then written.
+                        crate::metrics::publish(&board, &path, status)
                     },
                 )
             }
         })
         .map_err(|e| format!("the status thread: {e}"))?;
+    // The metrics endpoint answers from the status thread's statuses, on
+    // a thread of its own; it is closed when `run` returns (its drop).
+    // One whose thread cannot start is said, and the volume is served.
+    let _metrics = metrics_bound.and_then(|bound| {
+        let volume = crate::metrics::volume_label(&serve.dir);
+        let start = crate::metrics::start_token(&serve.dir);
+        crate::metrics::answer(bound, board.clone(), volume, start)
+            .map_err(|e| {
+                say(format_args!(
+                    "warning: the metrics endpoint's thread could not start ({e}): the volume \
+                     is served without it"
+                ))
+            })
+            .ok()
+    });
     let counter = stopper.clone();
     let finish = |board: &Board| {
         board.stop();
@@ -2132,6 +2155,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 rewound,
                 inbox,
                 told,
+                // `begin` gives the meter of its views.
+                meter: None,
             };
             // The channel looks snapshots up in the volume's place.
             let remote = begun.remote().clone();

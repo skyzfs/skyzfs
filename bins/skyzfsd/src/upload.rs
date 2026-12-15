@@ -83,7 +83,19 @@
 //! daemon's log ([`publish_ended_said`]).
 //!
 //! At the end the desk is closed and the thread stopped; an upload under
-//! way is dropped, and the next start's check takes it up. At exit 0 the
+//! way is dropped, and the next start's check takes it up.
+//!
+//! # The bytes PUT ([`connect_views`], M4.1)
+//!
+//! A serve's client is built once and given to three views of one meter
+//! (`skynbd_store::Meter`), each a store with its refs object over it,
+//! the meter beneath the refs: the cut view for the uploader's engine,
+//! the lease view for the [`Keeper`], the publish view for the
+//! publishes and retires (`EngineRemote::publishing_through`). Each
+//! view's client counts the SDK's resends of its PUTs in its own bucket.
+//! The uploader's driver charges each cut's attempt on the meter, and
+//! each post of the uploader carries the meter's figures into the
+//! status (version 29). At exit 0 the
 //! lease is let go, within [`RELEASE_LIMIT`], so that another holder need
 //! not wait out its time; at every other exit it is kept (decision 4).
 
@@ -94,11 +106,11 @@ use std::time::{Duration, Instant};
 use skynbd_engine::{keys, Engine, EngineConfig, EngineError};
 use skynbd_format::{Codec as _, Commit, CommitKind, Node, Superblock};
 use skynbd_refs::{ActingRefStore, ObjectRefStore, RefStore};
-use skynbd_store::{ObjectStore, Precondition, S3Store, StoreError};
+use skynbd_store::{Meter, MeteredStore, ObjectStore, Precondition, S3Store, StoreError, View};
 use skyzfs_ublk::lifecycle::{LockError, OpenError, Volume};
 use skyzfs_ublk::status::{
-    CheckedShown, EvictionShown, LeaseShown, PublishShown, RetiresShown, RuleShown, Text,
-    UploadFigures, UploadShown, UploadStateShown,
+    CheckedShown, EvictionShown, LeaseShown, PublishShown, PutBytesShown, RetiresShown, RuleShown,
+    Text, UploadFigures, UploadShown, UploadStateShown,
 };
 use skyzfs_upload::{
     Checked, Control, Desk, Doing, EngineRemote, Figures, Keeper, LeaseState, Mismatch, Progress,
@@ -143,8 +155,8 @@ pub const END_LIMIT: Duration = Duration::from_secs(1);
 /// none: the one node B and the rigs' MinIO use.
 pub const REGION: &str = "us-east-1";
 
-/// The objects of a volume's bucket.
-pub type Objects = Arc<S3Store>;
+/// The objects of a volume's bucket, through a view of a meter (M4.1).
+pub type Objects = Arc<MeteredStore<S3Store>>;
 
 /// The refs object over them.
 pub type Refs = Arc<ObjectRefStore<Objects>>;
@@ -206,9 +218,60 @@ impl Drop for Runtime {
 /// where it names none (a profile's region is not read, so that no
 /// region is looked for on a network the SDK would ask). The keys are
 /// never on the command line. Nothing is asked of the store here.
+///
+/// The objects are the cut view of a meter of their own (M4.1), beneath
+/// the refs object, as each of [`connect_views`]'s; nothing reads that
+/// meter but a caller that takes it from the objects.
 pub async fn connect(remote: &Remote) -> (Objects, Refs) {
+    let meter = Meter::new(keys::kind_of);
+    view_of(&client(remote).await, &meter, View::Cut)
+}
+
+/// The three views of one serve's bytes PUT (M4.1, [module
+/// docs](self)): each a store over one client of the bucket, counted on
+/// `meter` as its view's, with a refs object over it.
+pub struct Views {
+    /// The meter the three count on.
+    pub meter: Arc<Meter>,
+    /// The uploader's engine's.
+    pub cut: (Objects, Refs),
+    /// The lease's: the [`Keeper`]'s refs.
+    pub lease: Refs,
+    /// The publishes' and retires'.
+    pub publish: (Objects, Refs),
+}
+
+/// [`connect`]'s client of `remote`'s bucket, as three views of a new
+/// meter ([`Views`]). Nothing is asked of the store here.
+pub async fn connect_views(remote: &Remote) -> Views {
+    views_of(&client(remote).await)
+}
+
+/// The three views of a new meter over clients made from `s3`
+/// ([`connect_views`]).
+pub fn views_of(s3: &S3Store) -> Views {
+    let meter = Meter::new(keys::kind_of);
+    Views {
+        cut: view_of(s3, &meter, View::Cut),
+        lease: view_of(s3, &meter, View::Lease).1,
+        publish: view_of(s3, &meter, View::Publish),
+        meter,
+    }
+}
+
+/// `s3` as `view` of `meter`: its client counting the SDK's resends as
+/// the view's, the meter's view of it, and the refs object over that,
+/// so that every PUT of the refs passes the meter.
+fn view_of(s3: &S3Store, meter: &Arc<Meter>, view: View) -> (Objects, Refs) {
+    let objects = Arc::new(meter.view(s3.counting_resends(Arc::clone(meter), view), view));
+    let refs = Arc::new(ObjectRefStore::new(Arc::clone(&objects)));
+    (objects, refs)
+}
+
+/// The client of `remote`'s bucket ([`connect`]).
+async fn client(remote: &Remote) -> S3Store {
     let env = |name: &str| std::env::var(name).ok();
-    let store = match fixed_keys(env) {
+    match fixed_keys(env) {
         Some(keys) => {
             S3Store::new(
                 &remote.endpoint,
@@ -224,10 +287,7 @@ pub async fn connect(remote: &Remote) -> (Objects, Refs) {
             let region = ambient_region(env);
             S3Store::from_env(Some(&remote.endpoint), &remote.bucket, region, true).await
         }
-    };
-    let store = Arc::new(store);
-    let refs = Arc::new(ObjectRefStore::new(Arc::clone(&store)));
-    (store, refs)
+    }
 }
 
 /// What a client of fixed keys signs with.
@@ -821,8 +881,7 @@ pub struct Uploads {
     vol: skynbd_types::VolumeId,
     remote: Remote,
     holder: String,
-    objects: Objects,
-    refs: Refs,
+    views: Views,
     start: Start<Refs>,
     /// Whether the uploader's driver makes its start check: false under
     /// the test build's `--plant no-start-check` ([`Uploads::skip_start_check`]).
@@ -842,9 +901,9 @@ impl Uploads {
         serve_without_upload: bool,
     ) -> io::Result<Self> {
         let runtime = runtime()?;
-        let (objects, refs) = runtime.block_on(connect(remote))?;
+        let views = runtime.block_on(connect_views(remote))?;
         let keeper = Keeper::new(
-            Arc::clone(&refs),
+            Arc::clone(&views.lease),
             remote.id,
             holder.clone(),
             ttl_s.saturating_mul(1000),
@@ -853,8 +912,7 @@ impl Uploads {
             vol: remote.id,
             remote: remote.clone(),
             holder,
-            objects,
-            refs,
+            views,
             start: Start::new(runtime, keeper, serve_without_upload),
             #[cfg(all(target_os = "linux", feature = "test-hooks"))]
             start_check: true,
@@ -911,14 +969,30 @@ impl Uploads {
         kill: Option<crate::cli::KillAt>,
     ) -> io::Result<Uploading> {
         let (runtime, keeper) = self.start.into_parts();
-        let (objects, refs, holder, vol) = (self.objects, self.refs, self.holder, self.vol);
+        let Views {
+            meter,
+            cut: (objects, refs),
+            publish: (publish_objects, publish_refs),
+            ..
+        } = self.views;
+        let (holder, vol) = (self.holder, self.vol);
+        let mut publishes = publishes;
+        publishes.meter = Some(meter);
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         {
             let start_check = self.start_check;
             let die = crate::kill::sigkill();
             let carry = crate::kill::Carry::new(kill, Arc::clone(&die), crate::kill::said());
             let bases = crate::kill::KillBases::new(kill, Arc::clone(&die));
-            let make = crate::kill::maker(objects, refs, holder, vol, kill, die, carry.clone());
+            let make = crate::kill::maker_publishing(
+                (objects, refs),
+                (publish_objects, publish_refs),
+                holder,
+                vol,
+                kill,
+                die,
+                carry.clone(),
+            );
             match (carry, bases) {
                 (Some(carry), _) => {
                     let around = Planted::new(carry, start_check);
@@ -937,7 +1011,12 @@ impl Uploads {
         #[cfg(not(all(target_os = "linux", feature = "test-hooks")))]
         {
             let _ = kill;
-            let make = maker(objects, refs, holder, vol);
+            let make = maker_publishing(
+                (objects, refs),
+                (publish_objects, publish_refs),
+                holder,
+                vol,
+            );
             Uploading::start(runtime, keeper, make, desk, publishes, publish, Plain)
         }
     }
@@ -1062,6 +1141,11 @@ pub struct Publishes {
     pub inbox: tokio::sync::mpsc::Receiver<Control>,
     /// Told of each publish that ends.
     pub told: Told,
+    /// The meter of the uploads' bytes (M4.1): the uploader's driver
+    /// charges each cut's attempt on it, and each post carries its
+    /// figures. [`Uploads::begin`] gives its views' meter; `None`
+    /// counts nothing, and posts no bytes.
+    pub meter: Option<Arc<Meter>>,
 }
 
 /// The daemon's line for the publish of `name` that ended as `progress`:
@@ -1071,6 +1155,28 @@ pub fn publish_ended_said(name: &str, progress: &Progress) -> String {
         "publish {name}: {}",
         crate::control::reply_of(progress).line()
     )
+}
+
+/// [`maker`], the publishes and retires through `publish` (the
+/// objects and refs of the publish view, M4.1) and the engine through
+/// `cut`, each refs object acting as `holder` under the epoch.
+pub fn maker_publishing<S, F>(
+    cut: (S, F),
+    publish: (S, F),
+    holder: String,
+    vol: skynbd_types::VolumeId,
+) -> impl FnMut(u64) -> EngineRemote<S, Arc<ActingRefStore<F>>> + Send + 'static
+where
+    S: ObjectStore + Clone + 'static,
+    F: RefStore + Clone + 'static,
+{
+    let ((objects, refs), (publish_objects, publish_refs)) = (cut, publish);
+    move |epoch| {
+        let acting = ActingRefStore::new(refs.clone(), holder.clone(), epoch);
+        let publishing = ActingRefStore::new(publish_refs.clone(), holder.clone(), epoch);
+        EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
+            .publishing_through(publish_objects.clone(), Arc::new(publishing))
+    }
 }
 
 /// The remote the uploader makes at its first take, under the lease's
@@ -1251,6 +1357,25 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
     out
 }
 
+/// What the status shows of the bytes PUT (M4.1, version 29): the
+/// meter's figures, field by field.
+pub fn bytes_shown(f: &skynbd_store::meter::Figures) -> PutBytesShown {
+    PutBytesShown {
+        put: f.put_bytes,
+        committed: f.committed,
+        lost_resent: f.lost_resent,
+        lost_cut: f.lost_cut,
+        abandoned: f.abandoned,
+        not_a_cut_lease: f.not_a_cut_lease,
+        not_a_cut_publish: f.not_a_cut_publish,
+        sdk_extra_cut: f.sdk_extra_cut,
+        sdk_extra_not_a_cut: f.sdk_extra_not_a_cut,
+        sdk_interceptor: f.sdk_counting.code(),
+        last_cut: f.last_cut,
+        last_cut_bytes: f.last_cut_bytes,
+    }
+}
+
 /// What the status shows of the publishes (M2.5-2). The oldest pending
 /// one's age is as of this post: the status is written when a post
 /// changes it, not as the age grows.
@@ -1343,6 +1468,10 @@ impl Uploading {
             .name("skyzfsd-upload".into())
             .spawn(move || {
                 let mut uploader = Uploader::new(around.local(queued), keeper, make);
+                let meter = publishes.meter;
+                if let Some(meter) = &meter {
+                    uploader = uploader.with_meter(Arc::clone(meter));
+                }
                 // The test build's `--plant no-start-check`.
                 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
                 if !around.start_check() {
@@ -1376,7 +1505,10 @@ impl Uploading {
                                 told(name, progress);
                             }
                             if !posted.closed() {
-                                publish(shown_of(&s, &holder));
+                                let mut shown = shown_of(&s, &holder);
+                                shown.bytes =
+                                    meter.as_ref().map(|meter| bytes_shown(&meter.figures()));
+                                publish(shown);
                             }
                         })
                         .await;

@@ -4,19 +4,36 @@
 //! Retries are delegated to the SDK's standard retry mode; the engine maps
 //! exhausted retries to `NBD_EIO` (design §8.3, M2).
 //!
+//! **The SDK's resends** (M4.1). One `put` can send its body up to three
+//! times below this boundary (the standard retry mode's default, which
+//! is not changed here). [`S3Store::counting_resends`] puts an
+//! interceptor in the client that sees each attempt of a `PutObject`
+//! (`put` and `put_if` alike) before it is sent, and adds the body of
+//! every attempt after the first to the meter, in the bucket of the view
+//! the store is given: a store per view, so that the tag is fixed and no
+//! operation has to carry it.
+//!
 //! Integration tests are env-gated: set `SKYNBD_S3_TEST_ENDPOINT` (e.g.
 //! `http://127.0.0.1:9000`) plus standard AWS credential env vars, and the
 //! conformance suite runs against the live endpoint (CI wires MinIO).
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextRef;
+use aws_sdk_s3::config::{
+    BehaviorVersion, ConfigBag, Credentials, Intercept, Region, RuntimeComponents,
+};
+use aws_sdk_s3::error::{BoxError, SdkError};
 use aws_sdk_s3::Client;
+use aws_smithy_runtime_api::client::orchestrator::Metadata;
+use aws_smithy_runtime_api::client::retries::RequestAttempts;
 use bytes::Bytes;
 
+use crate::meter::{Meter, SdkCounting, View};
 use crate::{ObjectStore, Precondition, Result, StoreError};
 
+#[derive(Clone)]
 pub struct S3Store {
     client: Client,
     bucket: String,
@@ -76,6 +93,31 @@ impl S3Store {
         }
     }
 
+    /// A store of this one's bucket and client configuration, its client
+    /// counting the SDK's resends of a PUT's body on `meter` as `view`'s
+    /// (this module's docs): in `put_bytes_sdk_extra_cut` for [`View::Cut`], in
+    /// `put_bytes_sdk_extra_not_a_cut` for the others. The meter says
+    /// from now on that the resends are counted and told apart
+    /// ([`SdkCounting::Tagged`]). The retry behaviour is the client's as
+    /// it was.
+    pub fn counting_resends(&self, meter: Arc<Meter>, view: View) -> Self {
+        let resends = Resends {
+            meter: Arc::clone(&meter),
+            cut: view.is_cut(),
+        };
+        let config = self
+            .client
+            .config()
+            .to_builder()
+            .interceptor(resends)
+            .build();
+        meter.sdk_counting(SdkCounting::Tagged);
+        Self {
+            client: Client::from_conf(config),
+            bucket: self.bucket.clone(),
+        }
+    }
+
     /// Create the bucket if it doesn't exist (dev/test convenience).
     pub async fn ensure_bucket(&self) -> Result<()> {
         match self
@@ -94,6 +136,43 @@ impl S3Store {
             }
             Err(e) => Err(StoreError::Backend(format!("create_bucket: {e}"))),
         }
+    }
+}
+
+/// The interceptor of [`S3Store::counting_resends`]: before each attempt
+/// of a `PutObject` is sent, the body of an attempt after the first is
+/// added to the meter, as a cut's or not.
+#[derive(Debug)]
+struct Resends {
+    meter: Arc<Meter>,
+    cut: bool,
+}
+
+impl Intercept for Resends {
+    fn name(&self) -> &'static str {
+        "skynbd-store: the SDK's resends of a PUT"
+    }
+
+    fn read_before_transmit(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let put = cfg
+            .load::<Metadata>()
+            .is_some_and(|operation| operation.name() == "PutObject");
+        // The orchestrator counts attempts from 1.
+        let attempt = cfg.load::<RequestAttempts>().map_or(1, |a| a.attempts());
+        if put && attempt > 1 {
+            let body = context.request().body();
+            let bytes = body
+                .content_length()
+                .or_else(|| body.bytes().map(|b| b.len() as u64))
+                .unwrap_or(0);
+            self.meter.sdk_resent(self.cut, bytes);
+        }
+        Ok(())
     }
 }
 
@@ -291,6 +370,171 @@ impl ObjectStore for S3Store {
 mod tests {
     use super::*;
     use crate::conformance;
+    use crate::meter::KeyKind;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+
+    /// The PUTs a [`flaky_s3`] server was sent: each key's bodies'
+    /// lengths, in order.
+    type Seen = Arc<Mutex<HashMap<String, Vec<usize>>>>;
+
+    /// A server of S3's PUTs on a port of 127.0.0.1 that answers the first
+    /// PUT of each path 500 and every later one 200 with an ETag: object
+    /// storage that fails a PUT's first attempt, so that the SDK sends
+    /// its body again. Its endpoint and what it was sent.
+    fn flaky_s3() -> (String, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
+        let seen = Seen::default();
+        let served = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = Arc::clone(&served);
+                std::thread::spawn(move || answer(stream, &seen));
+            }
+        });
+        (endpoint, seen)
+    }
+
+    /// Answer the requests of one connection, as [`flaky_s3`] says.
+    fn answer(mut stream: TcpStream, seen: &Seen) {
+        let mut reader = BufReader::new(stream.try_clone().expect("the stream"));
+        loop {
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                return;
+            }
+            let (mut length, mut expect) = (0usize, false);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                let line = line.to_ascii_lowercase();
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                expect |= line.starts_with("expect:");
+            }
+            if expect {
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            let mut words = first.split_whitespace();
+            let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            let path = path.split('?').next().unwrap_or("").to_string();
+            let sends = {
+                let mut seen = seen.lock().expect("the log");
+                let sent = seen.entry(path).or_default();
+                sent.push(length);
+                sent.len()
+            };
+            let reply = if method == "PUT" && sends == 1 {
+                let body = "<Error><Code>InternalError</Code><Message>once</Message></Error>";
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                format!("HTTP/1.1 200 OK\r\nETag: \"e{sends}\"\r\nContent-Length: 0\r\n\r\n")
+            };
+            if stream.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn kind(key: &str) -> KeyKind {
+        if key.contains("/seg/") {
+            KeyKind::Segment
+        } else if key.ends_with("/refs") {
+            KeyKind::Refs
+        } else {
+            KeyKind::Other
+        }
+    }
+
+    /// The SDK's resends, counted by an interceptor in the client (M4.1,
+    /// the spike of the plan's step 2, test 5): against a server that
+    /// fails each PUT's first attempt, a cut view's `put` lands in the
+    /// cut's bucket and a lease's `put_if` and a publish's `put` in the
+    /// other, each with the body sent again; the offered bytes are
+    /// counted once per call; and the meter says the resends are counted
+    /// and told apart (`put_sdk_interceptor` 1).
+    ///
+    /// Plants: the extra attempts dropped (the interceptor counts
+    /// nothing, or counts the first attempt too); the tag not passed (a
+    /// lease's resend counted in the cut's bucket, in U).
+    #[tokio::test]
+    async fn the_sdks_resends_are_counted_by_view() {
+        let (endpoint, seen) = flaky_s3();
+        let meter = Meter::new(kind);
+        let store = |view: View| {
+            let meter = Arc::clone(&meter);
+            let endpoint = endpoint.clone();
+            async move {
+                let s3 = S3Store::new(&endpoint, "bucket", "key", "secret", "us-east-1", true)
+                    .await
+                    .counting_resends(Arc::clone(&meter), view);
+                meter.view(s3, view)
+            }
+        };
+        let cut = store(View::Cut).await;
+        let lease = store(View::Lease).await;
+        let publish = store(View::Publish).await;
+        cut.put("skynbd/v1/v/seg/a", Bytes::from(vec![1; 1000]))
+            .await
+            .expect("the segment, its first attempt failed");
+        lease
+            .put_if(
+                "skynbd/v1/v/refs",
+                Bytes::from(vec![2; 300]),
+                Precondition::IfNoneMatch,
+            )
+            .await
+            .expect("the lease's row, its first attempt failed");
+        publish
+            .put("skynbd/v1/v/snap/t", Bytes::from(vec![3; 50]))
+            .await
+            .expect("the manifest, its first attempt failed");
+        let f = meter.figures();
+        assert_eq!(f.sdk_counting, SdkCounting::Tagged);
+        assert_eq!(f.sdk_extra_cut, 0, "staged until the cut closes: {f:?}");
+        assert_eq!(f.sdk_extra_not_a_cut, 300 + 50, "{f:?}");
+        meter.close(crate::Outcome::Committed { cut: Some(1) });
+        let f = meter.figures();
+        assert_eq!(f.sdk_extra_cut, 1000, "{f:?}");
+        assert_eq!(f.put_bytes, [1000, 0, 0, 300, 50], "offered once per call");
+        let seen = seen.lock().expect("the log");
+        for (path, body) in [
+            ("/bucket/skynbd/v1/v/seg/a", 1000),
+            ("/bucket/skynbd/v1/v/refs", 300),
+            ("/bucket/skynbd/v1/v/snap/t", 50),
+        ] {
+            assert_eq!(seen.get(path), Some(&vec![body, body]), "{path}: {seen:?}");
+        }
+    }
+
+    /// A store whose resends are not counted says so: the flag is 0, and
+    /// nothing is in either bucket, whatever the SDK sent again.
+    #[tokio::test]
+    async fn a_store_that_does_not_count_says_so() {
+        let (endpoint, _seen) = flaky_s3();
+        let meter = Meter::new(kind);
+        let s3 = S3Store::new(&endpoint, "bucket", "key", "secret", "us-east-1", true).await;
+        let cut = meter.view(s3, View::Cut);
+        cut.put("skynbd/v1/v/seg/a", Bytes::from(vec![1; 10]))
+            .await
+            .expect("the segment");
+        let f = meter.figures();
+        assert_eq!(f.sdk_counting, SdkCounting::NotCounted);
+        assert_eq!((f.sdk_extra_cut, f.sdk_extra_not_a_cut), (0, 0));
+    }
 
     /// Constructor-only: the default chain resolves credentials lazily
     /// (on first request), so ambient construction needs no env vars,

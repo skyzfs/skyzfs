@@ -1413,6 +1413,7 @@ fn uploading_with(world: &World, take: bool, before: impl FnOnce(&Runtime)) -> U
         rewound: 0,
         inbox,
         told: Box::new(|_, _| {}),
+        meter: None,
     };
     uploading_from(world, take, before, publishes)
 }
@@ -1772,6 +1773,7 @@ fn the_thread_answers_the_channel_for_its_attachment_and_state() {
         told: Box::new(move |name, progress| {
             let _ = told.send((name.to_owned(), progress.clone()));
         }),
+        meter: None,
     };
     let (up, posts, queue, _) = uploading_from(&world, true, |_| {}, publishes);
     idle_and_held(&posts);
@@ -1868,6 +1870,7 @@ fn the_carry_hook_passes_the_channel_on_and_counts_the_publishes_accepted() {
         rewound: 0,
         inbox,
         told: Box::new(|_, _| {}),
+        meter: None,
     };
     let carry = crate::kill::Carry::new(
         Some(crate::cli::KillAt::CarrySwap(1)),
@@ -2040,6 +2043,7 @@ fn the_plant_no_start_check_makes_no_start_check() {
             rewound: 0,
             inbox,
             told: Box::new(|_, _| {}),
+            meter: None,
         };
         let around = Planted::new(Plain, start_check);
         let (up, posts, queue, _) =
@@ -2088,4 +2092,146 @@ fn the_plant_no_start_check_makes_no_start_check() {
         assert_eq!(up.end(true, RELEASE_LIMIT), Ended::Released);
         queue.join().expect("the queue's thread ended at the close");
     }
+}
+
+/// What [`flaky_bucket`] was sent: each path's PUT bodies, by length.
+type Sent = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<usize>>>>;
+
+/// A bucket on a port of 127.0.0.1 that holds nothing: a GET is
+/// `NoSuchKey`, the first PUT of each path 500 and every later one 200
+/// with an ETag, so that the SDK sends each PUT's body twice. Its
+/// endpoint and what it was sent.
+fn flaky_bucket() -> (String, Sent) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
+    let sent = Sent::default();
+    let log = Arc::clone(&sent);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().expect("the stream"));
+                loop {
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let (mut length, mut expect) = (0usize, false);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        let line = line.to_ascii_lowercase();
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        expect |= line.starts_with("expect:");
+                    }
+                    if expect {
+                        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                    }
+                    let mut body = vec![0; length];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let mut words = first.split_whitespace();
+                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let path = path.split('?').next().unwrap_or("").to_string();
+                    let reply = if method == "PUT" {
+                        let sends = {
+                            let mut log = log.lock().expect("the log");
+                            let sent = log.entry(path).or_default();
+                            sent.push(length);
+                            sent.len()
+                        };
+                        if sends == 1 {
+                            let body = "<Error><Code>InternalError</Code></Error>";
+                            format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            format!("HTTP/1.1 200 OK\r\nETag: \"e{sends}\"\r\nContent-Length: 0\r\n\r\n")
+                        }
+                    } else {
+                        let body = "<Error><Code>NoSuchKey</Code><Message>none</Message></Error>";
+                        format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    if stream.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (endpoint, sent)
+}
+
+/// The views a serve's uploader is given (M4.1, the plan's "Wiring the
+/// views" and test 1): each over a client of the bucket of its own whose
+/// SDK resends are told as its view's, with the meter beneath the refs
+/// object, all three on one meter. A segment through the engine's view
+/// is the open cut's (in flight); the lease taken through the
+/// `Keeper`'s refs passes the meter as the lease's; a manifest through
+/// the publishes' view is theirs; each was sent twice, and the second
+/// sending is in the cut's resends or the others' by its view.
+///
+/// Plants: the meter above the refs object (the lease not counted); the
+/// lease's refs on the cut view; every client tagged as the cut's.
+#[test]
+fn the_views_count_on_one_meter_each_as_its_own() {
+    let (endpoint, sent) = flaky_bucket();
+    let vol = skynbd_types::VolumeId(ulid::Ulid::from(7u128));
+    let views = block_on(async {
+        let s3 =
+            skynbd_store::S3Store::new(&endpoint, "volumes", "key", "secret", "us-east-1", true)
+                .await;
+        views_of(&s3)
+    });
+    let segment = format!("{}seg/the-segment", keys::volume_prefix(vol));
+    let manifest = format!("skyzfs/manifest/{vol}/t");
+    let (cut, _) = &views.cut;
+    let (publish, _) = &views.publish;
+    for (store, key, bytes) in [(cut, &segment, 100), (publish, &manifest, 50)] {
+        block_on(store.put(key, Bytes::from(vec![7u8; bytes]))).expect("the PUT");
+    }
+    let mut keeper = Keeper::new(Arc::clone(&views.lease), vol, "node-a", TTL);
+    assert!(
+        matches!(block_on(keeper.keep()), LeaseState::Held { .. }),
+        "{:?}",
+        keeper.state()
+    );
+    let refs_path = format!("/volumes/{}", skynbd_refs::refs_key(vol));
+    let lease = {
+        let sent = sent.lock().expect("the log");
+        let lease = sent.get(&refs_path).cloned().unwrap_or_default();
+        assert_eq!(lease.len(), 2, "the lease sent twice: {sent:?}");
+        lease[1] as u64
+    };
+    let f = views.meter.figures();
+    assert_eq!(f.in_flight, 100, "the segment is the open cut's");
+    assert_eq!(f.not_a_cut_lease, lease, "the lease's put_if");
+    assert_eq!(f.not_a_cut_publish, 50, "the manifest");
+    assert_eq!(f.put_total(), 150 + lease);
+    assert_eq!(f.put_total(), f.partitioned());
+    assert_eq!(
+        (f.sdk_extra_cut, f.sdk_extra_not_a_cut),
+        (0, lease + 50),
+        "each resend by its view, the cut's at its close"
+    );
+    views.meter.close(skynbd_store::Outcome::LostCut);
+    assert_eq!(views.meter.figures().sdk_extra_cut, 100);
+    assert_eq!(f.sdk_counting, skynbd_store::SdkCounting::Tagged);
+    assert_eq!(
+        (cut.view(), publish.view()),
+        (skynbd_store::View::Cut, skynbd_store::View::Publish)
+    );
+    assert!(Arc::ptr_eq(cut.meter(), &views.meter));
+    assert!(Arc::ptr_eq(publish.meter(), &views.meter));
 }

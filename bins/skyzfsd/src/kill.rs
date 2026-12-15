@@ -744,6 +744,35 @@ impl Counted {
     }
 }
 
+/// [`maker`], the publishes and retires through `publish` (M4.1: the
+/// publish view's objects and refs), its objects in a [`KillStore`] that
+/// shares the count of PUTs of the engine's: `manifest:N` counts the
+/// manifests the publishes PUT, `put:N` the segments the engine PUTs.
+pub fn maker_publishing<S, F>(
+    cut: (S, F),
+    publish: (S, F),
+    holder: String,
+    vol: VolumeId,
+    kill: Option<KillAt>,
+    die: Die,
+    carry: Option<Arc<Carry>>,
+) -> impl FnMut(u64) -> KillRemote<EngineRemote<KillStore<S>, Arc<ActingRefStore<F>>>> + Send + 'static
+where
+    S: ObjectStore + Clone + 'static,
+    F: RefStore + Clone + 'static,
+{
+    let ((objects, refs), (publish_objects, publish_refs)) = (cut, publish);
+    let objects = KillStore::new(objects, kill, Arc::clone(&die)).carrying(carry.clone());
+    let publish_objects = objects.beside(publish_objects);
+    let mut make = crate::upload::maker_publishing(
+        (objects, refs),
+        (publish_objects, publish_refs),
+        holder,
+        vol,
+    );
+    move |epoch| KillRemote::new(make(epoch), kill, Arc::clone(&die)).carrying(carry.clone())
+}
+
 /// The objects of the uploader's engine, with `put:N` and `manifest:N`.
 pub struct KillStore<S> {
     inner: S,
@@ -780,6 +809,18 @@ impl<S> KillStore<S> {
             puts: Arc::new(AtomicU64::new(0)),
             die,
             carry: None,
+        }
+    }
+
+    /// `inner`, killed as this store kills, its PUTs counted with this
+    /// store's (the publish view's objects beside the engine's, M4.1).
+    pub fn beside<T>(&self, inner: T) -> KillStore<T> {
+        KillStore {
+            inner,
+            at: self.at,
+            puts: Arc::clone(&self.puts),
+            die: Arc::clone(&self.die),
+            carry: self.carry.clone(),
         }
     }
 

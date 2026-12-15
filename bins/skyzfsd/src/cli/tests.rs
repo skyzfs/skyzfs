@@ -514,6 +514,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         read_ahead_cap_mib: None,
         stop_limit_s: None,
         hydrate: None,
+        metrics: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
         hooks: Hooks::default(),
@@ -2336,4 +2337,59 @@ fn delete_clone_takes_a_place_a_source_and_a_directory() {
     assert!(USAGE.contains(
         "skyzfsd delete --clone --endpoint URL --bucket BUCKET --volume NAME --from SOURCE [--dir DIR]"
     ));
+}
+
+/// `serve --metrics-listen IP:PORT | --metrics-socket[=PATH]` (M4.1 part
+/// B): off unless given; an IP literal of a loopback address, anything
+/// else a usage error (status 2); the socket bare (the volume's run
+/// directory) or with a path given inline; not both. The usage and the
+/// help name them.
+///
+/// Mutants: a non-loopback address taken; a name taken; both taken; a
+/// path after a bare `--metrics-socket` taken as its value.
+#[test]
+fn serve_takes_one_metrics_endpoint_on_loopback_only() {
+    use skyzfs_control::metrics::At;
+    assert_eq!(serve("serve --dir /v/a").metrics, None);
+    assert_eq!(
+        serve("serve --dir /v/a --metrics-listen 127.0.0.1:9100").metrics,
+        Some(At::Tcp("127.0.0.1:9100".parse().expect("addr")))
+    );
+    assert_eq!(
+        serve("serve --dir /v/a --metrics-listen=[::1]:9100").metrics,
+        Some(At::Tcp("[::1]:9100".parse().expect("addr")))
+    );
+    assert_eq!(
+        serve("serve --dir /v/a --metrics-socket").metrics,
+        Some(At::Unix(None))
+    );
+    assert_eq!(
+        serve("serve --dir /v/a --metrics-socket=/run/m.sock").metrics,
+        Some(At::Unix(Some("/run/m.sock".into())))
+    );
+    for bad in [
+        "--metrics-listen 0.0.0.0:9100",
+        "--metrics-listen 10.0.0.1:9100",
+        "--metrics-listen [::]:9100",
+        "--metrics-listen localhost:9100",
+        "--metrics-listen 127.0.0.1",
+        "--metrics-listen 127.0.0.1:9100 --metrics-socket",
+        "--metrics-socket /run/m.sock",
+        "--metrics-socket=",
+        "--metrics-socket --metrics-socket=/x",
+        "--metrics-listen",
+    ] {
+        let parsed = plain(&format!("serve --dir /v/a {bad}"));
+        assert!(parsed.is_err(), "{bad}: {parsed:?}");
+    }
+    assert!(USAGE.contains("[--metrics-listen IP:PORT | --metrics-socket[=PATH]]"));
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for said in [
+        "--metrics-listen IP:PORT or --metrics-socket[=PATH] answers GET /metrics",
+        "loopback address, 127.0.0.0/8 or ::1, and any other is a usage error (status 2)",
+        "of mode 0600, at PATH or, bare, at metrics in the volume's run directory",
+        "the bytes PUT between the last scrape and a kill -9 are never seen",
+    ] {
+        assert!(help.contains(said), "{said}");
+    }
 }

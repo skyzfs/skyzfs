@@ -453,7 +453,7 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     head's commit hash), judged and read by commit; the first commit after
     an upgrade is whole and writes v2; a downgrade to a daemon from before
     F1 stops uploads and is unsupported.
-  - Status is version 28 now (`SKYZST28`, below; 24 to 27 are still read).
+  - Status is version 29 now (`SKYZST29`, below; 24 to 28 are still read).
     What the older versions added: version 17 (M2.4e, 1032
     bytes; version 16 is still read, with no holes) added
     `intent_header_sync`, the header's syncs and times, and the hole set's
@@ -560,6 +560,36 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     changes nothing (exit 0, 2 refused, 1 cannot tell). The M3 notes'
     "M3.9 prep: as built" has the rest, the G2 reading table and the
     page-size audit.
+  - Since M4.1 part A status is version 29 (`SKYZST29`, 2016 bytes; 8
+    to 28 still read, the agent's `hold.rs` 24 to 29): the bytes PUT, 25
+    fields at 1816 to 2008, printed right after `held_max`
+    (`put_bytes_*` and `committed_bytes_*` by kind, `lost_resent_bytes`,
+    `lost_cut_bytes`, `abandoned_bytes` (0 by construction: a tripwire),
+    `not_a_cut_lease_bytes`, `not_a_cut_publish_bytes`,
+    a reserved slot at 1936 (written 0, read by nothing), the SDK's resends
+    `put_bytes_sdk_extra_cut` and `_not_a_cut`, `put_sdk_interceptor` (1:
+    counted and told by view), and the sampled `last_cut` and
+    `last_cut_bytes_*`). Windows are differences of two looks.
+  - **The meter** (M4.1, `docs/skyzfs-m4-metrics-plan.md`):
+    `skynbd_store::MeteredStore` is a view (cut, lease or publish) of one
+    `Meter` per serve, beneath each `ObjectRefStore`, over an `S3Store`
+    client of its own whose interceptor counts the SDK's resends as the
+    view's. A new caller that PUTs to the bucket in `serve` takes one of
+    the three views (`upload::connect_views`), never a bare store, or its
+    bytes escape the partition. The driver charges each attempt's ledger
+    by the step that ends it (`Driver::with_meter`). The M4 notes' "M4.1
+    part A: as built" has the rest.
+  - **The metrics endpoint** (M4.1 part B): `skyzfsd serve` and
+    `skyzfs-agent run` take `--metrics-listen IP:PORT` (a loopback IP
+    literal only, else exit 2) or `--metrics-socket[=PATH]` (mode 0600;
+    bare, `metrics` in the volume's run directory or the agent's `DIR`),
+    off by default; one that cannot listen refuses the start (exit 1).
+    `GET /metrics` only, Prometheus text 0.0.4, one scrape at a time
+    within 2 s each way (`skyzfs_control::metrics`). The daemon shows its
+    last status, every key by `status::KINDS` (a new status key needs its
+    kind there, or a test fails). Counters reset at each start; bytes PUT
+    between the last scrape and a `kill -9` are recorded nowhere. The M4
+    notes' "M4.1 part B: as built" has the names.
 - **A pool whose device was deleted goes on reading ONLINE while it
   only writes**, and posts tens of thousands of events a second. A tool
   that reads `zpool events` from it does not come to an end: cut such a

@@ -180,6 +180,25 @@ fn sample_upload() -> UploadShown {
         holder: Text::new("node-a"),
         last_error: Text::new("object storage: gone"),
         publish: Some(sample_publish()),
+        bytes: Some(sample_put_bytes()),
+    }
+}
+
+/// The bytes PUT (M4.1), with every field set apart.
+fn sample_put_bytes() -> PutBytesShown {
+    PutBytesShown {
+        put: [200, 201, 202, 203, 204],
+        committed: [205, 206, 207, 208, 209],
+        lost_resent: 210,
+        lost_cut: 211,
+        abandoned: 212,
+        not_a_cut_lease: 213,
+        not_a_cut_publish: 214,
+        sdk_extra_cut: 216,
+        sdk_extra_not_a_cut: 217,
+        sdk_interceptor: 1,
+        last_cut: 218,
+        last_cut_bytes: [219, 220, 221, 222, 223],
     }
 }
 
@@ -211,8 +230,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1816);
-    assert_eq!(&bytes[..8], b"SKYZST28");
+    assert_eq!(bytes.len(), 2016);
+    assert_eq!(&bytes[..8], b"SKYZST29");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -352,6 +371,13 @@ fn the_file_has_the_documented_layout() {
         (1800, 131),
         (1808, 125),
     ]);
+    // The twenty-ninth version's (M4.1): the bytes PUT.
+    fields.extend((0..10).map(|i| (1816 + 8 * i, 200 + i as u64)));
+    fields.extend((0..5).map(|i| (1896 + 8 * i, 210 + i as u64)));
+    // The reserved slot, written 0.
+    fields.extend([(1936, 0), (1944, 216), (1952, 217)]);
+    fields.extend([(1960, 1), (1968, 218)]);
+    fields.extend((0..5).map(|i| (1976 + 8 * i, 219 + i as u64)));
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
     }
@@ -547,7 +573,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 21] = [
+    let versions: [(&[u8; 8], usize); 22] = [
+        (b"SKYZST29", 2016),
         (b"SKYZST28", 1816),
         (b"SKYZST27", 1760),
         (b"SKYZST26", 1704),
@@ -798,6 +825,7 @@ fn without_hydration(status: &mut Status) {
 /// fetches' bytes (M3.9's preparation) and the most requests held at
 /// once.
 fn without_m39_prep(status: &mut Status) {
+    without_put_bytes(status);
     status.counters.in_flight_max = 0;
     if let Some(cache) = &mut status.shown.cache {
         cache.enospc_passed = 0;
@@ -806,6 +834,75 @@ fn without_m39_prep(status: &mut Status) {
         cache.held_longest_ms = 0;
         cache.fetching_bytes = 0;
         cache.fetching_bytes_max = 0;
+    }
+}
+
+/// What a file of the twenty-eighth version does not say: the bytes PUT
+/// (M4.1), which read as none, so that `status` prints none of their
+/// keys.
+fn without_put_bytes(status: &mut Status) {
+    if let Some(upload) = &mut status.shown.upload {
+        upload.bytes = None;
+    }
+}
+
+/// A file of the twenty-eighth version (1816 bytes, `SKYZST28`): this
+/// version's fields up to the most requests held at once, at the same
+/// places.
+fn twenty_eighth_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1816].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST28");
+    bytes
+}
+
+/// A file of the twenty-eighth version is still read, every field at
+/// its place, with no bytes PUT, and `status` prints none of their keys;
+/// the twenty-ninth (M4.1) carries them at 1816 to 2008 and `status`
+/// prints the twenty-five right after `held_max`, in the file's order.
+///
+/// Mutants: the bytes read from past a file of the twenty-eighth
+/// version; a key printed for it; a key printed at another place; two
+/// fields swapped in the file; the version written as 28.
+#[test]
+fn a_file_of_the_twenty_eighth_version_is_read_with_no_bytes_put() {
+    let read = decode(&twenty_eighth_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 28;
+    without_put_bytes(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "status_version"), Some("28"));
+    assert_eq!(value(&lines, "held_max"), Some("125"));
+    for key in PUT_BYTES_KEYS {
+        assert_eq!(value(&lines, key), None, "{key}");
+    }
+
+    let bytes = encode(&sample());
+    assert_eq!((bytes.len(), &bytes[..8]), (2016, &b"SKYZST29"[..]));
+    let twenty_ninth = decode(&bytes).expect("a status");
+    assert_eq!(twenty_ninth, sample());
+    let lines = lines_of(&twenty_ninth);
+    assert_eq!(value(&lines, "status_version"), Some("29"));
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    let said = [
+        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 216, 217, 1,
+        218, 219, 220, 221, 222, 223,
+    ];
+    assert_eq!(PUT_BYTES_KEYS.len(), said.len());
+    let mut before = at("held_max");
+    for (key, said) in PUT_BYTES_KEYS.iter().zip(said) {
+        assert_eq!(value(&lines, key), Some(said.to_string().as_str()), "{key}");
+        assert_eq!(at(key), before + 1, "{key}");
+        before = at(key);
     }
 }
 
@@ -859,10 +956,13 @@ fn a_file_of_the_twenty_seventh_version_is_read_with_no_m39_fields() {
         assert_eq!(value(&lines, key), Some("0"), "{key}");
     }
 
-    let bytes = encode(&sample());
+    let bytes = twenty_eighth_file();
     assert_eq!((bytes.len(), &bytes[..8]), (1816, &b"SKYZST28"[..]));
     let twenty_eighth = decode(&bytes).expect("a status");
-    assert_eq!(twenty_eighth, sample());
+    let mut expected = sample();
+    expected.version = 28;
+    without_put_bytes(&mut expected);
+    assert_eq!(twenty_eighth, expected);
     let lines = lines_of(&twenty_eighth);
     assert_eq!(value(&lines, "status_version"), Some("28"));
     let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
@@ -1135,7 +1235,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
     );
 
     let current = decode(&encode(&sample())).expect("a status");
-    assert_eq!(current.version, 28);
+    assert_eq!(current.version, 29);
     let lines = lines_of(&current);
     let keys: Vec<&str> = lines
         .iter()
@@ -2747,6 +2847,30 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "refused",
             "held",
             "held_max",
+            "put_bytes_segment",
+            "put_bytes_node",
+            "put_bytes_commit",
+            "put_bytes_refs",
+            "put_bytes_other",
+            "committed_bytes_segment",
+            "committed_bytes_node",
+            "committed_bytes_commit",
+            "committed_bytes_refs",
+            "committed_bytes_other",
+            "lost_resent_bytes",
+            "lost_cut_bytes",
+            "abandoned_bytes",
+            "not_a_cut_lease_bytes",
+            "not_a_cut_publish_bytes",
+            "put_bytes_sdk_extra_cut",
+            "put_bytes_sdk_extra_not_a_cut",
+            "put_sdk_interceptor",
+            "last_cut",
+            "last_cut_bytes_segment",
+            "last_cut_bytes_node",
+            "last_cut_bytes_commit",
+            "last_cut_bytes_refs",
+            "last_cut_bytes_other",
             "commands_aborted",
             "commands_failed",
             "last_command_failure",
@@ -3291,7 +3415,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_eighth = encode(&sample()).to_vec();
+    let mut twenty_ninth = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -3314,6 +3438,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("26", b"SKYZST26"),
         ("27", b"SKYZST27"),
         ("28", b"SKYZST28"),
+        ("29", b"SKYZST29"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3336,7 +3461,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "25" => twenty_fifth_file(),
             "26" => twenty_sixth_file(),
             "27" => twenty_seventh_file(),
-            _ => std::mem::take(&mut twenty_eighth),
+            "28" => twenty_eighth_file(),
+            _ => std::mem::take(&mut twenty_ninth),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -3351,7 +3477,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 28);
+    assert_eq!(VERSION, 29);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.
@@ -3497,4 +3623,315 @@ fn a_cut_that_opens_only_with_a_rewind_goes_through_the_file_as_one() {
     let mut other = bytes;
     other[304..312].copy_from_slice(&3u64.to_le_bytes());
     assert_eq!(itself(&other), Some(false));
+}
+
+/// The lines `status` makes from more than the file, which the metrics
+/// endpoint has no key for ([`keys`]).
+const REPORT_ONLY: [&str; 6] = [
+    "state",
+    "upload",
+    "age_ms",
+    "stop_forced",
+    "cache_since_cut",
+    "counters",
+];
+
+/// The endpoint's text of `status`, read back strictly.
+fn exposed(status: &Status, start: Option<[u8; 16]>) -> Vec<skyzfs_control::metrics::Sample> {
+    let text = exposition(status, "/srv/vol \"a\"", start);
+    skyzfs_control::metrics::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+/// The one sample named `name` with the labels `labels` beside the
+/// volume's, if any.
+fn sample_of<'a>(
+    samples: &'a [skyzfs_control::metrics::Sample],
+    name: &str,
+    labels: &[(&str, &str)],
+) -> Option<&'a skyzfs_control::metrics::Sample> {
+    let mut want = vec![("volume".to_string(), "/srv/vol \"a\"".to_string())];
+    want.extend(labels.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+    samples.iter().find(|s| s.name == name && s.labels == want)
+}
+
+/// [`KINDS`] says what every key of [`keys`] is, and names no key that
+/// is not one; a key's value is of its kind. Mutant: a key missing from
+/// the table (plant K1: `cache_hydrate_rate` taken out), a key named
+/// twice, a text key said to be a gauge.
+#[test]
+fn every_status_key_has_its_kind_in_the_table() {
+    let keys = keys(&sample());
+    for (key, value) in &keys {
+        let kind = kind_of(key).unwrap_or_else(|| panic!("{key} is not in KINDS"));
+        let fits = matches!(
+            (kind, value),
+            (Kind::Counter, Value::Number(_))
+                | (Kind::Gauge, Value::Number(_) | Value::Signed(_))
+                | (Kind::Enumeration, Value::Coded(..))
+                | (Kind::Text, Value::Text(_))
+        );
+        assert!(fits, "{key}: {kind:?} and {value:?}");
+    }
+    for (i, (key, _)) in KINDS.iter().enumerate() {
+        assert!(
+            keys.iter().any(|(k, _)| k == key),
+            "{key} in KINDS is not a key"
+        );
+        assert!(
+            KINDS[..i].iter().all(|(k, _)| k != key),
+            "{key} twice in KINDS"
+        );
+    }
+    assert_eq!(keys.len(), KINDS.len());
+}
+
+/// Every numeric key of a status file the daemon wrote is in the
+/// endpoint's text with its value, key by key: as `status` prints it
+/// where it prints it, and as [`keys`] gives it everywhere; an
+/// enumeration also with its word; a text key not as a value at all; the
+/// start token a label of `skyzfs_start_info` and no value. Mutants: a
+/// key missing from the table (K1), a text key exposed as a value (K2:
+/// `Kind::Text` rendered as a gauge of its length), the start token as a
+/// sample's value (K3), a counter without `_total` (K4), the bytes PUT
+/// under their status keys and not the plan's names (K5).
+#[test]
+fn the_text_shows_every_numeric_key_of_a_status_written_with_its_value() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join(STATUS);
+    write(&path, &sample()).expect("written");
+    let status = read(&path).expect("read").expect("a status");
+    let start = [0xa5; 16];
+    let samples = exposed(&status, Some(start));
+    // Every line of `status`, key by key.
+    let lines = report(None, Some(&status), Noted::Nothing, &status.boot, 251);
+    let mut checked = 0;
+    for (key, printed) in &lines {
+        if REPORT_ONLY.contains(key) {
+            continue;
+        }
+        let kind = kind_of(key).unwrap_or_else(|| panic!("{key}: not in KINDS"));
+        let (metric, label) = metric_of(key);
+        let labels: Vec<(&str, &str)> = label.into_iter().collect();
+        let name = |suffix: &str| format!("skyzfs_{metric}{suffix}");
+        match kind {
+            Kind::Counter | Kind::Gauge => {
+                let suffix = if kind == Kind::Counter { "_total" } else { "" };
+                let found = sample_of(&samples, &name(suffix), &labels)
+                    .unwrap_or_else(|| panic!("{key}: no {} {labels:?}", name(suffix)));
+                assert_eq!(&found.value, printed, "{key}");
+                let want = if kind == Kind::Counter {
+                    skyzfs_control::metrics::Type::Counter
+                } else {
+                    skyzfs_control::metrics::Type::Gauge
+                };
+                assert_eq!(found.kind, want, "{key}");
+            }
+            Kind::Enumeration => {
+                let info = samples
+                    .iter()
+                    .find(|s| s.name == name("_info"))
+                    .unwrap_or_else(|| panic!("{key}: no {}", name("_info")));
+                let word = info.label("value").expect("a word");
+                assert_eq!(info.value, "1", "{key}");
+                // `zeroes_applied` is printed as a sentence: its code's.
+                if *key == "zeroes_applied" {
+                    let code = sample_of(&samples, &name(""), &[]).expect("the code");
+                    let code: u64 = code.value.parse().expect("a number");
+                    assert_eq!(ZeroesShown::of(code).said(), Some(printed.as_str()));
+                    assert_eq!(word, ZeroesShown::of(code).word());
+                } else {
+                    assert_eq!(word, printed, "{key}");
+                    assert!(sample_of(&samples, &name(""), &[]).is_some(), "{key}");
+                }
+            }
+            Kind::Text => {}
+        }
+        checked += 1;
+    }
+    assert!(checked > 150, "{checked} keys checked");
+    // Every key, as `keys` gives it, printed by `status` or not.
+    for (key, value) in keys(&status) {
+        let (metric, label) = metric_of(key);
+        let labels: Vec<(&str, &str)> = label.into_iter().collect();
+        let named = |suffix: &str| format!("skyzfs_{metric}{suffix}");
+        match (kind_of(key).expect("in KINDS"), value) {
+            (Kind::Counter, Value::Number(v)) => {
+                let found = sample_of(&samples, &named("_total"), &labels).expect("there");
+                assert_eq!(found.value, v.to_string(), "{key}");
+            }
+            (Kind::Gauge, Value::Number(v)) => {
+                let found = sample_of(&samples, &named(""), &labels).expect("there");
+                assert_eq!(found.value, v.to_string(), "{key}");
+            }
+            (Kind::Gauge, Value::Signed(v)) => {
+                let found = sample_of(&samples, &named(""), &labels).expect("there");
+                assert_eq!(found.value, v.to_string(), "{key}");
+            }
+            (Kind::Enumeration, Value::Coded(code, word)) => {
+                let found = sample_of(&samples, &named(""), &labels).expect("there");
+                assert_eq!(found.value, code.to_string(), "{key}");
+                let info = sample_of(&samples, &named("_info"), &[("value", word)]);
+                assert_eq!(info.map(|s| s.value.as_str()), Some("1"), "{key}");
+            }
+            (Kind::Text, Value::Text(text)) => {
+                // Not a value under any name, nor its words a label.
+                for s in &samples {
+                    let as_value = ["", "_total", "_info"]
+                        .iter()
+                        .any(|suffix| s.name == format!("skyzfs_{key}{suffix}"));
+                    assert!(!as_value, "{key} exposed as {}", s.name);
+                    assert!(
+                        text.is_empty() || s.labels.iter().all(|(_, v)| *v != text),
+                        "{key}'s text exposed in {}",
+                        s.name
+                    );
+                }
+            }
+            (kind, value) => panic!("{key}: {kind:?} and {value:?}"),
+        }
+    }
+    // The start token: a label, of a sample whose value is 1.
+    let hex = "a5".repeat(16);
+    let info = sample_of(&samples, "skyzfs_start_info", &[("start", &hex)]).expect("the start");
+    assert_eq!(info.value, "1");
+    assert!(samples.iter().all(|s| s.name != "skyzfs_start"
+        && !s.name.starts_with("skyzfs_start_token")
+        && (s.name != "skyzfs_start_info" || s.value == "1")));
+    assert!(samples.iter().all(|s| !s.value.contains("a5a5")));
+    // No start known: no start line.
+    assert!(exposed(&status, None)
+        .iter()
+        .all(|s| s.name != "skyzfs_start_info"));
+}
+
+/// The bytes PUT (M4.1) under the plan's names and labels (§3, "The new
+/// keys"), with the sample's values.
+#[test]
+fn the_bytes_put_have_the_plans_names_and_labels() {
+    let samples = exposed(&sample(), None);
+    let has = |name: &str, labels: &[(&str, &str)], value: u64| {
+        let found =
+            sample_of(&samples, name, labels).unwrap_or_else(|| panic!("no {name} {labels:?}"));
+        assert_eq!(found.value, value.to_string(), "{name} {labels:?}");
+    };
+    for (i, kind) in PUT_KINDS.iter().enumerate() {
+        let i = i as u64;
+        has("skyzfs_put_bytes_total", &[("kind", kind)], 200 + i);
+        has("skyzfs_committed_bytes_total", &[("kind", kind)], 205 + i);
+        has("skyzfs_last_cut_bytes", &[("kind", kind)], 219 + i);
+    }
+    has("skyzfs_lost_bytes_total", &[("reason", "resent")], 210);
+    has("skyzfs_lost_bytes_total", &[("reason", "cut")], 211);
+    has("skyzfs_abandoned_bytes_total", &[], 212);
+    has("skyzfs_not_a_cut_bytes_total", &[("source", "lease")], 213);
+    has(
+        "skyzfs_not_a_cut_bytes_total",
+        &[("source", "publish")],
+        214,
+    );
+    has(
+        "skyzfs_put_bytes_sdk_extra_total",
+        &[("bucket", "cut")],
+        216,
+    );
+    has(
+        "skyzfs_put_bytes_sdk_extra_total",
+        &[("bucket", "not_a_cut")],
+        217,
+    );
+    has("skyzfs_put_sdk_interceptor", &[], 1);
+    has("skyzfs_last_cut", &[], 218);
+    // And a few of the keys from before, by the rule.
+    has("skyzfs_reads_total", &[], 2);
+    has("skyzfs_held", &[], 8);
+    has("skyzfs_upload_state", &[], 7);
+    has("skyzfs_upload_state_info", &[("value", "committing")], 1);
+    has("skyzfs_cache_hold", &[], 3);
+    has("skyzfs_cache_hold_info", &[("value", "enospc")], 1);
+}
+
+/// The endpoint reads the last status kept with no lock the queue's
+/// thread takes: while the board's own lock is held (a post under way,
+/// for as long as it likes), [`Board::latest`] answers at once. Mutant:
+/// the last status kept with what is posted, under the board's lock
+/// (plant L1).
+#[test]
+fn the_last_status_is_read_without_the_lock_the_queue_thread_takes() {
+    let board = Arc::new(Board::new());
+    assert!(board.latest().is_none());
+    board.keep_latest(sample());
+    let (held_tx, held) = mpsc::channel();
+    let holder = std::thread::spawn({
+        let board = Arc::clone(&board);
+        move || {
+            let _posted = board.lock();
+            held_tx.send(()).expect("told");
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    held.recv().expect("the lock held");
+    let began = Instant::now();
+    let latest = board.latest().expect("kept");
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(*latest, sample());
+    // A newer one replaces it whole.
+    let mut newer = sample();
+    newer.counters.reads = 999;
+    board.keep_latest(newer);
+    assert_eq!(board.latest().expect("kept").counters.reads, 999);
+    assert_eq!(latest.counters.reads, 2, "the reader's copy is its own");
+    holder.join().expect("the holder");
+}
+
+/// The slot at 1936 is reserved (M4.1: `abandoned_held_bytes` was
+/// dropped, its offsets kept): written 0 whatever the uploader counted,
+/// and a value found there is not decoded, printed or exposed; the
+/// fields on either side keep their places.
+///
+/// Plants: a field written into the slot; the slot read into a field; a
+/// key printed or exposed for it.
+#[test]
+fn the_reserved_slot_is_written_0_and_read_by_nothing() {
+    const AT: usize = 1936;
+    let bytes = encode(&sample());
+    assert_eq!(u64_at(&bytes, AT), 0, "written 0");
+    assert_eq!(
+        u64_at(&bytes, AT - 8),
+        214,
+        "not_a_cut_publish_bytes before it"
+    );
+    assert_eq!(
+        u64_at(&bytes, AT + 8),
+        216,
+        "put_bytes_sdk_extra_cut after it"
+    );
+    let mut planted = bytes;
+    planted[AT..AT + 8].copy_from_slice(&0xfeed_u64.to_le_bytes());
+    let read = decode(&planted).expect("a status");
+    assert_eq!(read, sample(), "nothing reads the slot");
+    assert_eq!(encode(&read), bytes, "and it is written 0 again");
+    let lines = report(
+        Some(&located(DeviceState::Live, Whose::Ours)),
+        Some(&read),
+        Noted::Nothing,
+        &[7; 16],
+        5,
+    );
+    assert!(
+        lines.iter().all(|(key, value)| !key.contains("abandoned_held")
+            && value != &0xfeed_u64.to_string()),
+        "{lines:?}"
+    );
+    for (key, value) in keys(&read) {
+        assert!(!key.contains("abandoned_held"), "{key}");
+        assert_ne!(value, Value::Number(0xfeed), "{key}");
+    }
+    assert!(exposed(&read, None)
+        .iter()
+        .all(|s| !s.name.contains("abandoned_held") && s.value != 0xfeed_u64.to_string()));
+    assert_eq!(kind_of("abandoned_held_bytes"), None);
 }

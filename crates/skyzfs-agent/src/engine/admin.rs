@@ -343,6 +343,13 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         }
     }
 
+    /// Whether the agent has told the daemon that a scrub runs (`scrub
+    /// running=yes`) and not `no` since, in this process: the scrub's
+    /// pass-through as the agent last told it (`run`'s metrics, M4.1).
+    pub fn scrub_told(&self) -> bool {
+        self.tending.told_yes_ms.is_some()
+    }
+
     /// Say `scrub running=yes` again where a scrub the agent told runs
     /// and [`SCRUB_TOLD_EVERY`] has passed since it last did, or `no`
     /// where it has ended ([module docs](self), "The scrub's

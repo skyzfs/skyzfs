@@ -556,3 +556,125 @@ fn rebase_keep_local_through_the_binary() {
         format!("rebase --dir {volume} --run-dir {run} --keep-local --abort --yes\n")
     );
 }
+
+/// `run --metrics-socket` bare (M4.1 part B): the socket at `DIR/metrics`
+/// of mode 0600 once the agent has its directory, the rounds' figures on
+/// a `GET /metrics`, and the socket gone at an orderly end.
+#[test]
+fn run_answers_its_figures_on_its_metrics_socket() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let top = tempfile::tempdir().expect("tmp");
+    let (volume, run, dir) = dirs(top.path());
+    let mut child = Command::new(AGENT)
+        .args([
+            "run",
+            "--volume",
+            &volume,
+            "--run",
+            &run,
+            "--device",
+            "/dev/null",
+            "--pool",
+            "tank",
+            "--dir",
+            &dir,
+            "--metrics-socket",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the agent runs");
+    let socket = Path::new(&dir).join("metrics");
+    let scrape = || -> Option<String> {
+        let mut stream = UnixStream::connect(&socket).ok()?;
+        stream.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).ok()?;
+        Some(answer)
+    };
+    let volume_label = fs::canonicalize(&volume)
+        .expect("canonical")
+        .display()
+        .to_string();
+    let round = format!("skyzfs_agent_rounds_total{{volume=\"{volume_label}\"}} 1\n");
+    let failed = format!("skyzfs_agent_last_round_failed{{volume=\"{volume_label}\"}} 1\n");
+    let begun = Instant::now();
+    let mut answer = None;
+    while begun.elapsed() < Duration::from_secs(20) {
+        // No `zpool` here: round 1 fails, and run goes on to round 2 in
+        // a minute, well after this.
+        if let Some(text) = scrape().filter(|text| text.contains(&round)) {
+            answer = Some(text);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let meta = fs::symlink_metadata(&socket);
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let status = child.wait().expect("the agent ends");
+    let answer = answer.expect("round 1's figures within 20 s");
+    assert!(answer.starts_with("HTTP/1.0 200 OK\r\n"), "{answer}");
+    assert!(answer.contains(&failed), "{answer}");
+    let meta = meta.expect("the socket");
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(status.code(), Some(0));
+    assert!(!socket.exists(), "the socket is removed at the end");
+}
+
+/// A metrics endpoint that cannot listen ends `run` at its start, with
+/// exit 1 and no round.
+#[test]
+fn run_whose_metrics_port_is_taken_exits_1() {
+    let top = tempfile::tempdir().expect("tmp");
+    let (volume, run, dir) = dirs(top.path());
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = taken.local_addr().expect("addr").to_string();
+    let args = [
+        "run",
+        "--volume",
+        &volume,
+        "--run",
+        &run,
+        "--device",
+        "/dev/null",
+        "--pool",
+        "tank",
+        "--dir",
+        &dir,
+        "--metrics-listen",
+        &port,
+    ];
+    // An agent that went on would run until told: it is given 20 s.
+    let mut child = Command::new(AGENT)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the agent runs");
+    let begun = std::time::Instant::now();
+    while child.try_wait().expect("wait").is_none()
+        && begun.elapsed() < std::time::Duration::from_secs(20)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let ended = child.try_wait().expect("wait").is_some();
+    if !ended {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().expect("the agent ends");
+    assert!(ended, "run went on: {}", text(&out.stdout));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("metrics"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(text(&out.stdout), "", "no round");
+}
