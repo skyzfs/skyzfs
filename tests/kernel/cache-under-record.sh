@@ -1,0 +1,435 @@
+# shellcheck shell=bash
+# The cache rig's course cunder (M3.8; docs/skyzfs-m3-notes.md, "M3.8:
+# design note", items 3 and 4, and its rig plan, item 7): a bound under
+# the floor is refused at `create` and `clone`, with nothing made; a
+# volume whose bound was valid at create starts all the same once
+# zfs_dirty_data_max has been raised past it, says so in its status
+# (cache_under_floor 1) and on standard error, and serves a workload of
+# more than its bound. cache_under_check.py (handed the course by
+# cache_check.py, the rig's CUT_CHECK) judges what it leaves, by its
+# table CASES. Sourced by cut-record.sh after clone-record.sh, whose
+# seed and helpers it uses; called by name (rec_cunder).
+#
+# 1. The seed (clone_seed): a pool on the complete volume cut-NAME, the
+#    snapshot ct published, the pool exported, the seed's serve stopped
+#    (exit 0, the lease let go) and its device detached.
+# 2. zfs_dirty_data_max lowered to UNDER_D_LOW, so that the least bound
+#    is small enough for the volume (the copies' bound alone is 256 MiB).
+#    No pool is imported while it is low but the course's own, at serve
+#    1, which imports nothing.
+# 3. The runs of CASES (cache_under_check.py) made at the low value, in
+#    its order: create and clone with a bound far under any floor (the
+#    probes: their words name the least bound M of the node), with M - 1
+#    (refused), and with M (made; the create's volume at VOL is the one
+#    served); a clone with no --bound (made, unbounded). Each run keeps
+#    its directory's listing and its files' digests before and after,
+#    the bucket's listing (CUT_S3_LIST) and node B's pins of snap/ct
+#    around it.
+# 4. Serve 1 of the volume at the low value: its status (cache_under_floor
+#    0). Stopped with SIGTERM; the device stays.
+# 5. zfs_dirty_data_max put back to the node's value (the raise: the
+#    floor from it is far above M). The runs made at the raised value:
+#    the clone made at M run again with M (taken as it is, nothing
+#    changed: #241's review), with M + 4096 and with no --bound, and the
+#    unbounded clone with M (each refused with exit 2, naming both
+#    bounds, nothing changed).
+# 6. Serve 2 takes the device over and must come ready; its status
+#    (cache_under_floor 1). The pool is imported, object storage is
+#    taken down (CUT_S3_DOWN), and a writer writes UNDER_WRITE_FACTOR x M
+#    in 4 MiB files rewritten in turn (UNDER_FILES of them, so the pool
+#    does not fill), and goes on, a `zpool sync` and a status after each
+#    file, until the status says the volume went past its bound by the
+#    count (cache_overshoot_max above 0: what the count's pin needs; a
+#    cache_past_bound with no overshoot is not that), or
+#    UNDER_PAST_S after the store went down (then work.tsv says `past
+#    no` and the count's pin is the rig's ERROR): ZFS uses again the
+#    blocks it freed, so 2 x M written is not M of the image (run
+#    48887204490: 292 MB of the image on 26.04-arm under a bound of 320
+#    MB). All within UNDER_WORK_S; then the status and `zpool
+#    status -p` (with the store still down, or, where the work brought
+#    it back, after it came back), the store brought back where it is
+#    still down (CUT_S3_UP), the export and the uploader's rest. end()
+#    stops serve 2. The store is down for the work because a pass evicts what a
+#    committed cut holds (M3.8 step 4, the design note's item 1, point
+#    3): while the uploads commit, the passes keep the volume within its
+#    bound and the course would show nothing past it. With no commit,
+#    every region the writer touches is written since the last committed
+#    cut, none of it may be evicted, and once those regions pass the
+#    image's share the writes go past the bound by the fallback (point
+#    8, check 4.2): what the count's pin needs. Reads of absent blocks
+#    wait for the store (design §5.1); should the writer not have ended
+#    UNDER_DOWN_S after the store went down, the store is brought back
+#    then and work.tsv says so (store back N), and the status that
+#    follows is read with the store back; writes held are still the
+#    verdict at UNDER_WORK_S, a deadline in seconds from the store's
+#    going down that the time the store takes to come back does not
+#    move.
+#
+# Its files are in DIR/u:
+# - size.txt: the volume's size; dirty-0.txt, dirty-low.txt and
+#   dirty-raised.txt: zfs_dirty_data_max as the module read it before,
+#   once lowered and once put back;
+# - run-LABEL.{args,out,err,rc}: each run (args: the command, the bound
+#   or none, the directory, the volume); run-LABEL.before and
+#   run-LABEL.dir: the directory's listing before and after (`absent`
+#   where there was none); run-LABEL.sum.{before,after}: its files'
+#   SHA-256;
+#   bucket-LABEL.{before,after} with .rc and .err: the bucket's listing;
+#   pins-LABEL.{before,after}: node B's pins of snap/ct;
+#   run-LABEL.skipped: why a run was not made;
+# - start-K.txt (ready, `ended STATUS` or none), status-K.txt and
+#   serve-K.log: serve K;
+# - work.tsv (written, rc, ended yes|limit, seconds, and store: `down`
+#   where the writer ended with the store down, `back N` where it was
+#   brought back N s into the work; past: yes where the status said the
+#   volume went past its bound, no where UNDER_PAST_S came first, - where
+#   the writer did not get to ask; past_s: the second, from the store's
+#   going down, at which the status said past, - where it did not;
+#   checks: the statuses the writer read from BYTES on; files: the files
+#   written, of live_files rewritten in turn), work-status.txt (the figures of the
+#   last status the writer read), work.log, store.tsv (down or up and
+#   the course's second, one a line) and store.log, status-work.txt,
+#   pool-status.txt, end-status.txt (the drain);
+# - sizes-a.txt, status-sizes.txt, sizes-b.txt (under_at_rest): the
+#   lengths of the volume's copies.img, present.map and intent.map, a
+#   status, and the lengths again;
+# - the seed's files, as clone_seed leaves them; verdicts.tsv.
+#
+# The names this file uses that cut-record.sh, cache-record.sh,
+# clone-record.sh and bound-record.sh set are not visible to the linter
+# here.
+# shellcheck disable=SC2034,SC2153,SC2329
+
+# --- The daemon's names, as M3.8 step 1 built them (#241); the status
+# key is step 2's, as the design note names it. Fix them here and the
+# words in cache_under_check.py together. ---
+# The option of create and clone that gives the bound, in bytes.
+UNDER_OPT=--bound
+# The module parameter the floor is 3 times.
+UNDER_PARAM=zfs_dirty_data_max
+# The status's key, read until it is there (status-K.txt).
+UNDER_KEY=cache_under_floor
+# The refusal's last sentence but one, which names the least bound: sed
+# on the words with their whitespace made single spaces.
+UNDER_GIVE_SED='s/.*Give --bound \([0-9][0-9]*\) or more.*/\1/p'
+
+# --- The course's own figures. ---
+# zfs_dirty_data_max while the volume is made: a floor of 48 MiB.
+UNDER_D_LOW=${CUT_UNDER_D_LOW:-$((16 << 20))}
+# The probes' bound: under any floor.
+UNDER_PROBE=4096
+# The runs, in cache_under_check.py's CASES order:
+# LABEL:COMMAND:RULE:WHEN:OF, OF the run whose clone it runs again (- for
+# none). RULE: probe, least-1, least, least+4096 or none (no --bound).
+UNDER_CASES="crprobe:create:probe:low:- clprobe:clone:probe:low:- clunder:clone:least-1:low:- clat:clone:least:low:- clfree:clone:none:low:- crunder:create:least-1:low:- crat:create:least:low:- clagain:clone:least:raised:clat clother:clone:least+4096:raised:clat clnone:clone:none:raised:clat clextra:clone:least:raised:clfree"
+UNDER_WRITE_FACTOR=${CUT_UNDER_WRITE_FACTOR:-2}
+UNDER_FILES=16
+UNDER_WORK_S=${CUT_UNDER_WORK_S:-900}
+# The writer asks for more past UNDER_WRITE_FACTOR x M until this many
+# seconds after the store went down, and no longer: under UNDER_WORK_S,
+# so that a writer that only went on for the status ends before the
+# limit of writes held.
+UNDER_PAST_S=${CUT_UNDER_PAST_S:-720}
+# How long the store stays down while the writer has not ended.
+UNDER_DOWN_S=${CUT_UNDER_DOWN_S:-300}
+UNDER_READY_S=120
+# How long under_at_rest waits between the lengths and the status: the
+# status is posted as the queue turns, at least once a second.
+UNDER_REST_S=2
+# The command that lists the bucket, one entry a line (the workflow's:
+# MinIO's data directory of the bucket, through docker cp).
+S3_LIST=${CUT_S3_LIST:-}
+for r in $RECS; do
+    [ "$r" = cunder ] || continue
+    [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
+    [ -n "$S3_DOWN" ] && [ -n "$S3_UP" ] || { echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64; }
+done
+
+# FILE: the bucket's listing into DIR/u/FILE, sorted, with FILE.rc; with
+# no CUT_S3_LIST, FILE.rc says 127 and the check reads it as the rig's
+# error.
+under_bucket() {
+    local rc=0
+    if [ -z "$S3_LIST" ]; then
+        echo "no CUT_S3_LIST" > "$CDIR/$1.err"; : > "$CDIR/$1"; echo 127 > "$CDIR/$1.rc"; return 0
+    fi
+    lim 600 bash -c "$S3_LIST" 2> "$CDIR/$1.err" | LC_ALL=C sort > "$CDIR/$1" || rc=$?
+    echo "$rc" > "$CDIR/$1.rc"
+}
+# DIR -> its listing, or `absent`.
+under_ls() { if [ -e "$1" ]; then ls -A "$1"; else echo absent; fi; }
+# DIR -> the SHA-256 of each file in it, by name, or `absent`.
+under_sums() {
+    if [ -d "$1" ]; then (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --); else echo absent; fi
+}
+# FILE: node B's pins of snap/ct of cut-NAME into DIR/u/FILE.
+under_pins() {
+    nodeb pins --ref "snap/$CLONE_T" > "$CDIR/$1" 2>&1 || rig_error "node B's pins failed: $(tail -n 2 "$CDIR/$1")"
+}
+# LABEL COMMAND BOUND DIR VOLUME: create (a cache volume of cut-NAME's
+# head) or clone (of ct, as VOLUME) into DIR with the bound (none: no
+# --bound), and what was there around it.
+under_run() {
+    local label=$1 cmd=$2 bound=$3 dir=$4 vol=$5 rc=0 opt=()
+    [ "$bound" = none ] || opt=("$UNDER_OPT" "$bound")
+    printf '%s\n' "$cmd" "$bound" "$dir" "$vol" > "$CDIR/run-$label.args"
+    under_ls "$dir" > "$CDIR/run-$label.before"
+    under_sums "$dir" > "$CDIR/run-$label.sum.before"
+    under_bucket "bucket-$label.before"
+    under_pins "pins-$label.before"
+    case $cmd in
+    create)
+        timeout 180 "$SKYZFSD" create --dir "$dir" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
+            --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "$vol" "${CACHE_CREATE[@]}" \
+            "${opt[@]}" > "$CDIR/run-$label.out" 2> "$CDIR/run-$label.err" || rc=$? ;;
+    clone)
+        timeout 180 "$SKYZFSD" clone --dir "$dir" --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" \
+            --volume "$vol" --from "cut-$NAME" --snapshot "$CLONE_T" --run-dir "$RUN" \
+            "${opt[@]}" > "$CDIR/run-$label.out" 2> "$CDIR/run-$label.err" || rc=$? ;;
+    *) rig_error "no command $cmd for $label" ;;
+    esac
+    echo "$rc" > "$CDIR/run-$label.rc"
+    under_ls "$dir" > "$CDIR/run-$label.dir"
+    under_sums "$dir" > "$CDIR/run-$label.sum.after"
+    under_bucket "bucket-$label.after"
+    under_pins "pins-$label.after"
+    log "$NAME: $cmd ${opt[*]:-(no bound)} ($label) ended $rc: $(tail -n 1 "$CDIR/run-$label.err" "$CDIR/run-$label.out" | tr '\n' ' ')"
+}
+# LABEL -> the least bound its words name, or nothing.
+under_give() {
+    cat "$CDIR/run-$1.out" "$CDIR/run-$1.err" 2>/dev/null | tr -s ' \t\n' ' ' | sed -n "$UNDER_GIVE_SED" | head -n 1
+}
+# LABEL WHY: a run not made.
+under_skip() { echo "$2" > "$CDIR/run-$1.skipped"; log "$NAME: $1 not run: $2"; }
+# WHEN: each run of UNDER_CASES made at WHEN (low or raised), its bound
+# from its command's probe. The create at the least makes the volume at
+# VOL; any other run is in WORK/u-LABEL (a clone as clu-LABEL-NAME), or,
+# where it runs OF's clone again, in OF's directory with OF's volume. A
+# run of a clone that was not made, or with no least named, is not made.
+under_runs() {
+    local c label cmd rule when of least bound dir vol
+    for c in $UNDER_CASES; do
+        IFS=: read -r label cmd rule when of <<< "$c"
+        [ "$when" = "$1" ] || continue
+        if [ "$of" = - ]; then
+            dir=$WORK/u-$label; vol=clu-$label-$NAME
+            [ "$cmd" = clone ] || vol=cut-$NAME
+            [ "$label" != crat ] || dir=$VOL
+            rm -rf "${dir:?}"
+        else
+            dir=$WORK/u-$of; vol=clu-$of-$NAME
+            if [ "$(cat "$CDIR/run-$of.rc" 2>/dev/null)" != 0 ]; then
+                under_skip "$label" "$of, whose clone it runs again, was not made"; continue
+            fi
+        fi
+        case $rule in
+        probe) bound=$UNDER_PROBE ;;
+        none) bound=none ;;
+        least|least-1|least+4096)
+            least=$(under_give "$([ "$cmd" = create ] && echo crprobe || echo clprobe)")
+            if [ -z "$least" ]; then under_skip "$label" "the probe's words of $cmd named no least bound"; continue; fi
+            case $rule in
+            least) bound=$least ;;
+            least-1) bound=$((least - 1)) ;;
+            *) bound=$((least + 4096)) ;;
+            esac ;;
+        *) rig_error "no rule $rule for $label" ;;
+        esac
+        under_run "$label" "$cmd" "$bound" "$dir" "$vol"
+    done
+}
+# K: serve K of VOL; start-K.txt says ready, `ended STATUS` (it ended
+# before it was ready) or none (not ready in UNDER_READY_S); 1 unless
+# ready. Its status once ready, read until it has UNDER_KEY (10 s at
+# most), into status-K.txt.
+under_serve() {
+    local k=$1 _i _j kind="" st
+    SERVE_LOG=$CDIR/serve-$k.log
+    : > "$VOL.ready"; : > "$SERVE_LOG"
+    "$SKYZFSD" serve --dir "$VOL" --run-dir "$RUN" --request-log "$RDIR/requests.tsv" > "$VOL.ready" 2> "$SERVE_LOG" &
+    SERVE_PID=$!; DEV=""
+    for _i in $(seq 1 $((UNDER_READY_S * 4))); do
+        DEV=$(sed -n 's/^ready \(\/dev\/ublkb[0-9]*\)$/\1/p' "$VOL.ready" | head -n 1)
+        kind=$(sed -n 's/.*serving device [0-9]* (\(taken over\|added\)).*/\1/p' "$SERVE_LOG" | head -n 1)
+        if [ -n "$DEV" ] && [ -b "$DEV" ] && [ -n "$kind" ]; then
+            echo ready > "$CDIR/start-$k.txt"
+            log "$NAME: serve $k on $DEV, the device $kind"
+            for _j in $(seq 1 40); do
+                timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$CDIR/status-$k.txt" 2>&1 \
+                    && grep -q "^$UNDER_KEY " "$CDIR/status-$k.txt" && break
+                sleep 0.25
+            done
+            return 0
+        fi
+        if ! kill -0 "$SERVE_PID" 2>/dev/null; then
+            st=unknown
+            if serve_end 1; then st=$SERVE_RC; fi
+            SERVE_PID=""
+            echo "ended $st" > "$CDIR/start-$k.txt"
+            log "$NAME: serve $k ended (status $st) before it was ready: $(tail -n 2 "$SERVE_LOG")"
+            return 1
+        fi
+        sleep 0.25
+    done
+    echo none > "$CDIR/start-$k.txt"
+    kill -TERM "$SERVE_PID" 2>/dev/null
+    serve_end 30 || { kill -9 "$SERVE_PID" 2>/dev/null; serve_end 10 || true; }
+    SERVE_PID=""
+    return 1
+}
+# down|up: object storage taken down (CUT_S3_DOWN) or brought back
+# (CUT_S3_UP; nothing where it is not down), and the course's second in
+# store.tsv. The cleanup (end) brings back a store left down.
+under_store() {
+    case $1 in
+    down)
+        S3_IS_DOWN=1
+        bash -c "$S3_DOWN" >> "$CDIR/store.log" 2>&1 || rig_error "CUT_S3_DOWN failed: $(tail -n 2 "$CDIR/store.log")" ;;
+    up)
+        [ -n "$S3_IS_DOWN" ] || return 0
+        bash -c "$S3_UP" >> "$CDIR/store.log" 2>&1 || rig_error "CUT_S3_UP failed: $(tail -n 2 "$CDIR/store.log")"
+        S3_IS_DOWN="" ;;
+    *) rig_error "no store step $1" ;;
+    esac
+    printf '%s\t%s\n' "$1" "$SECONDS" >> "$CDIR/store.tsv"
+}
+# Whether the status says the volume went past its bound by the count:
+# cache_overshoot_max above 0, the condition of the count's pin
+# (cache_under_check.py's judge_count). cache_past_bound alone is not:
+# the fallback can be entered with the count back under the bound, and a
+# writer stopped there leaves the count's pin an ERROR. The figures it
+# read in work-status.txt; 1 where the status could not be read.
+under_past() {
+    local st over
+    st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || return 1
+    over=$(sed -n 's/^cache_overshoot_max //p' <<< "$st" | head -n 1)
+    grep -E '^(cache_used_(image|copies|state)|cache_bound|cache_overshoot(_max)?|cache_past_bound) ' <<< "$st" \
+        | tr '\n' ' ' > "$CDIR/work-status.txt"
+    [[ $over =~ ^[0-9]+$ ]] || return 1
+    [ "$over" -gt 0 ]
+}
+# BYTES: object storage taken down, then a writer on the pool that writes
+# at least BYTES, in 4 MiB files rewritten in turn and a sync every
+# eighth, and from BYTES on a sync and a status after each file, until
+# the status says the volume went past its bound or UNDER_PAST_S has
+# passed since the store went down; work.tsv says how it ended. The
+# store is brought back UNDER_DOWN_S after it went down if the writer
+# has not ended by then, and stays down otherwise (the course brings it
+# back). A writer that has not ended UNDER_WORK_S after the store went
+# down is the course's verdict, and the course ends there (the pool
+# cannot be exported under it). The limits are deadlines on the clock
+# and not counts of passes: CUT_S3_UP may take a minute, and a count
+# would move the limit by that much.
+under_work() {
+    local want=$1 t0 deadline past_until how=yes rc=0 store=down
+    [ "$UNDER_PAST_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_PAST_S $UNDER_PAST_S is not under UNDER_WORK_S $UNDER_WORK_S"
+    rm -f "$CDIR/work-written.txt" "$CDIR/work-files.txt" "$CDIR/work-past.txt" "$CDIR/work-status.txt" \
+        "$CDIR/work-past-s.txt" "$CDIR/work-checks.txt"
+    under_store down
+    t0=$SECONDS
+    deadline=$((t0 + UNDER_WORK_S))
+    past_until=$((t0 + UNDER_PAST_S))
+    ( w=0; k=0; checks=0
+      while :; do
+          k=$((k + 1))
+          dd if=/dev/urandom of="$MNT/u$((k % UNDER_FILES))" bs=64K count=64 status=none || exit 3
+          w=$((w + (4 << 20)))
+          echo "$w" > "$CDIR/work-written.txt"
+          echo "$k" > "$CDIR/work-files.txt"
+          if [ "$w" -lt "$want" ]; then
+              [ $((k % 8)) != 0 ] || zpool sync "$POOL" || exit 4
+              continue
+          fi
+          zpool sync "$POOL" || exit 4
+          checks=$((checks + 1)); echo "$checks" > "$CDIR/work-checks.txt"
+          if under_past; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
+          if [ "$SECONDS" -ge "$past_until" ]; then echo no > "$CDIR/work-past.txt"; break; fi
+      done
+      zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
+    WRITER=$!
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        kill -0 "$WRITER" 2>/dev/null || break
+        if [ "$store" = down ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
+            under_store up
+            store="back $((SECONDS - t0))"
+            log "$NAME: the writer had not ended $UNDER_DOWN_S s after the store went down: the store brought back"
+        fi
+        sleep 0.25
+    done
+    if kill -0 "$WRITER" 2>/dev/null; then how=limit; else wait "$WRITER" || rc=$?; fi
+    printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\n' \
+        "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$store" \
+        "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo -)" "$(cat "$CDIR/work-past-s.txt" 2>/dev/null || echo -)" \
+        "$(cat "$CDIR/work-checks.txt" 2>/dev/null || echo 0)" "$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)" \
+        "$UNDER_FILES" > "$CDIR/work.tsv"
+    if [ "$how" = limit ]; then
+        kill -9 "$WRITER" 2>/dev/null
+        cache_verdict workload "the writer had not ended $UNDER_WORK_S s on, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written"
+        rig_error "the writer did not end in $UNDER_WORK_S s: writes held"
+    fi
+    WRITER=""
+}
+# DIR/u/FILE: the lengths of the volume's files that the count's copies
+# and state are (NAME LENGTH, or NAME absent).
+under_sizes() {
+    local f
+    for f in copies.img present.map intent.map; do
+        printf '%s %s\n' "$f" "$(stat -c %s "$VOL/$f" 2>/dev/null || echo absent)"
+    done > "$CDIR/$1"
+}
+# The count against the files at rest: their lengths, a status taken
+# UNDER_REST_S later (the queue posts it as it turns), their lengths
+# again. The check holds the status to them where both agree.
+under_at_rest() {
+    under_sizes sizes-a.txt
+    sleep "$UNDER_REST_S"
+    timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$CDIR/status-sizes.txt" 2>&1 || true
+    under_sizes sizes-b.txt
+}
+# DIR/u/FILE: the value of the parameter now.
+under_dirty() {
+    cat "$ZFS_PARAMS/$UNDER_PARAM" > "$CDIR/$1" 2>&1 || rig_error "reading $ZFS_PARAMS/$UNDER_PARAM failed: $(cat "$CDIR/$1")"
+}
+rec_cunder() {
+    local least served
+    CDIR=$RDIR/u
+    mkdir -p "$CDIR"
+    : > "$CDIR/verdicts.tsv"
+    ON_DAEMON_WRONG=cache_verdict
+    ON_RIG_ERROR=cache_judged
+    echo $((VDEV_MB << 20)) > "$CDIR/size.txt"
+    under_dirty dirty-0.txt
+    clone_seed
+    rm -rf "${WORK:?}"/u-*
+    zfs_tune "$UNDER_PARAM" "$UNDER_D_LOW"
+    under_dirty dirty-low.txt
+    [ "$(cat "$CDIR/dirty-low.txt")" = "$UNDER_D_LOW" ] \
+        || rig_error "$UNDER_PARAM reads $(cat "$CDIR/dirty-low.txt") after it was set to $UNDER_D_LOW"
+    under_runs low
+    # The seed's serve was stopped: from here a serve of the course's
+    # own, or none (end() then stops nothing).
+    DAEMON_GONE=1
+    served=""
+    if [ "$(cat "$CDIR/run-crat.rc" 2>/dev/null)" = 0 ] && under_serve 1; then
+        cache_stop 1
+        served=1
+    fi
+    # The raise: the node's own value, whose floor is far above the
+    # bounds made at the least.
+    zfs_untune
+    under_dirty dirty-raised.txt
+    under_runs raised
+    [ -n "$served" ] || return 0
+    under_serve 2 || return 0
+    DAEMON_GONE=""
+    import_pool
+    least=$(sed -n 2p "$CDIR/run-crat.args")
+    under_work $((least * UNDER_WRITE_FACTOR))
+    timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$CDIR/status-work.txt" 2>&1 || true
+    lim 60 zpool status -p "$POOL" > "$CDIR/pool-status.txt" 2>&1 || true
+    under_store up
+    export_pool
+    drain end-drain.txt idle 1
+    cp "$RDIR/end-drain.txt" "$CDIR/end-status.txt"
+    under_at_rest
+}

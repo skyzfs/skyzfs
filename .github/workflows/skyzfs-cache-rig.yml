@@ -1,0 +1,533 @@
+name: skyzfs-cache-rig
+
+# The cache-volume rig (M3.1c; design §5.3's cache volume and its exact
+# descent). A seed volume S uploads a pool's cuts to an object store
+# (MinIO); its head is copied to the ref rig-base. A cache volume C is
+# made on the remote head (`skyzfsd create ... --cache-of-head`, a
+# test-hooks build) and serves the seed's pool through its base: its
+# files must read as the seed's. C then takes cuts under a writer and
+# uploads them as deltas onto that head. Serve 2 is killed by its hook
+# at one point of a commit (tests/kernel/cache-record.sh): after the
+# first segment PUT (cput), after the pending record is synced and before
+# the commit (cpend), after the swap and before the advance (cswap),
+# after the advance is synced and before the release (cadv), or by the
+# rig after an upload (ckill). Serve 3 goes on, and serve 4, after a
+# SIGTERM stop, reads the base as written (the kills keep the page
+# cache: the sync is #207's power-cut tests' to show).
+# tests/kernel/cache_check.py holds the remote log, the kill's head, the
+# base, what serve 3 found at its start (one pair of figures per point),
+# the status and the delta's size against the rule, and node B restores
+# the last cut and checks every block. The course cnodesc moves the
+# remote head under C (node B's commit, guarded by the row it read) and
+# puts a row naming that commit: C must stop its uploads and its
+# eviction (no_descent) and commit nothing.
+#
+# The clone courses (M3.2, tests/kernel/clone-record.sh, judged by
+# tests/kernel/clone_check.py): a snapshot ct of the seed is published,
+# and `skyzfsd clone` makes a volume a clone of it. clplain serves the
+# clone with the store down (its labels must be present), reads ct's
+# files through it, uploads its first cuts as deltas onto its first
+# commit, and node B imports its head; clkill kills clone at each of its
+# steps and runs it again (with the daemon's `clone --kill-at`; WAITING
+# without it); clrefuse holds the refusals (another volume's name, the
+# source's, no such snapshot, a clone of another snapshot, a manifest of
+# another length or hash, an empty manifest). A daemon with no clone
+# command gives one WAITING line a course and runs nothing.
+#
+# The course cunder (M3.8, tests/kernel/cache-under-record.sh, judged by
+# tests/kernel/cache_under_check.py; in the default list since M3.8
+# step 2, #243): with zfs_dirty_data_max lowered, create and clone
+# with a bound under the
+# least the node allows must be refused (exit 2, the design note's words,
+# no directory, nothing new in the bucket, no pin) and made at the least;
+# the volume made at the least serves at that value (cache_under_floor
+# 0). Once the value is put back, which raises the floor far past the
+# bounds made, the clone made at the least run again with its bound must
+# be taken with nothing changed, and with another bound, none, or a bound
+# on a clone made with none, refused with exit 2 naming both (#241); the
+# volume must start all the same, say cache_under_floor 1 and a line on
+# standard error, and serve a writer of twice its bound. The writer runs
+# with MinIO stopped (CUT_S3_DOWN): while the uploads commit, M3.8 step
+# 4's eviction keeps the volume within its bound, and with none
+# committed nothing written may be evicted, so the fallback takes the
+# writes past the bound. The bucket is
+# listed through MinIO's data directory (CUT_S3_LIST). The pins of what
+# M3.8 step 2 built (cache_under_floor at each start, the figures, the
+# start's line field by field, and the count after the work: the
+# overshoot is the used bytes less the bound, its most a running most,
+# the hold a word; at rest, the copies and the state are the files'
+# lengths and the reserve the floor) are required: a daemon from before
+# step 2 (daemon_ref) fails them.
+#
+# The courses cfull, cfullb and cfullu (M3.8 step 3; in the default list
+# since step 4's eviction and ENOSPC latch, #248;
+# tests/kernel/cache-full-record.sh, judged by
+# tests/kernel/cache_full_check.py): the volume's image on a small ext4
+# filled to the brim, a complete volume, a bounded clone and an
+# unbounded one. The free-space hold, then ENOSPC from a direct write,
+# each held and retried; the next sync succeeds, nothing failed, nothing
+# answered before it was written, every file reads back; the status's
+# words and fields of the hold and serve's lines, each pinned on its own.
+# cfull also runs the agent (bins/skyzfs-agent, built from the daemon's
+# source) on this node with zfs_deadman_failmode continue and panic and
+# with kernel.hung_task_panic 1, each refused, and as it wants it.
+#
+# The course cevict and its control cevictne (M3.8, by
+# name only until it has run stable; tests/kernel/cache-evict-record.sh,
+# judged by tests/kernel/cache_evict_check.py): a cache volume with a
+# bound a little above the least the node allows (zfs_dirty_data_max
+# lowered, as cunder), MinIO up, a writer of three times the bound in
+# 4 MiB files rewritten in turn, then every file read back and the pool
+# scrubbed. Eviction must keep used at or under the bound at every poll,
+# the since-cut regions within the share, the fallback never entered,
+# and the image's passes down to 90 % of the share. The control serves
+# with `serve --plant no-evict` (test hooks; WAITING while the daemon
+# offers no such plant), and must be caught; its serve 2, which takes
+# the device over at the bound with no plant, must lift the hold
+# (takeover_lifts, #257: writes past the bound, none held). cache_evicted and
+# cache_passes wait while the daemon's status has no such key. In cevict
+# (no plant, uploads committing) the bound holds no write, so a write
+# held by the bound and the plant no-wake belong to the later course
+# chold (uploads stopped); in cevictne the plant evicts nothing, the
+# bound holds the writer, and serve 2 takes that hold over.
+#
+# The courses chold and cfloor and their controls (M3.8, by name only
+# until they have run stable; tests/kernel/cache-hold-record.sh, judged
+# by tests/kernel/cache_hold_check.py). chold: the hold with eviction
+# not allowed (design note item 5.1). A cache volume of 1536 MiB at the
+# least bound plus two copies' terms; serve 1 fills and commits the image
+# to 85 % of the share; serve 2 (with the course's plant) takes the
+# device over with MinIO up, so its uploader holds the lease and a check
+# is to come; MinIO is stopped and a writer writes new files until the
+# image is over the bound: a write held by the bound
+# (cache_writes_held_max; a pass with none held and nothing failed is
+# ERROR, and names cache_past_bound where the writes went past the bound
+# instead), MinIO back 2 s after the first held write, every held write
+# let go within 200 ms of the first status that says eviction allowed,
+# the hold no longer than the outage and 15 s (30 s on arm64), used back
+# at the bound with none held within that, every file read back.
+# Rewrites into present blocks never hold (they allocate nothing), so
+# the case needs new blocks. choldhe (`serve --plant hold-error`) is
+# caught by the writer's error or the volume's failure, and is ERROR
+# only where no write was held and nothing failed; choldnw (`--plant
+# no-wake`) is caught by wake on a pass that held.
+# cfloor: the bound at the least, MinIO stopped 12 s (24 s on arm64), a
+# writer as fast as it can: the fallback entered during the outage
+# (cache_past_bound), the overshoot under its most, the since-cut
+# regions never falling while nothing commits, and used back at the
+# bound within 15 s (30 s on arm64) of MinIO's return; cfloornf
+# (`--plant no-fallback`, the bound under the floor) must be caught.
+#
+# The course ckevict (M3.8, by name only until it has run stable;
+# tests/kernel/cache-kevict-record.sh, judged by
+# tests/kernel/cache_kevict_check.py): a cache volume with a bound a
+# little above the least the node allows (zfs_dirty_data_max lowered, as
+# cunder), on a base that is not zeros (the seed's free blocks hold zpool
+# initialize's pattern, its zero chunks are filled). Then for each point
+# of an eviction (mark, page, sync, punch) serve is armed with its own
+# hook (`serve --kill-at-evict POINT:1`, test hooks), its device read
+# whole so that every block is present, a cut made with MinIO stopped,
+# the device read whole by O_DIRECT as the round's record, and MinIO
+# started again: the uploader's check allows eviction, a pass begins and
+# the hook kills serve. Served again, the device is read whole: every
+# block the record's, none zeros where the record has data,
+# the present map's figures consistent, the restart evicting again. The
+# pool imported read-only then reads its files back. The control serves
+# with `--plant punch-first` (a punch before the map's pages) and must be
+# CAUGHT: the restart reads zeros.
+#
+# The course cbar (M3.8 steps 6 and 6b, by name only until it has run
+# stable; tests/kernel/cache-bar-record.sh, judged by
+# tests/kernel/cache_bar_check.py): a cache volume held at its bound as
+# cevictne holds it (`serve --plant no-evict`); a person's `zpool scrub`
+# through the agent (`skyzfs-agent zpool ... -- scrub POOL`) must be
+# refused with exit 13 and the reason, and no scrub begun. Serve 2 (no
+# plant) takes the device over and lets the writes go; the same command
+# then tells the daemon `scrub running=yes` and scrubs: its misses are
+# passed through (cache_scrub 1, cache_passed rising, cache_filled
+# still), every block checked; with no `yes` again the pass-through ends
+# 90 s on (cache_scrub_expired 1, serve's line; the status may say it up
+# to 20 s late). The control, a scrub issued directly and not told, must
+# be CAUGHT: its misses are stored. The keys of status v26 (#264) wait
+# while the daemon's status has none.
+# The course chtags and its control chtagsc (M3.8 item 5, by name only
+# until they have run stable; tests/kernel/cache-tags-record.sh, judged by
+# tests/kernel/cache_tags_check.py): writes held by the bound (serve 2
+# takes the lease, MinIO is stopped, then the pool is imported, so that
+# eviction is not allowed and a check is to come) with ZFS taken to more
+# writes outstanding than the device's depth (zfs_vdev_async_write_max
+# and min_active 1000), and a reader of present blocks meanwhile. The pin:
+# at the depth the daemon sizes (256), no read takes 2 s and no 2 s pass
+# with no read ending while writes are held. Whether ZFS had more writes
+# outstanding than the depth is said (`reached`, INFO when not), not
+# forced. chtagsc (`serve --depth 1`: one held write takes the only
+# tag) must be caught, and is the rig's
+# ERROR where its held writes never took every tag. Postgres under tpcb
+# is not here: that leg is in G2's exit run.
+#
+# The course cstart and its control cstartc (M3.8, #267's start check, by
+# name only until they have run stable; tests/kernel/cache-start-record.sh,
+# judged by tests/kernel/cache_start_check.py): a bounded cache volume
+# restarted with no cut held, three times. With MinIO up eviction must be
+# allowed and a whole read of the device met by passes that evict; with
+# MinIO stopped from the start eviction stays not_told, and is allowed once
+# MinIO is back; after node B commits onto head the restart must say
+# no_descent with the reason "no cut held". cstartc serves the restarts
+# with `--plant no-start-check` and must be CAUGHT by each of those pins.
+# A last restart with MinIO stopped writes twice its share to the device:
+# with no lease there is no check to come, and what the daemon did with
+# those writes is recorded (w_no_lease, INFO), not judged.
+# chtags, chtagsc, cevictne's take-over and ckevict's armed serves restart
+# with no cut as well and serve with that plant where the daemon offers it.
+#
+# The course crebase and its control crebasec (M3.8 Q8, the operator's exit
+# of the stop, by name only; tests/kernel/cache-rebase-record.sh, judged by
+# tests/kernel/cache_rebase_check.py): a cache volume on ext4 and then on
+# XFS (loop file systems of the rig's own) stopped by a commit of node B's
+# (A); `skyzfsd rebase` and `skyzfs-agent rebase` refused with every file
+# of the volume's directory unchanged, serving, locked, detached, with the
+# pool imported (also under another name, by its GUID), suspended or over a
+# deleted device (B); the discard through the agent after a second
+# instance's swap and by the operator after node B's rollback, each read
+# back as head with nothing used and the image punched, its first cut whole
+# onto the approved head; head moved after the approval; a kill after the
+# first swap with and without a rollback (C); `skyzfsd rebase` killed at
+# each of its seven points (R1 to R6, R4 in two), each followed by a start
+# refused with 13 and no device added, another --onto refused, the re-run
+# converging and a run after it refused with 12, and C started after the
+# re-run of the kill between R4's slot pages and its header (D). crebase
+# leaves a suspended pool, so it
+# runs last in its job: dispatch `crebasec crebase`. crebasec runs nothing:
+# no daemon or agent offers a plant for the rebase, and it reads WAITING
+# while none does; the faults are planted in the check's tests.
+#
+# The courses chyd, chydk and chydc (M3.7, hydration and promotion, by name
+# only; tests/kernel/cache-hyd-record.sh, judged by
+# tests/kernel/cache_hyd_check.py), each on a base whose zero chunks are
+# filled (ckevict's seed) and on cache volumes in ext4 and then XFS
+# directories (loop file systems of the rig's own). chyd: `serve
+# --hydrate` on a volume bounded at what hydration needs, with a cut of
+# its own committed and eviction allowed: running to promoted, the blocks the walk fills are those absent
+# at its start, the volume file complete and present.map gone, nothing
+# evicted, the device read whole as the base after the promotion and in a
+# restart served complete, the base's zero blocks read as zeros (the
+# image's holes reported); and a write into a block while the walk's fetch
+# of it waits on a stopped MinIO keeps the written bytes. chydk: `serve
+# --hydrate --kill-at-promote new|rename|sync|remove`: the restart in the
+# same boot serves the volume, every block as the base (new: still cache,
+# every block present, promoted by --hydrate with no fetch; rename and
+# sync: complete, the stale map's line; remove: complete). chydc: on ext4,
+# the walk under `--plant hydrate-evicts`, the write under `--plant
+# hydrate-overwrites` and the kill at new under `--plant
+# promote-map-first`, each CAUGHT only by its own pin (WAITING while the
+# daemon offers no such plant).
+#
+# The courses chydm, chydl and chydu (M3.7, by name only;
+# tests/kernel/cache-hydm-record.sh, cache-hydl-record.sh,
+# cache-hydu-record.sh, judged by cache_hydm_check.py, cache_hydl_check.py
+# and cache_hydu_check.py), on chyd's base and loop file systems. chydm:
+# MinIO stopped mid-walk (ext4, XFS): the status says waiting within 10 s,
+# the local chunks read as head while it is down, writes are taken, the
+# walk asks no more than its eight fetches; MinIO back: running again,
+# promoted, every block filled once, the written blocks kept, the rest
+# head's, in a restart too; on ext4 the same under `--plant
+# hydrate-overwrites`, CAUGHT by the written blocks' pin where an asked
+# write holds head's bytes. chydl: one load (cache_hydl_check.py --load)
+# without --hydrate, at the default rate and at a high one:
+# cache_writes_held_max not higher with the walk, a read miss answered
+# with head's bytes while the walk runs ahead of it, a serve without
+# --hydrate idle; the load's p50/p99 and the walk's own rate are
+# measurements (INFO), never a verdict. chydu: promoted by --hydrate, a
+# cut uploaded in the serve that promoted and another after the restart
+# (complete), each nudge's cut taken (FAILED where none), node B's image
+# of each head the volume's chunk for chunk and, in the label chunks, byte
+# for byte outside the labels, and imported read-only with each nudge
+# file's digest.
+#
+# The courses kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule
+# and kkeep-cost (M3.10, `skyzfsd rebase --keep-local`, by name only;
+# tests/kernel/cache-keep-record.sh, judged by
+# tests/kernel/cache_keep_check.py): a cache volume stopped by node B's
+# commit, its device read whole with its misses passed through, then
+# kept: the dry run's figures, the header after the keep, the device
+# read as before, the pool's files, its snapshot and a scrub, the first
+# cut whole onto the approved head, node B's import (kkeep); blocks that
+# head changed and the volume never held, overwrote, or held as a hole,
+# read as the volume's after the keep and after the passes with no whole
+# cut committed (kkeep-blocks); the keep killed at each of its points,
+# a start refused with 13, the abort before R3 and its refusal past it,
+# the re-run reading as the stop, and K2 failing on demand with the old
+# base deleted (kkeep-kills); every refusal with the directory unchanged
+# byte for byte, no space (18) and ENOSPC inside K2 (kkeep-refuse); head
+# moved after the keep and a rollback after a lost advance (kkeep-rule);
+# and the first cut's cost at 1 and 8 GiB, idle and under a writer
+# (kkeep-cost, INFO only). Each control is a `--plant` of #285's; the
+# agent's own refusals wait for the agent's `--keep-local`. kkeep-kills
+# and kkeep-cost each run in a job of their own (the plan splits the
+# recordings: KEEP_OWN_JOB below), named after the course.
+#
+# Exit 1 is a verdict, exit 2 the rig's own error, 64 a missing kernel
+# feature or a daemon without the uploads. Read the summary's table, not
+# the colour.
+#
+# Runs on a pull request that touches the rig's files, the daemon, its
+# uploader or node B (ubuntu-26.04 and ubuntu-26.04-arm), on a push of
+# the rig's files to a testing branch (ubuntu-26.04), and by dispatch.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
+      recordings:
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne chold choldhe choldnw cfloor cfloornf chtags chtagsc cbar cstart cstartc chyd chydk chydc chydm chydl chydu kkeep kkeep-blocks kkeep-kills kkeep-refuse kkeep-rule kkeep-cost crebasec crebase ckevict"
+        default: ""
+      daemon_ref:
+        description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
+        default: ""
+  pull_request:
+    paths:
+      - tests/kernel/cache*
+      - tests/kernel/test_cache*
+      - tests/kernel/clone*
+      - tests/kernel/test_clone*
+      - tests/kernel/publish_agent.py
+      - tests/kernel/nodeb_check.py
+      - tests/kernel/cut-record.sh
+      # What cut-record.sh sources, and what nodeb_check.py imports.
+      - tests/kernel/agent-record.sh
+      - tests/kernel/restore-record.sh
+      - tests/kernel/bound-record.sh
+      - tests/kernel/cut_ref.py
+      - tests/kernel/replay_check.py
+      - tests/kernel/cut_check.py
+      # cut_check.py imports it at module level (N5 of the review of #211).
+      - tests/kernel/logwrites.py
+      - tests/kernel/cut_summary.py
+      - tests/kernel/cut_watch.py
+      - tests/lib/**
+      # What skyzfs-nodeb and skyzfsd are built from (cargo tree -e normal).
+      - bins/skyzfs-nodeb/**
+      - bins/skyzfsd/**
+      - crates/skyzfs-upload/**
+      - crates/skyzfs-control/**
+      - crates/skyzfs-local/**
+      - crates/skyzfs-fetch/**
+      - crates/skyzfs-ublk/**
+      - crates/skyzfs-ublk-sys/**
+      - crates/skyzfs-blk/**
+      - crates/skyzfs-uberblock/**
+      - crates/skyzfs-mapped/**
+      - crates/skynbd-engine/**
+      - crates/skynbd-refs/**
+      - crates/skynbd-store/**
+      - crates/skynbd-tree/**
+      - crates/skynbd-types/**
+      - crates/skynbd-format/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .github/workflows/skyzfs-cache-rig.yml
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - tests/kernel/cache*
+      - tests/kernel/clone*
+      - .github/workflows/skyzfs-cache-rig.yml
+
+concurrency:
+  group: cache-rig-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the course's and the check's logic (no kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 tests/kernel/test_cache_check.py -v
+      - run: bash tests/kernel/test_cache_record.sh
+      - run: python3 tests/kernel/test_clone_check.py -v
+      - run: bash tests/kernel/test_clone_record.sh
+      - run: python3 tests/kernel/test_cache_under_check.py -v
+      - run: bash tests/kernel/test_cache_under_record.sh
+      - run: python3 tests/kernel/test_cache_full_check.py -v
+      - run: bash tests/kernel/test_cache_full_record.sh
+      - run: python3 tests/kernel/test_cache_hold_check.py -v
+      - run: bash tests/kernel/test_cache_hold_record.sh
+      - run: python3 tests/kernel/test_cache_evict_check.py -v
+      - run: bash tests/kernel/test_cache_evict_record.sh
+      - run: python3 tests/kernel/test_cache_kevict_check.py -v
+      - run: bash tests/kernel/test_cache_kevict_record.sh
+      - run: python3 tests/kernel/test_cache_bar_check.py -v
+      - run: bash tests/kernel/test_cache_bar_record.sh
+      - run: python3 tests/kernel/test_cache_tags_check.py -v
+      - run: bash tests/kernel/test_cache_tags_record.sh
+      - run: python3 tests/kernel/test_cache_start_check.py -v
+      - run: bash tests/kernel/test_cache_start_record.sh
+      - run: python3 tests/kernel/test_cache_rebase_check.py -v
+      - run: bash tests/kernel/test_cache_rebase_record.sh
+      - run: python3 tests/kernel/test_cache_keep_check.py -v
+      - run: bash tests/kernel/test_cache_keep_record.sh
+      - run: python3 tests/kernel/test_cache_hyd_check.py -v
+      - run: bash tests/kernel/test_cache_hyd_record.sh
+      - run: python3 tests/kernel/test_cache_hydm_check.py -v
+      - run: python3 tests/kernel/test_cache_hydl_check.py -v
+      - run: python3 tests/kernel/test_cache_hydu_check.py -v
+      - run: bash tests/kernel/test_cache_hydm_record.sh
+      - run: bash tests/kernel/test_cache_hydl_record.sh
+      - run: bash tests/kernel/test_cache_hydu_record.sh
+
+  plan:
+    name: which jobs
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - id: plan
+        env:
+          IMAGES: ${{ inputs.images || '' }}
+          EVENT: ${{ github.event_name }}
+          RECORDINGS: ${{ inputs.recordings || '' }}
+          # The courses that run in a job of their own, each with its
+          # limit in minutes (kkeep-kills: ten points and K2, a volume
+          # each; kkeep-cost: a second seed of 8 GiB and four keeps; they
+          # took 5 and 12 minutes in runs 49277216808 and 49265771388).
+          KEEP_OWN_JOB: '{"kkeep-kills": 60, "kkeep-cost": 60}'
+        run: |
+          if [ -n "$IMAGES" ]; then i=$IMAGES
+          elif [ "$EVENT" = push ]; then i='["ubuntu-26.04"]'
+          else i='["ubuntu-26.04","ubuntu-26.04-arm"]'
+          fi
+          python3 -c 'import json, sys
+          v = json.loads(sys.argv[1])
+          ok = {"ubuntu-26.04", "ubuntu-24.04", "ubuntu-26.04-arm", "ubuntu-24.04-arm"}
+          assert isinstance(v, list) and v and len(set(v)) == len(v) and all(x in ok for x in v), v' "$i"
+          echo "images=$i" >> "$GITHUB_OUTPUT"
+          # One job an image for the recordings given (or the default
+          # list), and one an image for each course of KEEP_OWN_JOB given;
+          # the default list's job is not run where every course given
+          # has a job of its own.
+          python3 -c 'import json, os, sys
+          images, own = json.loads(sys.argv[1]), json.loads(os.environ["KEEP_OWN_JOB"])
+          given = os.environ["RECORDINGS"].split()
+          rest = [r for r in given if r not in own]
+          jobs = []
+          for image in images:
+              if not given or rest:
+                  jobs.append({"image": image, "set": "main", "recs": " ".join(rest), "minutes": 120})
+              for r in given:
+                  if r in own:
+                      jobs.append({"image": image, "set": r, "recs": r, "minutes": own[r]})
+          print("jobs=" + json.dumps(jobs))' "$i" >> "$GITHUB_OUTPUT"
+
+  record:
+    name: cache volume, ${{ matrix.image }}${{ matrix.set != 'main' && format(', {0}', matrix.set) || '' }}
+    needs: plan
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Install ZFS and the ublk driver
+        run: |
+          . tests/lib/net-try.sh
+          mkdir -p cache-out
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup python3-numpy xfsprogs libdevmapper-dev libudev-dev libclang-dev' > cache-out/setup-apt.log 2>&1; then
+            tail -n 40 cache-out/setup-apt.log
+            { echo "## Cache rig: the rig's own error, not a verdict"; echo
+              echo "Installing the packages failed in $NET_TRIES tries: $(net_why cache-out/setup-apt.log)"; } > cache-out/summary.md
+            exit 2
+          fi
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe zfs
+          if ! sudo modprobe ublk_drv; then
+            { echo "## Cache rig: the rig's own error, not a verdict"; echo
+              echo "No ublk driver on this kernel ($(uname -r))."; } > cache-out/summary.md
+            exit 2
+          fi
+          uname -r; sudo zfs version
+      # pgsty/minio, pinned as in the cut rig's upload stage.
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+          for _ in $(seq 1 60); do
+            curl -sf http://127.0.0.1:9000/minio/health/live && exit 0 || sleep 1
+          done
+          { echo "## Cache rig: the rig's own error, not a verdict"; echo
+            echo "MinIO did not answer in 60 s."; docker logs minio 2>&1 | tail -n 20; } > cache-out/summary.md
+          exit 2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cut-daemon-${{ matrix.image }}
+      # The agent (cfull's refusals, M3.8 step 3) from the daemon's source.
+      - name: Build skyzfsd with its test hooks, and the agent
+        env:
+          DAEMON_REF: ${{ inputs.daemon_ref || '' }}
+        run: |
+          if [ -z "$DAEMON_REF" ]; then
+            cargo build --release --locked -p skyzfsd --features test-hooks
+            cargo build --release --locked -p skyzfs-agent-cli
+            echo "SKYZFSD=$PWD/target/release/skyzfsd" >> "$GITHUB_ENV"
+            echo "SKYZFS_AGENT=$PWD/target/release/skyzfs-agent" >> "$GITHUB_ENV"
+          else
+            [[ $DAEMON_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::daemon_ref is a commit's 40 hex digits: '$DAEMON_REF'"; exit 64; }
+            git fetch --no-tags --depth=1 origin "$DAEMON_REF"
+            git worktree add --detach "$RUNNER_TEMP/daemon-src" "$DAEMON_REF"
+            (cd "$RUNNER_TEMP/daemon-src" && cargo build --release --locked -p skyzfsd --features test-hooks)
+            (cd "$RUNNER_TEMP/daemon-src" && cargo build --release --locked -p skyzfs-agent-cli)
+            echo "SKYZFSD=$RUNNER_TEMP/daemon-src/target/release/skyzfsd" >> "$GITHUB_ENV"
+            echo "SKYZFS_AGENT=$RUNNER_TEMP/daemon-src/target/release/skyzfs-agent" >> "$GITHUB_ENV"
+            { echo "## The daemon"; echo; echo "Built from $DAEMON_REF (input daemon_ref), not the checkout."; echo; } \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build skyzfs-nodeb
+        run: cargo build --locked -p skyzfs-nodeb
+      - name: Seed, cache volume, kill at each point, clones, node B
+        env:
+          RECORDINGS: ${{ matrix.recs }}
+          DAEMON_REF: ${{ inputs.daemon_ref || '' }}
+        run: |
+          read -r -a recs <<< "${RECORDINGS:-cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu}"
+          # A daemon built from daemon_ref may be older than clone: only then
+          # may the clone courses say WAITING (the review of #219, D2).
+          sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
+            CUT_CLONE_MAY_WAIT="${DAEMON_REF:+1}" CUT_AGENT="$SKYZFS_AGENT" \
+            CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
+            SKZ_S3_ENDPOINT=http://127.0.0.1:9000 \
+            SKZ_S3_BUCKET="skyzfs-cache-${{ github.run_id }}-${{ github.run_attempt }}" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+            CUT_S3_DOWN="docker stop minio" \
+            CUT_S3_LIST='docker cp "minio:/data/$SKZ_S3_BUCKET" - | tar -tf -' \
+            CUT_S3_UP='docker start minio && end=$((SECONDS + 60)) && while [ "$SECONDS" -lt "$end" ]; do curl -sf -m 2 -o /dev/null http://127.0.0.1:9000/minio/health/live && exit 0; sleep 0.5; done; echo "MinIO did not answer 60 s after docker start" >&2; exit 1' \
+            CUT_CHECK="python3 -I $PWD/tests/kernel/cache_check.py" \
+            bash tests/kernel/cut-record.sh "$PWD/cache-out" /mnt/skz-cut "${recs[@]}"
+      - name: Summary
+        if: always()
+        run: |
+          sudo chmod -R a+rX cache-out 2>/dev/null || true
+          if [ -s cache-out/summary.md ]; then cat cache-out/summary.md >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          python3 tests/kernel/cut_summary.py cache-out "${{ matrix.image }}" "Cache rig (M3.1c)" >> "$GITHUB_STEP_SUMMARY" \
+            || echo "The rig did not get as far as a summary." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: cache-rig-${{ matrix.image }}${{ matrix.set != 'main' && format('-{0}', matrix.set) || '' }}
+          path: |
+            cache-out/
+            !cache-out/**/w-*/clone.img
+            !cache-out/**/w-*/log.img
+            !cache-out/**/w-*/dev
+          retention-days: 90

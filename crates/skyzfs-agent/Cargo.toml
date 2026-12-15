@@ -1,0 +1,31 @@
+[package]
+name = "skyzfs-agent"
+description = "The SkyZFS node agent: snapshots a pool on a served volume and has the daemon publish them (design §5.2, §5.4; M2.6)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+# Kills a timed-out command's process group (`host`).
+rustix = { version = "1", features = ["fs", "process", "time"] }
+skyzfs-control = { workspace = true }
+# The clone's labels and the configuration the GUID tool reads (M3.5).
+skyzfs-nvlist = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The recorded pools' records (`tests/fixtures/pools`), which are gzipped.
+flate2 = { workspace = true }
+# The ring's size, for the bound on the syncs after a rewind import
+# (`engine::SYNC_PAST_MAX`); the agent links nothing of the daemon.
+skyzfs-uberblock = { workspace = true }
+tempfile = { workspace = true }
+# The daemon's status file, written by the daemon's own code, against
+# which `hold` reads its fields (M3.8, step 6); the agent links nothing
+# of the daemon.
+skyzfs-ublk = { workspace = true }

@@ -1,0 +1,159 @@
+name: skyzfs-m39-restore
+
+# M3.9's exit run, the restore courses (design §9, M3's first two
+# criteria). One job per image runs tests/kernel/m39-restore.sh (its
+# header says what each leg does) and tests/kernel/m39_restore.py judges:
+#  - crst: `skyzfs-agent restore` (the product restore path) on a cold
+#    cache, volumes of 4, 16 and 64 GiB, 5 repetitions each at a 10 ms
+#    and a 0 ms origin (netem on MinIO, tests/bench/minio.sh delay). Pin:
+#    every repetition at 10 ms mounted and a file of it read within 30 s.
+#    The 0 ms legs, the blocks fetched and the import's time are INFO.
+#  - chhalf: half the hydrated tpcb throughput within 5 min at 10 ms. The
+#    reference is tpcb on the source served complete at 0 ms, a bracket
+#    before and one after the cold legs (no verdict where they differ by
+#    more than 10%); the cold leg restores with --hydrate=128 and passes
+#    where a 30 s rolling mean of its tps reaches half the reference by
+#    t=300 s from the restore's start and the mean at t=300 s is still at
+#    least half. The leg with no --hydrate is INFO; other rates are
+#    chsweep's.
+#    On a 64 GiB volume, or 16 GiB where the disk cannot hold a promoted
+#    64 GiB image (the summary says so, with the free bytes).
+#  - chsweep (env M39R_COURSES=chsweep): chhalf's method with one cold
+#    leg per rate of M39R_SWEEP_RATES (64,128,256 by default): the
+#    half-time, the 30 s mean at t=300 s, the promotion, the walk's rate,
+#    the transactions' latency while the walk runs and after, and the
+#    status's counters of the walk held and reads waiting. INFO for its
+#    throughput only: a leg whose restore ended non-zero, whose file was
+#    not read, or whose pgbench failed is FAILED.
+# Exit 1 is a verdict against the daemon, exit 2 the rig's own error;
+# NO VERDICT ends 0: read the summary's tables, not the colour.
+#
+# Dispatch only (its first runs came from a push, which a workflow that
+# has never run needs before it can be dispatched from a branch).
+# Nothing cancels a run: each is a group of its own.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
+      env:
+        description: "variables for the script, NAME=VALUE separated by spaces (M39R_COURSES=crst,chhalf,chsweep M39R_SWEEP_RATES=64,128,256 M39R_HH_GB=64 ...)"
+        default: ""
+
+concurrency:
+  group: m39-restore-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the judge's rules (no kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 tests/kernel/test_m39_restore.py -v
+      - run: shellcheck tests/kernel/m39-restore.sh
+
+  restore:
+    name: M3.9 restore courses, ${{ matrix.image }}
+    needs: unit
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04","ubuntu-26.04-arm"]') }}
+    env:
+      RIG_ENV: ${{ inputs.env || '' }}
+      OUT: ${{ github.workspace }}/restore-out
+      BUCKET: skyzfs-m39r-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the inputs, the machine as it came
+        run: |
+          [[ $RIG_ENV =~ ^([A-Z][A-Z0-9_]*=[0-9A-Za-z.,_-]+( |$))*$ ]] || { echo "::error::env is NAME=VALUE separated by spaces: '$RIG_ENV'"; exit 64; }
+          mkdir -p "$OUT"
+          { echo "## as it came"; nproc; free -b; df -B1 /; df -B1 /mnt 2>/dev/null || true; lsblk 2>/dev/null || true; } > "$OUT/machine-start.txt"
+          cat "$OUT/machine-start.txt"
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          { echo "## after the reclaim"; df -B1 /; } | tee -a "$OUT/machine-start.txt"
+      - name: Install ZFS, the ublk driver, postgres and the tool's build packages
+        run: |
+          . tests/lib/net-try.sh
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup postgresql postgresql-contrib libdevmapper-dev libudev-dev libclang-dev build-essential libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev curl file iproute2' > "$OUT/setup-apt.log" 2>&1; then
+            tail -n 40 "$OUT/setup-apt.log"
+            echo "**Exit 2**: installing the packages failed in $NET_TRIES tries: $(net_why "$OUT/setup-apt.log")" >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo systemctl stop postgresql 2>/dev/null || true
+          sudo modprobe zfs
+          if ! sudo modprobe ublk_drv; then
+            echo "**Exit 2**: no ublk driver on this kernel ($(uname -r))." >> "$GITHUB_STEP_SUMMARY"; exit 2
+          fi
+          if ! sudo modprobe sch_netem; then
+            echo "**Exit 2**: no sch_netem on this kernel ($(uname -r)): no origin delay." >> "$GITHUB_STEP_SUMMARY"; exit 2
+          fi
+          uname -r; sudo zfs version
+      - name: Build the GUID tool
+        run: |
+          b="$RUNNER_TEMP/reguid-build"
+          if ! bash contrib/skyzfs-reguid/build.sh "$b" > "$OUT/tool-build.txt" 2>&1 || [ ! -x "$b/skyzfs-reguid" ]; then
+            tail -n 40 "$OUT/tool-build.txt"
+            echo "**Exit 2**: the GUID tool did not build (tool-build.txt)." >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          echo "REGUID=$b/skyzfs-reguid" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cut-daemon-${{ matrix.image }}
+      - name: Build skyzfsd, the agent and the launcher
+        run: |
+          cargo build --release --locked -p skyzfsd
+          cargo build --release --locked -p skyzfs-agent-cli
+          cargo build --release --locked -p skyzfs-reguid-launch
+          { echo "SKYZFSD=$PWD/target/release/skyzfsd"
+            echo "AGENT_BIN=$PWD/target/release/skyzfs-agent"
+            echo "LAUNCHER=$PWD/target/release/skyzfs-reguid-launch"; } >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$OUT/commit.txt"
+      - name: MinIO
+        run: |
+          bash tests/bench/minio.sh up "$RUNNER_TEMP/minio-data" "$BUCKET" || {
+            echo "**Exit 2**: MinIO did not come up (the rig's own error)." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
+      - name: The courses
+        timeout-minutes: 150
+        run: |
+          # shellcheck disable=SC2086  # NAME=VALUE words
+          sudo env SKYZFSD="$SKYZFSD" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \
+            M39_BUCKET="$BUCKET" M39_MINIO_DIR="$RUNNER_TEMP/minio-data" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
+            $RIG_ENV bash tests/kernel/m39-restore.sh "$OUT" /var/lib/skz-m39r
+      - name: Judge
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$OUT" 2>/dev/null || true
+          {
+            echo "Image ${{ matrix.image }}, commit $(cat "$OUT/commit.txt" 2>/dev/null), env \`${RIG_ENV:-none}\`"
+            echo
+            grep -E '^(nproc|MemTotal|df|machine|kernel|zfs_param zfs_dirty_data_max|arc_max_mib)' "$OUT/facts.txt" 2>/dev/null | sed 's/^/    /'
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 -I tests/kernel/m39_restore.py judge "$OUT" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Stop MinIO
+        if: always()
+        run: bash tests/bench/minio.sh down "$RUNNER_TEMP/minio-data" || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: m39-restore-${{ matrix.image }}
+          path: restore-out/
+          retention-days: 90

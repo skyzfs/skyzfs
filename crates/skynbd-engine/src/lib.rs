@@ -34,7 +34,7 @@ use bytes::{Bytes, BytesMut};
 use skynbd_format::{
     CloneBase, Codec, Commit, CommitKind, Node, SnapKind, SnapshotManifest, Superblock,
 };
-use skynbd_refs::{CasOutcome, RefStore, RefValue};
+use skynbd_refs::{CasOutcome, RefOp, RefStore, RefValue, TxnOutcome};
 use skynbd_store::ObjectStore;
 use skynbd_tree::ExtentMap;
 use skynbd_types::{
@@ -107,6 +107,16 @@ pub enum EngineError {
     PreparedNotFound(String),
     #[error("corrupt volume state: {0}")]
     Corrupt(String),
+    /// An op given to [`Engine::commit_with`] did not hold (a `MetaCas`
+    /// whose row differs, a `CasRef` whose ref moved): `op_index` is its
+    /// index among those ops. Nothing landed, and the engine keeps its
+    /// writes and its group for the commit made again.
+    #[error("commit refused: op {op_index} of its transaction did not hold")]
+    OpConflict { op_index: usize },
+    /// [`Engine::clone_volume_new`] found a superblock or a clone base of
+    /// the volume that another creation wrote: nothing was written.
+    #[error("the volume exists: {0}")]
+    VolumeExists(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -115,8 +125,17 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 pub struct EngineConfig {
     /// Seal threshold for the open segment (design D2).
     pub segment_max_bytes: u64,
-    /// Logical shard size (design D3). Tests shrink this to force
-    /// multi-shard commits.
+    /// Logical shard size (design D3), chosen at create and recorded in
+    /// the superblock: an engine that opens a volume adopts the volume's,
+    /// whatever this says. A nonzero multiple of the sector. Tests shrink
+    /// this to force multi-shard commits.
+    ///
+    /// A shard's tree holds at most [`MAX_SHARD_EXTENTS`] extents today
+    /// (one level of internal nodes; deeper trees are not built), and a
+    /// commit that would need more fails. A volume written in 4 KiB
+    /// blocks never meets that limit with shards of at most 256 MiB, which
+    /// is why SkyZFS is to create its volumes with 128 MiB shards (decided
+    /// for M2.4).
     pub shard_bytes: u64,
     /// Fence epoch stamped into every commit this engine writes (design
     /// D-M5): the volume's lease epoch at acquisition. Fixed for the
@@ -147,6 +166,15 @@ pub struct EngineConfig {
     /// from the same permits, so the cap holds for the volume's reads
     /// together, not per engine.
     pub read_gets: Option<ReadGets>,
+    /// Whether an open takes its commit's emap (D-M7) when there is one.
+    /// Nothing ties an emap's shard columns to the shard roots' hashes,
+    /// so a shard materialized from one has none of its nodes checked
+    /// (design D8: the read path checks commit and node hashes). `false`
+    /// walks the tree instead, one GET per node as before D-M7, and each
+    /// node is checked. The fetcher of a cache volume opens its base so
+    /// (finding 4 of the review of M3.1b: option (a), which the lead
+    /// chose). Default `true`.
+    pub use_emap: bool,
 }
 
 /// A shared pool of data-GET permits ([`EngineConfig::read_gets`]).
@@ -168,6 +196,12 @@ impl ReadGets {
         )))
     }
 }
+
+/// The most extents one shard's tree holds: an internal node over leaves
+/// of [`skynbd_format::MAX_NODE_ENTRIES`] each. See
+/// [`EngineConfig::shard_bytes`].
+pub const MAX_SHARD_EXTENTS: usize =
+    skynbd_format::MAX_NODE_ENTRIES * skynbd_format::MAX_NODE_ENTRIES;
 
 /// Upper bound for [`EngineConfig::read_fanout`] and
 /// [`EngineConfig::walk_concurrency`]; larger values are clamped.
@@ -220,6 +254,7 @@ impl Default for EngineConfig {
             walk_concurrency: WALK_CONCURRENCY,
             max_read_gets: MAX_READ_GETS,
             read_gets: None,
+            use_emap: true,
         }
     }
 }
@@ -326,6 +361,37 @@ impl Resolver {
         unreachable!("loop returns on last namespace");
     }
 
+    /// The commit named `hash`, whose bytes must hash to its name: a
+    /// commit is content-addressed, and one whose bytes are another's
+    /// is refused as `Corrupt` on every read, not only by fsck (design
+    /// D8: the read path checks commit and node hashes).
+    pub(crate) async fn get_commit<S: ObjectStore>(
+        &self,
+        store: &S,
+        hash: &CommitHash,
+    ) -> Result<Bytes> {
+        let bytes = self.get(store, &|v| keys::commit(v, hash), None).await?;
+        named_by(&bytes, hash, "commit")?;
+        Ok(bytes)
+    }
+
+    /// The tree node named `hash`, checked as [`Resolver::get_commit`]
+    /// checks a commit.
+    pub(crate) async fn get_node<S: ObjectStore>(
+        &self,
+        store: &S,
+        hash: &NodeHash,
+    ) -> Result<Bytes> {
+        // Copied, not borrowed, into the key closure: see `fetch_nodes`
+        // on the `Send` bound of the walk.
+        let hash = *hash;
+        let bytes = self
+            .get(store, &move |v| keys::node(v, &hash), None)
+            .await?;
+        named_by(&bytes, &hash, "node")?;
+        Ok(bytes)
+    }
+
     /// Like [`Resolver::get`], but also reports the key where the object
     /// was found (closure walks verify content addresses against it).
     pub(crate) async fn get_with_key<S: ObjectStore>(
@@ -369,8 +435,21 @@ impl Resolver {
 /// [`EngineConfig::walk_concurrency`].
 pub const WALK_CONCURRENCY: usize = 32;
 
+/// Whether `bytes` are the ones the content address `hash` names.
+fn named_by(bytes: &[u8], hash: &[u8; 32], what: &str) -> Result<()> {
+    if blake3::hash(bytes).as_bytes() == hash {
+        Ok(())
+    } else {
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        Err(EngineError::Corrupt(format!(
+            "the {what} {hex} holds bytes of another hash"
+        )))
+    }
+}
+
 /// Fetch tree nodes concurrently, preserving `hashes` order. Resolution
-/// still falls through the clone base chain per node.
+/// still falls through the clone base chain per node, and each node's
+/// bytes are checked against its name ([`Resolver::get_node`]).
 pub(crate) async fn fetch_nodes<S: ObjectStore>(
     store: &S,
     resolver: &Resolver,
@@ -381,11 +460,30 @@ pub(crate) async fn fetch_nodes<S: ObjectStore>(
         // `h` is copied into the future rather than borrowed: a closure
         // capturing a reference here makes the walk's `Send` bound
         // higher-ranked, which callers inside `tokio::spawn` cannot prove.
-        resolver.get(store, &move |v| keys::node(v, &h), None).await
+        resolver.get_node(store, &h).await
     }))
     .buffered(resolver.walk)
     .try_collect()
     .await
+}
+
+/// Write `bytes` at `key` only where nothing is there: `None` where this
+/// write made the object, else the bytes there.
+async fn put_where_none<S: ObjectStore>(
+    store: &S,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<Option<bytes::Bytes>> {
+    match store
+        .put_if(key, bytes.into(), skynbd_store::Precondition::IfNoneMatch)
+        .await
+    {
+        Ok(_) => Ok(None),
+        Err(skynbd_store::StoreError::PreconditionFailed(_)) => {
+            Ok(Some(store.get(key, None).await?))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Load a volume's clone base chain (nearest base first) by following
@@ -474,10 +572,17 @@ pub struct Engine<S, R> {
     /// Un-committed writes since the last commit.
     overlay: ExtentMap<Placed>,
     open_seg: OpenSegment,
-    /// Bytes of open + sealed-but-uncommitted segments, served for reads
-    /// and uploaded at commit.
+    /// Bytes of sealed segments not yet PUT, served for reads and PUT by
+    /// [`Engine::put_sealed`] or the commit.
     pending_segments: HashMap<SegmentId, Bytes>,
+    /// The keys of `pending_segments`, in the order they sealed.
     sealed_order: Vec<SegmentId>,
+    /// Sealed segments already PUT by [`Engine::put_sealed`] and not yet
+    /// committed, in the order they sealed. Their bytes are not held:
+    /// reads of them go to the store. The next commit lists them first.
+    stored_segments: Vec<skynbd_format::SegmentMeta>,
+    /// The group the next commit records ([`Engine::set_group`]).
+    next_group: Option<u64>,
     /// Own-namespace-first key resolution; falls through the clone base
     /// chain (design §4.1). Trivial (single namespace) for non-clones.
     resolver: Resolver,
@@ -496,6 +601,12 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     ) -> Result<Self> {
         if size == 0 || !size.is_multiple_of(SECTOR) {
             return Err(EngineError::InvalidIo(format!("bad volume size {size}")));
+        }
+        if cfg.shard_bytes == 0 || !cfg.shard_bytes.is_multiple_of(SECTOR) {
+            return Err(EngineError::InvalidIo(format!(
+                "bad shard size {}: a nonzero multiple of {SECTOR}",
+                cfg.shard_bytes
+            )));
         }
         let sb = Superblock {
             vol_id,
@@ -559,6 +670,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             open_seg: OpenSegment::new(),
             pending_segments: HashMap::new(),
             sealed_order: vec![],
+            stored_segments: vec![],
+            next_group: None,
             resolver: Resolver::new(vol_id, vec![]).walk(walk),
         })
     }
@@ -581,6 +694,62 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         base_commit_hash: CommitHash,
         cfg: EngineConfig,
     ) -> Result<Self> {
+        Self::clone_with(
+            store,
+            refs,
+            vol_id,
+            size,
+            base_vol,
+            base_commit_hash,
+            cfg,
+            false,
+        )
+        .await
+    }
+
+    /// [`Engine::clone_volume`], whose superblock and clone base are
+    /// written only where there are none (a conditional write, design
+    /// D8's note for M3.2): where one is there, it is taken only if it is
+    /// what this clone writes, but for the time it was made (a clone of
+    /// the same id cut off before its head), and otherwise the clone is
+    /// refused with [`EngineError::VolumeExists`] and nothing written.
+    /// The head is made by a compare-and-swap from none, as ever: where a
+    /// head is there, [`EngineError::Conflict`]. The superblock is
+    /// written and checked before the clone base, so a refusal over it
+    /// writes no clone base.
+    pub async fn clone_volume_new(
+        store: S,
+        refs: R,
+        vol_id: VolumeId,
+        size: u64,
+        base_vol: VolumeId,
+        base_commit_hash: CommitHash,
+        cfg: EngineConfig,
+    ) -> Result<Self> {
+        Self::clone_with(
+            store,
+            refs,
+            vol_id,
+            size,
+            base_vol,
+            base_commit_hash,
+            cfg,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn clone_with(
+        store: S,
+        refs: R,
+        vol_id: VolumeId,
+        size: u64,
+        base_vol: VolumeId,
+        base_commit_hash: CommitHash,
+        cfg: EngineConfig,
+        conditional: bool,
+    ) -> Result<Self> {
         let base_sb_bytes = store.get(&keys::superblock(base_vol, 0), None).await?;
         let base_sb = Superblock::decode(&base_sb_bytes)?;
         if size < base_sb.size {
@@ -598,11 +767,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         base_chain.extend(load_base_chain(&store, base_vol).await?);
         let base_resolver =
             Resolver::new(base_vol, base_chain[1..].to_vec()).walk(cfg.walk_concurrency);
-        let base_commit = Commit::decode(
-            &base_resolver
-                .get(&store, &|v| keys::commit(v, &base_commit_hash), None)
-                .await?,
-        )?;
+        let base_commit =
+            Commit::decode(&base_resolver.get_commit(&store, &base_commit_hash).await?)?;
 
         // A clone's first commit points at the base's shard index
         // verbatim, so it must read that array on the base's grid. Its
@@ -615,17 +781,46 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             created_at_ms: now_ms(),
             shard_bytes,
         };
-        store
-            .put(&keys::superblock(vol_id, 0), sb.encode()?.into())
-            .await?;
         let cb = CloneBase {
             base_vol,
             base_commit: base_commit_hash,
             created_at_ms: now_ms(),
         };
-        store
-            .put(&keys::clone_base(vol_id), cb.encode()?.into())
-            .await?;
+        if conditional {
+            let key = keys::superblock(vol_id, 0);
+            if let Some(there) = put_where_none(&store, &key, sb.encode()?).await? {
+                let there = Superblock::decode(&there)?;
+                let same = (
+                    there.vol_id,
+                    there.size,
+                    there.format_major,
+                    there.shard_bytes,
+                ) == (sb.vol_id, sb.size, sb.format_major, sb.shard_bytes);
+                if !same {
+                    return Err(EngineError::VolumeExists(format!(
+                        "{key} names volume {} of {} bytes in shards of {}, not this clone's",
+                        there.vol_id, there.size, there.shard_bytes
+                    )));
+                }
+            }
+            let key = keys::clone_base(vol_id);
+            if let Some(there) = put_where_none(&store, &key, cb.encode()?).await? {
+                let there = CloneBase::decode(&there)?;
+                if (there.base_vol, there.base_commit) != (cb.base_vol, cb.base_commit) {
+                    return Err(EngineError::VolumeExists(format!(
+                        "{key} names base volume {} at another commit, or another volume",
+                        there.base_vol
+                    )));
+                }
+            }
+        } else {
+            store
+                .put(&keys::superblock(vol_id, 0), sb.encode()?.into())
+                .await?;
+            store
+                .put(&keys::clone_base(vol_id), cb.encode()?.into())
+                .await?;
+        }
 
         // Initial commit: the base's shard index, verbatim. History starts
         // fresh (`parent: None`) — provenance lives in the clone-base
@@ -656,8 +851,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         };
 
         let resolver = Resolver::new(vol_id, base_chain).walk(cfg.walk_concurrency);
-        let (head_commit, committed) =
-            load_commit_state(&store, &resolver, &commit_hash, size, shard_bytes).await?;
+        let (head_commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &commit_hash,
+            size,
+            shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
         Ok(Self {
             store,
             refs,
@@ -674,6 +876,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             open_seg: OpenSegment::new(),
             pending_segments: HashMap::new(),
             sealed_order: vec![],
+            stored_segments: vec![],
+            next_group: None,
             resolver,
         })
     }
@@ -692,8 +896,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             .ok_or_else(|| EngineError::Corrupt("missing head ref".into()))?;
         let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
             .walk(cfg.walk_concurrency);
-        let (head_commit, committed) =
-            load_commit_state(&store, &resolver, &head.commit, sb.size, sb.shard_bytes).await?;
+        let (head_commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &head.commit,
+            sb.size,
+            sb.shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
 
         Ok(Self {
             store,
@@ -711,6 +922,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             open_seg: OpenSegment::new(),
             pending_segments: HashMap::new(),
             sealed_order: vec![],
+            stored_segments: vec![],
+            next_group: None,
             resolver,
         })
     }
@@ -732,8 +945,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             .ok_or_else(|| EngineError::Corrupt(format!("missing ref {ref_name}")))?;
         let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
             .walk(cfg.walk_concurrency);
-        let (head_commit, committed) =
-            load_commit_state(&store, &resolver, &head.commit, sb.size, sb.shard_bytes).await?;
+        let (head_commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &head.commit,
+            sb.size,
+            sb.shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
         Ok(Self {
             store,
             refs,
@@ -750,6 +970,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             open_seg: OpenSegment::new(),
             pending_segments: HashMap::new(),
             sealed_order: vec![],
+            stored_segments: vec![],
+            next_group: None,
             resolver,
         })
     }
@@ -769,8 +991,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         let sb = Superblock::decode(&sb_bytes)?;
         let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
             .walk(cfg.walk_concurrency);
-        let (commit, committed) =
-            load_commit_state(&store, &resolver, &commit_hash, sb.size, sb.shard_bytes).await?;
+        let (commit, committed) = load_commit_state(
+            &store,
+            &resolver,
+            &commit_hash,
+            sb.size,
+            sb.shard_bytes,
+            cfg.use_emap,
+        )
+        .await?;
         Ok(Self {
             store,
             refs,
@@ -790,6 +1019,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             open_seg: OpenSegment::new(),
             pending_segments: HashMap::new(),
             sealed_order: vec![],
+            stored_segments: vec![],
+            next_group: None,
             resolver,
         })
     }
@@ -800,6 +1031,57 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
 
     pub fn flush_seq(&self) -> u64 {
         self.head_commit.flush_seq
+    }
+
+    /// The volume's shard size: the one recorded at create.
+    pub fn shard_bytes(&self) -> u64 {
+        self.shard_bytes
+    }
+
+    /// The group the head's commit records ([`Engine::set_group`]); `None`
+    /// for a commit made with none.
+    pub fn head_group(&self) -> Option<u64> {
+        self.head_commit.group
+    }
+
+    /// The parent the head's commit records; `None` for a volume's first
+    /// commit. SkyZFS's uploader reads it to know whether head descends
+    /// from a `cache` volume's base by one commit (M3.1c).
+    pub fn head_parent(&self) -> Option<CommitHash> {
+        self.head_commit.parent
+    }
+
+    /// The parent commit `hash` of this volume records, as
+    /// [`Engine::commit_group`] reads its group: one read of the commit's
+    /// object. A commit that is not there is an error.
+    pub async fn commit_parent(&self, hash: &CommitHash) -> Result<Option<CommitHash>> {
+        let bytes = self.resolver.get_commit(&self.store, hash).await?;
+        Ok(Commit::decode(&bytes)?.parent)
+    }
+
+    /// The group commit `hash` of this volume records
+    /// ([`Engine::set_group`]); `None` for a commit made with none. One
+    /// read of the commit's object, found through the volume's base chain
+    /// as every read is. For a caller whose engine is behind head and
+    /// cannot be opened again, since it holds writes: SkyZFS's uploader,
+    /// after a commit that failed, to know whether head is still the
+    /// cut's (F1 of #122's review). A commit that is not there is an
+    /// error.
+    pub async fn commit_group(&self, hash: &CommitHash) -> Result<Option<u64>> {
+        let bytes = self.resolver.get_commit(&self.store, hash).await?;
+        Ok(Commit::decode(&bytes)?.group)
+    }
+
+    /// Bytes of written data this engine holds in memory: the open
+    /// segment's and those of the sealed segments not yet PUT
+    /// ([`Engine::put_sealed`]).
+    pub fn held_segment_bytes(&self) -> u64 {
+        self.open_seg.buf.len() as u64
+            + self
+                .pending_segments
+                .values()
+                .map(|b| b.len() as u64)
+                .sum::<u64>()
     }
 
     /// The commit this engine currently serves.
@@ -964,6 +1246,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// CAS the head to a snapshot's commit (design §9.6). Refuses with
     /// un-flushed writes (no silent data loss). Connection-level fencing
     /// of live writers is the API layer's job (design §17 open question).
+    /// A group set for the next commit ([`Engine::set_group`]) is cleared:
+    /// the commits after a rollback are not the cut it was set for.
     pub async fn rollback(&mut self, name: &str) -> Result<CommitHash> {
         if !self.overlay.is_empty() {
             return Err(EngineError::DirtyRollback);
@@ -979,6 +1263,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             &snap.commit,
             self.size,
             self.shard_bytes,
+            self.cfg.use_emap,
         )
         .await?;
         let new_head = match self
@@ -997,6 +1282,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.overlay = ExtentMap::new();
         self.pending_segments.clear();
         self.sealed_order.clear();
+        self.stored_segments.clear();
+        self.next_group = None;
         self.open_seg = OpenSegment::new();
         Ok(snap.commit)
     }
@@ -1061,11 +1348,15 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// Drop every un-committed byte (overlay, pending segments). The
     /// transactional-apply error path (design §9.4: a torn stream changes
     /// nothing) and abort flows use this; acked-but-unflushed NBD writes
-    /// are the caller's responsibility to fence first.
+    /// are the caller's responsibility to fence first. A group set for the
+    /// next commit ([`Engine::set_group`]) goes with the writes: the cut it
+    /// was set for is given up.
     pub fn discard_uncommitted(&mut self) {
         self.overlay = ExtentMap::new();
         self.pending_segments.clear();
         self.sealed_order.clear();
+        self.stored_segments.clear();
+        self.next_group = None;
         self.open_seg = OpenSegment::new();
     }
 
@@ -1454,26 +1745,143 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.sealed_order.push(seg.id);
     }
 
+    /// PUT every sealed segment not yet in the store, in the order they
+    /// sealed, and drop its bytes from memory (SkyZFS M2.4: the first
+    /// upload of a whole volume is not held in memory until its commit).
+    /// The overlay still points into each segment: reads of it go to the
+    /// store from now on, and the next commit lists it without a second
+    /// PUT. The open segment stays open; it is PUT once it has sealed, by
+    /// a later call or by the commit.
+    ///
+    /// A failed PUT ends the call: that segment and those sealed after it
+    /// keep their bytes, and the next call or the commit PUTs them. Each
+    /// segment moves from the sealed to the PUT the moment its PUT ends,
+    /// with no wait between, so a call dropped at a PUT (a time limit
+    /// around it) leaves every segment in one list or the other and none
+    /// in both.
+    ///
+    /// A segment PUT and never committed (the process died, or the writes
+    /// were discarded) is an orphan for GC, as a failed commit's segments
+    /// are. This engine's [`Engine::gc`] refuses to run while it has
+    /// uncommitted writes. A GC through another handle on the volume
+    /// would sweep segments PUT early and not yet committed, since no
+    /// ref's tree reaches them: a GC on a volume with an upload under way
+    /// must hold the volume's lease or wait for the upload (the review of
+    /// #110; for M4's GC).
+    pub async fn put_sealed(&mut self) -> Result<()> {
+        while let Some(&id) = self.sealed_order.first() {
+            let bytes = self.pending_segments[&id].clone();
+            self.store
+                .put(&keys::segment(self.vol_id, id), bytes.clone())
+                .await?;
+            self.sealed_order.remove(0);
+            self.pending_segments.remove(&id);
+            self.stored_segments.push(segment_meta(id, &bytes));
+        }
+        Ok(())
+    }
+
+    /// Record `group` in the next commit this engine makes (Commit v2's
+    /// `group`). SkyZFS records there the ZFS transaction group of the cut
+    /// the commit uploads (M2.4). It is for that commit alone: a commit
+    /// that lands clears it, and one that fails keeps it for the commit
+    /// made again. `None` clears it. While a group is set, a commit is
+    /// made even with nothing written since the last one.
+    ///
+    /// The group is not carried over to later commits, so that no commit
+    /// claims a cut's group it was not made for (the conservative reading
+    /// of the M2.4 plan, which names a setter and not its lifetime). For
+    /// the same reason [`Engine::discard_uncommitted`] and
+    /// [`Engine::rollback`] clear it.
+    ///
+    /// While a group is set, [`Engine::is_clean`], `rpo_is_current`,
+    /// `rollback` and `gc` still ask only whether anything is written: a
+    /// group with nothing written counts as clean, although `commit` is
+    /// then not a no-op.
+    pub fn set_group(&mut self, group: Option<u64>) {
+        self.next_group = group;
+    }
+
     /// The single durability path (design §6.3). Maps NBD FLUSH/FUA.
-    /// No-ops (returning the current head) when nothing changed.
+    /// No-ops (returning the current head) when nothing changed and no
+    /// group is set ([`Engine::set_group`]).
     pub async fn commit(&mut self, kind: CommitKind) -> Result<CommitHash> {
-        if self.overlay.is_empty() {
+        self.commit_inner(kind, None::<fn(CommitHash) -> Vec<RefOp>>)
+            .await
+    }
+
+    /// [`Engine::commit`], with `ops` applied in the same refs transaction
+    /// as the swap of the ref this engine commits to: the swap and the
+    /// ops land together or not at all (design D13). SkyZFS puts the
+    /// cut's identity there, in the meta row `skyzfs/cut` (M2.4). The ops
+    /// may not touch that ref ([`EngineError::InvalidIo`], before anything
+    /// is written). A commit with ops is made even with nothing written
+    /// since the last one: the ops are what it records. So is one with an
+    /// empty list of ops: `commit_with(kind, vec![])` is never a no-op.
+    ///
+    /// When the ref moved, the error is [`EngineError::Conflict`]; when
+    /// one of `ops` did not hold, [`EngineError::OpConflict`]. After any
+    /// error the engine keeps its writes and its group for the commit
+    /// made again. No error proves that nothing landed: a reply lost
+    /// after the swap leaves this commit as the head, and so does an S3
+    /// retry of a conditional PUT that had landed, which answers 412 and
+    /// reads as `Conflict`. A caller that must know reads the ref or its
+    /// row again (the review of #110).
+    pub async fn commit_with(&mut self, kind: CommitKind, ops: Vec<RefOp>) -> Result<CommitHash> {
+        self.own_ref_untouched(&ops)?;
+        self.commit_inner(kind, Some(move |_| ops)).await
+    }
+
+    /// [`Engine::commit_with`], with the ops made by `ops` from the hash
+    /// of the commit they land with, which is known only once the commit
+    /// is built: SkyZFS's cut row names the commit that holds the cut (F1
+    /// of the review of #122). `ops` is called once, after the commit's
+    /// objects are PUT and before the swap. Ops that touch the engine's
+    /// ref are refused then ([`EngineError::InvalidIo`]): nothing is
+    /// swapped, and the objects PUT are referenced by no ref.
+    pub async fn commit_naming<F>(&mut self, kind: CommitKind, ops: F) -> Result<CommitHash>
+    where
+        F: FnOnce(CommitHash) -> Vec<RefOp> + Send,
+    {
+        self.commit_inner(kind, Some(ops)).await
+    }
+
+    /// [`EngineError::InvalidIo`] where one of `ops` swaps the ref this
+    /// engine commits to.
+    fn own_ref_untouched(&self, ops: &[RefOp]) -> Result<()> {
+        match ops.iter().find_map(|op| match op {
+            RefOp::CasRef { name, .. } if *name == self.target_ref => Some(name),
+            _ => None,
+        }) {
+            Some(own) => Err(EngineError::InvalidIo(format!(
+                "the ops of a commit may not swap {own:?}, the ref it commits to"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Engine::commit`] (`ops: None`: the swap alone, by compare and
+    /// swap, as always), or [`Engine::commit_with`] and
+    /// [`Engine::commit_naming`] (`Some`: the swap and the ops, made from
+    /// the commit's hash, in one transaction).
+    async fn commit_inner<F>(&mut self, kind: CommitKind, ops: Option<F>) -> Result<CommitHash>
+    where
+        F: FnOnce(CommitHash) -> Vec<RefOp> + Send,
+    {
+        if self.overlay.is_empty() && self.next_group.is_none() && ops.is_none() {
             return Ok(self.head.commit);
         }
         self.seal_open_segment();
 
-        // 1. PUT all pending segments, recording integrity metadata (D9).
-        let mut seg_metas = Vec::with_capacity(self.sealed_order.len());
+        // 1. PUT the segments not yet PUT, recording integrity metadata
+        //    (D9). Those `put_sealed` PUT come first: they sealed first.
+        let mut seg_metas = self.stored_segments.clone();
         for id in &self.sealed_order {
             let bytes = &self.pending_segments[id];
             self.store
                 .put(&keys::segment(self.vol_id, *id), bytes.clone())
                 .await?;
-            seg_metas.push(skynbd_format::SegmentMeta {
-                id: *id,
-                len: bytes.len() as u64,
-                blake3: *blake3::hash(bytes).as_bytes(),
-            });
+            seg_metas.push(segment_meta(*id, bytes));
         }
 
         // 2. Group the overlay by shard, splitting runs that straddle a
@@ -1497,10 +1905,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         let shard_count = self.size.div_ceil(self.shard_bytes) as usize;
         // The previous index may live in the base namespace (fresh clone).
         let index_hash = self.head_commit.shard_index;
-        let old_index_bytes = self
-            .resolver
-            .get(&self.store, &|v| keys::node(v, &index_hash), None)
-            .await?;
+        let old_index_bytes = self.resolver.get_node(&self.store, &index_hash).await?;
         let Node::ShardIndex(mut shard_roots) = Node::decode(&old_index_bytes)? else {
             return Err(EngineError::Corrupt(
                 "shard index is not a ShardIndex node".into(),
@@ -1563,7 +1968,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             flush_seq: self.head_commit.flush_seq + 1,
             created_at_ms: now_ms(),
             kind,
-            group: None,
+            group: self.next_group,
             epoch: self.cfg.epoch,
         };
         let commit_hash = commit.content_hash()?;
@@ -1574,33 +1979,52 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             )
             .await?;
 
-        // 5. CAS the head ref — the visibility point (I1, I2).
-        let new_head = match self
-            .refs
-            .compare_and_swap(
-                self.vol_id,
-                &self.target_ref,
-                Some(self.head),
-                Some(commit_hash),
-            )
-            .await?
-        {
-            CasOutcome::Committed(Some(rv)) => rv,
-            CasOutcome::Conflict(actual) => {
-                // The conflict names both sides. The error itself is one
-                // opaque line ("head CAS conflict"), and when this fired
-                // in CI the logs could not say whose commit had moved
-                // the ref — the hashes identify the foreign writer.
-                tracing::warn!(
-                    vol = %self.vol_id.0,
-                    target = %self.target_ref,
-                    expected = ?(&self.head.commit[..4], self.head.generation),
-                    actual = ?actual.as_ref().map(|a| (&a.commit[..4], a.generation)),
-                    "head CAS conflict: the ref moved behind this engine handle"
-                );
-                return Err(EngineError::Conflict);
+        // 5. CAS the head ref — the visibility point (I1, I2) — alone, or
+        //    with the caller's ops in one transaction.
+        let new_head = match ops {
+            None => match self
+                .refs
+                .compare_and_swap(
+                    self.vol_id,
+                    &self.target_ref,
+                    Some(self.head),
+                    Some(commit_hash),
+                )
+                .await?
+            {
+                CasOutcome::Committed(Some(rv)) => rv,
+                CasOutcome::Conflict(actual) => return Err(self.ref_moved(actual)),
+                CasOutcome::Committed(None) => unreachable!("swapped in a value"),
+            },
+            Some(ops) => {
+                let ops = ops(commit_hash);
+                self.own_ref_untouched(&ops)?;
+                let mut txn = Vec::with_capacity(ops.len() + 1);
+                txn.push(RefOp::CasRef {
+                    name: self.target_ref.clone(),
+                    expected: Some(self.head),
+                    new_commit: Some(commit_hash),
+                });
+                txn.extend(ops);
+                match self.refs.transact(self.vol_id, txn).await? {
+                    // The generation a store assigns is the store contract
+                    // (`expected.generation + 1`), as `ActingRefStore`
+                    // reconstructs it.
+                    TxnOutcome::Committed => RefValue {
+                        commit: commit_hash,
+                        generation: self.head.generation + 1,
+                    },
+                    TxnOutcome::Conflict {
+                        op_index: 0,
+                        actual,
+                    } => return Err(self.ref_moved(actual)),
+                    TxnOutcome::Conflict { op_index, .. } => {
+                        return Err(EngineError::OpConflict {
+                            op_index: op_index - 1,
+                        })
+                    }
+                }
             }
-            CasOutcome::Committed(None) => unreachable!("swapped in a value"),
         };
 
         // 6. Only now adopt the new state (a failure above leaves acked
@@ -1611,7 +2035,25 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.overlay = ExtentMap::new();
         self.pending_segments.clear();
         self.sealed_order.clear();
+        self.stored_segments.clear();
+        self.next_group = None;
         Ok(commit_hash)
+    }
+
+    /// The error of a commit whose ref moved behind this engine. The
+    /// conflict names both sides: the error itself is one opaque line
+    /// ("head CAS conflict"), and when this fired in CI the logs could not
+    /// say whose commit had moved the ref; the hashes identify the
+    /// foreign writer.
+    fn ref_moved(&self, actual: Option<RefValue>) -> EngineError {
+        tracing::warn!(
+            vol = %self.vol_id.0,
+            target = %self.target_ref,
+            expected = ?(&self.head.commit[..4], self.head.generation),
+            actual = ?actual.as_ref().map(|a| (&a.commit[..4], a.generation)),
+            "head CAS conflict: the ref moved behind this engine handle"
+        );
+        EngineError::Conflict
     }
 
     /// Serialize one shard's extents into leaf/internal nodes; returns the
@@ -1648,6 +2090,16 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     }
 }
 
+/// A sealed segment's integrity metadata (design D9), as its commit
+/// records it.
+fn segment_meta(id: SegmentId, bytes: &Bytes) -> skynbd_format::SegmentMeta {
+    skynbd_format::SegmentMeta {
+        id,
+        len: bytes.len() as u64,
+        blake3: *blake3::hash(bytes).as_bytes(),
+    }
+}
+
 /// Size recorded in a volume's superblock (provisioners default clone
 /// sizes from the source without opening an engine).
 pub async fn volume_size<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<u64> {
@@ -1669,15 +2121,12 @@ async fn load_commit_state<S: ObjectStore>(
     commit_hash: &CommitHash,
     size: u64,
     shard_bytes: u64,
+    use_emap: bool,
 ) -> Result<(Commit, index::CommittedIndex)> {
-    let commit_bytes = resolver
-        .get(store, &|v| keys::commit(v, commit_hash), None)
-        .await?;
+    let commit_bytes = resolver.get_commit(store, commit_hash).await?;
     let commit = Commit::decode(&commit_bytes)?;
 
-    let index_bytes = resolver
-        .get(store, &|v| keys::node(v, &commit.shard_index), None)
-        .await?;
+    let index_bytes = resolver.get_node(store, &commit.shard_index).await?;
     let Node::ShardIndex(shards) = Node::decode(&index_bytes)? else {
         return Err(EngineError::Corrupt(
             "shard index is not a ShardIndex node".into(),
@@ -1688,6 +2137,10 @@ async fn load_commit_state<S: ObjectStore>(
     // where materializing from the tree costs a GET per node. Absent or
     // unusable → the walk, exactly as before; the emap can make an open
     // faster, never wrong and never failing.
+    // Not taken where the config says so ([`EngineConfig::use_emap`]).
+    if !use_emap {
+        return Ok((commit, index));
+    }
     let index = match load_emap(store, resolver, commit_hash, shard_bytes).await {
         Ok(Some(src)) => index.with_emap(src),
         Ok(None) => index,

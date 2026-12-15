@@ -1,0 +1,33 @@
+[package]
+name = "skyzfs-ublk-sys"
+description = "The SkyZFS binding to the kernel's ublk driver: the control commands and one queue, over libublk (design §4.2). One of the two SkyZFS crates with unsafe code, with skyzfs-mapped"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[features]
+# Builds `skyzfs-ublk-control`, the control test program the kernel rig
+# drives, and the kernel test of it. Not in an ordinary build: the
+# program adds, serves and deletes whatever device number it is given.
+control-test-program = ["refuse-fetch"]
+# The binding's own first fetches, one of them sent with no buffer for
+# the driver to refuse (`Device::serve_with_fetch_refused_for_tests`):
+# for the control test program and for the daemon's test build
+# (`skyzfsd/test-hooks`, `serve --refuse-one-fetch`). Not in an ordinary
+# build.
+refuse-fetch = []
+
+[[bin]]
+name = "skyzfs-ublk-control"
+path = "src/bin/skyzfs-ublk-control.rs"
+required-features = ["control-test-program"]
+
+[dependencies]
+skyzfs-blk = { workspace = true }
+skyzfs-ublk = { workspace = true }
+# The pin is the design's (§4.2, "Library"). The build needs libclang:
+# libublk-rs-sys makes its bindings from the header it ships.
+libublk = "=0.4.8"
+io-uring = "0.7.12"
+libc = "0.2"

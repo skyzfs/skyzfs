@@ -1,0 +1,35 @@
+[package]
+name = "skyzfs-upload"
+description = "The SkyZFS uploader: a held cut into object storage, and the check of what is there (design §5.2, §5.3; M2.4)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[features]
+# For test rigs only: `skyzfsd serve --plant no-start-check` makes the
+# driver skip its start check (`Uploader::skip_start_check`). Never on in
+# a build that serves data.
+test-hooks = []
+
+[dependencies]
+blake3 = { workspace = true }
+getrandom = { workspace = true }
+skyzfs-blk = { workspace = true }
+skyzfs-control = { workspace = true }
+skyzfs-local = { workspace = true }
+skynbd-engine = { workspace = true }
+skynbd-format = { workspace = true }
+skynbd-refs = { workspace = true }
+skynbd-store = { workspace = true }
+skynbd-types = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+ulid = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+skyzfs-uberblock = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }

@@ -54,6 +54,18 @@ pub enum LeaseOutcome {
     Held(Lease),
 }
 
+/// The answer to [`RefStore::lease_renew`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenewOutcome {
+    /// The row named this holder at this epoch, live, expired or
+    /// released (a released lease is an expired one), and its expiry was
+    /// pushed out. The epoch is unchanged.
+    Renewed(Lease),
+    /// The row names another holder or another epoch, or there is none:
+    /// nothing was written. The row as it was read.
+    NotHeld(Option<Lease>),
+}
+
 /// Identity + TTL a store or provisioner acts under.
 #[derive(Debug, Clone)]
 pub struct LeaseConfig {
@@ -79,7 +91,7 @@ pub fn system_clock() -> Clock {
 /// The one lease state machine, shared by every store so the semantics
 /// cannot drift between backends.
 pub(crate) mod lease {
-    use super::{Lease, LeaseOutcome, RefError};
+    use super::{Lease, LeaseOutcome, RefError, RenewOutcome};
     use skynbd_types::VolumeId;
 
     /// The Invariant F fence (task 15h), shared by every store's
@@ -129,6 +141,34 @@ pub(crate) mod lease {
             // land here too) — epoch bumps, staying monotonic forever.
             Some(cur) if cur.expires_at_ms <= now_ms => granted(fresh(cur.epoch + 1)),
             Some(cur) => (None, LeaseOutcome::Held(cur.clone())),
+        }
+    }
+
+    /// A renewal that is one conditional write: the row is renewed only
+    /// where it is `(holder, epoch)`, live, expired or released, and the
+    /// epoch is kept. A released row of the same holder and epoch is
+    /// renewed as [`acquire`] renews it: nobody took the lease in
+    /// between, or its epoch would differ. Unlike [`acquire`], it never
+    /// takes a lease: a holder whose row was taken between its read and
+    /// its renewal must not take it back at a newer epoch from the holder
+    /// that took it.
+    pub(crate) fn renew(
+        current: Option<&Lease>,
+        holder: &str,
+        epoch: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> (Option<Lease>, RenewOutcome) {
+        match current {
+            Some(cur) if cur.holder == holder && cur.epoch == epoch => {
+                let renewed = Lease {
+                    holder: holder.to_string(),
+                    epoch,
+                    expires_at_ms: now_ms.saturating_add(ttl_ms),
+                };
+                (Some(renewed.clone()), RenewOutcome::Renewed(renewed))
+            }
+            other => (None, RenewOutcome::NotHeld(other.cloned())),
         }
     }
 
@@ -202,7 +242,9 @@ pub trait RefStore: Send + Sync {
     /// Atomic multi-op transaction (design D13): CAS refs, pin/unpin, and
     /// meta rows commit together or not at all — the publish-implies-pin
     /// primitive (I8). A `Conflict` reports the first failing CAS and
-    /// leaves everything untouched.
+    /// leaves everything untouched. A CAS that lands stores its value
+    /// with the generation assigned as [`RefStore::compare_and_swap`]
+    /// assigns it: `expected.generation + 1`, or 0.
     async fn transact(&self, vol: VolumeId, ops: Vec<RefOp>) -> Result<TxnOutcome>;
 
     /// [`RefStore::transact`], fenced under an explicit principal
@@ -234,9 +276,25 @@ pub trait RefStore: Send + Sync {
 
     /// Acquire, renew (same holder, epoch kept) or steal (expired holder,
     /// epoch bumped) the volume's lease (design D-M3). One method for all
-    /// three because the semantics are one state machine: [`lease::acquire`].
+    /// three because the semantics are one state machine: `lease::acquire`.
     async fn lease_acquire(&self, vol: VolumeId, holder: &str, ttl_ms: u64)
         -> Result<LeaseOutcome>;
+
+    /// Renew the lease only if its row is `(holder, epoch)`, live,
+    /// expired or released, in one conditional write
+    /// (`lease::renew`). Never takes the lease: a row of another
+    /// holder or another epoch, or no row, is
+    /// [`RenewOutcome::NotHeld`] and nothing is written. A holder that
+    /// keeps a lease it already holds renews it here and not with
+    /// [`RefStore::lease_acquire`], whose steal could take back, at a
+    /// newer epoch, a lease another holder took in between.
+    async fn lease_renew(
+        &self,
+        vol: VolumeId,
+        holder: &str,
+        epoch: u64,
+        ttl_ms: u64,
+    ) -> Result<RenewOutcome>;
 
     /// Zero the expiry, keeping `(holder, epoch)` so epochs stay
     /// monotonic. No-op unless `holder` holds the lease.
@@ -373,6 +431,15 @@ impl<T: RefStore + ?Sized> RefStore for Arc<T> {
         ttl_ms: u64,
     ) -> Result<LeaseOutcome> {
         (**self).lease_acquire(vol, holder, ttl_ms).await
+    }
+    async fn lease_renew(
+        &self,
+        vol: VolumeId,
+        holder: &str,
+        epoch: u64,
+        ttl_ms: u64,
+    ) -> Result<RenewOutcome> {
+        (**self).lease_renew(vol, holder, epoch, ttl_ms).await
     }
     async fn lease_release(&self, vol: VolumeId, holder: &str) -> Result<()> {
         (**self).lease_release(vol, holder).await
@@ -637,6 +704,22 @@ impl RefStore for MemoryRefStore {
         let now = (self.clock)();
         let mut leases = self.leases.write().await;
         let (write, outcome) = lease::acquire(leases.get(&vol), holder, ttl_ms, now);
+        if let Some(l) = write {
+            leases.insert(vol, l);
+        }
+        Ok(outcome)
+    }
+
+    async fn lease_renew(
+        &self,
+        vol: VolumeId,
+        holder: &str,
+        epoch: u64,
+        ttl_ms: u64,
+    ) -> Result<RenewOutcome> {
+        let now = (self.clock)();
+        let mut leases = self.leases.write().await;
+        let (write, outcome) = lease::renew(leases.get(&vol), holder, epoch, ttl_ms, now);
         if let Some(l) = write {
             leases.insert(vol, l);
         }
@@ -982,6 +1065,167 @@ pub mod conformance {
         }
     }
 
+    /// [`RefStore::lease_renew`], uniform across stores: it renews only
+    /// the row `(holder, epoch)`, expired or not, keeps the epoch, and
+    /// never takes a lease. Another holder's row, live or expired, another
+    /// epoch of the same holder, and no row are each
+    /// [`RenewOutcome::NotHeld`] with the row as it was, and nothing is
+    /// written. The last case is F5 of the review of M2.4c-1: a holder
+    /// whose expired lease another took, and whose taker's lease expired
+    /// in turn before the renewal, is not given the lease back at a newer
+    /// epoch, as [`RefStore::lease_acquire`] would give it.
+    pub async fn exercise_lease_renew(s: &dyn RefStore, advance_ms: &(dyn Fn(u64) + Send + Sync)) {
+        let v = VolumeId(ulid::Ulid::from_parts(0xD3, 2));
+        const TTL: u64 = 10_000;
+        let renewed = |o: RenewOutcome| match o {
+            RenewOutcome::Renewed(l) => l,
+            other => panic!("expected renewed, got {other:?}"),
+        };
+
+        // No row: not held, and none is made.
+        assert_eq!(
+            s.lease_renew(v, "node-a", 1, TTL).await.unwrap(),
+            RenewOutcome::NotHeld(None)
+        );
+        assert_eq!(s.lease_get(v).await.unwrap(), None);
+
+        let a = match s.lease_acquire(v, "node-a", TTL).await.unwrap() {
+            LeaseOutcome::Acquired(l) => l,
+            other => panic!("expected acquired, got {other:?}"),
+        };
+        assert_eq!((a.holder.as_str(), a.epoch), ("node-a", 1));
+
+        // A live lease: the expiry is pushed out, the epoch kept, and the
+        // row is what the answer says.
+        advance_ms(4_000);
+        let r1 = renewed(s.lease_renew(v, "node-a", 1, TTL).await.unwrap());
+        assert_eq!((r1.holder.as_str(), r1.epoch), ("node-a", 1));
+        assert!(r1.expires_at_ms > a.expires_at_ms);
+        assert_eq!(s.lease_get(v).await.unwrap(), Some(r1.clone()));
+
+        // Expired, and still the row: renewed. The epoch, not the clock,
+        // says whose the lease is.
+        advance_ms(TTL + 1);
+        let r2 = renewed(s.lease_renew(v, "node-a", 1, TTL).await.unwrap());
+        assert_eq!(r2.epoch, 1);
+        assert!(r2.expires_at_ms > r1.expires_at_ms);
+
+        // Another epoch of the same holder, and another holder, live and
+        // expired: not held, nothing written.
+        let row = s.lease_get(v).await.unwrap();
+        for (holder, epoch) in [("node-a", 2), ("node-a", 0), ("node-b", 1)] {
+            assert_eq!(
+                s.lease_renew(v, holder, epoch, TTL).await.unwrap(),
+                RenewOutcome::NotHeld(row.clone()),
+                "{holder} at {epoch} on a live row"
+            );
+            assert_eq!(s.lease_get(v).await.unwrap(), row);
+        }
+        advance_ms(TTL + 1);
+        assert_eq!(
+            s.lease_renew(v, "node-b", 1, TTL).await.unwrap(),
+            RenewOutcome::NotHeld(row.clone()),
+            "another holder on an expired row"
+        );
+        assert_eq!(s.lease_get(v).await.unwrap(), row);
+
+        // F5: node-b takes the expired lease (epoch 2), its own expires
+        // too, and node-a's renewal at epoch 1 comes after. Not held, and
+        // node-b's row stands.
+        let b = match s.lease_acquire(v, "node-b", TTL).await.unwrap() {
+            LeaseOutcome::Acquired(l) => l,
+            other => panic!("expected steal, got {other:?}"),
+        };
+        assert_eq!((b.holder.as_str(), b.epoch), ("node-b", 2));
+        advance_ms(TTL + 1);
+        assert_eq!(
+            s.lease_renew(v, "node-a", 1, TTL).await.unwrap(),
+            RenewOutcome::NotHeld(Some(b.clone()))
+        );
+        assert_eq!(s.lease_get(v).await.unwrap(), Some(b.clone()));
+
+        // A released row keeps (holder, epoch): no other holder has acted,
+        // and its holder's renewal renews it, as its lease_acquire would.
+        s.lease_release(v, "node-b").await.unwrap();
+        let r3 = renewed(s.lease_renew(v, "node-b", 2, TTL).await.unwrap());
+        assert_eq!((r3.holder.as_str(), r3.epoch), ("node-b", 2));
+        assert!(r3.expires_at_ms > 0);
+    }
+
+    /// A renewal of an expired lease raced against a take by another
+    /// holder, each round on a volume of its own (G3 of the review of
+    /// #131): exactly one of the two wins, and the row is the winner's.
+    /// A store that reads the row apart from its write, outside one
+    /// critical section, lets the take land between the two, and the
+    /// renewal then writes over it: both say they won, and the row is
+    /// the renewal's.
+    ///
+    /// A race need not show that in a given round, so it runs many. The
+    /// two calls run on threads of their own, each with a runtime of its
+    /// own, and start when both have spun up to a shared count: a
+    /// barrier that wakes one of them lets the other's call end before
+    /// the woken one starts, and a window of a few instructions is then
+    /// never run into.
+    pub fn race_lease_renew_against_take(
+        s: Arc<dyn RefStore>,
+        advance_ms: &(dyn Fn(u64) + Send + Sync),
+        rounds: u32,
+    ) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        const TTL: u64 = 10_000;
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+        }
+        fn start_together(ready: &AtomicU32) {
+            ready.fetch_add(1, Ordering::SeqCst);
+            while ready.load(Ordering::SeqCst) < 2 {
+                std::hint::spin_loop();
+            }
+        }
+        let here = runtime();
+        for round in 0..rounds {
+            let v = VolumeId(ulid::Ulid::from_parts(0xD3, 0x1000 + u128::from(round)));
+            match here.block_on(s.lease_acquire(v, "node-a", TTL)).unwrap() {
+                LeaseOutcome::Acquired(l) => assert_eq!(l.epoch, 1),
+                other => panic!("round {round}, the first take: {other:?}"),
+            }
+            advance_ms(TTL + 1);
+            let ready = Arc::new(AtomicU32::new(0));
+            let renew = {
+                let (s, ready) = (Arc::clone(&s), Arc::clone(&ready));
+                std::thread::spawn(move || {
+                    let rt = runtime();
+                    start_together(&ready);
+                    rt.block_on(s.lease_renew(v, "node-a", 1, TTL))
+                })
+            };
+            let take = {
+                let (s, ready) = (Arc::clone(&s), Arc::clone(&ready));
+                std::thread::spawn(move || {
+                    let rt = runtime();
+                    start_together(&ready);
+                    rt.block_on(s.lease_acquire(v, "node-b", TTL))
+                })
+            };
+            let renewed = renew.join().unwrap().unwrap();
+            let taken = take.join().unwrap().unwrap();
+            let row = here.block_on(s.lease_get(v)).unwrap();
+            match (&renewed, &taken) {
+                (RenewOutcome::Renewed(mine), LeaseOutcome::Held(seen)) => {
+                    assert_eq!((seen.holder.as_str(), seen.epoch), ("node-a", 1));
+                    assert_eq!(row.as_ref(), Some(mine), "round {round}");
+                }
+                (RenewOutcome::NotHeld(_), LeaseOutcome::Acquired(theirs)) => {
+                    assert_eq!((theirs.holder.as_str(), theirs.epoch), ("node-b", 2));
+                    assert_eq!(row.as_ref(), Some(theirs), "round {round}");
+                }
+                other => panic!("round {round}: both or neither won: {other:?}; the row {row:?}"),
+            }
+        }
+    }
+
     /// The Invariant F fenced transaction (task 15h), uniform across
     /// stores: `transact_as` commits only under the exact `(holder,
     /// epoch)` the lease row records, fails closed with the *actual*
@@ -1156,6 +1400,22 @@ mod tests {
         let s = MemoryRefStore::new().with_clock(clock);
         let advance = move |ms: u64| _ = now.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
         conformance::exercise_lease(&s, &advance).await;
+        conformance::exercise_lease_renew(&s, &advance).await;
+    }
+
+    /// The memory store renews under one write lock: a take cannot land
+    /// between the renewal's read and its write (G3 of the review of
+    /// #131).
+    #[test]
+    fn memory_store_renews_in_one_critical_section() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let s: Arc<dyn RefStore> = Arc::new(MemoryRefStore::new().with_clock(clock));
+        let advance = move |ms: u64| _ = now.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        conformance::race_lease_renew_against_take(s, &advance, 300);
     }
 
     #[tokio::test]

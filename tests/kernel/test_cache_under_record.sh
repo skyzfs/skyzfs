@@ -1,0 +1,417 @@
+#!/bin/bash
+# Tests of the course cunder (cache-under-record.sh): its runs of create
+# and clone against a fake skyzfsd and a fake bucket, judged by the check
+# (cache_under_check.py) as the rig would; a fake that accepts a bound
+# under the floor, one that writes to the bucket as it refuses, one with
+# no --bound at all, and a start that ends after the raise, each caught;
+# the order of the course's steps, on which the check's premises rest;
+# a run again of a clone with its own bound refused after the raise, or
+# with another bound taken, each caught; and the wiring into
+# cut-record.sh and cache_check.py. No kernel, no
+# daemon.
+# Run: bash tests/kernel/test_cache_under_record.sh
+# The patterns are single-quoted: they match the script's text, not expand.
+# shellcheck disable=SC2016,SC2030,SC2031,SC2034,SC2317,SC2329
+HERE=$(cd "$(dirname "$0")" && pwd)
+SCRIPT=$HERE/cache-under-record.sh
+CUT=$HERE/cut-record.sh
+fails=0
+is() { # name got want
+    if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
+}
+order_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT" | grep -nE "$2" | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' '; }
+body_of() { sed -n "/^$1() {\$/,/^}\$/p" "$SCRIPT"; }
+
+T=$(mktemp -d)
+trap 'rm -rf "${T:?}"' EXIT
+
+SIZE=$((512 << 20))
+D=$((16 << 20))
+F=$((48 << 20))
+C=$((256 << 20))
+S=$(((3 << 20) + 12345))
+M=$((F + C + S + (1 << 20)))
+
+# A fake skyzfsd, as #241 behaves: create and clone refuse a bound under
+# M with its words and exit 2, and make DIR (its file volume records the
+# bound, and an entry goes in the fake bucket) at M or more, or with no
+# bound. A clone into a directory that holds its volume is taken (exit 0,
+# nothing changed) with the bound it records, and refused with exit 2 and
+# the other bound's words with another. FAKE=accepts makes under M too;
+# FAKE=spills refuses but puts an object in the bucket first;
+# FAKE=nobound knows no --bound (a usage error, exit 2); FAKE=recheck
+# checks a run again against the least at the value now (FAKE_M_NOW), as
+# #241 did before its review; FAKE=anybound takes a run again whatever
+# its bound and writes the bound given. serve says ready on a fake device
+# unless FAKE_SERVE=end.
+cat > "$T/skyzfsd" <<'EOF'
+#!/bin/bash
+cmd=$1; shift
+bound=none; dir=""; vol=""
+while [ $# -gt 0 ]; do
+    case $1 in
+    --bound) [ "$FAKE" != nobound ] || { echo "skyzfsd $cmd: unknown option --bound" >&2; exit 2; }; bound=$2; shift ;;
+    --dir) dir=$2; shift ;;
+    --volume) vol=$2; shift ;;
+    esac
+    shift
+done
+said() { if [ "$1" = none ]; then echo "no --bound"; else echo "--bound $1"; fi; }
+under() { # BOUND LEAST
+    printf '%s\n' "skyzfsd $cmd: --bound $1 is under the least this node allows, $2 bytes:" \
+        "the floor $FAKE_F (3 x zfs_dirty_data_max $FAKE_D, in 4 MiB regions), the copies' bound $FAKE_C," \
+        "the state $FAKE_S and the labels 1048576. Give --bound $2 or more, or lower" \
+        "zfs_dirty_data_max on this node. Nothing was made." >&2
+    exit 2
+}
+case $cmd in
+create|clone)
+    if [ "$cmd" = clone ] && [ -f "$dir/volume" ]; then
+        recorded=$(cat "$dir/volume")
+        if [ "$FAKE" = recheck ] && [ "$recorded" = "$bound" ] && [ "$bound" != none ] && [ "$bound" -lt "$FAKE_M_NOW" ]; then
+            under "$bound" "$FAKE_M_NOW"
+        fi
+        if [ "$recorded" != "$bound" ] && [ "$FAKE" != anybound ]; then
+            r=$(said "$recorded"); g=$(said "$bound")
+            echo "skyzfsd: $dir holds this clone's volume, made with $r, and this command gives $g: a clone's bound" \
+                "is set when its volume is made, and running the command again does not change it. Run it with $r" \
+                "to take the volume as it is, or delete the clone (skyzfsd delete --clone ... --dir $dir) and" \
+                "clone it again with $g. Nothing was done" >&2
+            exit 2
+        fi
+        [ "$FAKE" != anybound ] || echo "$bound" > "$dir/volume"
+        echo "cloned $vol (found as a clone left it)"; exit 0
+    fi
+    if [ "$bound" != none ] && [ "$bound" -lt "$FAKE_M" ] && [ "$FAKE" != accepts ]; then
+        [ "$FAKE" != spills ] || echo "b/$vol/spilled-$bound/xl.meta" >> "$FAKE_BUCKET"
+        under "$bound" "$FAKE_M"
+    fi
+    mkdir -p "$dir"; echo "$bound" > "$dir/volume"
+    echo "b/$vol-$cmd-$bound/xl.meta" >> "$FAKE_BUCKET"
+    echo "${cmd}d $vol" ;;
+serve)
+    [ "$FAKE_SERVE" != end ] || { echo "skyzfsd serve: refused" >&2; exit 4; }
+    echo "serving device 7 (taken over)" >&2
+    echo "ready $FAKE_DEV"
+    exec sleep 1000 ;;
+status) printf 'cut_state x\ncache_under_floor %s\n' "$FAKE_UNDER" ;;
+esac
+EOF
+chmod +x "$T/skyzfsd"
+export FAKE_M=$M FAKE_M_NOW=$((M * 16)) FAKE_F=$F FAKE_D=$D FAKE_C=$C FAKE_S=$S FAKE_BUCKET=$T/bucket FAKE_DEV=$T/dev FAKE_UNDER=1
+
+# FAKE [FAKE_SERVE]: the runs of UNDER_CASES against the fake into
+# $T/r/u, then the check's lines for them (KEY VERDICT, one a line, in
+# $T/r/lines) and its starts (start-K.txt).
+run_course() {
+    rm -rf "${T:?}/r" "$T/w"; mkdir -p "$T/r/u" "$T/w"
+    : > "$T/bucket"
+    (
+        set -euo pipefail
+        RECS=""; UPLOAD=1
+        # shellcheck source=tests/lib/lim.sh
+        . "$HERE/../lib/lim.sh"
+        # shellcheck source=tests/kernel/cache-under-record.sh
+        . "$SCRIPT"
+        eval "$(sed -n '/^serve_end() {$/,/^}$/p' "$CUT")"
+        export FAKE=$1 FAKE_SERVE=${2:-}
+        RDIR=$T/r; CDIR=$T/r/u; WORK=$T/w; VOL=$T/w/vol; RUN=$T/w/run; NAME=cunder
+        SKYZFSD=$T/skyzfsd; VDEV_MB=512; CLONE_T=ct; S3_ENDPOINT=e; S3_BUCKET=b
+        CACHE_CREATE=(--cache-of-head); S3_LIST="cat $T/bucket"; UNDER_READY_S=2
+        log() { :; }
+        rig_error() { echo "rig_error: $*" >> "$T/r/rig-error.txt"; exit 2; }
+        nodeb() { printf 'pin\tnone\n'; }
+        : > "$T/dev"
+        echo "$SIZE" > "$CDIR/size.txt"
+        echo "$D" > "$CDIR/dirty-low.txt"
+        under_runs low
+        under_runs raised
+        # A block device is what serve's ready names; a file stands in.
+        under_serve_test() {
+            sed -e 's/\[ -b "\$DEV" \]/[ -e "$DEV" ]/' -e 's|\\/dev\\/ublkb\[0-9\]\*|[^ ]*|' <<< "$(declare -f under_serve)"
+        }
+        eval "$(under_serve_test)"
+        if [ "$(cat "$CDIR/run-crat.rc" 2>/dev/null)" = 0 ]; then
+            under_serve 2 || true
+            [ -z "$SERVE_PID" ] || { kill "$SERVE_PID"; wait "$SERVE_PID" 2>/dev/null || true; }
+        fi
+    ) > "$T/r/out" 2>&1
+    echo $? > "$T/r/rc"
+    python3 -I - "$HERE" "$T/r/u" "$SIZE" "$D" > "$T/r/lines" 2>&1 <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import cache_under_check as uc
+runs = {label: uc.run_facts(sys.argv[2], label) for label in uc.CASES}
+for key, verdict, _ in uc.judge_runs(runs, int(sys.argv[3]), int(sys.argv[4]), list(uc.CASES), raised=1):
+    print(key, verdict)
+EOF
+}
+verdict() { awk -v k="$1" '$1 == k { print $2 }' "$T/r/lines"; }
+not_ok() { awk '$2 != "ok" { printf "%s=%s ", $1, $2 }' "$T/r/lines"; }
+
+run_course good
+is "a daemon as the note says: the course ends 0" "$(cat "$T/r/rc")" 0
+is "a daemon as the note says: every line of the runs ok" "$(not_ok)" ""
+is "the runs: probes at 4096, M - 1 refused, M made, none made, then M, M + 4096, none and M again" \
+    "$(for c in crprobe clprobe clunder clat clfree crunder crat clagain clother clnone clextra; do sed -n 2p "$T/r/u/run-$c.args"; done | tr '\n' ' ')" \
+    "4096 4096 $((M - 1)) $M none $((M - 1)) $M $M $((M + 4096)) none $M "
+is "the create at the least is the volume served; the clones made stay in their directories" \
+    "$(sed -n 3p "$T/r/u/run-crat.args")|$(cd "$T/w" && find . -maxdepth 1 -name 'u-*' | sort | tr '\n' ' ')" \
+    "$T/w/vol|./u-clat ./u-clfree "
+is "a run again is in its clone's directory, with its volume" \
+    "$(for c in clagain clextra; do sed -n '3,4p' "$T/r/u/run-$c.args"; done | tr '\n' ' ')" \
+    "$T/w/u-clat clu-clat-cunder $T/w/u-clfree clu-clfree-cunder "
+is "the clones are named apart" "$(grep -o 'clu-cl[a-z]*-cunder' "$T/bucket" | sort -u | tr '\n' ' ')" \
+    "clu-clat-cunder clu-clfree-cunder "
+is "a run again keeps the digests of its clone's files on both sides" \
+    "$(grep -c ' ./volume$' "$T/r/u/run-clother.sum.before" "$T/r/u/run-clother.sum.after" | cut -d: -f2 | tr '\n' ' ')" "1 1 "
+is "serve 2 came ready and its status has the key" \
+    "$(cat "$T/r/u/start-2.txt")|$(grep -c '^cache_under_floor 1$' "$T/r/u/status-2.txt")" "ready|1"
+
+run_course accepts
+is "a daemon that accepts a bound under the floor: each refusal FAILED" \
+    "$(verdict refused_crprobe) $(verdict refused_clprobe)" "FAILED FAILED"
+is "... and what it made is caught as left behind" \
+    "$(verdict nothing_made_crprobe) $(verdict nothing_made_clprobe)" "FAILED FAILED"
+is "... and with no words the runs at the least are not made" \
+    "$(cat "$T/r/u/run-crunder.skipped" "$T/r/u/run-crat.skipped" | wc -l)|$(verdict made_crat)" "2|INFO"
+
+run_course spills
+is "a refusal that writes to the bucket first: nothing_made FAILED, the words ok" \
+    "$(verdict nothing_made_crunder) $(verdict refused_crunder) $(verdict least_crunder)" "FAILED ok ok"
+
+run_course nobound
+is "a daemon with no --bound: its usage error, exit 2 with nothing made, is not taken for the refusal" \
+    "$(verdict refused_crprobe) $(verdict refused_clprobe) $(verdict nothing_made_crprobe)" "FAILED FAILED ok"
+
+run_course recheck
+is "a run again with its own bound checked against the least now: caught" \
+    "$(verdict again_clagain) $(verdict unchanged_clagain)" "FAILED ok"
+is "... the others still refused for their bound" \
+    "$(verdict refused_clother) $(verdict refused_clnone)" "ok ok"
+
+run_course anybound
+is "a run again that takes any bound and rewrites it: each refusal and its change caught" \
+    "$(verdict refused_clother) $(verdict unchanged_clother) $(verdict refused_clnone) $(verdict refused_clextra)" \
+    "FAILED FAILED FAILED FAILED"
+is "... and the run again with its own bound is ok" "$(verdict again_clagain)" "ok"
+
+run_course good end
+is "a start refused after the raise: start-2 says how it ended" "$(cat "$T/r/u/start-2.txt")" "ended 4"
+
+# The bucket with no CUT_S3_LIST: 127, which the check reads as the rig's.
+(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    CDIR=$T; S3_LIST=""
+    under_bucket nolist.txt
+)
+is "no CUT_S3_LIST: the listing's status 127" "$(cat "$T/nolist.txt.rc")" 127
+
+# The files at rest: each length, absent where there is no file, and the
+# status taken between the two reads.
+(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    CDIR=$T/rest; VOL=$T/rest/vol; RUN=$T/rest/run; UNDER_REST_S=0
+    mkdir -p "$VOL"
+    head -c 8192 /dev/zero > "$VOL/copies.img"; head -c 4096 /dev/zero > "$VOL/present.map"
+    printf '#!/bin/sh\necho "cache_used_copies $(stat -c %%s %s/copies.img)"\n' "$VOL" > "$T/rest/skyzfsd"
+    chmod +x "$T/rest/skyzfsd"; SKYZFSD=$T/rest/skyzfsd
+    under_at_rest
+)
+is "at rest: the lengths of the three files, absent where none" "$(tr '\n' ' ' < "$T/rest/sizes-a.txt")" \
+    "copies.img 8192 present.map 4096 intent.map absent "
+is "at rest: the second read as the first, and the status between" \
+    "$(cmp -s "$T/rest/sizes-a.txt" "$T/rest/sizes-b.txt" && echo same) $(cat "$T/rest/status-sizes.txt")" \
+    "same cache_used_copies 8192"
+
+# The work with the store down: a writer that ends at once leaves the
+# store down for the course to bring back; one that has not ended
+# UNDER_DOWN_S after the store went down has it brought back then; a
+# writer not ended at UNDER_WORK_S is the verdict whatever the store,
+# and however long the store takes to come back.
+# FAST: the fake dd's seconds a file; UP_S: the seconds CUT_S3_UP takes
+# (0 by default); PAST: the statuses that read not past the bound before
+# one that reads past it (never: none does; bound: each reads
+# cache_past_bound 1 and no overshoot; 0 by default); PAST_S:
+# UNDER_PAST_S (WORK_S - 1 by default). WSCRIPT, where set, is the
+# course's file to source (a mutant). Prints the calls of the store and
+# the course's verdicts and rig errors, then work.tsv's store and ended.
+work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
+    rm -rf "${T:?}/wk"; mkdir -p "$T/wk/u" "$T/wk/mnt"
+    : > "$T/wk/n"
+    printf '#!/bin/bash\n[ "$1" = status ] || exit 9\necho x >> %s/wk/n\nn=$(wc -l < %s/wk/n)\n' "$T" "$T" > "$T/wk/skz"
+    if [ "${5:-0}" = bound ]; then
+        printf 'printf "cache_bound 9\\ncache_overshoot 0\\ncache_overshoot_max 0\\ncache_past_bound 1\\n"\n' >> "$T/wk/skz"
+    elif [ "${5:-0}" = never ]; then
+        printf 'printf "cache_bound 9\\ncache_overshoot 0\\ncache_overshoot_max 0\\ncache_past_bound 0\\n"\n' >> "$T/wk/skz"
+    else
+        printf 'if [ "$n" -gt %s ]; then o=4096; else o=0; fi\nprintf "cache_bound 9\\ncache_overshoot $o\\ncache_overshoot_max $o\\ncache_past_bound 0\\n"\n' "${5:-0}" >> "$T/wk/skz"
+    fi
+    chmod +x "$T/wk/skz"
+    (
+        RECS=""; UPLOAD=1
+        # shellcheck source=tests/kernel/cache-under-record.sh
+        . "${WSCRIPT:-$SCRIPT}"
+        CDIR=$T/wk/u; MNT=$T/wk/mnt; POOL=p; NAME=cunder; S3_IS_DOWN=""; SKYZFSD=$T/wk/skz; VOL=v; RUN=r
+        S3_DOWN="echo down >> $T/wk/calls"; S3_UP="sleep ${4:-0}; echo up >> $T/wk/calls"
+        UNDER_DOWN_S=$2; UNDER_WORK_S=$3; UNDER_PAST_S=${6:-$(($3 - 1))}
+        log() { :; }
+        rig_error() { echo "rig_error $*" >> "$T/wk/calls"; exit 2; }
+        cache_verdict() { echo "verdict $1" >> "$T/wk/calls"; }
+        eval "dd() { sleep $1; }"
+        zpool() { :; }
+        under_work $((8 << 20))
+        echo "down:${S3_IS_DOWN:-no}" >> "$T/wk/calls"
+    ) > "$T/wk/out" 2>&1
+    printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/wk/calls")" "$(sed -n 's/^store\t//p' "$T/wk/u/work.tsv")" \
+        "$(sed -n 's/^ended\t//p' "$T/wk/u/work.tsv")"
+}
+# KEY: its value in the last work.tsv.
+work_key() { sed -n "s/^$1\t//p" "$T/wk/u/work.tsv" 2> /dev/null; }
+is "a writer that ends with the store down: the store left down, work.tsv says down" \
+    "$(work_with 0 30 60)" "down down:1 |down|yes"
+got=$(work_with 2 1 60)
+is "a writer not ended UNDER_DOWN_S after the store went down: the store brought back then" \
+    "${got%%|*}|$(cut -d'|' -f2 <<< "$got" | tr -d 0-9)|${got##*|}" "down up down:no |back |yes"
+is "... after UNDER_DOWN_S and before the writer ended" "$(sed -n 's/.*|back \([0-9]*\)|.*/\1/p' <<< "$got")" 1
+is "a writer not ended at UNDER_WORK_S: the verdict, with the store brought back first" \
+    "$(work_with 5 1 2 | cut -d'|' -f1)" "down up verdict workload rig_error the writer did not end in 2 s: writes held "
+# The writer ends 5 s on (two files of 2.5 s); the store comes back 3 s
+# after it was asked to, from the first second on, so past the 3 s
+# limit. A limit counted in passes of the loop would be pushed back by
+# those 3 s and see the writer end.
+is "a store slow to come back does not move UNDER_WORK_S: the writer not ended at it is the verdict" \
+    "$(work_with 2.5 1 3 3 | cut -d'|' -f1)" "down up verdict workload rig_error the writer did not end in 3 s: writes held "
+is "... and work.tsv says it was the limit" "$(work_key ended)" limit
+
+is "the store's steps in store.tsv, with the course's second" \
+    "$(cut -f1 "$T/wk/u/store.tsv" | tr '\n' ' ')$(awk -F'\t' '$2 !~ /^[0-9]+$/' "$T/wk/u/store.tsv" | wc -l)" "down up 0"
+(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    CDIR=$T/wk/u; S3_IS_DOWN=""; S3_UP="echo up >> $T/wk/again"
+    under_store up
+)
+is "the store brought back where it is not down: nothing done" "$([ -e "$T/wk/again" ] && echo called || echo nothing)" nothing
+# The writer goes on past BYTES (two files here) until the status says
+# the volume went past its bound: three statuses not past, the fourth
+# past at the fifth, so five files, and the status's figures kept.
+past_course() { # [WSCRIPT]
+    WSCRIPT=$1 work_with 0 30 60 0 3 > /dev/null
+    printf '%s %s %s %s %s' "$(work_key past)" "$(work_key files)" "$(work_key written)" "$(work_key ended)" \
+        "$(grep -c 'verdict\|rig_error' "$T/wk/calls")"
+}
+is "the writer goes on past its bytes until the status says past the bound" \
+    "$(past_course)" "yes 5 $((5 << 22)) yes 0"
+is "... with the figures of the status it read last" "$(cat "$T/wk/u/work-status.txt")" \
+    "cache_bound 9 cache_overshoot 4096 cache_overshoot_max 4096 cache_past_bound 0 "
+is "... and work.tsv says the files of how many in turn" "$(work_key live_files)" 16
+is "... and the status read that said past (the fourth from the bytes on), and its second" \
+    "$(work_key checks) $(work_key past_s | grep -cE '^[0-9]+$')" "4 1"
+# A status with cache_past_bound 1 and no overshoot is not past: the
+# count's pin needs cache_overshoot_max above 0, and a writer stopped
+# there leaves it an ERROR. The writer goes on to UNDER_PAST_S (2 s,
+# files of 0.2 s) and says past no.
+bound_course() { # [WSCRIPT]
+    WSCRIPT=$1 work_with 0.2 30 6 0 bound 2 > /dev/null
+    printf '%s %s %s' "$(work_key past)" "$(work_key past_s)" "$(( $(work_key checks) > 1 ))"
+}
+is "a status with cache_past_bound 1 and no overshoot is not past: the writer asks on to UNDER_PAST_S" \
+    "$(bound_course)" "no - 1"
+# The status never past: the writer stops asking at UNDER_PAST_S (2 s,
+# files of 0.2 s), ends 0 before UNDER_WORK_S (6 s), and work.tsv says
+# past no: no verdict, no error of the course; the count's pin is the
+# check's ERROR.
+never_course() { # [WSCRIPT]
+    WSCRIPT=$1 work_with 0.2 30 6 0 never 2 > /dev/null
+    printf '%s %s %s' "$(work_key past)" "$(work_key ended)" "$(grep -c 'verdict\|rig_error' "$T/wk/calls")"
+}
+is "a status never past: the writer stops at UNDER_PAST_S, ends, and says past no" "$(never_course)" "no yes 0"
+is "... before UNDER_WORK_S" "$(( $(work_key seconds) < 6 ))" 1
+is "UNDER_PAST_S under UNDER_WORK_S, or the course's own error" \
+    "$(work_with 0 30 6 0 0 6 2> /dev/null | cut -d'|' -f1)" "rig_error UNDER_PAST_S 6 is not under UNDER_WORK_S 6 "
+# The planted faults: a writer that stops at its bytes without asking
+# the status, and one that asks with no end but UNDER_WORK_S. Each is
+# caught by the tests above.
+sed 's/^          if under_past; then echo yes/          if true; then echo yes/' "$SCRIPT" > "$T/early.sh"
+is "planted: a writer that stops at its bytes is caught" \
+    "$(grep -c 'if true; then echo yes' "$T/early.sh") $([ "$(past_course "$T/early.sh")" = "yes 5 $((5 << 22)) yes 0" ] && echo missed || echo caught)" \
+    "1 caught"
+sed 's/^    \[ "\$over" -gt 0 \]$/    [ "$over" -gt 0 ] || [ "$(sed -n "s\/^cache_past_bound \/\/p" <<< "$st")" -ge 1 ]/' "$SCRIPT" > "$T/pastbound.sh"
+is "planted: a writer that stops on cache_past_bound with no overshoot is caught" \
+    "$(grep -c 'cache_past_bound /' "$T/pastbound.sh") $([ "$(bound_course "$T/pastbound.sh")" = "no - 1" ] && echo missed || echo caught)" \
+    "1 caught"
+sed '/^          if \[ "\$SECONDS" -ge "\$past_until" \]/d' "$SCRIPT" > "$T/nodeadline.sh"
+is "planted: a writer that asks until UNDER_WORK_S is caught" \
+    "$(grep -c 'past_until" ]' "$T/nodeadline.sh") $([ "$(never_course "$T/nodeadline.sh")" = "no yes 0" ] && echo missed || echo caught)" \
+    "0 caught"
+live=$(
+    RECS=""; UPLOAD=1
+    # shellcheck source=tests/kernel/cache-under-record.sh
+    . "$SCRIPT"
+    echo $((UNDER_FILES * 4 <= 128))
+)
+is "the live data rewritten in turn stays a quarter of the pool or less: UNDER_FILES x 4 MiB <= 128 MiB" "$live" 1
+# VAR: cache-under-record.sh sourced for cunder with the store's two
+# commands given but VAR (none: both); its status.
+sourced_without() {
+    (
+        RECS="cunder"; UPLOAD=1; S3_DOWN=x; S3_UP=x
+        [ -z "$1" ] || eval "$1="
+        # shellcheck source=tests/kernel/cache-under-record.sh
+        . "$SCRIPT"
+    ) > /dev/null 2>&1 || return $?
+}
+for v in S3_DOWN S3_UP; do
+    rc=0; sourced_without "$v" || rc=$?
+    is "the course needs $v" "$rc" 64
+done
+rc=0; sourced_without "" || rc=$?
+is "... and starts with both" "$rc" 0
+is "the rig's workflow gives the store's commands" \
+    "$(grep -c 'CUT_S3_DOWN="docker stop minio"' "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")$(grep -c "CUT_S3_UP='docker start minio" "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")" 11
+
+# The course's order.
+is "the course: the seed, the value lowered and read back, the runs at it, then a serve of its own" \
+    "$(order_of rec_cunder '^    (under_dirty dirty-(0|low)|clone_seed|zfs_tune|under_runs low|DAEMON_GONE=1)')" \
+    "under_dirty clone_seed zfs_tune under_dirty under_runs DAEMON_GONE=1 "
+is "the raise between serve 1's stop and serve 2's start, read back, then the runs again, before serve 2" \
+    "$(order_of rec_cunder '^    (if .*under_serve 1|    cache_stop 1|zfs_untune|under_dirty dirty-raised|under_runs raised|under_serve 2)')" \
+    "if cache_stop zfs_untune under_dirty under_runs under_serve "
+is "after serve 2: the pool, the work, the status and zpool status (the store down, or back where the work brought it back), the store back, export, drain, the files at rest" \
+    "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|under_store|export_pool|drain|under_at_rest)')" \
+    "import_pool under_work timeout lim under_store export_pool drain under_at_rest "
+is "the store brought back once in the course, after the work" \
+    "$(body_of rec_cunder | grep -c '^    under_store up$')" 1
+is "the work takes the store down before its writer starts" \
+    "$(order_of under_work '^    (under_store down|\( w=0|WRITER=\$!)')" "under_store ( WRITER=\$! "
+is "at rest: the lengths, the status, the lengths again" \
+    "$(order_of under_at_rest '^    (under_sizes|sleep|timeout 30)')" "under_sizes sleep timeout under_sizes "
+is "the work writes UNDER_WRITE_FACTOR times the bound served" \
+    "$(body_of rec_cunder | grep -c 'under_work \$((least \* UNDER_WRITE_FACTOR))')" 1
+is "a writer past its limit is a verdict, and the course ends there" \
+    "$(body_of under_work | grep -c 'cache_verdict workload')" 1
+is "every run keeps the directory, the bucket and the pins on both sides" \
+    "$(order_of under_run '^    (under_ls|under_sums|under_bucket|under_pins|case|echo)')" \
+    "under_ls under_sums under_bucket under_pins case echo under_ls under_sums under_bucket under_pins "
+
+# Wiring.
+is "cut-record.sh knows cunder by name, with the uploads" \
+    "$(grep -c '^UNDER_NAMED="cunder"$' "$CUT")$(grep -c 'KNOWN="\$ALL .* \$UNDER_NAMED[ \"]' "$CUT")" 11
+is "cut-record.sh sources the course" "$(grep -c '^\. "\$HERE/cache-under-record.sh"$' "$CUT")" 1
+is "cache_check.py hands cunder to its check" \
+    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(c.UNDER_COURSES)' "$HERE")" \
+    "('cunder',)"
+# shellcheck source=tests/kernel/cache-under-record.sh
+cases=$( (RECS=""; UPLOAD=1; . "$SCRIPT"; echo "$UNDER_CASES") )
+is "the course's runs are the check's table, in its order" "$cases" \
+    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_under_check as u; print(" ".join(f"{k}:{c}:{r}:{w}:{o or chr(45)}" for k, (c, r, _, w, o) in u.CASES.items()))' "$HERE")"
+is "the rig's workflow lists the bucket for the course" \
+    "$(grep -c 'CUT_S3_LIST=' "$HERE/../../.github/workflows/skyzfs-cache-rig.yml")" 1
+
+if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

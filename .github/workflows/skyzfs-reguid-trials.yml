@@ -1,0 +1,136 @@
+name: skyzfs-reguid-trials
+
+# The userland trials of contrib/skyzfs-reguid (M3 notes, N4 ruling):
+# build the tool with build.sh (OpenZFS at its pinned digest, linked
+# statically) and run trials.sh, on amd64 and arm64. The N4 ruling makes
+# case G the gate for every change of the pinned release and for arm64,
+# so a change to contrib/skyzfs-reguid/ runs this on a pull request as
+# well as on a push: ci.yml's `changes` gate leaves contrib/ out, and
+# skyzfs-ci.yml steps aside for a branch with a pull request open, so
+# neither would run it. No kernel module is loaded; trials.sh needs root
+# for its mount namespaces, and the cases that identify the clone by its
+# device number make loop devices, which a runner has and a cloud
+# container does not. Exit 1 is the trials' verdict or a failed build.
+# The kernel steps are skyzfs-reguid-rig.yml.
+on:
+  push:
+    branches: [zfs-topology, 'skyzfs-*']
+    paths:
+      - contrib/skyzfs-reguid/**
+      - .github/workflows/skyzfs-reguid-trials.yml
+  pull_request:
+    paths:
+      - contrib/skyzfs-reguid/**
+      - .github/workflows/skyzfs-reguid-trials.yml
+  workflow_dispatch:
+    inputs:
+      tool_ref:
+        description: "the commit or branch whose contrib/skyzfs-reguid is built (empty: the run's own commit)"
+        default: ""
+      cases:
+        description: "trials.sh's cases, separated by spaces (empty: its default list)"
+        default: ""
+
+concurrency:
+  group: reguid-trials-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  trials:
+    name: trials, ${{ matrix.image }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-26.04, ubuntu-26.04-arm]
+    env:
+      TOOL_REF: ${{ inputs.tool_ref || github.sha }}
+      CASES: ${{ inputs.cases || '' }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tool's sources
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TOOL_REF }}
+          path: tool-src
+          sparse-checkout: contrib/skyzfs-reguid
+      - name: Is there a tool at this commit
+        id: has
+        run: |
+          if [ -f tool-src/contrib/skyzfs-reguid/build.sh ] && [ -f tool-src/contrib/skyzfs-reguid/trials.sh ]; then
+            echo "tool=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "tool=no" >> "$GITHUB_OUTPUT"
+            echo "No contrib/skyzfs-reguid/build.sh and trials.sh at \`$TOOL_REF\`: nothing to try." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Package mirrors
+        if: steps.has.outputs.tool == 'yes'
+        run: bash tests/lib/apt-fallback.sh
+      - name: Install the build's packages
+        if: steps.has.outputs.tool == 'yes'
+        run: |
+          . tests/lib/net-try.sh
+          mkdir -p trials-out
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends strace util-linux build-essential libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev curl file' > trials-out/setup-apt.log 2>&1; then
+            tail -n 40 trials-out/setup-apt.log
+            { echo "## Reguid trials: the job's own error, not a verdict"; echo
+              echo "Installing packages failed in $NET_TRIES tries: $(net_why trials-out/setup-apt.log)"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          uname -rm
+          echo "tool_ref $TOOL_REF at $(git -C tool-src rev-parse HEAD)" | tee trials-out/tool-ref.txt
+      - name: Build the tool
+        if: steps.has.outputs.tool == 'yes'
+        run: |
+          b="$RUNNER_TEMP/reguid-build"
+          start=$(date +%s)
+          if ! bash tool-src/contrib/skyzfs-reguid/build.sh "$b" > trials-out/build.txt 2>&1; then
+            { echo "## skyzfs-reguid on ${{ matrix.image }}: the build failed"; echo
+              echo "tool_ref \`$TOOL_REF\`. The tail of each log:"; echo
+              for f in trials-out/build.txt "$b/configure.log" "$b/make.log" "$b/link.log"; do
+                [ -s "$f" ] || continue
+                echo "$(basename "$f"):"; echo '```'; tail -n 30 "$f"; echo '```'
+              done; } >> "$GITHUB_STEP_SUMMARY"
+            cp "$b"/*.log trials-out/ 2>/dev/null || true
+            exit 1
+          fi
+          echo "built in $(( $(date +%s) - start )) s on $(nproc) CPUs" | tee trials-out/build-time.txt
+          # build.sh makes three: run with the resolver (the production
+          # form), run without it, and the trials' commands.
+          for t in skyzfs-reguid skyzfs-reguid-unguarded skyzfs-reguid-trials; do
+            if [ ! -x "$b/$t" ]; then
+              echo "## skyzfs-reguid on ${{ matrix.image }}: build.sh made no $t" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          done
+          file "$b/skyzfs-reguid" "$b/skyzfs-reguid-unguarded" "$b/skyzfs-reguid-trials" | tee -a trials-out/build-time.txt
+      - name: The trials
+        if: steps.has.outputs.tool == 'yes'
+        run: |
+          b="$RUNNER_TEMP/reguid-build"
+          rc=0
+          # shellcheck disable=SC2086 # CASES is a list of words
+          sudo bash tool-src/contrib/skyzfs-reguid/trials.sh "$b/skyzfs-reguid" "$b/zdb" "$RUNNER_TEMP/trials" $CASES > trials-out/trials.txt 2>&1 || rc=$?
+          # Each case's own text files (create.txt and the like), so that
+          # a case that fails can be read from the artifact.
+          sudo find "$RUNNER_TEMP/trials" -maxdepth 3 -type f -name '*.txt' -size -2M -printf '%P\n' 2>/dev/null \
+            | while read -r p; do sudo install -D -m 644 "$RUNNER_TEMP/trials/$p" "trials-out/cases/$p"; done
+          # A failed create's strace (trials.sh writes it as create.strace), compressed.
+          sudo find "$RUNNER_TEMP/trials" -maxdepth 3 -type f -name create.strace -size -200M -printf '%P\n' 2>/dev/null \
+            | while read -r p; do sudo install -D -m 644 "$RUNNER_TEMP/trials/$p" "trials-out/cases/$p" && sudo gzip -f "trials-out/cases/$p"; done || true
+          sudo chmod -R a+rX trials-out 2>/dev/null || true
+          cat trials-out/trials.txt
+          { echo "## skyzfs-reguid trials on ${{ matrix.image }}: exit $rc"; echo
+            echo "tool_ref \`$TOOL_REF\`, $(head -n 1 trials-out/build-time.txt)"; echo
+            echo '```'; tail -n 60 trials-out/trials.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.has.outputs.tool == 'yes'
+        with:
+          name: reguid-trials-${{ matrix.image }}
+          path: trials-out/
+          retention-days: 14
