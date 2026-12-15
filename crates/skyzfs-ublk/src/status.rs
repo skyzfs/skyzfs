@@ -379,11 +379,23 @@
 //! which counts time in suspend and has a hundredth of a second.
 //! (The crate has no `unsafe`, so it does not call `clock_gettime`.)
 //! `status` prints the age of the counters from it.
+//!
+//! # The metrics
+//!
+//! `serve --metrics-listen` or `--metrics-socket` (M4.1 part B) answers
+//! `GET /metrics` with [`exposition`] of the last status the publishing
+//! thread handed over ([`Board::latest`], kept under a lock of its own
+//! that the queue threads never take), so the endpoint shows nothing the
+//! status file does not. [`KINDS`] says of every key whether it is a
+//! counter, a gauge, an enumeration or a text; a key it does not name
+//! fails a test, and is not exposed. The counters are those of one
+//! start: they begin at zero at each start, and what moved between the
+//! last scrape and a `kill -9` is not recorded anywhere.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::lifecycle::{DeviceState, Held, Located, Whose};
@@ -1568,6 +1580,17 @@ impl ZeroesShown {
         }
     }
 
+    /// Its word for the metrics endpoint ([`exposition`]).
+    fn word(self) -> &'static str {
+        match self {
+            Self::Unsaid => "unsaid",
+            Self::Untried => "untried",
+            Self::Deallocated => "deallocated",
+            Self::Written => "written",
+            Self::WrittenDirect => "written_direct",
+        }
+    }
+
     /// The report's words, or none where the file does not say.
     fn said(self) -> Option<&'static str> {
         match self {
@@ -2409,6 +2432,11 @@ struct Posted {
 pub struct Board {
     posted: Mutex<Posted>,
     changed: Condvar,
+    /// The last status the publishing thread made ([`Board::keep_latest`]),
+    /// for the metrics endpoint ([`Board::latest`], M4.1). A lock of its
+    /// own, which the queue's thread never takes: the endpoint reads it
+    /// and takes no lock the I/O path takes.
+    latest: Mutex<Option<Arc<Status>>>,
 }
 
 impl Board {
@@ -2528,6 +2556,28 @@ impl Board {
     pub fn write_again(&self) {
         self.lock().at_once = true;
         self.changed.notify_all();
+    }
+
+    /// Keep `status` as the last one made, from the thread that writes
+    /// the file ([`Board::publish`]'s `write`), for [`Board::latest`]. The
+    /// one kept before is replaced whole: a reader holds either.
+    pub fn keep_latest(&self, status: Status) {
+        let status = Arc::new(status);
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+
+    /// The last status kept ([`Board::keep_latest`]); `None` before the
+    /// first. Takes only its own lock, for the copy of a pointer: never
+    /// the lock of what the queue's thread posts, so that a reader that
+    /// stalls (a metrics scraper) holds up no request.
+    pub fn latest(&self) -> Option<Arc<Status>> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Tell [`Board::publish`] to write what is posted and return.
@@ -3103,6 +3153,624 @@ pub fn report(
         lines.push(("failure_pool", POOL_WARNING.to_string()));
     }
     lines
+}
+
+/// What a status key is, for the metrics endpoint (M4.1 part B;
+/// `docs/skyzfs-m4-metrics-plan.md` §3). [`KINDS`] says it for every key
+/// [`keys`] gives, and a test holds the two together, so that no key can be
+/// added without saying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Only rises while this daemon serves: `skyzfs_<key>_total`.
+    Counter,
+    /// A value now, a most or a setting: `skyzfs_<key>`.
+    Gauge,
+    /// A code with a word for each value: `skyzfs_<key>` with the code,
+    /// and `skyzfs_<key>_info{value="<word>"} 1`.
+    Enumeration,
+    /// A text: not a value, and not exposed.
+    Text,
+}
+
+/// A status key's value, as [`keys`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// A number.
+    Number(u64),
+    /// A signed number (`last_command_failure`, a negated error number).
+    Signed(i64),
+    /// A code and its word, as `status` prints it (`unsaid` for a code
+    /// this version does not know, `u64::MAX`).
+    Coded(u64, &'static str),
+    /// A text.
+    Text(String),
+}
+
+/// Every key of [`keys`], and what it is. The keys are `status`'s where it
+/// prints one, and the module docs' table names each.
+pub const KINDS: &[(&str, Kind)] = &[
+    ("status_version", Kind::Gauge),
+    ("pid", Kind::Gauge),
+    ("queues", Kind::Gauge),
+    ("depth", Kind::Gauge),
+    ("boot", Kind::Text),
+    ("identity", Kind::Text),
+    ("written_ms", Kind::Gauge),
+    ("reads", Kind::Counter),
+    ("writes", Kind::Counter),
+    ("flushes", Kind::Counter),
+    ("discards", Kind::Counter),
+    ("write_zeroes", Kind::Counter),
+    ("refused", Kind::Counter),
+    ("held", Kind::Gauge),
+    ("held_max", Kind::Gauge),
+    ("put_bytes_segment", Kind::Counter),
+    ("put_bytes_node", Kind::Counter),
+    ("put_bytes_commit", Kind::Counter),
+    ("put_bytes_refs", Kind::Counter),
+    ("put_bytes_other", Kind::Counter),
+    ("committed_bytes_segment", Kind::Counter),
+    ("committed_bytes_node", Kind::Counter),
+    ("committed_bytes_commit", Kind::Counter),
+    ("committed_bytes_refs", Kind::Counter),
+    ("committed_bytes_other", Kind::Counter),
+    ("lost_resent_bytes", Kind::Counter),
+    ("lost_cut_bytes", Kind::Counter),
+    ("abandoned_bytes", Kind::Counter),
+    ("not_a_cut_lease_bytes", Kind::Counter),
+    ("not_a_cut_publish_bytes", Kind::Counter),
+    ("abandoned_held_bytes", Kind::Counter),
+    ("put_bytes_sdk_extra_cut", Kind::Counter),
+    ("put_bytes_sdk_extra_not_a_cut", Kind::Counter),
+    ("put_sdk_interceptor", Kind::Gauge),
+    ("last_cut", Kind::Gauge),
+    ("last_cut_bytes_segment", Kind::Gauge),
+    ("last_cut_bytes_node", Kind::Gauge),
+    ("last_cut_bytes_commit", Kind::Gauge),
+    ("last_cut_bytes_refs", Kind::Gauge),
+    ("last_cut_bytes_other", Kind::Gauge),
+    ("commands_aborted", Kind::Counter),
+    ("commands_failed", Kind::Counter),
+    ("last_command_failure", Kind::Gauge),
+    ("stop_left", Kind::Gauge),
+    ("first_write_copies", Kind::Counter),
+    ("status_write_failures", Kind::Counter),
+    ("start_ms", Kind::Gauge),
+    ("zeroes_applied", Kind::Enumeration),
+    ("cuts", Kind::Counter),
+    ("cut_group", Kind::Gauge),
+    ("cut_opens", Kind::Enumeration),
+    ("pump_submit_count", Kind::Counter),
+    ("pump_submit_ns", Kind::Counter),
+    ("pump_submit_max_ns", Kind::Gauge),
+    ("pump_commit_read_count", Kind::Counter),
+    ("pump_commit_read_ns", Kind::Counter),
+    ("pump_commit_read_max_ns", Kind::Gauge),
+    ("pump_commit_other_count", Kind::Counter),
+    ("pump_commit_other_ns", Kind::Counter),
+    ("pump_commit_other_max_ns", Kind::Gauge),
+    ("io_threads", Kind::Gauge),
+    ("io_in_flight", Kind::Gauge),
+    ("io_waiting", Kind::Gauge),
+    ("io_waited", Kind::Counter),
+    ("io_in_flight_max", Kind::Gauge),
+    ("io_waiting_max", Kind::Gauge),
+    ("cut_state", Kind::Enumeration),
+    ("cuts_held", Kind::Gauge),
+    ("cut_copied_bytes", Kind::Gauge),
+    ("cut_bound_bytes", Kind::Gauge),
+    ("cuts_abandoned", Kind::Counter),
+    ("cuts_replaced", Kind::Counter),
+    ("cut_holes", Kind::Enumeration),
+    ("cut_hole_chunks", Kind::Gauge),
+    ("intent_state", Kind::Enumeration),
+    ("intent_region_bytes", Kind::Gauge),
+    ("intent_regions", Kind::Gauge),
+    ("intent_named", Kind::Gauge),
+    ("intent_named_at_start", Kind::Gauge),
+    ("intent_syncs", Kind::Counter),
+    ("intent_sync_ns", Kind::Counter),
+    ("intent_sync_max_ns", Kind::Gauge),
+    ("intent_waits", Kind::Counter),
+    ("intent_header_sync", Kind::Enumeration),
+    ("intent_header_syncs", Kind::Counter),
+    ("intent_header_sync_ns", Kind::Counter),
+    ("intent_header_sync_max_ns", Kind::Gauge),
+    ("upload_state", Kind::Enumeration),
+    ("upload_cut", Kind::Gauge),
+    ("upload_wait_ms", Kind::Gauge),
+    ("upload_why", Kind::Text),
+    ("lease", Kind::Enumeration),
+    ("lease_holder", Kind::Text),
+    ("lease_epoch", Kind::Gauge),
+    ("lease_expires_unix_ms", Kind::Gauge),
+    ("uploaded", Kind::Counter),
+    ("uploaded_whole", Kind::Counter),
+    ("upload_blocks", Kind::Counter),
+    ("upload_found_committed", Kind::Counter),
+    ("upload_committed_gone", Kind::Counter),
+    ("upload_committed_named", Kind::Counter),
+    ("upload_committed_kept", Kind::Counter),
+    ("upload_mismatches", Kind::Counter),
+    ("upload_abandoned_at_mismatch", Kind::Counter),
+    ("upload_cuts_lost", Kind::Counter),
+    ("upload_given_up", Kind::Counter),
+    ("upload_errors", Kind::Counter),
+    ("upload_zero_blocks", Kind::Counter),
+    ("upload_checked", Kind::Enumeration),
+    ("upload_rule", Kind::Enumeration),
+    ("upload_last_error", Kind::Text),
+    ("upload_not_offered", Kind::Counter),
+    ("upload_cuts_lost_whole", Kind::Counter),
+    ("upload_bases_advanced", Kind::Counter),
+    ("upload_eviction", Kind::Enumeration),
+    ("publish_accepted", Kind::Counter),
+    ("publish_published", Kind::Counter),
+    ("publish_found", Kind::Counter),
+    ("publish_refused", Kind::Counter),
+    ("publish_expired", Kind::Counter),
+    ("publish_withdrawn", Kind::Counter),
+    ("publish_pending", Kind::Gauge),
+    ("publish_oldest", Kind::Text),
+    ("publish_oldest_ms", Kind::Gauge),
+    ("publish_last", Kind::Text),
+    ("publish_last_cut", Kind::Gauge),
+    ("publish_last_group", Kind::Gauge),
+    ("publish_retired", Kind::Counter),
+    ("publish_retire_gone", Kind::Counter),
+    ("publish_retire_other", Kind::Counter),
+    ("control", Kind::Enumeration),
+    ("control_answered", Kind::Counter),
+    ("control_peer", Kind::Counter),
+    ("control_malformed", Kind::Counter),
+    ("control_hung_up", Kind::Counter),
+    ("cache_volume", Kind::Gauge),
+    ("cache_bound", Kind::Gauge),
+    ("cache_dirty_data_max", Kind::Gauge),
+    ("cache_floor", Kind::Gauge),
+    ("cache_under_floor", Kind::Gauge),
+    ("cache_used_image", Kind::Gauge),
+    ("cache_used_copies", Kind::Gauge),
+    ("cache_used_state", Kind::Gauge),
+    ("cache_evictable", Kind::Gauge),
+    ("cache_overshoot", Kind::Gauge),
+    ("cache_overshoot_max", Kind::Gauge),
+    ("cache_past_bound", Kind::Counter),
+    ("cache_hold", Kind::Enumeration),
+    ("cache_writes_held", Kind::Gauge),
+    ("cache_writes_held_max", Kind::Gauge),
+    ("cache_held_oldest_ms", Kind::Gauge),
+    ("cache_fs_free", Kind::Gauge),
+    ("cache_reserve", Kind::Gauge),
+    ("cache_present_blocks", Kind::Gauge),
+    ("cache_slots_used", Kind::Gauge),
+    ("cache_fetches", Kind::Counter),
+    ("cache_filled", Kind::Counter),
+    ("cache_reads_waited", Kind::Counter),
+    ("cache_reads_waiting", Kind::Gauge),
+    ("cache_evicted", Kind::Counter),
+    ("cache_passes", Kind::Counter),
+    ("cache_scrub", Kind::Gauge),
+    ("cache_passed", Kind::Counter),
+    ("cache_scrub_expired", Kind::Counter),
+    ("cache_hydrate", Kind::Enumeration),
+    ("cache_hydrate_hold", Kind::Enumeration),
+    ("cache_hydrate_rate", Kind::Gauge),
+    ("cache_hydrated", Kind::Gauge),
+    ("cache_hydrate_total", Kind::Gauge),
+    ("cache_hydrate_fetched", Kind::Counter),
+    ("cache_hydrate_filled", Kind::Counter),
+    ("cache_enospc_passed", Kind::Counter),
+    ("cache_enospc_reads", Kind::Counter),
+    ("cache_enospc_channel_reads", Kind::Counter),
+    ("cache_held_longest_ms", Kind::Gauge),
+    ("cache_fetching_bytes", Kind::Gauge),
+    ("cache_fetching_bytes_max", Kind::Gauge),
+];
+
+/// What [`KINDS`] says of `key`; `None` for a key it does not name.
+pub fn kind_of(key: &str) -> Option<Kind> {
+    KINDS.iter().find(|(k, _)| *k == key).map(|(_, kind)| *kind)
+}
+
+/// The bytes PUT (M4.1), by status key: the plan's metric (without
+/// `skyzfs_` and `_total`) and its label (§3, "The new keys"). Every other
+/// key is its own metric with no label but the volume.
+/// A status key, its metric and its label besides the volume.
+type Metric = (
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+const PUT_BYTES_METRICS: [Metric; PUT_BYTES_FIELDS] = [
+    ("put_bytes_segment", "put_bytes", Some(("kind", "segment"))),
+    ("put_bytes_node", "put_bytes", Some(("kind", "node"))),
+    ("put_bytes_commit", "put_bytes", Some(("kind", "commit"))),
+    ("put_bytes_refs", "put_bytes", Some(("kind", "refs"))),
+    ("put_bytes_other", "put_bytes", Some(("kind", "other"))),
+    (
+        "committed_bytes_segment",
+        "committed_bytes",
+        Some(("kind", "segment")),
+    ),
+    (
+        "committed_bytes_node",
+        "committed_bytes",
+        Some(("kind", "node")),
+    ),
+    (
+        "committed_bytes_commit",
+        "committed_bytes",
+        Some(("kind", "commit")),
+    ),
+    (
+        "committed_bytes_refs",
+        "committed_bytes",
+        Some(("kind", "refs")),
+    ),
+    (
+        "committed_bytes_other",
+        "committed_bytes",
+        Some(("kind", "other")),
+    ),
+    (
+        "lost_resent_bytes",
+        "lost_bytes",
+        Some(("reason", "resent")),
+    ),
+    ("lost_cut_bytes", "lost_bytes", Some(("reason", "cut"))),
+    ("abandoned_bytes", "abandoned_bytes", None),
+    (
+        "not_a_cut_lease_bytes",
+        "not_a_cut_bytes",
+        Some(("source", "lease")),
+    ),
+    (
+        "not_a_cut_publish_bytes",
+        "not_a_cut_bytes",
+        Some(("source", "publish")),
+    ),
+    ("abandoned_held_bytes", "abandoned_held_bytes", None),
+    (
+        "put_bytes_sdk_extra_cut",
+        "put_bytes_sdk_extra",
+        Some(("bucket", "cut")),
+    ),
+    (
+        "put_bytes_sdk_extra_not_a_cut",
+        "put_bytes_sdk_extra",
+        Some(("bucket", "not_a_cut")),
+    ),
+    ("put_sdk_interceptor", "put_sdk_interceptor", None),
+    ("last_cut", "last_cut", None),
+    (
+        "last_cut_bytes_segment",
+        "last_cut_bytes",
+        Some(("kind", "segment")),
+    ),
+    (
+        "last_cut_bytes_node",
+        "last_cut_bytes",
+        Some(("kind", "node")),
+    ),
+    (
+        "last_cut_bytes_commit",
+        "last_cut_bytes",
+        Some(("kind", "commit")),
+    ),
+    (
+        "last_cut_bytes_refs",
+        "last_cut_bytes",
+        Some(("kind", "refs")),
+    ),
+    (
+        "last_cut_bytes_other",
+        "last_cut_bytes",
+        Some(("kind", "other")),
+    ),
+];
+
+/// The metric of `key` (without `skyzfs_`, and without `_total` for a
+/// counter) and its label besides the volume, if any.
+pub fn metric_of(key: &'static str) -> (&'static str, Option<(&'static str, &'static str)>) {
+    PUT_BYTES_METRICS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map_or((key, None), |(_, metric, label)| (*metric, *label))
+}
+
+/// The keys and values of `status`, in `status`'s order where it prints
+/// them, for the metrics endpoint: every field of the file, whatever its
+/// version (a part an older file does not have reads as it would from a
+/// file of this version that holds zeros there), and no line that
+/// `status` makes from more than the file (`state`, `device`, `upload`,
+/// `age_ms`, `stop_forced`, `cache_since_cut`, `counters` and the
+/// failure note's).
+pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
+    let mut keys: Vec<(&'static str, Value)> = Vec::new();
+    let n = |keys: &mut Vec<_>, key, value: u64| keys.push((key, Value::Number(value)));
+    let hex = |bytes: &[u8; 16]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let c = &status.counters;
+    let shown = &status.shown;
+    n(&mut keys, "status_version", u64::from(status.version));
+    n(&mut keys, "pid", u64::from(status.pid));
+    n(&mut keys, "queues", u64::from(status.queues));
+    n(&mut keys, "depth", u64::from(status.depth));
+    keys.push(("boot", Value::Text(hex(&status.boot))));
+    keys.push(("identity", Value::Text(hex(&status.identity))));
+    n(&mut keys, "written_ms", status.written_ms);
+    for (key, value) in [
+        ("reads", c.reads),
+        ("writes", c.writes),
+        ("flushes", c.flushes),
+        ("discards", c.discards),
+        ("write_zeroes", c.write_zeroes),
+        ("refused", c.refused),
+        ("held", c.in_flight),
+        ("held_max", c.in_flight_max),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let upload = shown.upload.unwrap_or_default();
+    for (key, value) in PUT_BYTES_KEYS
+        .iter()
+        .zip(put_bytes_fields(&upload.bytes.unwrap_or_default()))
+    {
+        n(&mut keys, key, value);
+    }
+    n(&mut keys, "commands_aborted", c.commands_aborted);
+    n(&mut keys, "commands_failed", c.commands_failed);
+    keys.push((
+        "last_command_failure",
+        Value::Signed(i64::from(c.last_command_failure)),
+    ));
+    n(&mut keys, "stop_left", c.stop_left);
+    n(&mut keys, "first_write_copies", status.first_write_copies);
+    n(&mut keys, "status_write_failures", status.failures);
+    n(&mut keys, "start_ms", status.start_ms);
+    keys.push((
+        "zeroes_applied",
+        Value::Coded(shown.zeroes.code(), shown.zeroes.word()),
+    ));
+    let cuts = shown.cuts.unwrap_or_default();
+    n(&mut keys, "cuts", cuts.count);
+    n(
+        &mut keys,
+        "cut_group",
+        cuts.newest.map_or(0, |cut| cut.group),
+    );
+    keys.push((
+        "cut_opens",
+        match cuts.newest {
+            None => Value::Coded(0, "none"),
+            Some(cut) if cut.itself => Value::Coded(1, "itself"),
+            Some(_) => Value::Coded(2, "rewind"),
+        },
+    ));
+    for (key, value) in PUMP_KEYS.iter().zip(pump_fields(&shown.pump)) {
+        n(&mut keys, key, value);
+    }
+    let q = shown.io_queue.unwrap_or_default();
+    for (key, value) in [
+        ("io_threads", q.threads),
+        ("io_in_flight", q.in_flight),
+        ("io_waiting", q.waiting),
+        ("io_waited", q.waited),
+        ("io_in_flight_max", q.in_flight_max),
+        ("io_waiting_max", q.waiting_max),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let held = shown.held.unwrap_or_default();
+    keys.push((
+        "cut_state",
+        Value::Coded(held.state.code(), held.state.said()),
+    ));
+    for (key, value) in [
+        ("cuts_held", held.held),
+        ("cut_copied_bytes", held.copied),
+        ("cut_bound_bytes", held.bound),
+        ("cuts_abandoned", held.abandoned),
+        ("cuts_replaced", held.replaced.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let holes = held.holes.unwrap_or_default();
+    keys.push((
+        "cut_holes",
+        Value::Coded(holes.state.code(), holes.state.said()),
+    ));
+    n(&mut keys, "cut_hole_chunks", holes.chunks);
+    let intent = shown.intent.unwrap_or_default();
+    keys.push((
+        "intent_state",
+        Value::Coded(intent.state.code(), intent.state.said()),
+    ));
+    for (key, value) in [
+        ("intent_region_bytes", intent.region_bytes),
+        ("intent_regions", intent.regions),
+        ("intent_named", intent.named),
+        ("intent_named_at_start", intent.named_at_start),
+        ("intent_syncs", intent.syncs.count),
+        ("intent_sync_ns", intent.syncs.sum_ns),
+        ("intent_sync_max_ns", intent.syncs.max_ns),
+        ("intent_waits", intent.waits),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let header = intent.header.unwrap_or_default();
+    keys.push((
+        "intent_header_sync",
+        if header.on {
+            Value::Coded(1, "on")
+        } else {
+            Value::Coded(0, "off")
+        },
+    ));
+    for (key, value) in [
+        ("intent_header_syncs", header.syncs.count),
+        ("intent_header_sync_ns", header.syncs.sum_ns),
+        ("intent_header_sync_max_ns", header.syncs.max_ns),
+    ] {
+        n(&mut keys, key, value);
+    }
+    keys.push((
+        "upload_state",
+        Value::Coded(upload.state.code(), upload.state.said()),
+    ));
+    n(&mut keys, "upload_cut", upload.cut);
+    n(&mut keys, "upload_wait_ms", upload.wait_ms);
+    keys.push(("upload_why", Value::Text(upload.why.said())));
+    keys.push((
+        "lease",
+        Value::Coded(upload.lease.code(), upload.lease.said()),
+    ));
+    keys.push(("lease_holder", Value::Text(upload.holder.said())));
+    n(&mut keys, "lease_epoch", upload.epoch);
+    n(&mut keys, "lease_expires_unix_ms", upload.expires_unix_ms);
+    let f = &upload.figures;
+    for (key, value) in [
+        ("uploaded", f.uploaded),
+        ("uploaded_whole", f.uploaded_whole),
+        ("upload_blocks", f.blocks),
+        ("upload_found_committed", f.found_committed),
+        ("upload_committed_gone", f.not_held),
+        ("upload_committed_named", f.named),
+        ("upload_committed_kept", f.kept),
+        ("upload_mismatches", f.mismatches),
+        ("upload_abandoned_at_mismatch", f.abandoned_at_mismatch),
+        ("upload_cuts_lost", f.lost),
+        ("upload_given_up", f.gave_up),
+        ("upload_errors", f.errors),
+        ("upload_zero_blocks", f.zero_blocks.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    keys.push((
+        "upload_checked",
+        Value::Coded(upload.checked.code(), upload.checked.said()),
+    ));
+    keys.push((
+        "upload_rule",
+        Value::Coded(upload.rule.code(), upload.rule.said()),
+    ));
+    keys.push(("upload_last_error", Value::Text(upload.last_error.said())));
+    for (key, value) in [
+        ("upload_not_offered", f.not_offered.unwrap_or(0)),
+        ("upload_cuts_lost_whole", f.lost_whole.unwrap_or(0)),
+        ("upload_bases_advanced", f.bases_advanced.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let eviction = f.eviction.unwrap_or_default();
+    keys.push((
+        "upload_eviction",
+        Value::Coded(eviction.code(), eviction.said()),
+    ));
+    let p = upload.publish.unwrap_or_default();
+    for (key, value) in [
+        ("publish_accepted", p.accepted),
+        ("publish_published", p.published),
+        ("publish_found", p.found),
+        ("publish_refused", p.refused),
+        ("publish_expired", p.expired),
+        ("publish_withdrawn", p.withdrawn),
+        ("publish_pending", p.pending),
+    ] {
+        n(&mut keys, key, value);
+    }
+    keys.push(("publish_oldest", Value::Text(p.oldest.said())));
+    n(&mut keys, "publish_oldest_ms", p.oldest_ms);
+    keys.push(("publish_last", Value::Text(p.last.said())));
+    n(&mut keys, "publish_last_cut", p.last_cut);
+    n(&mut keys, "publish_last_group", p.last_group);
+    let r = p.retires.unwrap_or_default();
+    for (key, value) in [
+        ("publish_retired", r.retired),
+        ("publish_retire_gone", r.gone),
+        ("publish_retire_other", r.other),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let channel = shown.channel.unwrap_or_default();
+    keys.push((
+        "control",
+        Value::Coded(channel.state.code(), channel.state.said()),
+    ));
+    for (key, value) in [
+        ("control_answered", channel.answered),
+        ("control_peer", channel.peer),
+        ("control_malformed", channel.malformed),
+        ("control_hung_up", channel.hung_up.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let cache = shown.cache.unwrap_or_default();
+    for (key, value) in CACHE_KEYS.iter().zip(cache_fields(&cache)) {
+        let coded = |hold: HoldShown| Value::Coded(hold.code(), hold.said());
+        keys.push((
+            key,
+            match *key {
+                "cache_hold" => coded(cache.hold),
+                "cache_hydrate_hold" => coded(cache.hydrate_hold),
+                "cache_hydrate" => Value::Coded(cache.hydrate.code(), cache.hydrate.said()),
+                _ => Value::Number(value),
+            },
+        ));
+    }
+    keys
+}
+
+/// The metrics endpoint's text of `status` (M4.1 part B;
+/// `docs/skyzfs-m4-metrics-plan.md` §3), in the text exposition format,
+/// version 0.0.4: each key of [`keys`] by what [`KINDS`] says of it, as
+/// `skyzfs_<key>` with the label `volume="<volume>"` (a counter's name
+/// ends in `_total`; an enumeration's code is its value, and
+/// `skyzfs_<key>_info` with `value="<word>"` is 1; a text is not exposed);
+/// the bytes PUT under the plan's names and labels ([`metric_of`]); and
+/// the start token, where known, as the label `start` of
+/// `skyzfs_start_info`, never as a value. A key that [`KINDS`] does not
+/// name, or whose value is not of its kind, is left out. Values and units
+/// are the status file's.
+pub fn exposition(status: &Status, volume: &str, start: Option<[u8; 16]>) -> String {
+    use skyzfs_control::metrics::{Exposition, Type};
+    let mut text = Exposition::new();
+    if let Some(start) = start {
+        let hex: String = start.iter().map(|b| format!("{b:02x}")).collect();
+        text.sample(
+            "skyzfs_start_info",
+            Type::Gauge,
+            &[("volume", volume), ("start", &hex)],
+            1,
+        );
+    }
+    for (key, value) in keys(status) {
+        let Some(kind) = kind_of(key) else {
+            continue;
+        };
+        let (metric, label) = metric_of(key);
+        let mut labels = vec![("volume", volume)];
+        labels.extend(label);
+        match (kind, value) {
+            (Kind::Counter, Value::Number(v)) => {
+                text.sample(&format!("skyzfs_{metric}_total"), Type::Counter, &labels, v);
+            }
+            (Kind::Gauge, Value::Number(v)) => {
+                text.sample(&format!("skyzfs_{metric}"), Type::Gauge, &labels, v);
+            }
+            (Kind::Gauge, Value::Signed(v)) => {
+                text.sample(&format!("skyzfs_{metric}"), Type::Gauge, &labels, v);
+            }
+            (Kind::Enumeration, Value::Coded(code, word)) => {
+                text.sample(&format!("skyzfs_{metric}"), Type::Gauge, &labels, code);
+                labels.push(("value", word));
+                text.sample(&format!("skyzfs_{metric}_info"), Type::Gauge, &labels, 1);
+            }
+            _ => {}
+        }
+    }
+    text.text()
 }
 
 #[cfg(test)]

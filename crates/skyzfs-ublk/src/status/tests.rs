@@ -3624,3 +3624,266 @@ fn a_cut_that_opens_only_with_a_rewind_goes_through_the_file_as_one() {
     other[304..312].copy_from_slice(&3u64.to_le_bytes());
     assert_eq!(itself(&other), Some(false));
 }
+
+/// The lines `status` makes from more than the file, which the metrics
+/// endpoint has no key for ([`keys`]).
+const REPORT_ONLY: [&str; 6] = [
+    "state",
+    "upload",
+    "age_ms",
+    "stop_forced",
+    "cache_since_cut",
+    "counters",
+];
+
+/// The endpoint's text of `status`, read back strictly.
+fn exposed(status: &Status, start: Option<[u8; 16]>) -> Vec<skyzfs_control::metrics::Sample> {
+    let text = exposition(status, "/srv/vol \"a\"", start);
+    skyzfs_control::metrics::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+/// The one sample named `name` with the labels `labels` beside the
+/// volume's, if any.
+fn sample_of<'a>(
+    samples: &'a [skyzfs_control::metrics::Sample],
+    name: &str,
+    labels: &[(&str, &str)],
+) -> Option<&'a skyzfs_control::metrics::Sample> {
+    let mut want = vec![("volume".to_string(), "/srv/vol \"a\"".to_string())];
+    want.extend(labels.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+    samples.iter().find(|s| s.name == name && s.labels == want)
+}
+
+/// [`KINDS`] says what every key of [`keys`] is, and names no key that
+/// is not one; a key's value is of its kind. Mutant: a key missing from
+/// the table (plant K1: `cache_hydrate_rate` taken out), a key named
+/// twice, a text key said to be a gauge.
+#[test]
+fn every_status_key_has_its_kind_in_the_table() {
+    let keys = keys(&sample());
+    for (key, value) in &keys {
+        let kind = kind_of(key).unwrap_or_else(|| panic!("{key} is not in KINDS"));
+        let fits = matches!(
+            (kind, value),
+            (Kind::Counter, Value::Number(_))
+                | (Kind::Gauge, Value::Number(_) | Value::Signed(_))
+                | (Kind::Enumeration, Value::Coded(..))
+                | (Kind::Text, Value::Text(_))
+        );
+        assert!(fits, "{key}: {kind:?} and {value:?}");
+    }
+    for (i, (key, _)) in KINDS.iter().enumerate() {
+        assert!(
+            keys.iter().any(|(k, _)| k == key),
+            "{key} in KINDS is not a key"
+        );
+        assert!(
+            KINDS[..i].iter().all(|(k, _)| k != key),
+            "{key} twice in KINDS"
+        );
+    }
+    assert_eq!(keys.len(), KINDS.len());
+}
+
+/// Every numeric key of a status file the daemon wrote is in the
+/// endpoint's text with its value, key by key: as `status` prints it
+/// where it prints it, and as [`keys`] gives it everywhere; an
+/// enumeration also with its word; a text key not as a value at all; the
+/// start token a label of `skyzfs_start_info` and no value. Mutants: a
+/// key missing from the table (K1), a text key exposed as a value (K2:
+/// `Kind::Text` rendered as a gauge of its length), the start token as a
+/// sample's value (K3), a counter without `_total` (K4), the bytes PUT
+/// under their status keys and not the plan's names (K5).
+#[test]
+fn the_text_shows_every_numeric_key_of_a_status_written_with_its_value() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join(STATUS);
+    write(&path, &sample()).expect("written");
+    let status = read(&path).expect("read").expect("a status");
+    let start = [0xa5; 16];
+    let samples = exposed(&status, Some(start));
+    // Every line of `status`, key by key.
+    let lines = report(None, Some(&status), Noted::Nothing, &status.boot, 251);
+    let mut checked = 0;
+    for (key, printed) in &lines {
+        if REPORT_ONLY.contains(key) {
+            continue;
+        }
+        let kind = kind_of(key).unwrap_or_else(|| panic!("{key}: not in KINDS"));
+        let (metric, label) = metric_of(key);
+        let labels: Vec<(&str, &str)> = label.into_iter().collect();
+        let name = |suffix: &str| format!("skyzfs_{metric}{suffix}");
+        match kind {
+            Kind::Counter | Kind::Gauge => {
+                let suffix = if kind == Kind::Counter { "_total" } else { "" };
+                let found = sample_of(&samples, &name(suffix), &labels)
+                    .unwrap_or_else(|| panic!("{key}: no {} {labels:?}", name(suffix)));
+                assert_eq!(&found.value, printed, "{key}");
+                let want = if kind == Kind::Counter {
+                    skyzfs_control::metrics::Type::Counter
+                } else {
+                    skyzfs_control::metrics::Type::Gauge
+                };
+                assert_eq!(found.kind, want, "{key}");
+            }
+            Kind::Enumeration => {
+                let info = samples
+                    .iter()
+                    .find(|s| s.name == name("_info"))
+                    .unwrap_or_else(|| panic!("{key}: no {}", name("_info")));
+                let word = info.label("value").expect("a word");
+                assert_eq!(info.value, "1", "{key}");
+                // `zeroes_applied` is printed as a sentence: its code's.
+                if *key == "zeroes_applied" {
+                    let code = sample_of(&samples, &name(""), &[]).expect("the code");
+                    let code: u64 = code.value.parse().expect("a number");
+                    assert_eq!(ZeroesShown::of(code).said(), Some(printed.as_str()));
+                    assert_eq!(word, ZeroesShown::of(code).word());
+                } else {
+                    assert_eq!(word, printed, "{key}");
+                    assert!(sample_of(&samples, &name(""), &[]).is_some(), "{key}");
+                }
+            }
+            Kind::Text => {}
+        }
+        checked += 1;
+    }
+    assert!(checked > 150, "{checked} keys checked");
+    // Every key, as `keys` gives it, printed by `status` or not.
+    for (key, value) in keys(&status) {
+        let (metric, label) = metric_of(key);
+        let labels: Vec<(&str, &str)> = label.into_iter().collect();
+        let named = |suffix: &str| format!("skyzfs_{metric}{suffix}");
+        match (kind_of(key).expect("in KINDS"), value) {
+            (Kind::Counter, Value::Number(v)) => {
+                let found = sample_of(&samples, &named("_total"), &labels).expect("there");
+                assert_eq!(found.value, v.to_string(), "{key}");
+            }
+            (Kind::Gauge, Value::Number(v)) => {
+                let found = sample_of(&samples, &named(""), &labels).expect("there");
+                assert_eq!(found.value, v.to_string(), "{key}");
+            }
+            (Kind::Gauge, Value::Signed(v)) => {
+                let found = sample_of(&samples, &named(""), &labels).expect("there");
+                assert_eq!(found.value, v.to_string(), "{key}");
+            }
+            (Kind::Enumeration, Value::Coded(code, word)) => {
+                let found = sample_of(&samples, &named(""), &labels).expect("there");
+                assert_eq!(found.value, code.to_string(), "{key}");
+                let info = sample_of(&samples, &named("_info"), &[("value", word)]);
+                assert_eq!(info.map(|s| s.value.as_str()), Some("1"), "{key}");
+            }
+            (Kind::Text, Value::Text(text)) => {
+                // Not a value under any name, nor its words a label.
+                for s in &samples {
+                    let as_value = ["", "_total", "_info"]
+                        .iter()
+                        .any(|suffix| s.name == format!("skyzfs_{key}{suffix}"));
+                    assert!(!as_value, "{key} exposed as {}", s.name);
+                    assert!(
+                        text.is_empty() || s.labels.iter().all(|(_, v)| *v != text),
+                        "{key}'s text exposed in {}",
+                        s.name
+                    );
+                }
+            }
+            (kind, value) => panic!("{key}: {kind:?} and {value:?}"),
+        }
+    }
+    // The start token: a label, of a sample whose value is 1.
+    let hex = "a5".repeat(16);
+    let info = sample_of(&samples, "skyzfs_start_info", &[("start", &hex)]).expect("the start");
+    assert_eq!(info.value, "1");
+    assert!(samples.iter().all(|s| s.name != "skyzfs_start"
+        && !s.name.starts_with("skyzfs_start_token")
+        && (s.name != "skyzfs_start_info" || s.value == "1")));
+    assert!(samples.iter().all(|s| !s.value.contains("a5a5")));
+    // No start known: no start line.
+    assert!(exposed(&status, None)
+        .iter()
+        .all(|s| s.name != "skyzfs_start_info"));
+}
+
+/// The bytes PUT (M4.1) under the plan's names and labels (§3, "The new
+/// keys"), with the sample's values.
+#[test]
+fn the_bytes_put_have_the_plans_names_and_labels() {
+    let samples = exposed(&sample(), None);
+    let has = |name: &str, labels: &[(&str, &str)], value: u64| {
+        let found =
+            sample_of(&samples, name, labels).unwrap_or_else(|| panic!("no {name} {labels:?}"));
+        assert_eq!(found.value, value.to_string(), "{name} {labels:?}");
+    };
+    for (i, kind) in PUT_KINDS.iter().enumerate() {
+        let i = i as u64;
+        has("skyzfs_put_bytes_total", &[("kind", kind)], 200 + i);
+        has("skyzfs_committed_bytes_total", &[("kind", kind)], 205 + i);
+        has("skyzfs_last_cut_bytes", &[("kind", kind)], 219 + i);
+    }
+    has("skyzfs_lost_bytes_total", &[("reason", "resent")], 210);
+    has("skyzfs_lost_bytes_total", &[("reason", "cut")], 211);
+    has("skyzfs_abandoned_bytes_total", &[], 212);
+    has("skyzfs_not_a_cut_bytes_total", &[("source", "lease")], 213);
+    has(
+        "skyzfs_not_a_cut_bytes_total",
+        &[("source", "publish")],
+        214,
+    );
+    has("skyzfs_abandoned_held_bytes_total", &[], 215);
+    has(
+        "skyzfs_put_bytes_sdk_extra_total",
+        &[("bucket", "cut")],
+        216,
+    );
+    has(
+        "skyzfs_put_bytes_sdk_extra_total",
+        &[("bucket", "not_a_cut")],
+        217,
+    );
+    has("skyzfs_put_sdk_interceptor", &[], 1);
+    has("skyzfs_last_cut", &[], 218);
+    // And a few of the keys from before, by the rule.
+    has("skyzfs_reads_total", &[], 2);
+    has("skyzfs_held", &[], 8);
+    has("skyzfs_upload_state", &[], 7);
+    has("skyzfs_upload_state_info", &[("value", "committing")], 1);
+    has("skyzfs_cache_hold", &[], 3);
+    has("skyzfs_cache_hold_info", &[("value", "enospc")], 1);
+}
+
+/// The endpoint reads the last status kept with no lock the queue's
+/// thread takes: while the board's own lock is held (a post under way,
+/// for as long as it likes), [`Board::latest`] answers at once. Mutant:
+/// the last status kept with what is posted, under the board's lock
+/// (plant L1).
+#[test]
+fn the_last_status_is_read_without_the_lock_the_queue_thread_takes() {
+    let board = Arc::new(Board::new());
+    assert!(board.latest().is_none());
+    board.keep_latest(sample());
+    let (held_tx, held) = mpsc::channel();
+    let holder = std::thread::spawn({
+        let board = Arc::clone(&board);
+        move || {
+            let _posted = board.lock();
+            held_tx.send(()).expect("told");
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    held.recv().expect("the lock held");
+    let began = Instant::now();
+    let latest = board.latest().expect("kept");
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(*latest, sample());
+    // A newer one replaces it whole.
+    let mut newer = sample();
+    newer.counters.reads = 999;
+    board.keep_latest(newer);
+    assert_eq!(board.latest().expect("kept").counters.reads, 999);
+    assert_eq!(latest.counters.reads, 2, "the reader's copy is its own");
+    holder.join().expect("the holder");
+}

@@ -579,6 +579,17 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     bytes escape the partition. The driver charges each attempt's ledger
     by the step that ends it (`Driver::with_meter`). The M4 notes' "M4.1
     part A: as built" has the rest.
+  - **The metrics endpoint** (M4.1 part B): `skyzfsd serve` and
+    `skyzfs-agent run` take `--metrics-listen IP:PORT` (a loopback IP
+    literal only, else exit 2) or `--metrics-socket[=PATH]` (mode 0600;
+    bare, `metrics` in the volume's run directory or the agent's `DIR`),
+    off by default; one that cannot listen refuses the start (exit 1).
+    `GET /metrics` only, Prometheus text 0.0.4, one scrape at a time
+    within 2 s each way (`skyzfs_control::metrics`). The daemon shows its
+    last status, every key by `status::KINDS` (a new status key needs its
+    kind there, or a test fails). Counters reset at each start; bytes PUT
+    between the last scrape and a `kill -9` are recorded nowhere. The M4
+    notes' "M4.1 part B: as built" has the names.
 - **A pool whose device was deleted goes on reading ONLINE while it
   only writes**, and posts tens of thousands of events a second. A tool
   that reads `zpool events` from it does not come to an end: cut such a

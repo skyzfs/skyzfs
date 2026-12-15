@@ -16,6 +16,7 @@
 //! skyzfs-agent run     --volume VOL --run RUN --device DEV --pool POOL --dir DIR
 //!                      [--every-s S] [--expiry-s E] [--keep N]
 //!                      [--abandoned-keep-s S] [--scrub-every-s S]
+//!                      [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
 //! skyzfs-agent record  --dir DIR
 //! skyzfs-agent forget  --name T --dir DIR
 //! skyzfs-agent zpool   --volume VOL --run RUN --pool POOL -- COMMAND ARG...
@@ -596,6 +597,9 @@ pub enum Command {
         every: Duration,
         /// What retention keeps.
         kept: Kept,
+        /// `--metrics-listen` or `--metrics-socket`: the metrics endpoint
+        /// ([`crate::metrics`], M4.1 part B); `None` for none.
+        metrics: Option<skyzfs_control::metrics::At>,
     },
     /// Print the record in `dir`.
     Record {
@@ -731,6 +735,7 @@ usage:
   skyzfs-agent run     --volume VOL --run RUN --device DEV --pool POOL --dir DIR
                        [--every-s S] [--expiry-s E] [--keep N]
                        [--abandoned-keep-s S] [--scrub-every-s S]
+                       [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
   skyzfs-agent record  --dir DIR
   skyzfs-agent forget  --name T --dir DIR
   skyzfs-agent zpool   --volume VOL --run RUN --pool POOL -- COMMAND ARG...
@@ -761,6 +766,15 @@ where:
   run --scrub-every-s S: on a cache volume, the agent's own scrub of
        POOL at most every S seconds, in place of the distribution's
        periodic scrub, which run turns off for it; none unless given
+  run --metrics-listen IP:PORT | --metrics-socket[=PATH]: GET /metrics
+       answered with run's own numbers in Prometheus's text format
+       (skyzfs_agent_rounds_total, skyzfs_agent_last_round_failed,
+       skyzfs_agent_last_round_took_ms, skyzfs_agent_publishes_under_way,
+       skyzfs_agent_scrub_told, each with the label volume); IP a literal
+       of a loopback address (127.0.0.0/8 or ::1), anything else a usage
+       error; the socket of mode 0600 at PATH or, bare, DIR/metrics; one
+       of the two at most; one that cannot be listened on ends run at its
+       start (1); the daemon's numbers are the daemon's own endpoint's
   zpool: `zpool COMMAND ARG...` for COMMAND one of scrub, clear, online,
        offline, attach, detach, remove, add, reopen, split, whose ARGs
        name POOL; refused while the volume's daemon holds a write
@@ -926,7 +940,19 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
             let every = take.seconds("every-s")?.unwrap_or(EVERY_DEFAULT);
             let kept = take.kept()?;
             run.scrub_every = take.seconds("scrub-every-s")?;
-            Command::Run { run, every, kept }
+            let listen = take.optional("metrics-listen")?;
+            let socket = take.take("metrics-socket");
+            let metrics = skyzfs_control::metrics::at(
+                listen.as_deref(),
+                socket.as_ref().map(Option::as_deref),
+            )
+            .map_err(Usage)?;
+            Command::Run {
+                run,
+                every,
+                kept,
+                metrics,
+            }
         }
         "recover" => {
             let run = take.run()?;
@@ -958,7 +984,7 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 13] = [
+const FLAGS: [&str; 14] = [
     "give-up",
     "retry",
     "mount-early",
@@ -972,6 +998,7 @@ const FLAGS: [&str; 13] = [
     "yes",
     "pool-exported",
     "hydrate",
+    "metrics-socket",
 ];
 
 /// The options not yet taken.
@@ -2128,6 +2155,28 @@ pub fn schedule<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    schedule_with(agent, every, kept, go, out, err, &mut |_| {})
+}
+
+/// [`schedule`], with `post` handed `run`'s figures for its metrics
+/// endpoint ([`crate::metrics`]): once before the first round, and after
+/// each round's line is out. `post` runs on the rounds' thread and is to
+/// take no longer than a copy.
+pub fn schedule_with<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
+    agent: &mut Agent<Z, D, K, C>,
+    every: Duration,
+    kept: Kept,
+    go: &mut dyn FnMut() -> bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    post: &mut dyn FnMut(&crate::metrics::Figures),
+) -> i32 {
+    let mut figures = crate::metrics::Figures {
+        under_way: agent.record().under_way.len() as u64,
+        scrub_told: agent.scrub_told(),
+        ..Default::default()
+    };
+    post(&figures);
     agent.set_keep(kept.keep);
     agent.set_abandoned_keep(kept.abandoned_keep);
     let every_ms = ms(every).max(1);
@@ -2395,6 +2444,14 @@ pub fn schedule<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
         }
         let _ = out.write_all(round_line(&round).as_bytes());
         let _ = out.flush();
+        figures = crate::metrics::Figures {
+            rounds: round.n,
+            last_round_failed: round.failed,
+            last_round_took_ms: round.took_ms,
+            under_way: round.under_way as u64,
+            scrub_told: agent.scrub_told(),
+        };
+        post(&figures);
         if lost_verdict == Some(Verdict::Lost) {
             return exit::LOST;
         }

@@ -8,7 +8,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use skyzfs_agent::daemon::DaemonSocket;
 use skyzfs_agent::engine::{Agent, Points, SystemClock};
@@ -51,7 +51,12 @@ fn run() -> i32 {
         Command::Publish(run) => settle(&run, &Task::Publish),
         Command::Settle(run) => settle(&run, &Task::Settle),
         Command::Recover { run, name, choice } => settle(&run, &Task::Recover(name, choice)),
-        Command::Run { run, every, kept } => scheduled(&run, every, kept),
+        Command::Run {
+            run,
+            every,
+            kept,
+            metrics,
+        } => scheduled(&run, every, kept, metrics.as_ref()),
         Command::Zpool(asked) => zpool(&asked),
         Command::Restore(r) => restore(true, &r),
         Command::Browse(r) => restore(false, &r),
@@ -210,7 +215,12 @@ fn settle(run: &Run, task: &Task) -> i32 {
 /// `run`: until `SIGTERM` or `SIGINT`, which it takes between two rounds
 /// of the engine ([`program::schedule`]). A second one ends it at once,
 /// with exit 1, as a kill would: the agent is made to be killed anywhere.
-fn scheduled(run: &Run, every: std::time::Duration, kept: program::Kept) -> i32 {
+fn scheduled(
+    run: &Run,
+    every: std::time::Duration,
+    kept: program::Kept,
+    metrics: Option<&skyzfs_control::metrics::At>,
+) -> i32 {
     let told = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         // The order is signal-hook's own for "a second one ends it": the
@@ -229,10 +239,24 @@ fn scheduled(run: &Run, every: std::time::Duration, kept: program::Kept) -> i32 
     }
     match agent(run) {
         Ok(mut agent) => {
+            // After the agent's start, which makes its directory and holds
+            // it: a second agent on the same directory exits 8 before it
+            // could take the first one's socket.
+            let figures = Arc::new(Mutex::new(skyzfs_agent::metrics::Figures::default()));
+            let _endpoint = match metrics.map(|at| endpoint(run, at, Arc::clone(&figures))) {
+                Some(Ok(responder)) => Some(responder),
+                Some(Err(code)) => return code,
+                None => None,
+            };
             let watch = watch_holds(run, Arc::clone(&told));
             let (mut out, mut err) = (io::stdout(), io::stderr());
             let mut go = || !told.load(Ordering::SeqCst);
-            let code = program::schedule(&mut agent, every, kept, &mut go, &mut out, &mut err);
+            let mut post = |now: &skyzfs_agent::metrics::Figures| {
+                *figures.lock().unwrap_or_else(|p| p.into_inner()) = *now;
+            };
+            let code = program::schedule_with(
+                &mut agent, every, kept, &mut go, &mut out, &mut err, &mut post,
+            );
             told.store(true, Ordering::SeqCst);
             if let Some(watch) = watch {
                 let _ = watch.join();
@@ -241,6 +265,34 @@ fn scheduled(run: &Run, every: std::time::Duration, kept: program::Kept) -> i32 
         }
         Err(code) => code,
     }
+}
+
+/// `run`'s metrics endpoint (M4.1 part B; [`skyzfs_agent::metrics`]):
+/// bound at `at`, the socket's default place `DIR/metrics`, answering
+/// with the figures last handed over. One that cannot listen ends `run`
+/// at its start with exit 1.
+fn endpoint(
+    run: &Run,
+    at: &skyzfs_control::metrics::At,
+    figures: Arc<Mutex<skyzfs_agent::metrics::Figures>>,
+) -> Result<skyzfs_control::metrics::Responder, i32> {
+    let listen = at.listen(|| run.dir.join(skyzfs_control::metrics::SOCKET));
+    let bound = skyzfs_control::metrics::bind(&listen).map_err(|e| {
+        eprintln!("skyzfs-agent: the metrics endpoint {listen:?}: {e}");
+        exit::ERROR
+    })?;
+    let volume = std::fs::canonicalize(&run.volume)
+        .unwrap_or_else(|_| run.volume.clone())
+        .display()
+        .to_string();
+    let render = Box::new(move || {
+        let now = *figures.lock().unwrap_or_else(|p| p.into_inner());
+        Some(skyzfs_agent::metrics::exposition(&now, &volume))
+    });
+    bound.answer("agent-metrics", render).map_err(|e| {
+        eprintln!("skyzfs-agent: the metrics endpoint's thread: {e}");
+        exit::ERROR
+    })
 }
 
 /// `run`'s watch on the volume's holds (M3.8, step 6; the library's
