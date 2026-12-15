@@ -47,7 +47,8 @@ connections are closed; the Mth (`--refuse-put M`) is read whole and
 answered 503 SlowDown without being forwarded. Both are logged as they
 happened, and the SDK tries the key again.
 
-Supported: HTTP/1.1 with keep-alive, Content-Length, Transfer-Encoding:
+Supported: HTTP/1.1 with keep-alive (the client's; each request goes to
+MinIO on a connection of its own), Content-Length, Transfer-Encoding:
 chunked, aws-chunked bodies (signed or unsigned, with trailers), and
 Expect: 100-continue. Anything else is answered 502 and logged
 `unsupported`. Exit 2 on a usage error or a port that cannot be bound.
@@ -287,7 +288,18 @@ class Proxy:
                     return
                 if got is None:
                     return
-                keep, up, uf = self.request(client, cf, up, uf, got)
+                # A new upstream connection for each request, closed after
+                # its answer: MinIO closes a connection left idle, and a
+                # request sent into one it closed is lost mid-way, which
+                # the SDK would retry (a PUT the proxy itself added to U).
+                keep, up, uf = self.request(client, cf, None, None, got)
+                for x in (uf, up):
+                    if x is not None:
+                        try:
+                            x.close()
+                        except OSError:
+                            pass
+                up = uf = None
                 if not keep:
                     return
         finally:

@@ -97,6 +97,7 @@ class Upstream:
         self.status = {}            # key -> status to answer
         self.early = {}             # key -> status to answer before a 100-continue body
         self.chunked_answer = False
+        self.close_after_answer = False   # as MinIO closes a connection left idle
         self.lock = threading.Lock()
         threading.Thread(target=self.loop, daemon=True).start()
 
@@ -153,6 +154,8 @@ class Upstream:
                 else:
                     c.sendall(b'HTTP/1.1 %d X\r\nETag: %s\r\nContent-Length: %d\r\n\r\n'
                               % (st, etag.encode(), len(body)) + body)
+                if self.close_after_answer:
+                    return
         except OSError:
             return
         finally:
@@ -295,7 +298,25 @@ class TestPlain(Base):
         ls = self.lines(4)
         self.assertEqual([self.col(x)['method'] for x in ls], ['PUT', 'PUT', 'PUT', 'GET'])
         self.assertEqual([self.col(x)['seq'] for x in ls], ['1', '2', '3', '4'])
-        self.assertEqual(self.up.accepts, 1)
+        # One upstream connection per request: never one MinIO may have
+        # closed while it was idle.
+        self.assertEqual(self.up.accepts, 4)
+
+    def test_an_upstream_that_closed_its_idle_connection_costs_no_request(self):
+        # MinIO closes a connection left idle; the proxy must not send the
+        # client's next request into it (runs 49534213174, 49534224135:
+        # broken pipes and answers that never came, retried by the SDK).
+        self.up.close_after_answer = True
+        c = self.connect()
+        for k in range(3):
+            self.assertEqual(self.put(f'{SEG}{k}', os.urandom(300000), c=c)[0], 200)
+            time.sleep(0.05)
+        c[0].sendall(b'GET /bkt/x HTTP/1.1\r\nHost: h\r\n\r\n')
+        self.assertEqual(answer(c[1])[0], 200)
+        c[0].close()
+        self.assertEqual([self.col(x)['outcome'] for x in self.lines(4)], ['ok'] * 4)
+        with open(os.path.join(self.dir, 'put-count.log')) as f:
+            self.assertEqual(f.read(), '')
 
     def test_a_chunked_answer_is_relayed(self):
         self.up.chunked_answer = True
