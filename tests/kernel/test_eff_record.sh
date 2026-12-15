@@ -29,6 +29,10 @@ is "fits: under the need of 1 GiB is 0" "$(bash "$SCRIPT" --fits 1000)" 0
 # The disk check refuses below the need with 2, and takes it at the need.
 is "check: at the need" "$(rc_of EFF_WORK="$T/w" EFF_TEST_AVAIL="$need4")" 0
 is "check: a byte under the need is the rig's error" "$(rc_of EFF_WORK="$T/w" EFF_TEST_AVAIL=$((need4 - 1)))" 2
+# The paths under WORK are set in the script's own shell (a pipeline's
+# subshell left them unset in the first run on a runner).
+is "check: the volume's path under WORK" "$(EFF_WORK="$T/w" EFF_TEST_AVAIL="$need4" bash "$SCRIPT" --check "$T/out" 2> /dev/null | grep '^vol ')" "vol $T/w/vol"
+is "check: the disk line kept" "$(grep -c "^disk_work $T/w " "$T/out/disk.txt")" 1
 is "check: 2 GiB at its need" "$(rc_of EFF_WORK="$T/w" EFF_VOL_GIB=2 EFF_TEST_AVAIL="$need2")" 0
 
 # The arguments: each out of its range is a usage error, 64.

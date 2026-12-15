@@ -116,6 +116,16 @@ check_disk() {
     fi
 }
 
+# Sets WORK and the paths under it in this shell (not in a pipeline's
+# subshell: the paths are used after it), and keeps the check's line.
+work_paths() {
+    check_disk > "$OUT/disk.txt"
+    cat "$OUT/disk.txt"
+    VOL=$WORK/vol
+    RUN=$WORK/run
+    ZDIR=$WORK/zdb
+}
+
 probe() {
     local avail target
     df -B1 --output=source,avail,target
@@ -126,7 +136,7 @@ probe() {
 
 case "${1:-}" in
     --probe) check_args; probe; exit 0 ;;
-    --check) OUT=${2:?usage: eff-record.sh --check OUT}; check_args; check_disk; exit 0 ;;
+    --check) OUT=${2:?usage: eff-record.sh --check OUT}; check_args; mkdir -p "$OUT"; work_paths; echo "vol $VOL"; exit 0 ;;
     --need) check_args; need_bytes "${2:?VOL_GIB}" "${3:?MULT}"; exit 0 ;;
     --fits) check_args; fits_vol_gib "${2:?AVAIL}"; exit 0 ;;
     '' | -*) usage "usage: eff-record.sh OUT | --probe | --check OUT" ;;
@@ -138,11 +148,8 @@ SKYZFSD=${EFF_SKYZFSD:?EFF_SKYZFSD names the daemon}
 NODEB=${EFF_NODEB:?EFF_NODEB names skyzfs-nodeb}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-check_disk | tee "$OUT/disk.txt"
+work_paths
 df -B1 --output=source,avail,target > "$OUT/df.txt" 2>&1 || true
-VOL=$WORK/vol
-RUN=$WORK/run
-ZDIR=$WORK/zdb
 INFO=$OUT/info.tsv
 : > "$INFO"
 
@@ -463,6 +470,7 @@ one_commit() { # HEX VERIFY
     python3 -I "$HERE/eff_check.py" commit "$OUT" "$h" "$ZDIR/nodeb.img" "${v[@]}" > /dev/null 2> "$OUT/facts-$h.err" \
         || rig_error "the facts of $h: $(tail -n 1 "$OUT/facts-$h.err")"
     rm -f "$ZDIR/nodeb.img"
+    gzip -f "$OUT/zdb/$h.txt"
 }
 one_commit "${CS[0]}" map
 for i in $(seq 1 "$K"); do
@@ -477,6 +485,6 @@ done
 rc=0
 python3 -I "$HERE/eff_check.py" judge "$OUT" > "$OUT/judge.txt" 2> "$OUT/judge.err" || rc=$?
 for f in put-log.tsv churn-aging.tsv; do gzip -kf "$OUT/$f"; done
-tar -C "$OUT" -czf "$OUT/refs-bodies.tar.gz" refs-bodies refs-decoded && rm -rf "${OUT:?}/refs-bodies"
+tar -C "$OUT" -czf "$OUT/refs-bodies.tar.gz" refs-bodies refs-decoded && rm -rf "${OUT:?}/refs-bodies" "$OUT/refs-decoded"
 log "the judge ended with $rc"
 exit "$rc"
