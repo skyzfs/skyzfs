@@ -194,7 +194,6 @@ fn sample_put_bytes() -> PutBytesShown {
         abandoned: 212,
         not_a_cut_lease: 213,
         not_a_cut_publish: 214,
-        abandoned_held: 215,
         sdk_extra_cut: 216,
         sdk_extra_not_a_cut: 217,
         sdk_interceptor: 1,
@@ -374,7 +373,9 @@ fn the_file_has_the_documented_layout() {
     ]);
     // The twenty-ninth version's (M4.1): the bytes PUT.
     fields.extend((0..10).map(|i| (1816 + 8 * i, 200 + i as u64)));
-    fields.extend((0..8).map(|i| (1896 + 8 * i, 210 + i as u64)));
+    fields.extend((0..5).map(|i| (1896 + 8 * i, 210 + i as u64)));
+    // The reserved slot, written 0.
+    fields.extend([(1936, 0), (1944, 216), (1952, 217)]);
     fields.extend([(1960, 1), (1968, 218)]);
     fields.extend((0..5).map(|i| (1976 + 8 * i, 219 + i as u64)));
     for (at, value) in fields {
@@ -893,8 +894,8 @@ fn a_file_of_the_twenty_eighth_version_is_read_with_no_bytes_put() {
     assert_eq!(value(&lines, "status_version"), Some("29"));
     let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
     let said = [
-        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217,
-        1, 218, 219, 220, 221, 222, 223,
+        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 216, 217, 1,
+        218, 219, 220, 221, 222, 223,
     ];
     assert_eq!(PUT_BYTES_KEYS.len(), said.len());
     let mut before = at("held_max");
@@ -2861,7 +2862,6 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "abandoned_bytes",
             "not_a_cut_lease_bytes",
             "not_a_cut_publish_bytes",
-            "abandoned_held_bytes",
             "put_bytes_sdk_extra_cut",
             "put_bytes_sdk_extra_not_a_cut",
             "put_sdk_interceptor",
@@ -3829,7 +3829,6 @@ fn the_bytes_put_have_the_plans_names_and_labels() {
         &[("source", "publish")],
         214,
     );
-    has("skyzfs_abandoned_held_bytes_total", &[], 215);
     has(
         "skyzfs_put_bytes_sdk_extra_total",
         &[("bucket", "cut")],
@@ -3886,4 +3885,53 @@ fn the_last_status_is_read_without_the_lock_the_queue_thread_takes() {
     assert_eq!(board.latest().expect("kept").counters.reads, 999);
     assert_eq!(latest.counters.reads, 2, "the reader's copy is its own");
     holder.join().expect("the holder");
+}
+
+/// The slot at 1936 is reserved (M4.1: `abandoned_held_bytes` was
+/// dropped, its offsets kept): written 0 whatever the uploader counted,
+/// and a value found there is not decoded, printed or exposed; the
+/// fields on either side keep their places.
+///
+/// Plants: a field written into the slot; the slot read into a field; a
+/// key printed or exposed for it.
+#[test]
+fn the_reserved_slot_is_written_0_and_read_by_nothing() {
+    const AT: usize = 1936;
+    let bytes = encode(&sample());
+    assert_eq!(u64_at(&bytes, AT), 0, "written 0");
+    assert_eq!(
+        u64_at(&bytes, AT - 8),
+        214,
+        "not_a_cut_publish_bytes before it"
+    );
+    assert_eq!(
+        u64_at(&bytes, AT + 8),
+        216,
+        "put_bytes_sdk_extra_cut after it"
+    );
+    let mut planted = bytes;
+    planted[AT..AT + 8].copy_from_slice(&0xfeed_u64.to_le_bytes());
+    let read = decode(&planted).expect("a status");
+    assert_eq!(read, sample(), "nothing reads the slot");
+    assert_eq!(encode(&read), bytes, "and it is written 0 again");
+    let lines = report(
+        Some(&located(DeviceState::Live, Whose::Ours)),
+        Some(&read),
+        Noted::Nothing,
+        &[7; 16],
+        5,
+    );
+    assert!(
+        lines.iter().all(|(key, value)| !key.contains("abandoned_held")
+            && value != &0xfeed_u64.to_string()),
+        "{lines:?}"
+    );
+    for (key, value) in keys(&read) {
+        assert!(!key.contains("abandoned_held"), "{key}");
+        assert_ne!(value, Value::Number(0xfeed), "{key}");
+    }
+    assert!(exposed(&read, None)
+        .iter()
+        .all(|s| !s.name.contains("abandoned_held") && s.value != 0xfeed_u64.to_string()));
+    assert_eq!(kind_of("abandoned_held_bytes"), None);
 }

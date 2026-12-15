@@ -1368,7 +1368,6 @@ pub fn bytes_shown(f: &skynbd_store::meter::Figures) -> PutBytesShown {
         abandoned: f.abandoned,
         not_a_cut_lease: f.not_a_cut_lease,
         not_a_cut_publish: f.not_a_cut_publish,
-        abandoned_held: f.abandoned_held,
         sdk_extra_cut: f.sdk_extra_cut,
         sdk_extra_not_a_cut: f.sdk_extra_not_a_cut,
         sdk_interceptor: f.sdk_counting.code(),

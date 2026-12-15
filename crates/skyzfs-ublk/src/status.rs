@@ -27,8 +27,8 @@
 //! (`lost_resent_bytes`), of attempts that ended before their commit
 //! (`lost_cut_bytes`) and of attempts abandoned (`abandoned_bytes`, 0 in
 //! the driver as built: a tripwire), the lease's and the publishes' bytes
-//! (`not_a_cut_*`), the held cuts' bytes abandoned (`abandoned_held_bytes`,
-//! 0 in this build: see its row), the SDK's resends (`put_bytes_sdk_extra_*`)
+//! (`not_a_cut_*`), a reserved slot (0, read by nothing), the SDK's
+//! resends (`put_bytes_sdk_extra_*`)
 //! and how they are counted (`put_sdk_interceptor`), and, sampled, the
 //! last committed cut and its bytes (`last_cut`, `last_cut_bytes_*`).
 //! Nothing is dropped or moved. The length is 2016, not 2008: the ninth
@@ -337,7 +337,7 @@
 //! | 1912 | 8 | `abandoned_bytes`: the last copies of the attempts a mismatch ended. No attempt PUTs before its check, so this is 0: a value above 0 is a defect of the counting or of the driver's order, not a measurement |
 //! | 1920 | 8 | `not_a_cut_lease_bytes`: the lease's PUTs (take, renewals, release); not part of a cut |
 //! | 1928 | 8 | `not_a_cut_publish_bytes`: the publishes' and retires' PUTs; not part of a cut |
-//! | 1936 | 8 | `abandoned_held_bytes`: the bytes of the held cuts a mismatch abandoned, never sent. 0 in this build: the store reports no size for a held cut (M4.1 part A's notes) |
+//! | 1936 | 8 | reserved: written 0, not decoded, not printed and not exposed. It was to hold the bytes of the held cuts a mismatch abandons, which are never PUT and are not in the criterion's U; no call reports a held cut's size, so the field was dropped before any release wrote it (M4.1, the plan's §7). The fields after it keep their places |
 //! | 1944 | 8 | `put_bytes_sdk_extra_cut`: the bodies the AWS SDK sent again below the store for a cut's PUT (attempts after the first of one call). Not in `put_bytes_*` |
 //! | 1952 | 8 | `put_bytes_sdk_extra_not_a_cut`: the same for the lease's and the publishes' PUTs |
 //! | 1960 | 8 | `put_sdk_interceptor`: how the SDK's resends are counted: 0 not counted (the two fields above stay 0, and the SDK may have sent up to three times what the store was handed); 1 counted and told apart by caller; 2 counted and not told apart (every resend in `put_bytes_sdk_extra_cut`, an upper bound). Any other value is read as "not said" |
@@ -416,8 +416,14 @@ const LEN: usize = 2016;
 /// [`PUT_BYTES_FIELDS`] fields of 8 bytes, in the order of
 /// [`put_bytes_fields`].
 const PUT_BYTES_AT: usize = 1816;
-/// The fields of the bytes PUT.
+/// The slots of the bytes PUT, the reserved one included.
 const PUT_BYTES_FIELDS: usize = 25;
+/// The reserved slot among them (offset 1936): written 0, read by
+/// nothing.
+const PUT_BYTES_RESERVED: usize = 15;
+/// The fields of the bytes PUT that are read, printed and exposed: every
+/// slot but the reserved one.
+const PUT_BYTES_SHOWN: usize = PUT_BYTES_FIELDS - 1;
 
 /// The twenty-eighth version, still read: up to `held_max`, at the same
 /// places, without the bytes PUT.
@@ -1140,8 +1146,6 @@ pub struct PutBytesShown {
     pub not_a_cut_lease: u64,
     /// The publishes' and retires' PUTs.
     pub not_a_cut_publish: u64,
-    /// The held cuts abandoned, never sent: 0 in this build.
-    pub abandoned_held: u64,
     /// The SDK's resends of a cut's PUTs.
     pub sdk_extra_cut: u64,
     /// The SDK's resends of the lease's and the publishes' PUTs.
@@ -1154,16 +1158,27 @@ pub struct PutBytesShown {
     pub last_cut_bytes: [u64; 5],
 }
 
-/// The bytes PUT as the file holds them, in its order.
+/// The bytes PUT as the file holds them, in its order, the reserved slot
+/// 0.
 fn put_bytes_fields(b: &PutBytesShown) -> [u64; PUT_BYTES_FIELDS] {
     let mut fields = [0u64; PUT_BYTES_FIELDS];
+    let shown = put_bytes_shown(b);
+    let (before, after) = shown.split_at(PUT_BYTES_RESERVED);
+    fields[..PUT_BYTES_RESERVED].copy_from_slice(before);
+    fields[PUT_BYTES_RESERVED + 1..].copy_from_slice(after);
+    fields
+}
+
+/// The bytes PUT that are printed and exposed, in the file's order
+/// without the reserved slot ([`PUT_BYTES_KEYS`]).
+fn put_bytes_shown(b: &PutBytesShown) -> [u64; PUT_BYTES_SHOWN] {
+    let mut fields = [0u64; PUT_BYTES_SHOWN];
     let rest = [
         b.lost_resent,
         b.lost_cut,
         b.abandoned,
         b.not_a_cut_lease,
         b.not_a_cut_publish,
-        b.abandoned_held,
         b.sdk_extra_cut,
         b.sdk_extra_not_a_cut,
         b.sdk_interceptor,
@@ -1182,7 +1197,7 @@ fn put_bytes_fields(b: &PutBytesShown) -> [u64; PUT_BYTES_FIELDS] {
 }
 
 /// The bytes PUT from the file's fields, in the order of
-/// [`put_bytes_fields`].
+/// [`put_bytes_fields`]; the reserved slot is not read.
 fn put_bytes_of(f: &[u64; PUT_BYTES_FIELDS]) -> PutBytesShown {
     let kinds = |at: usize| -> [u64; 5] { std::array::from_fn(|i| f[at + i]) };
     PutBytesShown {
@@ -1193,7 +1208,6 @@ fn put_bytes_of(f: &[u64; PUT_BYTES_FIELDS]) -> PutBytesShown {
         abandoned: f[12],
         not_a_cut_lease: f[13],
         not_a_cut_publish: f[14],
-        abandoned_held: f[15],
         sdk_extra_cut: f[16],
         sdk_extra_not_a_cut: f[17],
         sdk_interceptor: f[18],
@@ -1203,8 +1217,8 @@ fn put_bytes_of(f: &[u64; PUT_BYTES_FIELDS]) -> PutBytesShown {
 }
 
 /// What `status` prints of the bytes PUT, in the order of
-/// [`put_bytes_fields`].
-const PUT_BYTES_KEYS: [&str; PUT_BYTES_FIELDS] = [
+/// [`put_bytes_shown`].
+const PUT_BYTES_KEYS: [&str; PUT_BYTES_SHOWN] = [
     "put_bytes_segment",
     "put_bytes_node",
     "put_bytes_commit",
@@ -1220,7 +1234,6 @@ const PUT_BYTES_KEYS: [&str; PUT_BYTES_FIELDS] = [
     "abandoned_bytes",
     "not_a_cut_lease_bytes",
     "not_a_cut_publish_bytes",
-    "abandoned_held_bytes",
     "put_bytes_sdk_extra_cut",
     "put_bytes_sdk_extra_not_a_cut",
     "put_sdk_interceptor",
@@ -2860,7 +2873,7 @@ pub fn report(
         // The bytes PUT (M4.1): only from a file that holds them, every
         // key whether or not the daemon uploads.
         if let Some(bytes) = s.shown.upload.and_then(|upload| upload.bytes) {
-            for (key, value) in PUT_BYTES_KEYS.iter().zip(put_bytes_fields(&bytes)) {
+            for (key, value) in PUT_BYTES_KEYS.iter().zip(put_bytes_shown(&bytes)) {
                 lines.push((key, value.to_string()));
             }
         }
@@ -3219,7 +3232,6 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("abandoned_bytes", Kind::Counter),
     ("not_a_cut_lease_bytes", Kind::Counter),
     ("not_a_cut_publish_bytes", Kind::Counter),
-    ("abandoned_held_bytes", Kind::Counter),
     ("put_bytes_sdk_extra_cut", Kind::Counter),
     ("put_bytes_sdk_extra_not_a_cut", Kind::Counter),
     ("put_sdk_interceptor", Kind::Gauge),
@@ -3383,7 +3395,7 @@ type Metric = (
     Option<(&'static str, &'static str)>,
 );
 
-const PUT_BYTES_METRICS: [Metric; PUT_BYTES_FIELDS] = [
+const PUT_BYTES_METRICS: [Metric; PUT_BYTES_SHOWN] = [
     ("put_bytes_segment", "put_bytes", Some(("kind", "segment"))),
     ("put_bytes_node", "put_bytes", Some(("kind", "node"))),
     ("put_bytes_commit", "put_bytes", Some(("kind", "commit"))),
@@ -3431,7 +3443,6 @@ const PUT_BYTES_METRICS: [Metric; PUT_BYTES_FIELDS] = [
         "not_a_cut_bytes",
         Some(("source", "publish")),
     ),
-    ("abandoned_held_bytes", "abandoned_held_bytes", None),
     (
         "put_bytes_sdk_extra_cut",
         "put_bytes_sdk_extra",
@@ -3515,7 +3526,7 @@ pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
     let upload = shown.upload.unwrap_or_default();
     for (key, value) in PUT_BYTES_KEYS
         .iter()
-        .zip(put_bytes_fields(&upload.bytes.unwrap_or_default()))
+        .zip(put_bytes_shown(&upload.bytes.unwrap_or_default()))
     {
         n(&mut keys, key, value);
     }

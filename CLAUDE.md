@@ -566,7 +566,7 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     (`put_bytes_*` and `committed_bytes_*` by kind, `lost_resent_bytes`,
     `lost_cut_bytes`, `abandoned_bytes` (0 by construction: a tripwire),
     `not_a_cut_lease_bytes`, `not_a_cut_publish_bytes`,
-    `abandoned_held_bytes` (0 in this build), the SDK's resends
+    a reserved slot at 1936 (written 0, read by nothing), the SDK's resends
     `put_bytes_sdk_extra_cut` and `_not_a_cut`, `put_sdk_interceptor` (1:
     counted and told by view), and the sampled `last_cut` and
     `last_cut_bytes_*`). Windows are differences of two looks.

@@ -209,19 +209,72 @@ async fn the_lease_and_the_publishes_are_not_in_the_ledger() {
     partitioned(&f);
 }
 
-/// The SDK's resends and the held cuts abandoned are counted beside the
-/// partition, not in it.
+/// The SDK's resends are counted beside the partition, not in it.
 #[test]
-fn resends_and_held_bytes_are_outside_the_partition() {
+fn resends_are_outside_the_partition() {
     let meter = Meter::new(kind);
     meter.sdk_resent(true, 10);
     meter.sdk_resent(false, 4);
-    meter.abandoned_held(4096);
     meter.sdk_counting(SdkCounting::Tagged);
     let f = meter.figures();
     assert_eq!((f.sdk_extra_cut, f.sdk_extra_not_a_cut), (10, 4));
-    assert_eq!(f.abandoned_held, 4096);
     assert_eq!(f.sdk_counting.code(), 1);
     assert_eq!(f.put_total(), 0);
+    partitioned(&f);
+}
+
+/// A store that never answers a PUT: object storage that hangs.
+struct Hanging;
+
+#[async_trait::async_trait]
+impl ObjectStore for Hanging {
+    async fn put(&self, _: &str, _: Bytes) -> Result<()> {
+        std::future::pending().await
+    }
+    async fn get(&self, key: &str, _: Option<Range<u64>>) -> Result<Bytes> {
+        Err(StoreError::NotFound(key.into()))
+    }
+    async fn exists(&self, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+    async fn list(&self, _: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    async fn delete(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn put_if(&self, _: &str, _: Bytes, _: Precondition) -> Result<String> {
+        std::future::pending().await
+    }
+}
+
+/// Poll `future` once and drop it: a caller's timeout that ends the PUT
+/// in flight (the start's lease take, under its limit).
+fn dropped_in_flight<T>(future: impl std::future::Future<Output = T>) {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(future.as_mut().poll(&mut cx).is_pending(), "in flight");
+}
+
+/// A PUT whose future is dropped while the store has not answered was
+/// offered all the same, and is counted as a proxy in front of the store
+/// counts it: by kind and in its view's bucket, the cut's in its ledger.
+///
+/// Plant: the bytes counted after the store answers.
+#[test]
+fn a_put_dropped_in_flight_is_counted() {
+    let meter = Meter::new(kind);
+    let cut = meter.view(Hanging, View::Cut);
+    let lease = meter.view(Hanging, View::Lease);
+    dropped_in_flight(cut.put("v/seg/a", bytes(100)));
+    dropped_in_flight(cut.put_if("v/refs", bytes(30), Precondition::IfNoneMatch));
+    dropped_in_flight(lease.put_if("v/refs", bytes(64), Precondition::IfNoneMatch));
+    let f = meter.figures();
+    assert_eq!(f.put_bytes, [100, 0, 0, 94, 0]);
+    assert_eq!((f.in_flight, f.not_a_cut_lease), (130, 64));
+    partitioned(&f);
+    meter.close(Outcome::LostCut);
+    let f = meter.figures();
+    assert_eq!((f.lost_cut, f.in_flight, f.lost_resent), (130, 0, 0));
     partitioned(&f);
 }

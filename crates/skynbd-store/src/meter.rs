@@ -9,10 +9,14 @@
 //!
 //! - Every `put` and `put_if` adds its **offered** bytes (`data.len()` at
 //!   the call, whatever the call returns) to `put_bytes` by the key's
-//!   [`KeyKind`], from every view.
+//!   [`KeyKind`], from every view. They are counted **before** the call
+//!   is awaited, so that a PUT whose future is dropped in flight (a
+//!   timeout around it) is counted as a proxy in front of the store
+//!   would count it.
 //! - Through the [`View::Cut`] view, the bytes also go into the **ledger**
 //!   of the cut's attempt under way, by key; a `put_if` that lost its race
-//!   (`PreconditionFailed`) is kept apart as a lost race. The ledger is
+//!   (`PreconditionFailed`) is moved out of its key's attempts when the
+//!   answer comes and kept apart as a lost race. The ledger is
 //!   charged once, when the driver ends the attempt ([`Meter::close`]):
 //!   for each key, every attempt but the last is `lost_resent`, and the
 //!   last goes to the attempt's [`Outcome`]; every lost race is
@@ -182,9 +186,6 @@ pub struct Figures {
     pub not_a_cut_lease: u64,
     /// The publish view's bytes.
     pub not_a_cut_publish: u64,
-    /// The bytes of the content of held cuts abandoned at a mismatch,
-    /// never sent ([`Meter::abandoned_held`]). Not a PUT counter.
-    pub abandoned_held: u64,
     /// The SDK's resends of the cut view's PUTs: the bodies of attempts
     /// after the first of one call.
     pub sdk_extra_cut: u64,
@@ -288,16 +289,15 @@ impl Meter {
         (self.classify)(key)
     }
 
-    /// A PUT of `bytes` at `key` through `view`; `lost_race` where it was
-    /// a `put_if` that lost its race.
-    fn offered(&self, view: View, key: &str, bytes: u64, lost_race: bool) {
+    /// A PUT of `bytes` at `key` through `view`, offered: counted before
+    /// the store is awaited.
+    fn offered(&self, view: View, key: &str, bytes: u64) {
         let kind = self.kind_of(key);
         let mut state = self.state();
         state.figures.put_bytes[kind.index()] += bytes;
         match view {
             View::Lease => state.figures.not_a_cut_lease += bytes,
             View::Publish => state.figures.not_a_cut_publish += bytes,
-            View::Cut if lost_race => state.ledger.races += bytes,
             View::Cut => state
                 .ledger
                 .keys
@@ -306,6 +306,29 @@ impl Meter {
                 .1
                 .push(bytes),
         }
+    }
+
+    /// The `put_if` of `bytes` at `key` through `view`, offered before,
+    /// lost its race: through the cut view, its bytes leave the key's
+    /// attempts for the lost races. Where the ledger was closed in
+    /// between, they stay where the close charged them.
+    fn raced(&self, view: View, key: &str, bytes: u64) {
+        if view != View::Cut {
+            return;
+        }
+        let mut state = self.state();
+        let ledger = &mut state.ledger;
+        let Some((_, sizes)) = ledger.keys.get_mut(key) else {
+            return;
+        };
+        let Some(at) = sizes.iter().rposition(|size| *size == bytes) else {
+            return;
+        };
+        sizes.remove(at);
+        if sizes.is_empty() {
+            ledger.keys.remove(key);
+        }
+        ledger.races += bytes;
     }
 
     /// The driver ended the attempt under way as `outcome`: charge its
@@ -334,12 +357,6 @@ impl Meter {
             f.last_cut = cut;
             f.last_cut_bytes = cut_bytes;
         }
-    }
-
-    /// Held cuts abandoned at a mismatch whose content was `bytes`, never
-    /// sent.
-    pub fn abandoned_held(&self, bytes: u64) {
-        self.state().figures.abandoned_held += bytes;
     }
 
     /// The SDK sent a PUT's body of `bytes` again, for a call of a view
@@ -400,10 +417,8 @@ impl<S> MeteredStore<S> {
 #[async_trait::async_trait]
 impl<S: ObjectStore> ObjectStore for MeteredStore<S> {
     async fn put(&self, key: &str, data: Bytes) -> Result<()> {
-        let bytes = data.len() as u64;
-        let result = self.inner.put(key, data).await;
-        self.meter.offered(self.view, key, bytes, false);
-        result
+        self.meter.offered(self.view, key, data.len() as u64);
+        self.inner.put(key, data).await
     }
 
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes> {
@@ -432,9 +447,11 @@ impl<S: ObjectStore> ObjectStore for MeteredStore<S> {
 
     async fn put_if(&self, key: &str, data: Bytes, pre: Precondition) -> Result<String> {
         let bytes = data.len() as u64;
+        self.meter.offered(self.view, key, bytes);
         let result = self.inner.put_if(key, data, pre).await;
-        let lost = matches!(result, Err(StoreError::PreconditionFailed(_)));
-        self.meter.offered(self.view, key, bytes, lost);
+        if matches!(result, Err(StoreError::PreconditionFailed(_))) {
+            self.meter.raced(self.view, key, bytes);
+        }
         result
     }
 }
