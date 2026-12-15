@@ -96,6 +96,12 @@ rc=0; backlog_of "$T/log" zz 411 > /dev/null || rc=$?
 is "backlog_of: an aging head not on the chain" "$rc" 1
 is "the opening waits for head's group past the aging's" \
     "$(grep -c '\[ "\$hg" -gt "\$AGED_GROUP" \]' "$SCRIPT")" 1
+# The catch-up bound (the lead's ruling on #303): recorded and judged as
+# NOT MEASURED, not ended as the rig's error.
+is "the catch-up bound is recorded as bound_hit" "$(grep -c '^    catchup_txt bound_hit$' "$SCRIPT")" 1
+is "the bound runs the judge" "$(sed -n '/^    catchup_txt bound_hit$/,/^fi$/p' "$SCRIPT" | grep -c 'eff_check.py" judge')" 1
+is "the bound is not the rig's error" "$(grep -c "rig_error \"head's group did not pass" "$SCRIPT")" 0
+is "an opened window is recorded" "$(grep -c '^catchup_txt opened$' "$SCRIPT")" 1
 is "the backlog's commits are mapped" "$(grep -c 'for h in "\${BL\[@\]}"; do one_commit "\$h" map; done' "$SCRIPT")" 1
 
 # The workflow's wiring: the probe, the inputs passed on, the artifact.

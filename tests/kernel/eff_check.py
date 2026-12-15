@@ -26,6 +26,13 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
   zdb/HEX.txt; the judge reads only the facts).
 - listing.tsv: KEY SIZE of every object under the volume's prefix after
   the drain. status-open.txt, status-close.txt: `skyzfsd status`.
+- catchup.txt: KEY VALUE lines: `state` (`opened`, or `bound_hit` when
+  head's group did not pass G within `limit` seconds), `head_group`,
+  `aged_group` (G), `seconds`, `limit`, and `put_lines` and
+  `proxy_notes`, the lines of put-log.tsv and put-count.log at that
+  moment. With `bound_hit` the judge reads only the PUT log, the refs
+  key, the status at the bound (status-close.txt), put-count.log and
+  info.tsv: NOT MEASURED and exit 0 when the bound is the only cause.
 - backlog.txt: `aged_group G` (the pool's last group when the aging
   ended), then `backlog HEX` for each commit of the catch-up, oldest
   first: above head at the aging's end, up to the first whose group is
@@ -550,6 +557,41 @@ def pin_zdb(run, window):
     return True, f'{len(window)} traversals, leak check clean on the data vdev'
 
 
+CATCHUP_KEYS = ('state', 'head_group', 'aged_group', 'seconds', 'limit', 'put_lines', 'proxy_notes')
+HIT_COUNTERS = ('cuts', 'uploaded', 'cuts_replaced', 'cuts_abandoned', 'upload_errors')
+
+
+def read_catchup(dirn):
+    """catchup.txt -> dict: how the window's opening ended, `opened` or `bound_hit` (the lead's ruling on #303)."""
+    path = os.path.join(dirn, 'catchup.txt')
+    if not os.path.exists(path):
+        raise RigError("no catchup.txt: how the window's opening ended is not recorded")
+    c = {}
+    for ln in read_lines(path):
+        w = ln.split('\t')
+        if len(w) != 2 or w[0] not in CATCHUP_KEYS:
+            raise RigError(f'a catchup.txt line the judge cannot read: {ln[:120]}')
+        c[w[0]] = w[1] if w[0] == 'state' else int(w[1]) if w[1].lstrip('-').isdigit() else None
+    missing = [k for k in CATCHUP_KEYS if c.get(k) is None]
+    if missing or c['state'] not in ('opened', 'bound_hit'):
+        raise RigError(f"catchup.txt lacks {', '.join(missing) or 'a known state'}")
+    return c
+
+
+def pin_catchup(c):
+    """catchup_bound_hit: PASS when the window opened (head's group past G within the limit), HIT when the
+    limit passed with head's group not past G; FAIL when the record does not bear its state out."""
+    h, g, sec, lim = c['head_group'], c['aged_group'], c['seconds'], c['limit']
+    if c['state'] == 'opened':
+        if h > g and sec <= lim:
+            return 'PASS', f'the window opened after {sec} s: head group {h} past G {g}'
+        return 'FAIL', f'an opening recorded with head group {h} and G {g} after {sec} s (limit {lim} s)'
+    if h <= g and sec >= lim:
+        return 'HIT', (f'NOT MEASURED (uploader did not catch up within {lim // 60} min): head group {h} '
+                       f'never passed G {g}')
+    return 'FAIL', f'a bound recorded with head group {h} and G {g} after {sec} s (limit {lim} s)'
+
+
 def pin_after_catchup(run, window):
     """window_after_catchup: c0's group is past the pool's last group at the aging's end, so c1 .. cK are
     cuts of the window's load and not the aging's backlog (Q1: steady cuts of an aged pool)."""
@@ -886,6 +928,7 @@ def load(dirn):
     run['status_open'] = parse_status(read_text(os.path.join(dirn, 'status-open.txt'), ''))
     run['status_close'] = parse_status(read_text(os.path.join(dirn, 'status-close.txt'), ''))
     run['lost_phase'] = os.path.exists(os.path.join(dirn, 'lost-phase.txt'))
+    run['catchup'] = read_catchup(dirn)
     bl = os.path.join(dirn, 'backlog.txt')
     if not os.path.exists(bl):
         raise RigError("no backlog.txt: the window's opening after the catch-up is not recorded")
@@ -955,6 +998,8 @@ def judge(run):
     ok, detail, _ = pin_lost(run, cls, swaps, window)
     pin('u_lost_attributed', (ok, detail))
     pin('window_after_catchup', pin_after_catchup(run, window))
+    v, detail = pin_catchup(run['catchup'])
+    rows.append(('catchup_bound_hit', v if v != 'HIT' else 'FAIL', '', detail))
 
     # ---- the controls, on altered copies of the run's own files
     alt = copy.deepcopy(run)
@@ -1127,7 +1172,74 @@ CUT_COLS = ['commit', 'parent', 'group'] + [f'u_{k}' for k in KINDS] + ['u_lost'
                                                                         'alloc', 'label', 'ganged']
 
 
-def write_out(dirn, rows, cut_rows, code, why=''):
+def load_hit(dirn):
+    """What a run whose window never opened leaves: the PUT log, the refs key, catchup.txt, the status
+    at the bound, the proxy's notes."""
+    puts, total = read_put_log(os.path.join(dirn, 'put-log.tsv'))
+    refs_key = (read_text(os.path.join(dirn, 'refs-key.txt'), '') or '').strip()
+    if not refs_key.endswith('/refs'):
+        raise RigError(f'refs-key.txt names {refs_key!r}, not a refs key')
+    run = {'dir': dirn, 'puts': puts, 'total': total, 'refs_key': refs_key, 'prefix': refs_key[:-len('refs')],
+           'catchup': read_catchup(dirn),
+           'status_close': parse_status(read_text(os.path.join(dirn, 'status-close.txt'), '')),
+           'notes': read_lines(os.path.join(dirn, 'put-count.log')),
+           'info': [ln.split('\t') for ln in read_lines(os.path.join(dirn, 'info.tsv'))]}
+    return run
+
+
+def judge_hit(run):
+    """The catch-up bound was hit: the window never opened. NOT MEASURED, exit 0, only when the bound is the
+    cause and every pin that can be read passes; an uploader error, a proxy fault or a missing counter is the
+    rig's error (the lead's ruling on #303)."""
+    c, st = run['catchup'], run['status_close']
+    unsup = [r for r in run['puts'] if r['outcome'] == 'unsupported']
+    if unsup:
+        raise RigError(f"the proxy could not carry {len(unsup)} requests (502 unsupported)")
+    missing = [k for k in HIT_COUNTERS if not st.get(k, '').isdigit()]
+    if missing:
+        raise RigError(f"the catch-up bound was hit, and the status lacks {', '.join(missing)}: no cause can be "
+                       'read')
+    if int(st['upload_errors']) > 0:
+        raise RigError(f"the catch-up bound was hit with upload_errors {st['upload_errors']}: the uploader's "
+                       'error, not the bound')
+    notes = run['notes'][:c['proxy_notes']]
+    if notes:
+        raise RigError(f'the catch-up bound was hit after {len(notes)} proxy faults, the first: {notes[0][:160]}')
+    at = run['puts'][:c['put_lines']]
+    seg = [r for r in at if r['method'] == 'PUT' and kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment']
+    by = {}
+    for r in seg:
+        by[r['outcome']] = by.get(r['outcome'], 0) + 1
+    outcomes = ', '.join(f'{k} {v}' for k, v in sorted(by.items())) or 'none'
+    figures = (f"head group {c['head_group']} vs G {c['aged_group']}; {len(seg)} segment PUTs, "
+               f"{sum(r['offered'] for r in seg)} bytes offered: {outcomes}; uploaded {st['uploaded']}, "
+               f"cuts {st['cuts']}, cuts_replaced {st['cuts_replaced']}, cuts_abandoned {st['cuts_abandoned']} "
+               f"(at the bound), upload_errors {st['upload_errors']}; proxy faults 0")
+    rows = []
+    v, detail = pin_catchup(c)
+    rows.append(('catchup_bound_hit', v, '', detail))
+    ok, d = pin_total(run)
+    rows.append(('u_total_match', 'PASS' if ok else 'FAIL', '', d))
+    ok, d = pin_refs_chain(run)
+    rows.append(('refs_chain', 'PASS' if ok else 'FAIL', '', d))
+    why = f"uploader did not catch up within {c['limit'] // 60} min: {figures}"
+    rows.append(('ratio_window', 'NOT MEASURED', '', why))
+    for name in ('u_segments_match', 'u_listing_match', 'map_rules_agree', 'map_within_segments', 'l_within_map',
+                 'u_one_swap_per_commit', 'l_offsets_verified', 'window_same_cuts', 'l_from_bucket',
+                 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup'):
+        rows.append((name, 'NOT MEASURED', '', 'no window: the catch-up bound was hit'))
+    rows.append(('segment_puts_at_bound', 'INFO', len(seg), outcomes))
+    rows.append(('segment_bytes_at_bound', 'INFO', sum(r['offered'] for r in seg), 'offered'))
+    for k in HIT_COUNTERS + ('upload_cuts_lost', 'upload_state'):
+        if k in st:
+            rows.append((f'bound_{k}', 'INFO', st[k], 'the status at the bound'))
+    for x in run['info']:
+        rows.append((x[0], 'INFO', x[1] if len(x) > 1 else '', x[2] if len(x) > 2 else ''))
+    bad = any(v in ('FAIL', 'MISSED') for _, v, _, _ in rows)
+    return rows, [], 1 if bad else 0
+
+
+def write_out(dirn, rows, cut_rows, code, why='', head0=None):
     with open(os.path.join(dirn, 'results.tsv'), 'w') as f:
         for r in rows:
             f.write('\t'.join(str(x) for x in r) + '\n')
@@ -1135,7 +1247,7 @@ def write_out(dirn, rows, cut_rows, code, why=''):
         f.write('\t'.join(CUT_COLS) + '\n')
         for r in cut_rows:
             f.write('\t'.join(str(x) for x in r) + '\n')
-    head = {0: 'every pin PASS, every control CAUGHT; the ratios are INFO (the baseline)',
+    head = {0: head0 or 'every pin PASS, every control CAUGHT; the ratios are INFO (the baseline)',
             1: 'a verdict: a pin FAIL or a control MISSED', 2: f"the rig's own error, not a verdict: {why}"}[code]
     with open(os.path.join(dirn, 'summary.md'), 'w') as f:
         f.write(f'Exit {code}: {head}.\n\n')
@@ -1158,14 +1270,19 @@ def main(argv):
         print(f"facts {argv[2]} l {facts['l']} map {facts['map']} alloc {facts['alloc']}")
         return 0
     if len(argv) == 2 and argv[0] == 'judge':
+        head0 = None
         try:
-            run = load(argv[1])
-            rows, cut_rows, code = judge(run)
+            if read_catchup(argv[1])['state'] == 'bound_hit':
+                rows, cut_rows, code = judge_hit(load_hit(argv[1]))
+                head0 = ('NOT MEASURED (uploader did not catch up within 30 min): the catch-up bound was hit, '
+                         'its cause is the bound alone, and every pin that can be read PASS')
+            else:
+                rows, cut_rows, code = judge(load(argv[1]))
         except RigError as e:
             print(f'eff_check: rig error: {e}', file=sys.stderr)
             write_out(argv[1], [('rig_error', 'ERROR', '', str(e))], [], 2, str(e))
             return 2
-        write_out(argv[1], rows, cut_rows, code)
+        write_out(argv[1], rows, cut_rows, code, head0=head0)
         for r in rows:
             print('\t'.join(str(x) for x in r))
         return code

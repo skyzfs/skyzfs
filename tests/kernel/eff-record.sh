@@ -376,10 +376,15 @@ sleep 60
 # backlog. c0 is head once head's group is past the aging's last group,
 # so c1 .. cK are cuts of the window's load; the commits of the catch-up
 # are reported beside the window (backlog.txt, backlog_*), never in its
-# ratio. At most 30 minutes, then the rig's error with the uploader's
-# counts.
+# ratio. At most 30 minutes (CATCHUP_LIMIT_S). When head's group has
+# not passed G by then (the lead's ruling on #303) the run is NOT
+# MEASURED: catchup.txt says so with the counts at that moment, the load
+# and the daemon stop, and the judge reads what it can; an uploader
+# error or a proxy fault there is still the rig's error.
 C0=""
-for _ in $(seq 1 900); do
+CATCHUP_LIMIT_S=1800
+t_wait=$SECONDS
+for _ in $(seq 1 $((CATCHUP_LIMIT_S / 2))); do
     log_now
     hg=$(head -n 1 "$WORK/log-now.tsv" | cut -f4)
     if [[ $hg =~ ^[0-9]+$ ]] && [ "$hg" -gt "$AGED_GROUP" ]; then
@@ -388,10 +393,33 @@ for _ in $(seq 1 900); do
     fi
     sleep 2
 done
+catchup_txt() { # STATE: catchup.txt, with the PUT log's and the proxy's notes' lines now
+    printf 'state\t%s\nhead_group\t%s\naged_group\t%s\nseconds\t%s\nlimit\t%s\nput_lines\t%s\nproxy_notes\t%s\n' \
+        "$1" "${hg:-0}" "$AGED_GROUP" $((SECONDS - t_wait)) "$CATCHUP_LIMIT_S" \
+        "$(wc -l < "$OUT/put-log.tsv")" "$(cat "$OUT/put-count.log" 2>/dev/null | wc -l)" > "$OUT/catchup.txt"
+}
 if [ -z "$C0" ]; then
+    catchup_txt bound_hit
     status status-close.txt
-    rig_error "head's group did not pass the aging's last group $AGED_GROUP in 30 minutes: the uploader did not catch up ($(uploader_said status-close.txt))"
+    log "the catch-up bound: head's group ${hg:-none} not past G $AGED_GROUP after $CATCHUP_LIMIT_S s ($(uploader_said status-close.txt))"
+    stop_load
+    z 300 zpool export "$POOL"
+    kill -TERM "$SERVE_PID" 2>/dev/null || true
+    if ! wait_for "$SERVE_PID" 60; then
+        kill -KILL "$SERVE_PID" 2>/dev/null || true
+        wait_for "$SERVE_PID" 30 || true
+    fi
+    SERVE_PID=""
+    losetup -d "$LOOP"; LOOP=""
+    kill -TERM "$PROXY_PID"
+    wait_for "$PROXY_PID" 60 || rig_error "the proxy did not end on SIGTERM"
+    PROXY_PID=""
+    rc=0
+    python3 -I "$HERE/eff_check.py" judge "$OUT" > "$OUT/judge.txt" 2> "$OUT/judge.err" || rc=$?
+    log "the catch-up bound was hit; the judge ended with $rc"
+    exit "$rc"
 fi
+catchup_txt opened
 info catchup_seconds $((SECONDS - t_load)) "from the window's load starting to c0, the settling minute included"
 backlog_of "$WORK/log-now.tsv" "$C_AGED" "$AGED_GROUP" > "$WORK/backlog.list" \
     || rig_error "head at the aging's end ($C_AGED) is not on head's chain"

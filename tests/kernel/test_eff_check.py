@@ -7,6 +7,8 @@ maps and each commit's facts. Every pin has a planted fault that must
 FAIL it; every control must be CAUGHT on the base fixture; the fixtures
 of B1 and B2 (the refs races) are each a test.
 """
+import contextlib
+import io
 import os
 import shutil
 import struct
@@ -50,6 +52,9 @@ class Fx:
         self.aged_group = 99      # the pool's last group at the aging's end: below c0's (100)
         self.backlog = None       # the commits of the catch-up, oldest first (None: c0 alone)
         self.backlog_file = True
+        # The window's opening: head's group past the aging's last (catchup.txt).
+        self.catchup = {'state': 'opened', 'head_group': 100, 'aged_group': 99, 'seconds': 70, 'limit': 1800,
+                        'put_lines': 0, 'proxy_notes': 0}
 
     # ---- requests
     def req(self, method, key, offered, received=None, outcome='ok', status=None, if_match='-', etag='-'):
@@ -205,6 +210,9 @@ class Fx:
             open(os.path.join(d, 'lost-phase.txt'), 'w').close()
         with open(os.path.join(d, 'info.tsv'), 'w') as f:
             f.write('param_vol_gib\t4\t\n')
+        if self.catchup is not None:
+            with open(os.path.join(d, 'catchup.txt'), 'w') as f:
+                f.write(''.join(f'{a}\t{b}\n' for a, b in self.catchup.items()))
         if self.backlog_file:
             with open(os.path.join(d, 'backlog.txt'), 'w') as f:
                 f.write(f'aged_group\t{self.aged_group}\n')
@@ -279,7 +287,7 @@ def verdicts(rows):
 
 PINS = ('u_segments_match', 'u_listing_match', 'u_total_match', 'map_rules_agree', 'map_within_segments',
         'l_within_map', 'u_one_swap_per_commit', 'l_offsets_verified', 'refs_chain', 'window_same_cuts',
-        'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup')
+        'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup', 'catchup_bound_hit')
 CONTROLS = ('ctl_miscount', 'ctl_oldmap', 'ctl_whole', 'ctl_shift', 'ctl_renewal_in_cut', 'ctl_offset',
             'ctl_logvdev')
 
@@ -599,6 +607,114 @@ class TestRefsRaces(unittest.TestCase):
         self.assertEqual(eff_check.diff_class(b, w(meta={'skyzfs/cut': (1, 'z')}))[0], 'unclassified')
         self.assertEqual(eff_check.diff_class(b, w(refs={'head': ('h1', 1), 'other': ('h', 1)}))[0],
                          'unclassified')
+
+
+def hit_fx(**over):
+    """A run whose window never opened: the catch-up bound hit at 1800 s, head's group 460 not past 462."""
+    fx = base(lost=False)
+    notes = over.get('notes', [])
+    fx.catchup = {'state': 'bound_hit', 'head_group': 460, 'aged_group': 462, 'seconds': 1801, 'limit': 1800,
+                  'put_lines': len(fx.lines), 'proxy_notes': len(notes)}   # the notes written by the bound
+    fx.catchup.update(over.pop('catchup', {}))
+    fx.hit_status = {'cuts': 1654, 'uploaded': 6, 'cuts_replaced': 1582, 'cuts_abandoned': 64,
+                     'upload_cuts_lost': 64, 'upload_errors': 0, 'upload_state': 'reading'}
+    fx.hit_status.update(over.pop('status', {}))
+    fx.hit_notes = over.pop('notes', [])
+    return fx
+
+
+def judge_hit(fx):
+    """-> (exit code of main, rows by name, summary text)."""
+    d = fx.write(3)
+    try:
+        with open(os.path.join(d, 'status-close.txt'), 'w') as f:
+            f.write(''.join(f'{a} {b}\n' for a, b in fx.hit_status.items() if b is not None))
+        with open(os.path.join(d, 'put-count.log'), 'w') as f:
+            f.write(''.join(f'{n}\t{t}\n' for n, t in fx.hit_notes))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = eff_check.main(['judge', d])
+        rows = {}
+        if os.path.exists(os.path.join(d, 'results.tsv')):
+            for ln in read_rows(os.path.join(d, 'results.tsv')):
+                rows[ln[0]] = ln
+        with open(os.path.join(d, 'summary.md')) as f:
+            return code, rows, f.read()
+    finally:
+        shutil.rmtree(d)
+
+
+def read_rows(path):
+    with open(path) as f:
+        return [ln.rstrip('\n').split('\t') for ln in f if ln.strip()]
+
+
+class TestCatchupBound(unittest.TestCase):
+    """The lead's ruling on #303: the catch-up bound hit is NOT MEASURED, exit 0, when it is the only cause."""
+
+    def test_the_bound_hit_with_all_else_clean_is_not_measured_and_exit_0(self):
+        code, rows, summary = judge_hit(hit_fx())
+        self.assertEqual(code, 0)
+        self.assertEqual(rows['catchup_bound_hit'][1], 'HIT')
+        self.assertEqual(rows['ratio_window'][1], 'NOT MEASURED')
+        self.assertIn('uploader did not catch up within 30 min', rows['ratio_window'][3])
+        for word in ('head group 460', 'G 462', 'segment PUTs', 'uploaded 6', 'cuts_replaced 1582',
+                     'cuts_abandoned 64', 'upload_errors 0', 'proxy faults 0'):
+            self.assertIn(word, rows['ratio_window'][3])
+        self.assertEqual((rows['u_total_match'][1], rows['refs_chain'][1]), ('PASS', 'PASS'))
+        self.assertIn('NOT MEASURED (uploader did not catch up within 30 min)', summary)
+        self.assertNotIn('| FAIL |', summary)
+
+    def test_the_bound_hit_with_an_upload_error_is_the_rigs_error(self):
+        code, _, summary = judge_hit(hit_fx(status={'upload_errors': 2}))
+        self.assertEqual(code, 2)
+        self.assertIn('upload_errors 2', summary)
+
+    def test_the_bound_hit_with_a_proxy_fault_is_the_rigs_error(self):
+        code, _, summary = judge_hit(hit_fx(notes=[(5, 'seq 40: aborted in the answer: the upstream closed')]))
+        self.assertEqual(code, 2)
+        self.assertIn('proxy', summary)
+
+    def test_a_proxy_note_after_the_bound_is_not_a_cause(self):
+        fx = hit_fx(notes=[(5, 'seq 400: aborted in the request: the proxy stopping')])
+        fx.catchup['proxy_notes'] = 0                    # none had been written at the bound
+        code, rows, _ = judge_hit(fx)
+        self.assertEqual(code, 0)
+
+    def test_the_bound_hit_with_a_missing_counter_is_the_rigs_error(self):
+        code, _, summary = judge_hit(hit_fx(status={'cuts_abandoned': None}))
+        self.assertEqual(code, 2)
+        self.assertIn('cuts_abandoned', summary)
+
+    def test_plant_a_bound_claimed_before_its_limit_fails_the_pin(self):
+        code, rows, _ = judge_hit(hit_fx(catchup={'seconds': 600}))
+        self.assertEqual((rows['catchup_bound_hit'][1], code), ('FAIL', 1))
+
+    def test_plant_a_bound_claimed_with_head_past_g_fails_the_pin(self):
+        code, rows, _ = judge_hit(hit_fx(catchup={'head_group': 463}))
+        self.assertEqual((rows['catchup_bound_hit'][1], code), ('FAIL', 1))
+
+    def test_a_window_that_opened_has_the_line_pass_and_its_ratio_judged(self):
+        rows, _, code, _ = run_fx(base())
+        self.assertEqual(rows['catchup_bound_hit'][1], 'PASS')
+        self.assertEqual(rows['ratio_window'][1], 'INFO')
+        self.assertNotEqual(rows['ratio_window'][2], '')
+        self.assertEqual(code, 0)
+
+    def test_plant_an_opening_claimed_with_head_not_past_g_fails_the_pin(self):
+        fx = base()
+        fx.catchup['head_group'] = 99
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual((rows['catchup_bound_hit'][1], code), ('FAIL', 1))
+
+    def test_no_catchup_file_is_the_rigs_error(self):
+        fx = base()
+        fx.catchup = None
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
 
 
 class TestSeed(unittest.TestCase):

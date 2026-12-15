@@ -168,7 +168,7 @@ For each commit N of the window, after the window has closed, the live pool has 
 
 ## 7. The window
 
-- **Opening:** at the aging's end the pool is synced and its last committed group G is read (the `txgs` kstat), with head. After the settling minute, `skyzfs-nodeb log` is polled every 2 s until head's group is past G; that head is **c0**, and the status file is read (`cut-record.sh:1387`). The uploader is far behind the aging when it ends (in the first runs 4 to 6 cuts uploaded and over 400 replaced), and its first commit after it maps the whole volume; this keeps that catch-up out of the window, which holds cuts of the window's load only (Q1). No head past G in 30 minutes is the rig's error, with the uploader's counts. The pin `window_after_catchup` holds c0's group past G (the lead's ruling on the review of #303).
+- **Opening:** at the aging's end the pool is synced and its last committed group G is read (the `txgs` kstat), with head. After the settling minute, `skyzfs-nodeb log` is polled every 2 s until head's group is past G; that head is **c0**, and the status file is read (`cut-record.sh:1387`). The uploader is far behind the aging when it ends (in the first runs 4 to 6 cuts uploaded and over 400 replaced), and its first commit after it maps the whole volume; this keeps that catch-up out of the window, which holds cuts of the window's load only (Q1). If no head is past G after 30 minutes, the catch-up bound is hit (the lead's ruling on #303). The run is then **NOT MEASURED (uploader did not catch up within 30 min)**, and the summary gives the counts at the bound: head's group against G, the segment PUTs (count, offered bytes, outcomes), uploads, cuts replaced, cuts abandoned at the bound, `upload_errors` and the proxy's faults. The load and the daemon stop, and the judge reads `u_total_match` and `refs_chain`. The job ends 0 only if those pass and the bound is the only cause. An uploader error, a proxy fault before the bound, or a missing counter is the rig's error (exit 2). The pin `window_after_catchup` holds c0's group past G (the lead's ruling on the review of #303).
 - **Closing:** `row` is polled every 2 s until head's chain holds K commits above c0. `skyzfs-nodeb log` (`main.rs:1304`; one line per commit, `commit HEX PARENT GROUP EPOCH`, `main.rs:1289`) then gives c1 … cK, which are the window. After that the status is read again, the generator and the snapshotter stop, and the pool is exported. The drain follows, and the proxy is stopped.
 - **Same cuts for U and L:**
   - The list from `log` (c1 … cK, each one's parent the one before, all of one epoch) must equal the **ordered head transitions**: the commits that the `ok` swaps between c0's swap and cK's swap move `head` to (§3), in `seq` order. It must also equal the list §6 read.
@@ -189,6 +189,7 @@ For each commit N of the window, after the window has closed, the live pool has 
 - `ratio_no_lost` = (ΣU − lost − orphan) / ΣL.
 - `ratio_alloc` = ΣU / Σalloc. This is the trivial ratio, shown so that it is not mistaken for the criterion.
 - `ratio_seed` (NOT MEASURED until Q-3 is settled).
+- `catchup_bound_hit`, always in the table: PASS when the window opened, HIT when the catch-up bound was hit (§7). With HIT, `ratio_window` reads NOT MEASURED with the counts, and so do the pins that need a window.
 - Beside the window and never in its ratio, the catch-up after the aging (the commits above head at the aging's end, up to the first past G, §7): `backlog_u`, `backlog_commits`, `backlog_orphan`, `backlog_lost`, `backlog_map`, INFO.
 - `cuts.tsv`, one line per commit: commit, parent, group, U by kind, lease bytes beside it, map, L, alloc, label, ganged count.
 
@@ -209,6 +210,7 @@ For each commit N of the window, after the window has closed, the live pool has 
 | `refs_chain` | §3: each `ok` refs PUT's `If-Match` is the previous `ok` PUT's ETag | a log out of order |
 | `window_same_cuts` | the head transitions = `log`'s c1…cK = L's commits; each has an `ok` commit PUT before its swap | a window of mismatched cuts; a window judged by commit PUTs, which an orphan commit breaks |
 | `window_after_catchup` | c0's group is past the pool's last group at the aging's end (§7) | a window that opens on the aging's backlog |
+| `catchup_bound_hit` | PASS: the opening recorded head's group past G within the limit; HIT: the limit passed with head's group not past G (§7, NOT MEASURED) | an opening, or a bound, that the record does not bear out |
 | `l_from_bucket` | each zdb image is the `get --commit` output naming that commit | a read of anything but the copy |
 
 **Controls**, run by the judge on altered copies of the run's own files. Each must make its pin FAIL, or the run fails:
