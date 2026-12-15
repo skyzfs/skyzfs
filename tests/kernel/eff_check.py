@@ -22,7 +22,8 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 - get/HEX.txt and get/HEX.rc, zdbc/HEX.txt, zdb/HEX.txt and zdb/HEX.rc:
   the copy read back by hash, `zdb -C` and `zdb -bbbbb` on it. The
   subcommand `commit` reads them with the image, before the image is
-  deleted, and writes facts/HEX.json.
+  deleted, and writes facts/HEX.json (the recording then compresses
+  zdb/HEX.txt; the judge reads only the facts).
 - listing.tsv: KEY SIZE of every object under the volume's prefix after
   the drain. status-open.txt, status-close.txt: `skyzfsd status`.
 - lost-phase.txt: present when the ctl_lost phase ran. seed.txt: `seed HEX`,

@@ -45,6 +45,10 @@ is "no argument" "$rc" 64
 rc=0; bash "$SCRIPT" "$T/out" > /dev/null 2>&1 || rc=$?
 [ "$(id -u)" = 0 ] || is "a recording needs root" "$rc" 64
 
+# node B's log is never piped into a reader that stops early: under
+# pipefail the writer's broken pipe ends the script with no word.
+is "node B's log is not piped" "$(grep -cE 'nodeb log[^>]*\|' "$SCRIPT")" 0
+
 # The workflow's wiring: the probe, the inputs passed on, the artifact.
 is "workflow: the probe runs --probe" "$(grep -c 'bash tests/kernel/eff-record.sh --probe' "$WF")" 1
 for v in EFF_K EFF_RATE_MIB EFF_SNAP_S EFF_VOL_GIB EFF_AUTOTRIM EFF_VERIFY_ALL EFF_SKYZFSD EFF_NODEB; do

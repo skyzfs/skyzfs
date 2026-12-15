@@ -174,7 +174,17 @@ wait_for() {
     return 124
 }
 now_ns() { python3 -c 'import time; print(time.monotonic_ns())'; }
-head_commit() { nodeb log | head -n 1 | cut -f2; }
+# node B's log of head's chain, whole, into WORK/log-now.tsv. Never piped
+# into a reader that stops early (head, awk's exit): under pipefail the
+# writer's broken pipe would end the script with no word.
+log_now() {
+    local rc=0
+    nodeb log > "$WORK/log-now.tsv" 2> "$WORK/log-now.err" || rc=$?
+    [ "$rc" = 0 ] || rig_error "node B's log ended with $rc: $(tail -n 1 "$WORK/log-now.err")"
+}
+head_commit() { log_now; head -n 1 "$WORK/log-now.tsv" | cut -f2; }
+# C -> the count of commits above C in head's chain, or nothing.
+above_of() { log_now; awk -F'\t' -v c="$1" '$2 == c {print NR - 1; exit}' "$WORK/log-now.tsv"; }
 
 SERVE_PID=""; PROXY_PID=""; CHURN_PID=""; SNAP_PID=""; LOOP=""
 # shellcheck disable=SC2329  # called by the trap
@@ -337,7 +347,7 @@ status status-open.txt
 OPEN_NS=$(now_ns)
 w0=$SECONDS
 for _ in $(seq 1 900); do
-    above=$(nodeb log | awk -F'\t' -v c="$C0" '$2 == c {print NR - 1; exit}')
+    above=$(above_of "$C0")
     [ -n "$above" ] && [ "$above" -ge "$K" ] && break
     sleep 2
 done
@@ -358,7 +368,7 @@ done
 [ -n "$FAULT_HEAD" ] || rig_error "the ctl_lost phase did not see both faults in 300 s"
 # The cut in progress at the faults commits after the head read then.
 for _ in $(seq 1 300); do
-    above=$(nodeb log | awk -F'\t' -v c="$FAULT_HEAD" '$2 == c {print NR - 1; exit}')
+    above=$(above_of "$FAULT_HEAD")
     [ -n "$above" ] && [ "$above" -ge 2 ] && break
     sleep 1
 done
@@ -386,12 +396,13 @@ if [ "$SEED_PHASE" = 1 ]; then
         dd if=/dev/urandom of="$MNT/seed-mark" bs=1M count=4 status=none
         z 60 zpool sync "$POOL"
         for _ in $(seq 1 600); do
-            above=$(nodeb log | awk -F'\t' -v c="$BEFORE" '$2 == c {print NR - 1; exit}')
+            above=$(above_of "$BEFORE")
             [ -n "$above" ] && [ "$above" -ge 1 ] && break
             sleep 1
         done
         if [ -n "$above" ] && [ "$above" -ge 1 ]; then
-            echo "seed $(nodeb log | awk -F'\t' -v c="$BEFORE" '$3 == c {print $2; exit}')" > "$OUT/seed.txt"
+            log_now
+            echo "seed $(awk -F'\t' -v c="$BEFORE" '$3 == c {print $2; exit}' "$WORK/log-now.tsv")" > "$OUT/seed.txt"
         else
             echo "none no commit after the new state in 600 s" > "$OUT/seed.txt"
         fi
@@ -442,7 +453,8 @@ awk -F'\t' -v t="$OPEN_NS" '$4 == "PUT" && $10 == "ok" && $5 ~ /\/commit\/[0-9a-
     n = split($5, p, "/"); print p[n] }' "$OUT/put-log.tsv" | sort -u | while read -r h; do
     grep -q "^commit	$h	" "$WORK/chain.tsv" && continue
     rc=0
-    line=$(nodeb log --from "$h" | head -n 1) || rc=$?
+    nodeb log --from "$h" > "$WORK/log-from.tsv" 2> /dev/null || rc=$?
+    line=$(head -n 1 "$WORK/log-from.tsv")
     if [ "$rc" = 0 ] && [ -n "$line" ]; then echo "$line"; else printf 'unreadable\t%s\n' "$h"; fi
 done >> "$OUT/commits.tsv"
 
