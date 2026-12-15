@@ -253,6 +253,16 @@ jobs:
           # entry names another daemon (TB_SKYZFSD_REF) is refused by the
           # script, so that the two are always one commit.
           if grep -qE '(^|[ |])TB_SKZ_AGENT=1($|[ ;])' <<< "$TB_SEQUENCE"; then
+            # The rate measurement's trace (TB_SKZ_AGENT_TRACE=1, M4.T1a):
+            # the same commit built with the agent's test hooks, for
+            # --trace-points, as a binary of its own; the script refuses
+            # it beside a row of the criterion's minute. Built first, so
+            # that target/release/skyzfs-agent is the release build.
+            if grep -qE '(^|[ |])TB_SKZ_AGENT_TRACE=1($|[ ;])' <<< "$TB_SEQUENCE"; then
+              cargo build --release --locked -p skyzfs-agent-cli --features test-hooks
+              cp target/release/skyzfs-agent "$RUNNER_TEMP/skyzfs-agent-hooks"
+              echo "TB_SKZ_AGENT_HOOKS_BIN=$RUNNER_TEMP/skyzfs-agent-hooks" >> "$GITHUB_ENV"
+            fi
             cargo build --release --locked -p skyzfs-agent-cli
             echo "TB_SKZ_AGENT_BIN=$PWD/target/release/skyzfs-agent" >> "$GITHUB_ENV"
             echo "TB_SKZ_AGENT_REF=$(git rev-parse HEAD)" >> "$GITHUB_ENV"

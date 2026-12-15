@@ -16,7 +16,8 @@
 //! ([`zfs::cli`]) and the daemon's socket and device ([`daemon`]). The
 //! program `skyzfs-agent` (`bins/skyzfs-agent`) is a thin shell over
 //! [`program`]: its command line, output and exit codes. It has no async
-//! runtime and links nothing of the daemon.
+//! runtime and links nothing of the daemon. `run`'s metrics endpoint
+//! exposes the rounds' figures ([`metrics`], M4.1 part B).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -27,6 +28,7 @@ pub mod fs;
 pub mod hold;
 pub mod host;
 pub mod manifest;
+pub mod metrics;
 pub mod names;
 pub mod plan;
 pub mod program;

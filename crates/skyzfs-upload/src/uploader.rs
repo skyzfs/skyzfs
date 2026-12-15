@@ -129,12 +129,14 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use skynbd_refs::RefStore;
+use skynbd_store::Meter;
 
 use crate::backoff::{self, Backoff};
 use crate::check::Rule;
@@ -471,6 +473,9 @@ pub struct Uploader<L, R, F, M> {
     publishing: Option<Publishing>,
     /// The retires asked and not yet taken ([`Control::Retire`]).
     retires: VecDeque<RetireAsk>,
+    /// The meter the driver, once made, charges each attempt's bytes on
+    /// ([`Uploader::with_meter`]).
+    meter: Option<Arc<Meter>>,
     /// Whether the driver, once made, makes its start check
     /// ([`Uploader::skip_start_check`]).
     #[cfg(feature = "test-hooks")]
@@ -510,9 +515,21 @@ where
             turns: Turns::default(),
             publishing: Some(Publishing::default()),
             retires: VecDeque::new(),
+            meter: None,
             #[cfg(feature = "test-hooks")]
             start_check: true,
         }
+    }
+
+    /// The uploader, its driver charging each cut's attempt on `meter`
+    /// (M4.1, [`Driver::with_meter`]), whether it is made already or at
+    /// the first take of the lease.
+    pub fn with_meter(mut self, meter: Arc<Meter>) -> Self {
+        if let Some(driver) = self.driver.take() {
+            self.driver = Some(driver.with_meter(Arc::clone(&meter)));
+        }
+        self.meter = Some(meter);
+        self
     }
 
     /// The test build's `skyzfsd serve --plant no-start-check`: the
@@ -704,10 +721,12 @@ where
             if let Some(local) = self.local.take() {
                 let remote = (self.make)(epoch);
                 let publishing = self.publishing.take().unwrap_or_default();
-                self.driver = Some(
-                    Driver::with_slices(local, remote, self.slice_blocks)
-                        .with_publishing(publishing),
-                );
+                let mut driver = Driver::with_slices(local, remote, self.slice_blocks)
+                    .with_publishing(publishing);
+                if let Some(meter) = &self.meter {
+                    driver = driver.with_meter(Arc::clone(meter));
+                }
+                self.driver = Some(driver);
                 #[cfg(feature = "test-hooks")]
                 if !self.start_check {
                     if let Some(driver) = self.driver.as_mut() {

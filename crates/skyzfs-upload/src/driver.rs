@@ -140,7 +140,28 @@
 //! memory, before its random source is reseeded, can. A `complete`
 //! volume keeps M2's match on the cut's identity, with no token, and
 //! this weakness stays open for it.
+//!
+//! **The bytes of each attempt** (M4.1, `docs/skyzfs-m4-metrics-plan.md`
+//! §1). A driver given a meter ([`Driver::with_meter`]) charges the
+//! ledger of the cut's attempt once, by the step that ends it, so that
+//! the byte buckets agree with the counts of [`Figures`]: committed for
+//! [`Step::Uploaded`], [`Step::UploadedNotHeld`], [`Step::Kept`] and
+//! [`Step::FoundCommitted`], and for [`Step::BaseNotSynced`] where this
+//! attempt's commit had landed; `lost_cut` for [`Step::Lost`],
+//! [`Step::GaveUp`], [`Step::BaseNotSynced`] before the swap, and the
+//! error of a slice the engine refused (not reached for a cut of the
+//! volume), which drops the attempt's writes; abandoned for
+//! [`Step::Mismatch`]. A ledger is per attempt: a cut given up is
+//! checked anew and charges another. No ledger stays open once the
+//! driver stands at its check or rests: every step after which no cut
+//! is under way closes it, so its bytes in flight are 0 then. Only
+//! [`Step::BaseNotSynced`] counts nothing in [`Figures`] (the stop is in
+//! the uploader's state); its bytes go to the bucket of where it
+//! stopped.
 
+use std::sync::Arc;
+
+use skynbd_store::{Meter, Outcome};
 use skynbd_types::CommitHash;
 use skyzfs_blk::{Buf, BLOCK_SIZE, BLOCK_USIZE};
 use skyzfs_local::inplace::{BaseChange, PendingCut};
@@ -477,6 +498,12 @@ pub struct Driver<L, R> {
     /// Whether the start check is still to be made: nothing judged
     /// since the driver began ([module docs](self)).
     start_check: bool,
+    /// The meter whose ledger each attempt's end charges, where one is
+    /// given ([module docs](self)).
+    meter: Option<Arc<Meter>>,
+    /// Whether the attempt under way has had its own commit land: what
+    /// tells a [`Step::BaseNotSynced`] after the swap from one before.
+    landed: bool,
 }
 
 /// What a `cache` volume's check found of head and the base.
@@ -508,7 +535,16 @@ impl<L: Local, R: Remote> Driver<L, R> {
             stepped: None,
             pending: None,
             start_check: true,
+            meter: None,
+            landed: false,
         }
+    }
+
+    /// The driver, charging each attempt's bytes on `meter`'s ledger by
+    /// the step that ends it ([module docs](self)).
+    pub fn with_meter(mut self, meter: Arc<Meter>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 
     /// The driver, with `publishing` as its publishes: those asked before
@@ -670,8 +706,47 @@ impl<L: Local, R: Remote> Driver<L, R> {
         if stage.rests() {
             self.check_pending(false).await;
         }
+        self.settle(&stage, &result);
         self.stage = stage;
         self.counted(result)
+    }
+
+    /// Where no cut is under way after a step (`stage`), charge the
+    /// ledger of the attempt it ended, by `result` ([module docs](self)).
+    fn settle(&mut self, stage: &Stage, result: &Result<Step, RemoteError>) {
+        if matches!(
+            stage,
+            Stage::Read(_) | Stage::Sync(_) | Stage::Commit { .. }
+        ) {
+            return;
+        }
+        let landed = std::mem::take(&mut self.landed);
+        let Some(meter) = &self.meter else {
+            return;
+        };
+        let committed = |number: u64| Outcome::Committed {
+            cut: landed.then_some(number),
+        };
+        let outcome = match result {
+            Ok(Step::Uploaded { number, .. })
+            | Ok(Step::UploadedNotHeld { number, .. })
+            | Ok(Step::Kept { number })
+            | Ok(Step::FoundCommitted { number }) => committed(*number),
+            Ok(Step::BaseNotSynced {
+                number: Some(number),
+                ..
+            }) if landed => committed(*number),
+            Ok(Step::BaseNotSynced { .. }) | Ok(Step::Lost { .. }) | Ok(Step::GaveUp { .. }) => {
+                Outcome::LostCut
+            }
+            // The slice the engine refused: the attempt's writes dropped.
+            Err(_) => Outcome::LostCut,
+            // A mismatch, and every step at a check with no attempt open:
+            // nothing of an attempt is PUT before its check, so this
+            // charges 0 (the tripwire).
+            Ok(_) => Outcome::Abandoned,
+        };
+        meter.close(outcome);
     }
 
     /// A step's result, its error counted.
@@ -1149,6 +1224,9 @@ impl<L: Local, R: Remote> Driver<L, R> {
         commit: Option<CommitHash>,
         descends: bool,
     ) -> Step {
+        // This attempt's own commit landed: what it PUT is committed,
+        // whatever stops the driver after this.
+        self.landed = true;
         self.committed(&upload.cut, commit);
         let number = upload.cut.number;
         self.figures.uploaded += 1;

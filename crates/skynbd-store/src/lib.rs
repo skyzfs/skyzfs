@@ -18,6 +18,9 @@ use tokio::sync::RwLock;
 mod fault;
 pub use fault::{FaultOp, FaultStore, FaultWhen};
 
+pub mod meter;
+pub use meter::{KeyKind, Meter, MeteredStore, Outcome, SdkCounting, View};
+
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "s3")]

@@ -44,13 +44,13 @@ A cut's ledger is charged once, by the **driver's `Step`** when the cut ends, so
 | **lost_cut** | `Lost` (the copies' bound, a read or a sync that failed; the cut died before its commit), `GaveUp` (a commit given up) and `BaseNotSynced` where it stops the driver **before** the swap (`commit()`, after the segments were PUT) | `upload_cuts_lost`, `upload_given_up` |
 | **abandoned** | `Mismatch`'s cuts (the only step that abandons) | `upload_abandoned_at_mismatch` |
 
-**A ledger is per attempt, not per cut**: `GaveUp` ends an attempt and the cut is checked anew (`driver.rs`), so a cut can charge several ledgers; and a ledger must never stay in flight: every way the driver stops (`BaseNotSynced` included, mapped above) closes it, and a test drives each `Step` variant and checks the in-flight bytes are 0 after it. **`abandoned_bytes` is 0 by construction** in the driver as built: a `Mismatch` arises only at a check, before any PUT of the attempt, and an earlier attempt was already charged at `Lost` or `GaveUp`. The field is kept as a **tripwire**: the rigs assert it is 0 and a non-zero value is a bug in the ledger or in the driver's order, not a measurement. `abandoned_held_bytes` is the figure that tells an abandonment's size.
+**A ledger is per attempt, not per cut**: `GaveUp` ends an attempt and the cut is checked anew (`driver.rs`), so a cut can charge several ledgers; and a ledger must never stay in flight: every way the driver stops (`BaseNotSynced` included, mapped above) closes it, and a test drives each `Step` variant and checks the in-flight bytes are 0 after it. **`abandoned_bytes` is 0 by construction** in the driver as built: a `Mismatch` arises only at a check, before any PUT of the attempt, and an earlier attempt was already charged at `Lost` or `GaveUp`. The field is kept as a **tripwire**: the rigs assert it is 0 and a non-zero value is a bug in the ledger or in the driver's order, not a measurement. No figure tells an abandonment's size: `abandoned_held_bytes` was dropped (below and §7).
 
 **Repeats are tracked per key inside the ledger.** When a key is PUT again in one cut (a retry by the uploader's re-step), the earlier attempts of that key, and every `put_if` that lost its race (a CAS conflict), are **`lost_resent`**, *even when the cut commits*; the last attempt of the key goes to the cut's outcome. So a cut that retried a segment and then committed charges the earlier copy to `lost_resent` and the rest to `committed`. Each PUT byte lands in exactly one bucket.
 
 U (criterion 1) is `committed + lost_resent + lost_cut + abandoned + sdk_extra_cut` over the window; **not_a_cut** is outside U and exposed beside it. `lost` is split in two so the criterion can still be read both ways (the lead's ruling): `lost_resent` is earlier copies and lost races, `lost_cut` is cuts that never commit.
 
-`abandoned_held_bytes`: for the cuts a `Mismatch` abandons, the bytes of their content that were never sent (a `Mismatch` abandons cuts that have nothing uploaded), taken from each held cut's size as the driver knows it when it abandons **(check at code: the size the store reports for a held cut)**. It is not a PUT counter and is not in U; it lets a rig tell an abandonment that cost nothing on the wire from one that cost its upload.
+~~`abandoned_held_bytes`~~ **dropped** (see §7): a held cut's copies are never PUT, so the figure is not in U, and nothing the driver can call reports it; offset 1936 is a reserved slot.
 
 ### The SDK's retries (the bytes below the boundary)
 
@@ -64,7 +64,7 @@ Counters are since the daemon's start. A restart resets them, and **bytes PUT be
 
 ### The partition invariant, tested
 
-`put_bytes_total (all kinds) = committed + lost_resent + lost_cut + abandoned + not_a_cut + in_flight`, with in flight the bytes of open ledgers (0 once each ledger is closed). The wrapper counts the total by kind, offered bytes only; the ledger counts the buckets; the SDK's extra bytes are kept outside this sum.
+`put_bytes_total (all kinds) = committed + lost_resent + lost_cut + abandoned + not_a_cut + in_flight`, with in flight the bytes of open ledgers (0 once each ledger is closed), kept as a running sum that each PUT and each lost race adjusts and each close resets, so that a look at the figures (every upload turn posts the status) walks nothing. The wrapper counts the total by kind, offered bytes only; the ledger counts the buckets; the SDK's extra bytes are kept outside this sum. **A cut view's SDK extras are staged in its ledger** and charged to `put_bytes_sdk_extra_cut` at the close, with the attempt's own bytes, so that a window of closed cuts holds no resend of a cut still open; the lease's and the publishes' extras (outside U) are counted at once.
 
 ## 2. Status 28 -> 29
 
@@ -79,7 +79,7 @@ Appended after version 28's last key (1816 bytes, `held_max` at 1808); nothing m
 | 1912 | `abandoned_bytes` |
 | 1920 | `not_a_cut_lease_bytes` |
 | 1928 | `not_a_cut_publish_bytes` |
-| 1936 | `abandoned_held_bytes` |
+| 1936 | reserved (was `abandoned_held_bytes`, dropped: §7) |
 | 1944 | `put_bytes_sdk_extra_cut` (in U) |
 | 1952 | `put_bytes_sdk_extra_not_a_cut` (outside U) |
 | 1960 | `put_sdk_interceptor` (0 not counted, 1 counted and tagged, 2 counted untagged) |
@@ -99,7 +99,7 @@ Text exposition format 0.0.4, `GET /metrics` only, read-only (any other path or 
 - **Source:** the daemon renders from the **same snapshot struct** the status file is written from. The snapshot's `Arc` is replaced by the status-publishing thread (`Board::publish`), so the endpoint reads no lock the I/O path takes, runs on its own thread, and cannot show what the status does not. No new dependency: a small HTTP/1.0 responder on `std::net` and `std::os::unix::net`, one request at a time, a **2 s read limit and a write limit** (a stalled scraper is dropped), a request over 4 KiB refused.
 - **Names:** `skyzfs_<status key>` with the label `volume="<name>"` and no other label except where a table below says. Counters (since start, only rising) are `..._total`; gauges and states keep the key. Text keys (`upload_why`, `upload_last_error`, the reasons) are **not** exposed as values; an enumeration (`upload_state`, `upload_rule`, `upload_checked`, `cache_hold`) is exposed as its number plus `skyzfs_<key>_info{volume=...,value="<said word>"} 1`. A table in `status.rs` says for every key: counter, gauge, enumeration or text, so a new key cannot be added without saying.
 - **The start token** is `skyzfs_start_info{volume=...,start="<hex>"} 1`, a label.
-- **The new keys:** `skyzfs_put_bytes_total{kind=...}`, `skyzfs_committed_bytes_total{kind=...}`, `skyzfs_lost_bytes_total{reason="resent|cut"}`, `skyzfs_abandoned_bytes_total`, `skyzfs_not_a_cut_bytes_total{source="lease|publish"}`, `skyzfs_abandoned_held_bytes_total`, `skyzfs_put_bytes_sdk_extra_total{bucket="cut|not_a_cut"}`, `skyzfs_put_sdk_interceptor`, and the gauges `skyzfs_last_cut`, `skyzfs_last_cut_bytes{kind=...}`.
+- **The new keys:** `skyzfs_put_bytes_total{kind=...}`, `skyzfs_committed_bytes_total{kind=...}`, `skyzfs_lost_bytes_total{reason="resent|cut"}`, `skyzfs_abandoned_bytes_total`, `skyzfs_not_a_cut_bytes_total{source="lease|publish"}`, `skyzfs_put_bytes_sdk_extra_total{bucket="cut|not_a_cut"}`, `skyzfs_put_sdk_interceptor`, and the gauges `skyzfs_last_cut`, `skyzfs_last_cut_bytes{kind=...}`.
 - **Existing status keys** appear **unchanged**: same value and unit, the name by the rule above. A test holds every numeric key of a status the daemon wrote to its metric, one by one.
 
 ### Wiring the views
@@ -128,3 +128,12 @@ Garbage collection and discard tracking; any change to what is uploaded or to th
 - **Lost** is split in two: `lost_resent` (earlier copies and lost CAS races, including in cuts that commit) and `lost_cut` (`Step::Lost` and `GaveUp`). U charges both.
 - **PUTs that belong to no cut** (lease, publishes) are exposed, not in U.
 - **Reset at restart** is acceptable; bytes between the last scrape and a `kill -9` are unrecorded and a window must stay inside one start.
+
+## 7. Where the code departed (M4.1 part A)
+
+- **The SDK's tag** is not a per-operation config override: each view has its own `S3Store` client, its interceptor fixed to that view (`S3Store::counting_resends`), three clients per serve. `put_sdk_interceptor` is 1.
+- **`abandoned_held_bytes` is dropped** (the lead's ruling on the review of #302): a held cut's copies are never PUT, so they are not in U, and the "check at code" found no size to fill it with (`Local::abandon_all` answers cut numbers only). Offset 1936 is a reserved slot, written 0 and read by nothing; version 29 stays 2016 bytes and no other field moves (2008 is `SKYZSTA9`'s length). Filling such a figure later needs a new call through the queued desk, a package of its own. `abandoned_bytes` stays as the tripwire.
+- **Offered bytes are counted before the store is awaited**, and a `put_if` that lost its race is moved to the lost races when it answers, so that a PUT whose future is dropped in flight is counted.
+- **The classifier** is `skynbd_engine::keys::kind_of`, handed to `Meter::new`: `skynbd-store` cannot depend on the engine.
+- **Outcomes not in §1's table:** `FoundCommitted` is committed; an error at a check stage (a slice the engine refused) is `lost_cut`; every other step at a check closes as abandoned with 0 bytes.
+- **The test `a_magic_at_another_versions_length_is_an_error`** gains `(SKYZST29, 2016)` in its array (§2 said unchanged), so that 29 is held against every other length too; nothing else in it changed.

@@ -129,6 +129,7 @@ fn run_is_parsed_with_its_options() {
             run: run(),
             every: every(60),
             kept: Kept::default(),
+            metrics: None,
         })
     );
     assert_eq!(EVERY_DEFAULT, every(60));
@@ -144,6 +145,7 @@ fn run_is_parsed_with_its_options() {
             },
             every: every(5),
             kept: Kept::default(),
+            metrics: None,
         })
     );
     assert_eq!(
@@ -158,6 +160,7 @@ fn run_is_parsed_with_its_options() {
                 keep: 1000,
                 abandoned_keep: every(7),
             },
+            metrics: None,
         })
     );
     assert_eq!(Kept::default().keep, 60);
@@ -4974,6 +4977,7 @@ fn run_takes_the_period_of_its_own_scrub() {
             },
             every: EVERY_DEFAULT,
             kept: Kept::default(),
+            metrics: None,
         })
     );
     assert!(
@@ -5409,4 +5413,114 @@ fn rebase_keep_local_is_parsed_with_its_options() {
     assert!(USAGE.contains("17 a keep's old base"));
     assert!(USAGE.contains("18 not enough free space for a keep"));
     assert_eq!((exit::OLD_BASE, exit::NO_SPACE), (17, 18));
+}
+
+/// `run --metrics-listen IP:PORT | --metrics-socket[=PATH]` (M4.1 part
+/// B): off unless given; a loopback IP literal only, anything else a
+/// usage error; the socket bare or with a path given inline; not both;
+/// not taken by another command. Mutant: a non-loopback address taken,
+/// both taken, a path after a bare `--metrics-socket` taken as its value,
+/// `publish` taking them.
+#[test]
+fn run_takes_one_metrics_endpoint_on_loopback_only() {
+    use skyzfs_control::metrics::At;
+    let metrics = |extra: &str| match parse(&args(&format!("run {COMMON} {extra}")), false) {
+        Ok(Command::Run { metrics, .. }) => Ok(metrics),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e),
+    };
+    assert_eq!(metrics(""), Ok(None));
+    assert_eq!(
+        metrics("--metrics-listen 127.0.0.1:9101"),
+        Ok(Some(At::Tcp("127.0.0.1:9101".parse().expect("addr"))))
+    );
+    assert_eq!(metrics("--metrics-socket"), Ok(Some(At::Unix(None))));
+    assert_eq!(
+        metrics("--metrics-socket=/d/m.sock"),
+        Ok(Some(At::Unix(Some("/d/m.sock".into()))))
+    );
+    for bad in [
+        "--metrics-listen 0.0.0.0:9101",
+        "--metrics-listen 192.168.0.9:9101",
+        "--metrics-listen localhost:9101",
+        "--metrics-listen 127.0.0.1:9101 --metrics-socket",
+        "--metrics-socket /d/m.sock",
+        "--metrics-socket=",
+        "--metrics-listen",
+    ] {
+        assert!(metrics(bad).is_err(), "{bad} taken");
+    }
+    assert!(parse(&args(&format!("publish {COMMON} --metrics-socket")), false).is_err());
+    assert!(USAGE.contains("[--metrics-listen IP:PORT | --metrics-socket[=PATH]]"));
+    assert!(USAGE.contains("skyzfs_agent_rounds_total"));
+}
+
+/// `run` hands its figures over before its first round and after each
+/// round's line, with what the line says: the rounds run, whether the
+/// last failed and what it took, the publishes under way; and whether a
+/// scrub's pass-through is told. On the engine's fakes and fake clock,
+/// with a round whose save fails. Mutant: the figures handed over before
+/// the round's end (plant A1: the round's count one behind), the failed
+/// round not shown, the under way count of the start kept.
+#[test]
+fn run_hands_its_figures_over_after_each_round() {
+    let world = World::new(Mode::Busy);
+    let keep = SaveFails::new(|n, _| n == 2);
+    let mut agent = Agent::new(
+        FakeZfs(world.clone()),
+        FakeDaemon(world.clone()),
+        keep,
+        FakeClock(world.clone()),
+        VOLUME,
+        POOL,
+    )
+    .expect("the agent");
+    let start = mono(&world);
+    let every = Duration::from_secs(60);
+    let (mut out, mut err) = (Shared::default(), Shared::default());
+    let mut posted = Vec::new();
+    let code = schedule_with(
+        &mut agent,
+        every,
+        Kept::default(),
+        &mut until(&world, start + 150_000),
+        &mut out,
+        &mut err,
+        &mut |figures| posted.push(*figures),
+    );
+    let (out, err) = (out.text(), err.text());
+    assert_eq!(code, exit::PUBLISHED, "{out}{err}");
+    let lines = rounds(&out);
+    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(posted.len(), lines.len() + 1, "{posted:?}");
+    assert_eq!(posted[0], crate::metrics::Figures::default());
+    for (i, (line, figures)) in lines.iter().zip(&posted[1..]).enumerate() {
+        assert_eq!(figures.rounds, i as u64 + 1, "{line}");
+        assert_eq!(
+            figures.last_round_failed,
+            line.split(' ').nth(2) == Some("failed"),
+            "{line}"
+        );
+        assert_eq!(
+            figures.last_round_took_ms.to_string(),
+            field(line, "took_ms")
+        );
+        assert_eq!(figures.under_way.to_string(), field(line, "under_way"));
+        assert!(!figures.scrub_told, "{line}");
+    }
+    assert!(posted[1].last_round_failed && !posted[2].last_round_failed);
+    // The text of the last figures.
+    let text = crate::metrics::exposition(&posted[3], "/v");
+    let samples = skyzfs_control::metrics::parse(&text).expect("read");
+    let value = |name: &str| {
+        samples
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.value.clone())
+    };
+    assert_eq!(value("skyzfs_agent_rounds_total").as_deref(), Some("3"));
+    assert_eq!(
+        value("skyzfs_agent_last_round_failed").as_deref(),
+        Some("0")
+    );
 }

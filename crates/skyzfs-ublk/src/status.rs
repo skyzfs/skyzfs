@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1816
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2016
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,8 +18,28 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-eighth version (M3.9's preparation). It
-//! adds, after the twenty-seventh's fields, at the end of a `cache`
+//! This is the file's twenty-ninth version (M4.1, the bytes PUT;
+//! `docs/skyzfs-m4-metrics-plan.md` §2). It adds, after the
+//! twenty-eighth's last field (`held_max`, 1808), twenty-five counters
+//! of 8 bytes from 1816 to 2016: the bytes offered to object storage by
+//! kind (`put_bytes_*`), the committed cuts' bytes by kind
+//! (`committed_bytes_*`), the bytes of earlier copies and lost races
+//! (`lost_resent_bytes`), of attempts that ended before their commit
+//! (`lost_cut_bytes`) and of attempts abandoned (`abandoned_bytes`, 0 in
+//! the driver as built: a tripwire), the lease's and the publishes' bytes
+//! (`not_a_cut_*`), a reserved slot (0, read by nothing), the SDK's
+//! resends (`put_bytes_sdk_extra_*`)
+//! and how they are counted (`put_sdk_interceptor`), and, sampled, the
+//! last committed cut and its bytes (`last_cut`, `last_cut_bytes_*`).
+//! Nothing is dropped or moved. The length is 2016, not 2008: the ninth
+//! version (`SKYZSTA9`) is 2008 bytes and is still read, and the decoder
+//! matches on the magic and the length together. The twenty-eighth
+//! (`SKYZST28`, 1816 bytes) and every version back to the eighth are
+//! still read, with the twenty-five as absent, and `status` prints their
+//! lines (after `held_max`) only for a file of this version. A volume that
+//! does not upload writes them as 0.
+//!
+//! The twenty-eighth version (M3.9's preparation) added, after the twenty-seventh's fields, at the end of a `cache`
 //! volume's part, the blocks a fill that met ENOSPC passed through
 //! (`cache_enospc_passed`, offset 1760) and the reads answered from
 //! them, the kernel's (`cache_enospc_reads`, 1768) and the channel's
@@ -29,7 +49,7 @@
 //! now and the most at once (`cache_fetching_bytes`, 1792,
 //! `cache_fetching_bytes_max`, 1800); and after the part, the most
 //! requests fetched and not committed at once (`held_max`, 1808, the
-//! pump's, beside `held` at 104). Nothing is dropped or moved. The
+//! pump's, beside `held` at 104). Nothing was dropped or moved. The
 //! twenty-seventh (`SKYZST27`, 1760 bytes), the twenty-sixth, the
 //! twenty-fifth and the twenty-fourth are still read, with the seven
 //! as 0, and `status` prints the six `cache_` lines as 0 for them and
@@ -206,7 +226,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST28` |
+//! | 0 | 8 | magic `SKYZST29` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -310,10 +330,24 @@
 //! | 1792 | 8 | `cache_fetching_bytes`: the bytes of the fetches under way now (a read's miss and its read-ahead, a channel's read, hydration's walk); each becomes a fill of at most as many bytes when it ends |
 //! | 1800 | 8 | `cache_fetching_bytes_max`: the most bytes of fetches under way at once since this daemon started serving |
 //! | 1808 | 8 | `held_max`: the most requests fetched and not committed at once since this daemon started serving (`held` is the count now): at most the depth (offset 14), and at the depth every tag was taken at some instant. 0 in a file of the twenty-seventh version or before, which has no such line |
+//! | 1816 | 40 | the bytes offered to object storage since this daemon started serving, by the key's kind: `put_bytes_segment`, `put_bytes_node`, `put_bytes_commit`, `put_bytes_refs` (the refs object, rewritten at each commit and each lease write) and `put_bytes_other` (everything else: superblock, manifests, snapshots). Every `put` and conditional `put` of every caller (the cuts, the lease, the publishes) and every attempt the uploader made, a failed one included, its body's length at the call (M4.1). From the twenty-ninth version on; the fields from here to 2016 are 0 on a volume that does not upload |
+//! | 1856 | 40 | the committed cuts' bytes by kind, without repeats: `committed_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`. For each key a committed attempt PUT, its last copy. Charged when the step that ends the attempt is taken (`Uploaded`, `UploadedNotHeld`, `Kept`, a cut found committed, and a stop after the commit landed) |
+//! | 1896 | 8 | `lost_resent_bytes`: the earlier copies of a key PUT again within one attempt of a cut (the uploader's re-step), and the conditional PUTs of a cut that lost their race, whatever the attempt's end |
+//! | 1904 | 8 | `lost_cut_bytes`: the last copies of the attempts that ended before their commit: a cut lost (`upload_cuts_lost`), a commit given up (`upload_given_up`), and a stop before the swap (which no count of the uploader's says) |
+//! | 1912 | 8 | `abandoned_bytes`: the last copies of the attempts a mismatch ended. No attempt PUTs before its check, so this is 0: a value above 0 is a defect of the counting or of the driver's order, not a measurement |
+//! | 1920 | 8 | `not_a_cut_lease_bytes`: the lease's PUTs (take, renewals, release); not part of a cut |
+//! | 1928 | 8 | `not_a_cut_publish_bytes`: the publishes' and retires' PUTs; not part of a cut |
+//! | 1936 | 8 | reserved: written 0, not decoded, not printed and not exposed. It was to hold the bytes of the held cuts a mismatch abandons, which are never PUT and are not in the criterion's U; no call reports a held cut's size, so the field was dropped before any release wrote it (M4.1, the plan's §7). The fields after it keep their places |
+//! | 1944 | 8 | `put_bytes_sdk_extra_cut`: the bodies the AWS SDK sent again below the store for a cut's PUT (attempts after the first of one call), charged when the cut's attempt ends, with its own bytes: a cut still under way shows none here. Not in `put_bytes_*` |
+//! | 1952 | 8 | `put_bytes_sdk_extra_not_a_cut`: the same for the lease's and the publishes' PUTs |
+//! | 1960 | 8 | `put_sdk_interceptor`: how the SDK's resends are counted: 0 not counted (the two fields above stay 0, and the SDK may have sent up to three times what the store was handed); 1 counted and told apart by caller; 2 counted and not told apart (every resend in `put_bytes_sdk_extra_cut`, an upper bound). Any other value is read as "not said" |
+//! | 1968 | 8 | `last_cut`: the last cut this daemon's uploader committed, its number in its cut state; 0 before the first. Sampled: a cut committed and followed by another between two writes of the file is never seen here |
+//! | 1976 | 40 | that cut's committed bytes by kind: `last_cut_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`. Sampled, as `last_cut` |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
-//! difference of two looks for a window; a longest time is of the whole
+//! difference of two looks for a window (the bytes too, but `last_cut`
+//! and `last_cut_bytes_*`, which are sampled); a longest time is of the whole
 //! time served and has no difference. What each number means exactly
 //! is at [`PumpTiming`].
 //!
@@ -345,11 +379,23 @@
 //! which counts time in suspend and has a hundredth of a second.
 //! (The crate has no `unsafe`, so it does not call `clock_gettime`.)
 //! `status` prints the age of the counters from it.
+//!
+//! # The metrics
+//!
+//! `serve --metrics-listen` or `--metrics-socket` (M4.1 part B) answers
+//! `GET /metrics` with [`exposition`] of the last status the publishing
+//! thread handed over ([`Board::latest`], kept under a lock of its own
+//! that the queue threads never take), so the endpoint shows nothing the
+//! status file does not. [`KINDS`] says of every key whether it is a
+//! counter, a gauge, an enumeration or a text; a key it does not name
+//! fails a test, and is not exposed. The counters are those of one
+//! start: they begin at zero at each start, and what moved between the
+//! last scrape and a `kill -9` is not recorded anywhere.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::lifecycle::{DeviceState, Held, Located, Whose};
@@ -361,13 +407,31 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST28";
+const MAGIC: &[u8; 8] = b"SKYZST29";
 /// The version this crate writes.
-pub const VERSION: u32 = 28;
-const LEN: usize = 1816;
+pub const VERSION: u32 = 29;
+const LEN: usize = 2016;
 
-/// Where the most requests in flight at once lies (version 28): after
-/// the `cache` part.
+/// Where the bytes PUT begin (version 29): after `held_max`,
+/// [`PUT_BYTES_FIELDS`] fields of 8 bytes, in the order of
+/// [`put_bytes_fields`].
+const PUT_BYTES_AT: usize = 1816;
+/// The slots of the bytes PUT, the reserved one included.
+const PUT_BYTES_FIELDS: usize = 25;
+/// The reserved slot among them (offset 1936): written 0, read by
+/// nothing.
+const PUT_BYTES_RESERVED: usize = 15;
+/// The fields of the bytes PUT that are read, printed and exposed: every
+/// slot but the reserved one.
+const PUT_BYTES_SHOWN: usize = PUT_BYTES_FIELDS - 1;
+
+/// The twenty-eighth version, still read: up to `held_max`, at the same
+/// places, without the bytes PUT.
+const TWENTY_EIGHTH_MAGIC: &[u8; 8] = b"SKYZST28";
+const TWENTY_EIGHTH_LEN: usize = 1816;
+
+/// Where the most requests in flight at once lies (from version 28):
+/// after the `cache` part.
 const HELD_MAX_AT: usize = 1808;
 
 /// The twenty-seventh version, still read: up to hydration's last, at
@@ -1055,7 +1119,131 @@ pub struct UploadShown {
     /// The publishes (M2.5-2). `None` in a file of a version before the
     /// eighteenth.
     pub publish: Option<PublishShown>,
+    /// The bytes PUT (M4.1). `None` in a file of a version before the
+    /// twenty-ninth.
+    pub bytes: Option<PutBytesShown>,
 }
+
+/// The kinds the bytes PUT are split by, as the status names them.
+pub const PUT_KINDS: [&str; 5] = ["segment", "node", "commit", "refs", "other"];
+
+/// The bytes the daemon PUT to object storage since it started serving,
+/// as the status file says them (M4.1, version 29; the table in the
+/// [module docs](self)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PutBytesShown {
+    /// Every byte offered, by kind ([`PUT_KINDS`]).
+    pub put: [u64; 5],
+    /// The committed cuts' bytes, by kind, without repeats.
+    pub committed: [u64; 5],
+    /// Earlier copies and lost races.
+    pub lost_resent: u64,
+    /// The attempts that ended before their commit.
+    pub lost_cut: u64,
+    /// The attempts a mismatch ended: 0 (a tripwire).
+    pub abandoned: u64,
+    /// The lease's PUTs.
+    pub not_a_cut_lease: u64,
+    /// The publishes' and retires' PUTs.
+    pub not_a_cut_publish: u64,
+    /// The SDK's resends of a cut's PUTs.
+    pub sdk_extra_cut: u64,
+    /// The SDK's resends of the lease's and the publishes' PUTs.
+    pub sdk_extra_not_a_cut: u64,
+    /// How the SDK's resends are counted: 0 not, 1 tagged, 2 untagged.
+    pub sdk_interceptor: u64,
+    /// The last cut committed; 0 before the first. Sampled.
+    pub last_cut: u64,
+    /// Its committed bytes, by kind. Sampled.
+    pub last_cut_bytes: [u64; 5],
+}
+
+/// The bytes PUT as the file holds them, in its order, the reserved slot
+/// 0.
+fn put_bytes_fields(b: &PutBytesShown) -> [u64; PUT_BYTES_FIELDS] {
+    let mut fields = [0u64; PUT_BYTES_FIELDS];
+    let shown = put_bytes_shown(b);
+    let (before, after) = shown.split_at(PUT_BYTES_RESERVED);
+    fields[..PUT_BYTES_RESERVED].copy_from_slice(before);
+    fields[PUT_BYTES_RESERVED + 1..].copy_from_slice(after);
+    fields
+}
+
+/// The bytes PUT that are printed and exposed, in the file's order
+/// without the reserved slot ([`PUT_BYTES_KEYS`]).
+fn put_bytes_shown(b: &PutBytesShown) -> [u64; PUT_BYTES_SHOWN] {
+    let mut fields = [0u64; PUT_BYTES_SHOWN];
+    let rest = [
+        b.lost_resent,
+        b.lost_cut,
+        b.abandoned,
+        b.not_a_cut_lease,
+        b.not_a_cut_publish,
+        b.sdk_extra_cut,
+        b.sdk_extra_not_a_cut,
+        b.sdk_interceptor,
+        b.last_cut,
+    ];
+    for (field, value) in fields.iter_mut().zip(
+        b.put
+            .iter()
+            .chain(&b.committed)
+            .chain(&rest)
+            .chain(&b.last_cut_bytes),
+    ) {
+        *field = *value;
+    }
+    fields
+}
+
+/// The bytes PUT from the file's fields, in the order of
+/// [`put_bytes_fields`]; the reserved slot is not read.
+fn put_bytes_of(f: &[u64; PUT_BYTES_FIELDS]) -> PutBytesShown {
+    let kinds = |at: usize| -> [u64; 5] { std::array::from_fn(|i| f[at + i]) };
+    PutBytesShown {
+        put: kinds(0),
+        committed: kinds(5),
+        lost_resent: f[10],
+        lost_cut: f[11],
+        abandoned: f[12],
+        not_a_cut_lease: f[13],
+        not_a_cut_publish: f[14],
+        sdk_extra_cut: f[16],
+        sdk_extra_not_a_cut: f[17],
+        sdk_interceptor: f[18],
+        last_cut: f[19],
+        last_cut_bytes: kinds(20),
+    }
+}
+
+/// What `status` prints of the bytes PUT, in the order of
+/// [`put_bytes_shown`].
+const PUT_BYTES_KEYS: [&str; PUT_BYTES_SHOWN] = [
+    "put_bytes_segment",
+    "put_bytes_node",
+    "put_bytes_commit",
+    "put_bytes_refs",
+    "put_bytes_other",
+    "committed_bytes_segment",
+    "committed_bytes_node",
+    "committed_bytes_commit",
+    "committed_bytes_refs",
+    "committed_bytes_other",
+    "lost_resent_bytes",
+    "lost_cut_bytes",
+    "abandoned_bytes",
+    "not_a_cut_lease_bytes",
+    "not_a_cut_publish_bytes",
+    "put_bytes_sdk_extra_cut",
+    "put_bytes_sdk_extra_not_a_cut",
+    "put_sdk_interceptor",
+    "last_cut",
+    "last_cut_bytes_segment",
+    "last_cut_bytes_node",
+    "last_cut_bytes_commit",
+    "last_cut_bytes_refs",
+    "last_cut_bytes_other",
+];
 
 /// The publishes since the daemon started serving, as the status file
 /// says them (M2.5-2).
@@ -1405,6 +1593,17 @@ impl ZeroesShown {
         }
     }
 
+    /// Its word for the metrics endpoint ([`exposition`]).
+    fn word(self) -> &'static str {
+        match self {
+            Self::Unsaid => "unsaid",
+            Self::Untried => "untried",
+            Self::Deallocated => "deallocated",
+            Self::Written => "written",
+            Self::WrittenDirect => "written_direct",
+        }
+    }
+
     /// The report's words, or none where the file does not say.
     fn said(self) -> Option<&'static str> {
         match self {
@@ -1644,6 +1843,11 @@ fn encode(status: &Status) -> [u8; LEN] {
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
     bytes[HELD_MAX_AT..HELD_MAX_AT + 8].copy_from_slice(&c.in_flight_max.to_le_bytes());
+    let put = put_bytes_fields(&upload.bytes.unwrap_or_default());
+    for (i, field) in put.iter().enumerate() {
+        let at = PUT_BYTES_AT + 8 * i;
+        bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
+    }
     bytes
 }
 
@@ -1775,6 +1979,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        29
+    } else if is(TWENTY_EIGHTH_LEN, TWENTY_EIGHTH_MAGIC) {
         28
     } else if is(TWENTY_SEVENTH_LEN, TWENTY_SEVENTH_MAGIC) {
         27
@@ -1940,6 +2146,8 @@ fn decode(bytes: &[u8]) -> Option<Status> {
                     other: field(1432),
                 }),
             }),
+            bytes: (version >= 29)
+                .then(|| put_bytes_of(&std::array::from_fn(|i| field(PUT_BYTES_AT + 8 * i)))),
         });
         let channel = (version >= 18).then(|| ChannelShown {
             state: ChannelStateShown::of(field(1376)),
@@ -2237,6 +2445,11 @@ struct Posted {
 pub struct Board {
     posted: Mutex<Posted>,
     changed: Condvar,
+    /// The last status the publishing thread made ([`Board::keep_latest`]),
+    /// for the metrics endpoint ([`Board::latest`], M4.1). A lock of its
+    /// own, which the queue's thread never takes: the endpoint reads it
+    /// and takes no lock the I/O path takes.
+    latest: Mutex<Option<Arc<Status>>>,
 }
 
 impl Board {
@@ -2356,6 +2569,28 @@ impl Board {
     pub fn write_again(&self) {
         self.lock().at_once = true;
         self.changed.notify_all();
+    }
+
+    /// Keep `status` as the last one made, from the thread that writes
+    /// the file ([`Board::publish`]'s `write`), for [`Board::latest`]. The
+    /// one kept before is replaced whole: a reader holds either.
+    pub fn keep_latest(&self, status: Status) {
+        let status = Arc::new(status);
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+
+    /// The last status kept ([`Board::keep_latest`]); `None` before the
+    /// first. Takes only its own lock, for the copy of a pointer: never
+    /// the lock of what the queue's thread posts, so that a reader that
+    /// stalls (a metrics scraper) holds up no request.
+    pub fn latest(&self) -> Option<Arc<Status>> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Tell [`Board::publish`] to write what is posted and return.
@@ -2634,6 +2869,13 @@ pub fn report(
         // The most held at once: only from a file that holds it.
         if s.version >= 28 {
             lines.push(("held_max", c.in_flight_max.to_string()));
+        }
+        // The bytes PUT (M4.1): only from a file that holds them, every
+        // key whether or not the daemon uploads.
+        if let Some(bytes) = s.shown.upload.and_then(|upload| upload.bytes) {
+            for (key, value) in PUT_BYTES_KEYS.iter().zip(put_bytes_shown(&bytes)) {
+                lines.push((key, value.to_string()));
+            }
         }
         // The commands the driver ended otherwise than OK: only from a
         // file that holds them, so that a file of an older version
@@ -2924,6 +3166,622 @@ pub fn report(
         lines.push(("failure_pool", POOL_WARNING.to_string()));
     }
     lines
+}
+
+/// What a status key is, for the metrics endpoint (M4.1 part B;
+/// `docs/skyzfs-m4-metrics-plan.md` §3). [`KINDS`] says it for every key
+/// [`keys`] gives, and a test holds the two together, so that no key can be
+/// added without saying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Only rises while this daemon serves: `skyzfs_<key>_total`.
+    Counter,
+    /// A value now, a most or a setting: `skyzfs_<key>`.
+    Gauge,
+    /// A code with a word for each value: `skyzfs_<key>` with the code,
+    /// and `skyzfs_<key>_info{value="<word>"} 1`.
+    Enumeration,
+    /// A text: not a value, and not exposed.
+    Text,
+}
+
+/// A status key's value, as [`keys`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// A number.
+    Number(u64),
+    /// A signed number (`last_command_failure`, a negated error number).
+    Signed(i64),
+    /// A code and its word, as `status` prints it (`unsaid` for a code
+    /// this version does not know, `u64::MAX`).
+    Coded(u64, &'static str),
+    /// A text.
+    Text(String),
+}
+
+/// Every key of [`keys`], and what it is. The keys are `status`'s where it
+/// prints one, and the module docs' table names each.
+pub const KINDS: &[(&str, Kind)] = &[
+    ("status_version", Kind::Gauge),
+    ("pid", Kind::Gauge),
+    ("queues", Kind::Gauge),
+    ("depth", Kind::Gauge),
+    ("boot", Kind::Text),
+    ("identity", Kind::Text),
+    ("written_ms", Kind::Gauge),
+    ("reads", Kind::Counter),
+    ("writes", Kind::Counter),
+    ("flushes", Kind::Counter),
+    ("discards", Kind::Counter),
+    ("write_zeroes", Kind::Counter),
+    ("refused", Kind::Counter),
+    ("held", Kind::Gauge),
+    ("held_max", Kind::Gauge),
+    ("put_bytes_segment", Kind::Counter),
+    ("put_bytes_node", Kind::Counter),
+    ("put_bytes_commit", Kind::Counter),
+    ("put_bytes_refs", Kind::Counter),
+    ("put_bytes_other", Kind::Counter),
+    ("committed_bytes_segment", Kind::Counter),
+    ("committed_bytes_node", Kind::Counter),
+    ("committed_bytes_commit", Kind::Counter),
+    ("committed_bytes_refs", Kind::Counter),
+    ("committed_bytes_other", Kind::Counter),
+    ("lost_resent_bytes", Kind::Counter),
+    ("lost_cut_bytes", Kind::Counter),
+    ("abandoned_bytes", Kind::Counter),
+    ("not_a_cut_lease_bytes", Kind::Counter),
+    ("not_a_cut_publish_bytes", Kind::Counter),
+    ("put_bytes_sdk_extra_cut", Kind::Counter),
+    ("put_bytes_sdk_extra_not_a_cut", Kind::Counter),
+    ("put_sdk_interceptor", Kind::Gauge),
+    ("last_cut", Kind::Gauge),
+    ("last_cut_bytes_segment", Kind::Gauge),
+    ("last_cut_bytes_node", Kind::Gauge),
+    ("last_cut_bytes_commit", Kind::Gauge),
+    ("last_cut_bytes_refs", Kind::Gauge),
+    ("last_cut_bytes_other", Kind::Gauge),
+    ("commands_aborted", Kind::Counter),
+    ("commands_failed", Kind::Counter),
+    ("last_command_failure", Kind::Gauge),
+    ("stop_left", Kind::Gauge),
+    ("first_write_copies", Kind::Counter),
+    ("status_write_failures", Kind::Counter),
+    ("start_ms", Kind::Gauge),
+    ("zeroes_applied", Kind::Enumeration),
+    ("cuts", Kind::Counter),
+    ("cut_group", Kind::Gauge),
+    ("cut_opens", Kind::Enumeration),
+    ("pump_submit_count", Kind::Counter),
+    ("pump_submit_ns", Kind::Counter),
+    ("pump_submit_max_ns", Kind::Gauge),
+    ("pump_commit_read_count", Kind::Counter),
+    ("pump_commit_read_ns", Kind::Counter),
+    ("pump_commit_read_max_ns", Kind::Gauge),
+    ("pump_commit_other_count", Kind::Counter),
+    ("pump_commit_other_ns", Kind::Counter),
+    ("pump_commit_other_max_ns", Kind::Gauge),
+    ("io_threads", Kind::Gauge),
+    ("io_in_flight", Kind::Gauge),
+    ("io_waiting", Kind::Gauge),
+    ("io_waited", Kind::Counter),
+    ("io_in_flight_max", Kind::Gauge),
+    ("io_waiting_max", Kind::Gauge),
+    ("cut_state", Kind::Enumeration),
+    ("cuts_held", Kind::Gauge),
+    ("cut_copied_bytes", Kind::Gauge),
+    ("cut_bound_bytes", Kind::Gauge),
+    ("cuts_abandoned", Kind::Counter),
+    ("cuts_replaced", Kind::Counter),
+    ("cut_holes", Kind::Enumeration),
+    ("cut_hole_chunks", Kind::Gauge),
+    ("intent_state", Kind::Enumeration),
+    ("intent_region_bytes", Kind::Gauge),
+    ("intent_regions", Kind::Gauge),
+    ("intent_named", Kind::Gauge),
+    ("intent_named_at_start", Kind::Gauge),
+    ("intent_syncs", Kind::Counter),
+    ("intent_sync_ns", Kind::Counter),
+    ("intent_sync_max_ns", Kind::Gauge),
+    ("intent_waits", Kind::Counter),
+    ("intent_header_sync", Kind::Enumeration),
+    ("intent_header_syncs", Kind::Counter),
+    ("intent_header_sync_ns", Kind::Counter),
+    ("intent_header_sync_max_ns", Kind::Gauge),
+    ("upload_state", Kind::Enumeration),
+    ("upload_cut", Kind::Gauge),
+    ("upload_wait_ms", Kind::Gauge),
+    ("upload_why", Kind::Text),
+    ("lease", Kind::Enumeration),
+    ("lease_holder", Kind::Text),
+    ("lease_epoch", Kind::Gauge),
+    ("lease_expires_unix_ms", Kind::Gauge),
+    ("uploaded", Kind::Counter),
+    ("uploaded_whole", Kind::Counter),
+    ("upload_blocks", Kind::Counter),
+    ("upload_found_committed", Kind::Counter),
+    ("upload_committed_gone", Kind::Counter),
+    ("upload_committed_named", Kind::Counter),
+    ("upload_committed_kept", Kind::Counter),
+    ("upload_mismatches", Kind::Counter),
+    ("upload_abandoned_at_mismatch", Kind::Counter),
+    ("upload_cuts_lost", Kind::Counter),
+    ("upload_given_up", Kind::Counter),
+    ("upload_errors", Kind::Counter),
+    ("upload_zero_blocks", Kind::Counter),
+    ("upload_checked", Kind::Enumeration),
+    ("upload_rule", Kind::Enumeration),
+    ("upload_last_error", Kind::Text),
+    ("upload_not_offered", Kind::Counter),
+    ("upload_cuts_lost_whole", Kind::Counter),
+    ("upload_bases_advanced", Kind::Counter),
+    ("upload_eviction", Kind::Enumeration),
+    ("publish_accepted", Kind::Counter),
+    ("publish_published", Kind::Counter),
+    ("publish_found", Kind::Counter),
+    ("publish_refused", Kind::Counter),
+    ("publish_expired", Kind::Counter),
+    ("publish_withdrawn", Kind::Counter),
+    ("publish_pending", Kind::Gauge),
+    ("publish_oldest", Kind::Text),
+    ("publish_oldest_ms", Kind::Gauge),
+    ("publish_last", Kind::Text),
+    ("publish_last_cut", Kind::Gauge),
+    ("publish_last_group", Kind::Gauge),
+    ("publish_retired", Kind::Counter),
+    ("publish_retire_gone", Kind::Counter),
+    ("publish_retire_other", Kind::Counter),
+    ("control", Kind::Enumeration),
+    ("control_answered", Kind::Counter),
+    ("control_peer", Kind::Counter),
+    ("control_malformed", Kind::Counter),
+    ("control_hung_up", Kind::Counter),
+    ("cache_volume", Kind::Gauge),
+    ("cache_bound", Kind::Gauge),
+    ("cache_dirty_data_max", Kind::Gauge),
+    ("cache_floor", Kind::Gauge),
+    ("cache_under_floor", Kind::Gauge),
+    ("cache_used_image", Kind::Gauge),
+    ("cache_used_copies", Kind::Gauge),
+    ("cache_used_state", Kind::Gauge),
+    ("cache_evictable", Kind::Gauge),
+    ("cache_overshoot", Kind::Gauge),
+    ("cache_overshoot_max", Kind::Gauge),
+    ("cache_past_bound", Kind::Counter),
+    ("cache_hold", Kind::Enumeration),
+    ("cache_writes_held", Kind::Gauge),
+    ("cache_writes_held_max", Kind::Gauge),
+    ("cache_held_oldest_ms", Kind::Gauge),
+    ("cache_fs_free", Kind::Gauge),
+    ("cache_reserve", Kind::Gauge),
+    ("cache_present_blocks", Kind::Gauge),
+    ("cache_slots_used", Kind::Gauge),
+    ("cache_fetches", Kind::Counter),
+    ("cache_filled", Kind::Counter),
+    ("cache_reads_waited", Kind::Counter),
+    ("cache_reads_waiting", Kind::Gauge),
+    ("cache_evicted", Kind::Counter),
+    ("cache_passes", Kind::Counter),
+    ("cache_scrub", Kind::Gauge),
+    ("cache_passed", Kind::Counter),
+    ("cache_scrub_expired", Kind::Counter),
+    ("cache_hydrate", Kind::Enumeration),
+    ("cache_hydrate_hold", Kind::Enumeration),
+    ("cache_hydrate_rate", Kind::Gauge),
+    ("cache_hydrated", Kind::Gauge),
+    ("cache_hydrate_total", Kind::Gauge),
+    ("cache_hydrate_fetched", Kind::Counter),
+    ("cache_hydrate_filled", Kind::Counter),
+    ("cache_enospc_passed", Kind::Counter),
+    ("cache_enospc_reads", Kind::Counter),
+    ("cache_enospc_channel_reads", Kind::Counter),
+    ("cache_held_longest_ms", Kind::Gauge),
+    ("cache_fetching_bytes", Kind::Gauge),
+    ("cache_fetching_bytes_max", Kind::Gauge),
+];
+
+/// What [`KINDS`] says of `key`; `None` for a key it does not name.
+pub fn kind_of(key: &str) -> Option<Kind> {
+    KINDS.iter().find(|(k, _)| *k == key).map(|(_, kind)| *kind)
+}
+
+/// The bytes PUT (M4.1), by status key: the plan's metric (without
+/// `skyzfs_` and `_total`) and its label (§3, "The new keys"). Every other
+/// key is its own metric with no label but the volume.
+/// A status key, its metric and its label besides the volume.
+type Metric = (
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+const PUT_BYTES_METRICS: [Metric; PUT_BYTES_SHOWN] = [
+    ("put_bytes_segment", "put_bytes", Some(("kind", "segment"))),
+    ("put_bytes_node", "put_bytes", Some(("kind", "node"))),
+    ("put_bytes_commit", "put_bytes", Some(("kind", "commit"))),
+    ("put_bytes_refs", "put_bytes", Some(("kind", "refs"))),
+    ("put_bytes_other", "put_bytes", Some(("kind", "other"))),
+    (
+        "committed_bytes_segment",
+        "committed_bytes",
+        Some(("kind", "segment")),
+    ),
+    (
+        "committed_bytes_node",
+        "committed_bytes",
+        Some(("kind", "node")),
+    ),
+    (
+        "committed_bytes_commit",
+        "committed_bytes",
+        Some(("kind", "commit")),
+    ),
+    (
+        "committed_bytes_refs",
+        "committed_bytes",
+        Some(("kind", "refs")),
+    ),
+    (
+        "committed_bytes_other",
+        "committed_bytes",
+        Some(("kind", "other")),
+    ),
+    (
+        "lost_resent_bytes",
+        "lost_bytes",
+        Some(("reason", "resent")),
+    ),
+    ("lost_cut_bytes", "lost_bytes", Some(("reason", "cut"))),
+    ("abandoned_bytes", "abandoned_bytes", None),
+    (
+        "not_a_cut_lease_bytes",
+        "not_a_cut_bytes",
+        Some(("source", "lease")),
+    ),
+    (
+        "not_a_cut_publish_bytes",
+        "not_a_cut_bytes",
+        Some(("source", "publish")),
+    ),
+    (
+        "put_bytes_sdk_extra_cut",
+        "put_bytes_sdk_extra",
+        Some(("bucket", "cut")),
+    ),
+    (
+        "put_bytes_sdk_extra_not_a_cut",
+        "put_bytes_sdk_extra",
+        Some(("bucket", "not_a_cut")),
+    ),
+    ("put_sdk_interceptor", "put_sdk_interceptor", None),
+    ("last_cut", "last_cut", None),
+    (
+        "last_cut_bytes_segment",
+        "last_cut_bytes",
+        Some(("kind", "segment")),
+    ),
+    (
+        "last_cut_bytes_node",
+        "last_cut_bytes",
+        Some(("kind", "node")),
+    ),
+    (
+        "last_cut_bytes_commit",
+        "last_cut_bytes",
+        Some(("kind", "commit")),
+    ),
+    (
+        "last_cut_bytes_refs",
+        "last_cut_bytes",
+        Some(("kind", "refs")),
+    ),
+    (
+        "last_cut_bytes_other",
+        "last_cut_bytes",
+        Some(("kind", "other")),
+    ),
+];
+
+/// The metric of `key` (without `skyzfs_`, and without `_total` for a
+/// counter) and its label besides the volume, if any.
+pub fn metric_of(key: &'static str) -> (&'static str, Option<(&'static str, &'static str)>) {
+    PUT_BYTES_METRICS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map_or((key, None), |(_, metric, label)| (*metric, *label))
+}
+
+/// The keys and values of `status`, in `status`'s order where it prints
+/// them, for the metrics endpoint: every field of the file, whatever its
+/// version (a part an older file does not have reads as it would from a
+/// file of this version that holds zeros there), and no line that
+/// `status` makes from more than the file (`state`, `device`, `upload`,
+/// `age_ms`, `stop_forced`, `cache_since_cut`, `counters` and the
+/// failure note's).
+pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
+    let mut keys: Vec<(&'static str, Value)> = Vec::new();
+    let n = |keys: &mut Vec<_>, key, value: u64| keys.push((key, Value::Number(value)));
+    let hex = |bytes: &[u8; 16]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let c = &status.counters;
+    let shown = &status.shown;
+    n(&mut keys, "status_version", u64::from(status.version));
+    n(&mut keys, "pid", u64::from(status.pid));
+    n(&mut keys, "queues", u64::from(status.queues));
+    n(&mut keys, "depth", u64::from(status.depth));
+    keys.push(("boot", Value::Text(hex(&status.boot))));
+    keys.push(("identity", Value::Text(hex(&status.identity))));
+    n(&mut keys, "written_ms", status.written_ms);
+    for (key, value) in [
+        ("reads", c.reads),
+        ("writes", c.writes),
+        ("flushes", c.flushes),
+        ("discards", c.discards),
+        ("write_zeroes", c.write_zeroes),
+        ("refused", c.refused),
+        ("held", c.in_flight),
+        ("held_max", c.in_flight_max),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let upload = shown.upload.unwrap_or_default();
+    for (key, value) in PUT_BYTES_KEYS
+        .iter()
+        .zip(put_bytes_shown(&upload.bytes.unwrap_or_default()))
+    {
+        n(&mut keys, key, value);
+    }
+    n(&mut keys, "commands_aborted", c.commands_aborted);
+    n(&mut keys, "commands_failed", c.commands_failed);
+    keys.push((
+        "last_command_failure",
+        Value::Signed(i64::from(c.last_command_failure)),
+    ));
+    n(&mut keys, "stop_left", c.stop_left);
+    n(&mut keys, "first_write_copies", status.first_write_copies);
+    n(&mut keys, "status_write_failures", status.failures);
+    n(&mut keys, "start_ms", status.start_ms);
+    keys.push((
+        "zeroes_applied",
+        Value::Coded(shown.zeroes.code(), shown.zeroes.word()),
+    ));
+    let cuts = shown.cuts.unwrap_or_default();
+    n(&mut keys, "cuts", cuts.count);
+    n(
+        &mut keys,
+        "cut_group",
+        cuts.newest.map_or(0, |cut| cut.group),
+    );
+    keys.push((
+        "cut_opens",
+        match cuts.newest {
+            None => Value::Coded(0, "none"),
+            Some(cut) if cut.itself => Value::Coded(1, "itself"),
+            Some(_) => Value::Coded(2, "rewind"),
+        },
+    ));
+    for (key, value) in PUMP_KEYS.iter().zip(pump_fields(&shown.pump)) {
+        n(&mut keys, key, value);
+    }
+    let q = shown.io_queue.unwrap_or_default();
+    for (key, value) in [
+        ("io_threads", q.threads),
+        ("io_in_flight", q.in_flight),
+        ("io_waiting", q.waiting),
+        ("io_waited", q.waited),
+        ("io_in_flight_max", q.in_flight_max),
+        ("io_waiting_max", q.waiting_max),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let held = shown.held.unwrap_or_default();
+    keys.push((
+        "cut_state",
+        Value::Coded(held.state.code(), held.state.said()),
+    ));
+    for (key, value) in [
+        ("cuts_held", held.held),
+        ("cut_copied_bytes", held.copied),
+        ("cut_bound_bytes", held.bound),
+        ("cuts_abandoned", held.abandoned),
+        ("cuts_replaced", held.replaced.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let holes = held.holes.unwrap_or_default();
+    keys.push((
+        "cut_holes",
+        Value::Coded(holes.state.code(), holes.state.said()),
+    ));
+    n(&mut keys, "cut_hole_chunks", holes.chunks);
+    let intent = shown.intent.unwrap_or_default();
+    keys.push((
+        "intent_state",
+        Value::Coded(intent.state.code(), intent.state.said()),
+    ));
+    for (key, value) in [
+        ("intent_region_bytes", intent.region_bytes),
+        ("intent_regions", intent.regions),
+        ("intent_named", intent.named),
+        ("intent_named_at_start", intent.named_at_start),
+        ("intent_syncs", intent.syncs.count),
+        ("intent_sync_ns", intent.syncs.sum_ns),
+        ("intent_sync_max_ns", intent.syncs.max_ns),
+        ("intent_waits", intent.waits),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let header = intent.header.unwrap_or_default();
+    keys.push((
+        "intent_header_sync",
+        if header.on {
+            Value::Coded(1, "on")
+        } else {
+            Value::Coded(0, "off")
+        },
+    ));
+    for (key, value) in [
+        ("intent_header_syncs", header.syncs.count),
+        ("intent_header_sync_ns", header.syncs.sum_ns),
+        ("intent_header_sync_max_ns", header.syncs.max_ns),
+    ] {
+        n(&mut keys, key, value);
+    }
+    keys.push((
+        "upload_state",
+        Value::Coded(upload.state.code(), upload.state.said()),
+    ));
+    n(&mut keys, "upload_cut", upload.cut);
+    n(&mut keys, "upload_wait_ms", upload.wait_ms);
+    keys.push(("upload_why", Value::Text(upload.why.said())));
+    keys.push((
+        "lease",
+        Value::Coded(upload.lease.code(), upload.lease.said()),
+    ));
+    keys.push(("lease_holder", Value::Text(upload.holder.said())));
+    n(&mut keys, "lease_epoch", upload.epoch);
+    n(&mut keys, "lease_expires_unix_ms", upload.expires_unix_ms);
+    let f = &upload.figures;
+    for (key, value) in [
+        ("uploaded", f.uploaded),
+        ("uploaded_whole", f.uploaded_whole),
+        ("upload_blocks", f.blocks),
+        ("upload_found_committed", f.found_committed),
+        ("upload_committed_gone", f.not_held),
+        ("upload_committed_named", f.named),
+        ("upload_committed_kept", f.kept),
+        ("upload_mismatches", f.mismatches),
+        ("upload_abandoned_at_mismatch", f.abandoned_at_mismatch),
+        ("upload_cuts_lost", f.lost),
+        ("upload_given_up", f.gave_up),
+        ("upload_errors", f.errors),
+        ("upload_zero_blocks", f.zero_blocks.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    keys.push((
+        "upload_checked",
+        Value::Coded(upload.checked.code(), upload.checked.said()),
+    ));
+    keys.push((
+        "upload_rule",
+        Value::Coded(upload.rule.code(), upload.rule.said()),
+    ));
+    keys.push(("upload_last_error", Value::Text(upload.last_error.said())));
+    for (key, value) in [
+        ("upload_not_offered", f.not_offered.unwrap_or(0)),
+        ("upload_cuts_lost_whole", f.lost_whole.unwrap_or(0)),
+        ("upload_bases_advanced", f.bases_advanced.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let eviction = f.eviction.unwrap_or_default();
+    keys.push((
+        "upload_eviction",
+        Value::Coded(eviction.code(), eviction.said()),
+    ));
+    let p = upload.publish.unwrap_or_default();
+    for (key, value) in [
+        ("publish_accepted", p.accepted),
+        ("publish_published", p.published),
+        ("publish_found", p.found),
+        ("publish_refused", p.refused),
+        ("publish_expired", p.expired),
+        ("publish_withdrawn", p.withdrawn),
+        ("publish_pending", p.pending),
+    ] {
+        n(&mut keys, key, value);
+    }
+    keys.push(("publish_oldest", Value::Text(p.oldest.said())));
+    n(&mut keys, "publish_oldest_ms", p.oldest_ms);
+    keys.push(("publish_last", Value::Text(p.last.said())));
+    n(&mut keys, "publish_last_cut", p.last_cut);
+    n(&mut keys, "publish_last_group", p.last_group);
+    let r = p.retires.unwrap_or_default();
+    for (key, value) in [
+        ("publish_retired", r.retired),
+        ("publish_retire_gone", r.gone),
+        ("publish_retire_other", r.other),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let channel = shown.channel.unwrap_or_default();
+    keys.push((
+        "control",
+        Value::Coded(channel.state.code(), channel.state.said()),
+    ));
+    for (key, value) in [
+        ("control_answered", channel.answered),
+        ("control_peer", channel.peer),
+        ("control_malformed", channel.malformed),
+        ("control_hung_up", channel.hung_up.unwrap_or(0)),
+    ] {
+        n(&mut keys, key, value);
+    }
+    let cache = shown.cache.unwrap_or_default();
+    for (key, value) in CACHE_KEYS.iter().zip(cache_fields(&cache)) {
+        let coded = |hold: HoldShown| Value::Coded(hold.code(), hold.said());
+        keys.push((
+            key,
+            match *key {
+                "cache_hold" => coded(cache.hold),
+                "cache_hydrate_hold" => coded(cache.hydrate_hold),
+                "cache_hydrate" => Value::Coded(cache.hydrate.code(), cache.hydrate.said()),
+                _ => Value::Number(value),
+            },
+        ));
+    }
+    keys
+}
+
+/// The metrics endpoint's text of `status` (M4.1 part B;
+/// `docs/skyzfs-m4-metrics-plan.md` §3), in the text exposition format,
+/// version 0.0.4: each key of [`keys`] by what [`KINDS`] says of it, as
+/// `skyzfs_<key>` with the label `volume="<volume>"` (a counter's name
+/// ends in `_total`; an enumeration's code is its value, and
+/// `skyzfs_<key>_info` with `value="<word>"` is 1; a text is not exposed);
+/// the bytes PUT under the plan's names and labels ([`metric_of`]); and
+/// the start token, where known, as the label `start` of
+/// `skyzfs_start_info`, never as a value. A key that [`KINDS`] does not
+/// name, or whose value is not of its kind, is left out. Values and units
+/// are the status file's.
+pub fn exposition(status: &Status, volume: &str, start: Option<[u8; 16]>) -> String {
+    use skyzfs_control::metrics::{Exposition, Type};
+    let mut text = Exposition::new();
+    if let Some(start) = start {
+        let hex: String = start.iter().map(|b| format!("{b:02x}")).collect();
+        text.sample(
+            "skyzfs_start_info",
+            Type::Gauge,
+            &[("volume", volume), ("start", &hex)],
+            1,
+        );
+    }
+    for (key, value) in keys(status) {
+        let Some(kind) = kind_of(key) else {
+            continue;
+        };
+        let (metric, label) = metric_of(key);
+        let mut labels = vec![("volume", volume)];
+        labels.extend(label);
+        match (kind, value) {
+            (Kind::Counter, Value::Number(v)) => {
+                text.sample(&format!("skyzfs_{metric}_total"), Type::Counter, &labels, v);
+            }
+            (Kind::Gauge, Value::Number(v)) => {
+                text.sample(&format!("skyzfs_{metric}"), Type::Gauge, &labels, v);
+            }
+            (Kind::Gauge, Value::Signed(v)) => {
+                text.sample(&format!("skyzfs_{metric}"), Type::Gauge, &labels, v);
+            }
+            (Kind::Enumeration, Value::Coded(code, word)) => {
+                text.sample(&format!("skyzfs_{metric}"), Type::Gauge, &labels, code);
+                labels.push(("value", word));
+                text.sample(&format!("skyzfs_{metric}_info"), Type::Gauge, &labels, 1);
+            }
+            _ => {}
+        }
+    }
+    text.text()
 }
 
 #[cfg(test)]

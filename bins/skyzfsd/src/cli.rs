@@ -12,6 +12,7 @@
 //!                [--intent-region-mib N] [--no-intent-header-sync]
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
 //!                [--read-ahead-kib N] [--stop-limit-s N] [--hydrate[=MIB]]
+//!                [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
 //! skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
 //! skyzfsd status --dir DIR [--run-dir DIR]
@@ -170,6 +171,7 @@ pub const USAGE: &str = "usage:
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                  [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
                  [--hydrate[=MIB]] [--kernel-has-async-delete]
+                 [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
@@ -417,6 +419,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                 [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
                 [--hydrate[=MIB]] [--kernel-has-async-delete]
+                [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -564,6 +567,26 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --hydrate is taken there and does nothing. A bounded cache volume
       whose bound cannot hold every block is refused (status 1). It is
       taken with --serve-without-upload: it reads, and uploads nothing.
+      --metrics-listen IP:PORT or --metrics-socket[=PATH] answers GET
+      /metrics with the status's numbers in Prometheus's text format
+      (0.0.4): each as skyzfs_<key> with the label volume (the volume's
+      directory), a counter's name ending in _total, a state as its code
+      and skyzfs_<key>_info{value=WORD} 1, no text, the start token as
+      the label start of skyzfs_start_info, and the bytes PUT as
+      skyzfs_put_bytes_total{kind}, skyzfs_committed_bytes_total{kind},
+      skyzfs_lost_bytes_total{reason}, skyzfs_not_a_cut_bytes_total{source}
+      and skyzfs_put_bytes_sdk_extra_total{bucket}. Off unless given, and
+      one of the two at most. IP is a literal (no name is looked up) of a
+      loopback address, 127.0.0.0/8 or ::1, and any other is a usage
+      error (status 2). The socket is of mode 0600, at PATH or, bare, at
+      metrics in the volume's run directory; something there that is not
+      a socket, or a socket that answers, is left and refused. One that
+      cannot be listened on refuses the serve (status 1) before a device
+      is touched. It shows what the status file shows, as of its last
+      write, from a thread of its own: one scrape at a time, its request
+      within 2 s and its answer within 2 s, or it is dropped. The
+      counters start at 0 at each start: the bytes PUT between the last
+      scrape and a kill -9 are never seen.
 
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
       Delete the volume's device if no server serves it. It never stops
@@ -1101,6 +1124,9 @@ pub struct Serve {
     /// [`DEFAULT_HYDRATE_MIB`] bare). `None`: not asked for. Taken on a
     /// `complete` volume, where it does nothing.
     pub hydrate: Option<u64>,
+    /// `--metrics-listen IP:PORT` or `--metrics-socket[=PATH]`: the
+    /// metrics endpoint (M4.1 part B; `crate::metrics`). `None`: off.
+    pub metrics: Option<skyzfs_control::metrics::At>,
     /// Run although the memory cannot be locked. For tests.
     pub allow_unlocked_memory: bool,
     /// Take a volume directory on any file system. For tests.
@@ -1607,6 +1633,8 @@ const SERVE: &[Opt] = &[
     opt("--read-ahead-cap-mib", true, false),
     opt("--stop-limit-s", true, false),
     flag_with_value("--hydrate"),
+    opt("--metrics-listen", true, false),
+    flag_with_value("--metrics-socket"),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
     opt("--fail-log-after", true, true),
@@ -2282,6 +2310,15 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 return Err(UsageError::Value("--stop-limit-s".into(), "out of range"));
             }
             let hydrate = hydrate_of(&given)?;
+            // One endpoint at most; an address that is not a loopback
+            // IP literal is a usage error.
+            let metrics = skyzfs_control::metrics::at(
+                given.get("--metrics-listen"),
+                given
+                    .get("--metrics-socket")
+                    .map(|path| (!path.is_empty()).then_some(path)),
+            )
+            .map_err(UsageError::Refused)?;
             Ok(Command::Serve(Serve {
                 dir,
                 run_dir,
@@ -2303,6 +2340,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 read_ahead_cap_mib,
                 stop_limit_s,
                 hydrate,
+                metrics,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
                 hooks: Hooks {
