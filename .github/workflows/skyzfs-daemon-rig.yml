@@ -40,6 +40,14 @@ name: skyzfs-daemon-rig
 # before M1.3t, as cd0e763 is, defaults to the log store: it is given
 # `--store in-place` when its help offers `[--store`, so that the
 # control runs the store the check is about.
+#
+# The input `clear_variant` (dispatch only) measures check d's
+# `zpool clear` in pin_clear_resumes_on_returned_device, which hung
+# (rc 124) in 2 of 44 check-d jobs on ubuntu-26.04-arm: `none` (the
+# default, and every run that is not dispatched) runs as always;
+# `no-sync-loop` stops the rig's `zpool sync` loop, alone, after the
+# device came back and before the clear (the reader and the writer go
+# on). The pins and the table are the same; the summary says which ran.
 on:
   workflow_dispatch:
     inputs:
@@ -63,6 +71,11 @@ on:
       daemon_ref:
         description: "build the daemon from this commit (40 hex digits) and not from the checkout, with the rig of the checkout: a negative control, e.g. a build without a rule a check pins. Empty: the checkout"
         default: ""
+      clear_variant:
+        description: "check d's zpool clear, judged as always: none (as always) or no-sync-loop (the rig's zpool sync loop is stopped before the clear; the reader and the writer go on)"
+        type: choice
+        options: [none, no-sync-loop]
+        default: none
   # A workflow that has never run cannot be dispatched from a branch.
   # A push that changes this file runs it once on the testing branch.
   push:
@@ -117,6 +130,7 @@ jobs:
       - run: bash tests/kernel/test_daemon_refused.sh
       - run: bash tests/kernel/test_daemon_fetch.sh
       - run: bash tests/kernel/test_daemon_forced.sh
+      - run: bash tests/kernel/test_daemon_clear_variant.sh
 
   # Which servers this run drives; see the head of this file.
   plan:
@@ -199,6 +213,7 @@ jobs:
           DAEMON_REF: ${{ inputs.daemon_ref || '' }}
           KILLS: ${{ inputs.kills || '20' }}
           HOLD_S: ${{ inputs.hold_s || '300' }}
+          CLEAR_VARIANT: ${{ inputs.clear_variant || 'none' }}
           SERVER: ${{ matrix.server }}
         run: |
           # Single letters with one space between: "abcde" or a lone
@@ -207,6 +222,8 @@ jobs:
           for v in "$KILLS" "$HOLD_S"; do
             [[ $v =~ ^[0-9]+$ ]] || { echo "::error::not a number: $v"; exit 64; }
           done
+          case $CLEAR_VARIANT in none|no-sync-loop) ;; *) echo "::error::clear_variant is none or no-sync-loop: '$CLEAR_VARIANT'"; exit 64 ;; esac
+          echo "Check d's zpool clear: variant \`$CLEAR_VARIANT\` (input clear_variant; none is as always). The pins and the table are the same." >> "$GITHUB_STEP_SUMMARY"
           # Check c drives the block device with the suite's own tool.
           if [[ $CHECKS == *c* ]]; then
             cargo build --release --locked -p skyzfs-blkcheck
@@ -243,6 +260,7 @@ jobs:
             printf 'export RIG_BLKCHECK=%q\n' "$PWD/target/release/skyzfs-blkcheck"
             printf 'export RIG_CHECKS=%q\n' "$CHECKS"
             echo "export RIG_KILLS=$KILLS RIG_HOLD_S=$HOLD_S"
+            [ "$CLEAR_VARIANT" = none ] || printf 'export RIG_CLEAR_VARIANT=%q\n' "$CLEAR_VARIANT"
             # On the daemon, with its own defaults: no --unsafe-allow-*
             # override until a run shows that one is needed.
             if [ "$SERVER" = daemon ]; then

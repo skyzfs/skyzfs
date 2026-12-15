@@ -1,26 +1,26 @@
 name: skyzfs-ci
 
 # CI for pushes to the SkyZFS working branches that no pull request
-# covers. `ci.yml` runs on `main` and on every pull request. That leaves
-# two kinds of push with no checks: a merge into `zfs-topology`, and a
-# push to a `skyzfs-*` branch whose work package has no pull request
-# open yet. This workflow runs for those, with the same checks and the
+# covers. `ci.yml` runs on `main` (the integration branch since
+# 2026-12-15, #290; `zfs-topology` before it, now history) and on every
+# pull request. That leaves one kind of push with no checks: a push to
+# a `skyzfs-*` branch whose work package has no pull request open yet.
+# This workflow runs for those, with the same checks and the
 # same setup as the `lint` and `test` jobs of `ci.yml`. Once a branch
 # has an open pull request, `ci.yml` runs on each push to it and this
 # workflow steps aside (the `gate` job), so nothing runs twice.
 on:
   push:
     branches:
-      - zfs-topology
       - "skyzfs-*"
   workflow_dispatch:
 
-# A newer push to a role branch replaces the run of the older one. Not
-# on zfs-topology: each merge there is a different change, and two
-# merges in quick succession must both be checked.
+# A newer push to a role branch replaces the run of the older one. The
+# merges into the integration branch, each of which must be checked,
+# are ci.yml's pushes to main, not this workflow's.
 concurrency:
   group: skyzfs-ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_name != 'zfs-topology' }}
+  cancel-in-progress: true
 
 # The jobs run branch code: the token can read the repository and
 # nothing else. The gate job asks for what it needs.
