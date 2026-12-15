@@ -14,7 +14,7 @@ name: skyzfs-reguid-trials
 # The kernel steps are skyzfs-reguid-rig.yml.
 on:
   push:
-    branches: [zfs-topology, 'skyzfs-*']
+    branches: [main, 'skyzfs-*']
     paths:
       - contrib/skyzfs-reguid/**
       - .github/workflows/skyzfs-reguid-trials.yml
