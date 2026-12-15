@@ -83,7 +83,7 @@ Codex, and other people can take part.
    `gh api repos/skyzfs/skyzfs/pulls/N/ccr/review_threads` lists the
    threads and `gh api -X POST
    repos/skyzfs/skyzfs/pulls/N/ccr/comments/COMMENT_ID/resolve` resolves
-   one; write the number and id literally, one call per thread; never
+   one; write the number and id literally, one call per thread; COMMENT_ID is one of the thread's `comment_ids`; never
    resolve a reviewer's open finding); then tell the lead, who
    starts the next review. Check a finding against the code before acting on it, a
    bot's above all. Do not force-push a branch that is under review.
@@ -93,9 +93,11 @@ Codex, and other people can take part.
    with a merge commit. The author does not merge their own pull
    request. A finding that needs a decision (the design, scope, what a
    criterion means) goes to the lead when it comes up, not at the end.
-   `main` takes no direct push: its ruleset requires a pull request with
-   every review thread resolved (no approvals, no named status checks),
-   forbids deletion and force-push, and the repository is public.
+   `main`'s ruleset requires a pull request with every review thread
+   resolved (no approvals) and a status check named `ci` on a head that
+   is up to date with `main`; it forbids deletion and force-push, and
+   only repository admins can bypass it. Nobody pushes to `main`
+   directly. The repository is public.
 5. **One open pull request per branch.** If the next work package must
    start before the last has merged, branch off as `<branch>-<package>`
    (for example `skyzfs-coding-m1.2`) and tell the lead if your session
@@ -111,8 +113,8 @@ design note (`docs/skyzfs-m3-notes.md`) or a decision (§10.1) is sent to
 a reviewer before anyone builds on it, as a digest with the commit
 and the question to judge. The reviewer posts its findings in a
 comment on the commit or in a pull request and says which ones block;
-the lead answers each (change the text, or say why not) and tells the
-reviewer what changed. A design decision that the user made is
+the lead answers each (change the text, or say why not) and starts a
+new reviewer on what changed. A design decision that the user made is
 recorded at once and vetted afterwards, and the findings go to the user
 when they question the decision itself. Implementation notes that only
 record what was built or measured are not vetted this way.
@@ -140,8 +142,8 @@ it and does not repeat it.
   events are a bot editing its status line. Wait for CI with a
   background loop on the head's runs, and read Codex's findings once
   when CI is done and once more before you say "ready to merge".
-- The lead does not post for other sessions and does not pass findings
-  on. If a session may not open pull requests or post on GitHub by its
+- The lead does not post for other sessions and does not copy findings
+  (a pointer to the reviewer's comment is not a copy). If a session may not open pull requests or post on GitHub by its
   own standing instructions, it says so once and waits for the user.
 
 The design was first opened for outside review as a documents-only pull
