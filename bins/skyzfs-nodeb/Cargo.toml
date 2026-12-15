@@ -28,3 +28,5 @@ skyzfs-upload = { workspace = true }
 # A store that moves head while node B commits (the review of #137, L1).
 async-trait = { workspace = true }
 bytes = { workspace = true }
+# The diff that `map`'s rule B is held against (M4.T0a).
+skynbd-stream = { path = "../../crates/skynbd-stream" }
