@@ -1,4 +1,4 @@
-> This is SkyNBD's original README, kept for the NBD engine and agent that SkyZFS reuses. The project's front page is now [`README.md`](../README.md). Relative links below are from the repository root.
+> This is SkyNBD's original README, kept for the NBD engine and agent that SkyZFS reuses. The project's front page is now [`README.md`](../README.md).
 
 # SkyNBD
 
@@ -14,7 +14,7 @@
      coverage, gated at ≥85% (baseline 90.0%). The tests and coverage
      SVGs are rendered by coverage.yml's publish-badges job onto the
      `badges` branch (scripts/ci/publish-badges.sh); served via
-     github.com/…/raw/ so they work in this private repo. -->
+     github.com/…/raw/ so they work in this repo. -->
 
 Snapshot-efficient NBD-as-a-service backed by S3-compatible object
 storage, written in Rust.
@@ -86,24 +86,24 @@ kernel with the `nbd` module). With an S3 store,
 `--rebuild-refs` repairs the ref database from the object store).
 
 For filesystem-consistent snapshots of a *client* host, run
-[`skynbd-agent`](docs/skynbd-agent-design.md) on that host against a
+[`skynbd-agent`](skynbd-agent-design.md) on that host against a
 lineage volume: it freezes the filesystem, snapshots a raw dm-thin pool,
 and ships only the delta — no lvm2 or thin-provisioning-tools installed.
 
 The full tour — S3 store setup, the REST cookbook, ingestion-plane
 recipes, agent debugging, coverage runs, and the root/Tier B rigs — is in
-**[`docs/manual-testing.md`](docs/manual-testing.md)**.
+**[`docs/manual-testing.md`](manual-testing.md)**.
 
 ## Documentation
 
 | Doc | What it is |
 |---|---|
-| [`docs/skynbd_design.md`](docs/skynbd_design.md) | **The spec.** Server design v3: formats, commit protocol, NBD subset, snapshot subsystem, V3.2 ingestion control plane (§9A), E2E scenarios S1–S14, milestones. |
-| [`docs/skynbd-agent-design.md`](docs/skynbd-agent-design.md) | Production snapshot agent (client host): durable state machine, recovery planner, freeze watchdog, `DmOps` kernel seam, pool safety — implements V3.2. |
-| [`docs/skynbd-snapshot-design-v3_2.md`](docs/skynbd-snapshot-design-v3_2.md) | Client-side filesystem-consistent snapshot design (V3.2): fsfreeze + dm-thin baseline pairs + deltas; defines the control-plane contract the server implements. |
-| [`docs/manual-testing.md`](docs/manual-testing.md) | Manual testing & debugging cookbook: every subsystem poked with standard CLI tools. |
-| [`tests/README.md`](tests/README.md) | Test layout, the reference coordinator, and the nightly campaign's lessons table. |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | TDD workflow — how code gets added here. |
+| [`docs/skynbd_design.md`](skynbd_design.md) | **The spec.** Server design v3: formats, commit protocol, NBD subset, snapshot subsystem, V3.2 ingestion control plane (§9A), E2E scenarios S1–S14, milestones. |
+| [`docs/skynbd-agent-design.md`](skynbd-agent-design.md) | Production snapshot agent (client host): durable state machine, recovery planner, freeze watchdog, `DmOps` kernel seam, pool safety — implements V3.2. |
+| [`docs/skynbd-snapshot-design-v3_2.md`](skynbd-snapshot-design-v3_2.md) | Client-side filesystem-consistent snapshot design (V3.2): fsfreeze + dm-thin baseline pairs + deltas; defines the control-plane contract the server implements. |
+| [`docs/manual-testing.md`](manual-testing.md) | Manual testing & debugging cookbook: every subsystem poked with standard CLI tools. |
+| [`tests/README.md`](../tests/README.md) | Test layout, the reference coordinator, and the nightly campaign's lessons table. |
+| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | TDD workflow — how code gets added here. |
 
 ## Developing
 
@@ -117,7 +117,7 @@ SKYNBD_S3_TEST_ENDPOINT=http://127.0.0.1:9010 tests/e2e/run.sh S1
 
 Tier A e2e scenarios run on every PR; Tier B scenarios need root, kernel
 NBD and a dm-thin stack, and run in the scheduled
-[`nightly.yml`](.github/workflows/nightly.yml) workflow (locally:
+[`nightly.yml`](../.github/workflows/nightly.yml) workflow (locally:
 `sudo -E tests/e2e/run.sh S4 S14 S14a S10`).
 
 Start with `CONTRIBUTING.md`; the short version is *no code without a
@@ -128,6 +128,6 @@ doc comment.
 
 Copyright 2026 Sky Computing LLC. Licensed under the Functional Source
 License, Version 1.1, ALv2 Future License (`FSL-1.1-ALv2`). See
-[`LICENSE`](LICENSE) for the full text. Each version becomes available
+[`LICENSE`](../LICENSE) for the full text. Each version becomes available
 under the Apache License, Version 2.0 on the second anniversary of its
 release.

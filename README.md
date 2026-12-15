@@ -13,12 +13,13 @@
 
 OpenZFS on a block device that a node-local Rust daemon serves, with the
 pool's history kept in object storage: a snapshot every minute, the last
-*n* kept, and any of them restored on any machine.
+*n* kept, and any of them restored on another Linux machine (the macOS and Windows clients are
+the goal).
 
 > **Status: a Linux prototype under active development. Not for
 > production data.** The daemon, the upload path, restore and the
 > operator tools are built and are tested against the kernel in CI. The
-> macOS and Windows clients are design only. Read the status table in
+> macOS and Windows clients are design only. Read the Status row and §9 of
 > [`docs/skyzfs-design.md`](docs/skyzfs-design.md) before you rely on
 > anything here.
 
@@ -40,7 +41,8 @@ pool's history kept in object storage: a snapshot every minute, the last
 
 ## What you need to run it
 
-Linux with the `ublk_drv` kernel module and OpenZFS, and root. Cloud
+Linux 6.11 or later (Ubuntu 24.04 needs its HWE kernel) with the
+`ublk_drv` kernel module and OpenZFS, and root. Cloud
 containers, and most CI containers, have neither; the project's kernel
 tests run on GitHub-hosted Ubuntu 24.04 and 26.04 runners, amd64 and
 arm64. Everything measured so far used 4 KiB pages.
@@ -48,7 +50,7 @@ arm64. Everything measured so far used 4 KiB pages.
 ```sh
 sudo apt-get update && sudo apt-get install -y --no-install-recommends \
     libdevmapper-dev libudev-dev libclang-dev
-cargo build --release -p skyzfsd -p skyzfs-agent
+cargo build --release -p skyzfsd -p skyzfs-agent-cli
 ./target/release/skyzfsd --help
 ```
 
@@ -74,9 +76,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace   # pure Rust; no kernel features needed
 ```
 
-Two cargo features hold code that the workspace's tests do not build
+Some cargo features hold code that the workspace's tests do not build
 (`skyzfsd --features test-hooks`, `skyzfs-ublk-sys --features
-control-test-program`); `CLAUDE.md` lists them and says how to run each.
+control-test-program`, `skyzfs-agent-cli --features test-hooks`);
+`CLAUDE.md` lists them and says how to run each.
 Start with `CONTRIBUTING.md`: *no code without a failing test first*.
 
 ## License
