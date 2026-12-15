@@ -558,8 +558,11 @@ def pin_lost(run, cls, swaps, window):
     if len(ab) != 1 or len(rf) != 1 or len(bad) != 2:
         return False, f'{len(ab)} aborted and {len(rf)} refused segment PUTs after cK, not one each', 0
     a, f = ab[0], rf[0]
-    if not 0 < a['received'] < a['offered']:
-        return False, f"the aborted PUT received {a['received']} of {a['offered']}", 0
+    # put_count.py stops an aborted PUT at half its object (1 byte when it
+    # declares none).
+    half = a['offered'] // 2 if a['offered'] > 0 else 1
+    if a['received'] != half:
+        return False, f"the aborted PUT received {a['received']} of {a['offered']}, not half", 0
     if f['received'] != f['offered'] or f['status'] != '503':
         return False, f"the refused PUT received {f['received']} of {f['offered']}, status {f['status']}", 0
     oks = sorted((s, h) for h, s in swaps.items() if s > hi)
@@ -569,10 +572,11 @@ def pin_lost(run, cls, swaps, window):
         if not after:
             return False, f"no swap after the faulted PUT seq {x['seq']}: its cut never committed", 0
         per.setdefault(after[0], []).append(x)
-        retry = [r for r in run['puts'] if r['method'] == 'PUT' and r['key'] == x['key'] and r['seq'] > x['seq']
-                 and r['outcome'] == 'ok' and r['received'] == x['offered']]
+        # The retry must be ok before the swap that published the cut.
+        retry = [r for r in run['puts'] if r['method'] == 'PUT' and r['key'] == x['key']
+                 and x['seq'] < r['seq'] < swaps[after[0]] and r['outcome'] == 'ok' and r['received'] == x['offered']]
         if not retry:
-            return False, f"the SDK's retry of {x['key']} is not ok in the log", 0
+            return False, f"the SDK's retry of {x['key']} is not ok in the log before its cut's swap", 0
     total = 0
     for h, xs in per.items():
         prev = max(s for s in swaps.values() if s < swaps[h])

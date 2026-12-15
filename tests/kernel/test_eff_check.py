@@ -217,13 +217,15 @@ def state_lines(s):
     return out
 
 
-def lost_phase(fx, i):
-    """After cK: the proxy aborts one segment PUT at half and refuses another; both are retried ok."""
+def lost_phase(fx, i, retry_late=False):
+    """After cK: the proxy aborts one segment PUT at half and refuses another; both are retried ok.
+    retry_late: the aborted one's retry comes after its cut's swap (a plant)."""
     fx.lost_phase = True
     parent = fx.state['head']
     h = hx(i)
     a = fx.segment(i * 10, outcome='aborted', received=SEG_LEN // 2)
-    fx.req('PUT', f'{P}seg/{a}', SEG_LEN)
+    if not retry_late:
+        fx.req('PUT', f'{P}seg/{a}', SEG_LEN)
     fx.pending.append((a, SEG_LEN))
     r = fx.segment(i * 10 + 1, outcome='refused')
     fx.req('PUT', f'{P}seg/{r}', SEG_LEN)
@@ -232,9 +234,11 @@ def lost_phase(fx, i):
     fx.segs[h] = list(fx.pending)
     fx.pending = []
     fx.swap(h)
+    if retry_late:
+        fx.req('PUT', f'{P}seg/{a}', SEG_LEN)
 
 
-def base(k=3, between=None, lost=True):
+def base(k=3, between=None, lost=True, retry_late=False):
     """c0, then K commits with a renewal after each swap, then the lost phase. between: f(fx, i) before
     commit i."""
     fx = Fx()
@@ -247,7 +251,7 @@ def base(k=3, between=None, lost=True):
         fx.renew()
         fx.get(REFS)
     if lost:
-        lost_phase(fx, k + 2)
+        lost_phase(fx, k + 2, retry_late=retry_late)
     return fx
 
 
@@ -648,6 +652,17 @@ class TestPlantedPins(unittest.TestCase):
         retry = [r for r in fx.lines if r['key'] == f'{P}seg/S0050' and r['outcome'] == 'ok']
         retry[0]['outcome'], retry[0]['status'] = 'refused', '500'
         self.fails(fx, 'u_lost_attributed')
+
+    def test_u_lost_attributed_the_abort_is_at_half_the_body(self):
+        # The review of #303: an abort after 1 byte passed.
+        fx = base()
+        ab = next(r for r in fx.lines if r['key'] == f'{P}seg/S0050' and r['outcome'] == 'aborted')
+        ab['received'] = 1
+        self.fails(fx, 'u_lost_attributed')
+
+    def test_u_lost_attributed_the_retry_is_before_its_cuts_swap(self):
+        # The review of #303: a retry after the cut was published passed.
+        self.fails(base(retry_late=True), 'u_lost_attributed')
 
     def test_no_lost_phase_is_the_rigs_error(self):
         fx = base(lost=False)
