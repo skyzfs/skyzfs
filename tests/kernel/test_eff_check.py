@@ -47,6 +47,9 @@ class Fx:
         self.map_override = {}
         self.facts_override = {}
         self.parent_override = {}
+        self.aged_group = 99      # the pool's last group at the aging's end: below c0's (100)
+        self.backlog = None       # the commits of the catch-up, oldest first (None: c0 alone)
+        self.backlog_file = True
 
     # ---- requests
     def req(self, method, key, offered, received=None, outcome='ok', status=None, if_match='-', etag='-'):
@@ -155,7 +158,7 @@ class Fx:
         with open(os.path.join(d, 'log.tsv'), 'w') as f:
             for idx in range(len(chain) - 1, -1, -1):
                 p = chain[idx - 1] if idx else None
-                f.write(f"commit\t{chain[idx]}\t{p or 'none'}\t{idx}\t1\n")
+                f.write(f"commit\t{chain[idx]}\t{p or 'none'}\t{idx + 100}\t1\n")
         c0 = chain[0]
         with open(os.path.join(d, 'c0.txt'), 'w') as f:
             f.write(c0 + '\n')
@@ -202,6 +205,11 @@ class Fx:
             open(os.path.join(d, 'lost-phase.txt'), 'w').close()
         with open(os.path.join(d, 'info.tsv'), 'w') as f:
             f.write('param_vol_gib\t4\t\n')
+        if self.backlog_file:
+            with open(os.path.join(d, 'backlog.txt'), 'w') as f:
+                f.write(f'aged_group\t{self.aged_group}\n')
+                for h in (self.backlog if self.backlog is not None else [chain[0]]):
+                    f.write(f'backlog\t{h}\n')
         return d
 
 
@@ -271,7 +279,7 @@ def verdicts(rows):
 
 PINS = ('u_segments_match', 'u_listing_match', 'u_total_match', 'map_rules_agree', 'map_within_segments',
         'l_within_map', 'u_one_swap_per_commit', 'l_offsets_verified', 'refs_chain', 'window_same_cuts',
-        'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed')
+        'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup')
 CONTROLS = ('ctl_miscount', 'ctl_oldmap', 'ctl_whole', 'ctl_shift', 'ctl_renewal_in_cut', 'ctl_offset',
             'ctl_logvdev')
 
@@ -290,6 +298,67 @@ class TestBase(unittest.TestCase):
         self.assertEqual(v['ratio_window'], 'INFO')
         self.assertEqual(v['ratio_seed'], 'NOT MEASURED')
         self.assertEqual(len(cuts), 3)
+
+    def test_the_backlog_is_reported_beside_the_window(self):
+        fx = base()
+        rows, _, code, _ = run_fx(fx)
+        # c0, the catch-up commit: 2 segments, a node, its commit object, its swap.
+        per = 2 * SEG_LEN + 4096 + 500 + 300
+        self.assertEqual((rows['backlog_u'][1], int(rows['backlog_u'][2])), ('INFO', per))
+        self.assertEqual(int(rows['backlog_commits'][2]), 1)
+        self.assertEqual(int(rows['backlog_orphan'][2]), 0)
+        self.assertEqual(int(rows['u_total'][2]), 3 * per)          # not in the window's U
+        self.assertEqual(code, 0)
+
+    def test_the_backlogs_orphans_are_its_own(self):
+        def orphan_in_c0(fx):
+            fx.req('PUT', f'{P}seg/SB00', 9000)          # a replaced cut's segment, named by no commit
+        fx = Fx()
+        orphan_in_c0(fx)
+        fx.commit(1)
+        fx.renew()
+        for i in range(2, 5):
+            fx.commit(i)
+            fx.renew()
+        lost_phase(fx, 5)
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(int(rows['backlog_orphan'][2]), 9000)
+        self.assertEqual(int(rows['u_orphan'][2]), 0)
+        self.assertEqual(code, 0)
+
+    def test_no_backlog_file_is_the_rigs_error(self):
+        fx = base()
+        fx.backlog_file = False
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
+
+    def test_u_orphan_and_ratio_no_lost_are_exact(self):
+        # The review of #303: the orphan class switched off passed.
+        def orphan_between(fx, i):
+            if i == 3:
+                fx.req('PUT', f'{P}seg/SORPH', 7000)     # ok, and no commit names it
+        rows, _, code, _ = run_fx(base(between=orphan_between))
+        self.assertEqual(int(rows['u_orphan'][2]), 7000)
+        u, lost, lv = int(rows['u_total'][2]), int(rows['u_lost'][2]), int(rows['l_total'][2])
+        self.assertEqual(rows['ratio_no_lost'][2], f'{(u - lost - 7000) / lv:.3f}')
+        self.assertEqual(rows['ratio_window'][2], f'{u / lv:.3f}')
+        self.assertEqual(code, 0)
+
+    def test_u_counts_offered_bytes_of_an_aborted_put(self):
+        # The review of #303: U summed in received bytes passed (Q-1's unit is offered).
+        def aborted_between(fx, i):
+            if i == 3:
+                fx.req('PUT', f'{P}seg/SABRT', 8000, received=4000, outcome='aborted')
+        a, _, _, _ = run_fx(base())
+        b, _, code, _ = run_fx(base(between=aborted_between))
+        self.assertEqual(int(b['u_total'][2]) - int(a['u_total'][2]), 8000)
+        self.assertEqual(int(b['u_lost'][2]) - int(a['u_lost'][2]), 8000)
+        self.assertEqual(int(b['u_received_total'][2]) - int(a['u_received_total'][2]), 4000)
+        self.assertEqual(code, 0)
 
     def test_u_is_the_cuts_puts_and_the_renewals_are_beside_it(self):
         rows, cuts, _, _ = run_fx(base())
@@ -653,6 +722,12 @@ class TestPlantedPins(unittest.TestCase):
         retry[0]['outcome'], retry[0]['status'] = 'refused', '500'
         self.fails(fx, 'u_lost_attributed')
 
+    def test_window_after_catchup(self):
+        # c0 not past the aging's last group: the window would hold the backlog.
+        fx = base()
+        fx.aged_group = 100
+        self.fails(fx, 'window_after_catchup')
+
     def test_u_lost_attributed_the_abort_is_at_half_the_body(self):
         # The review of #303: an abort after 1 byte passed.
         fx = base()
@@ -796,6 +871,15 @@ class TestFacts(unittest.TestCase):
         self.assertEqual(f['log_vdev_dvas'], 1)
         self.assertEqual(f['dvas_nonzil'], 3)
         self.assertTrue(f['from_bucket'])
+
+    def test_overlapping_dvas_are_counted_once(self):
+        # The review of #303: the merge before the sweep (plan §6.3) untested.
+        data = struct.pack('<I', 2) * 1024                   # the block at 0x20000, a second time
+        self.lines.append(bp_line(0, 0x20000, data))
+        self.write()
+        f = self.facts(verify=False)
+        self.assertEqual(f['alloc'], 3 * 4096)
+        self.assertEqual(f['l'], 2 * 4096)
 
     def test_the_checksums_pass_only_at_the_right_offset(self):
         f = self.facts()

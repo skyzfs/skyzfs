@@ -168,7 +168,7 @@ For each commit N of the window, after the window has closed, the live pool has 
 
 ## 7. The window
 
-- **Opening:** after the aging and the settling minute, `skyzfs-nodeb row` gives head's commit **c0**, and the status file is read (`cut-record.sh:1387`).
+- **Opening:** at the aging's end the pool is synced and its last committed group G is read (the `txgs` kstat), with head. After the settling minute, `skyzfs-nodeb log` is polled every 2 s until head's group is past G; that head is **c0**, and the status file is read (`cut-record.sh:1387`). The uploader is far behind the aging when it ends (in the first runs 4 to 6 cuts uploaded and over 400 replaced), and its first commit after it maps the whole volume; this keeps that catch-up out of the window, which holds cuts of the window's load only (Q1). No head past G in 30 minutes is the rig's error, with the uploader's counts. The pin `window_after_catchup` holds c0's group past G (the lead's ruling on the review of #303).
 - **Closing:** `row` is polled every 2 s until head's chain holds K commits above c0. `skyzfs-nodeb log` (`main.rs:1304`; one line per commit, `commit HEX PARENT GROUP EPOCH`, `main.rs:1289`) then gives c1 … cK, which are the window. After that the status is read again, the generator and the snapshotter stop, and the pool is exported. The drain follows, and the proxy is stopped.
 - **Same cuts for U and L:**
   - The list from `log` (c1 … cK, each one's parent the one before, all of one epoch) must equal the **ordered head transitions**: the commits that the `ok` swaps between c0's swap and cK's swap move `head` to (§3), in `seq` order. It must also equal the list §6 read.
@@ -189,6 +189,7 @@ For each commit N of the window, after the window has closed, the live pool has 
 - `ratio_no_lost` = (ΣU − lost − orphan) / ΣL.
 - `ratio_alloc` = ΣU / Σalloc. This is the trivial ratio, shown so that it is not mistaken for the criterion.
 - `ratio_seed` (NOT MEASURED until Q-3 is settled).
+- Beside the window and never in its ratio, the catch-up after the aging (the commits above head at the aging's end, up to the first past G, §7): `backlog_u`, `backlog_commits`, `backlog_orphan`, `backlog_lost`, `backlog_map`, INFO.
 - `cuts.tsv`, one line per commit: commit, parent, group, U by kind, lease bytes beside it, map, L, alloc, label, ganged count.
 
 **On `main` now:** every ratio is **INFO** (the baseline). The judge holds a table `RATIO_LIMIT = None`. Gate G6 (M4 note, line 29) sets it to 1.5, after which `ratio_window` PASSes at or under the limit and FAILs over it. That is a change to the table on purpose, as `EXPECTED` is in the other rigs.
@@ -207,6 +208,7 @@ For each commit N of the window, after the window has closed, the live pool has 
 | `l_offsets_verified` | §6: every DVA L counts is of the data vdev; on the verified commits every non-ZIL one passes its checksum at `off + DVA_OFFSET`, counts (non-ZIL) equal and above 0 | a wrong base offset (by the checksum); the log vdev's DVAs mapped onto the data image (by the vdev clause) |
 | `refs_chain` | §3: each `ok` refs PUT's `If-Match` is the previous `ok` PUT's ETag | a log out of order |
 | `window_same_cuts` | the head transitions = `log`'s c1…cK = L's commits; each has an `ok` commit PUT before its swap | a window of mismatched cuts; a window judged by commit PUTs, which an orphan commit breaks |
+| `window_after_catchup` | c0's group is past the pool's last group at the aging's end (§7) | a window that opens on the aging's backlog |
 | `l_from_bucket` | each zdb image is the `get --commit` output naming that commit | a read of anything but the copy |
 
 **Controls**, run by the judge on altered copies of the run's own files. Each must make its pin FAIL, or the run fails:

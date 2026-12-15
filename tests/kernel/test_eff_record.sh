@@ -80,6 +80,24 @@ is "the exit trap compresses the PUT log" \
     "$(sed -n '/^cleanup() {/,/^}/p' "$SCRIPT" | grep -c 'for f in put-log.tsv churn-aging.tsv; do .*gzip -kf')" 1
 is "the workflow leaves the plain PUT log out" "$(grep -c '!eff-out/put-log.tsv' "$WF")" 1
 
+# The window opens after the catch-up (the review of #303): the pool's
+# last committed group, and the catch-up's commits.
+eval "$(sed -n '/^pool_txg() {/p; /^backlog_of() {/p' "$SCRIPT")"
+printf '%s\n' "15 0 0 0 0 0 0 0 0 0 0 0" "txg      birth            state ndirty nread" \
+    "410 100 C 5 0" "411 200 C 7 0" "412 300 S 0 0" "413 400 O 0 0" > "$T/txgs"
+is "pool_txg: the last committed group" "$(pool_txg "$T/txgs")" 411
+printf 'commit\t%s\t%s\t%s\t1\n' e d 415 d c 413 c b 411 b a 405 a none 41 > "$T/log"
+is "backlog_of: above the aging's head, up to the first past its group" \
+    "$(backlog_of "$T/log" a 411 | tr '\n' ' ')" "b c d "
+is "backlog_of: up to the first past the group, not beyond" \
+    "$(backlog_of "$T/log" a 405 | tr '\n' ' ')" "b c "
+is "backlog_of: the aging's head is head" "$(backlog_of "$T/log" e 411 | wc -l)" 0
+rc=0; backlog_of "$T/log" zz 411 > /dev/null || rc=$?
+is "backlog_of: an aging head not on the chain" "$rc" 1
+is "the opening waits for head's group past the aging's" \
+    "$(grep -c '\[ "\$hg" -gt "\$AGED_GROUP" \]' "$SCRIPT")" 1
+is "the backlog's commits are mapped" "$(grep -c 'for h in "\${BL\[@\]}"; do one_commit "\$h" map; done' "$SCRIPT")" 1
+
 # The workflow's wiring: the probe, the inputs passed on, the artifact.
 is "workflow: the probe runs --probe" "$(grep -c 'bash tests/kernel/eff-record.sh --probe' "$WF")" 1
 for v in EFF_K EFF_RATE_MIB EFF_SNAP_S EFF_VOL_GIB EFF_AUTOTRIM EFF_VERIFY_ALL EFF_SKYZFSD EFF_NODEB; do

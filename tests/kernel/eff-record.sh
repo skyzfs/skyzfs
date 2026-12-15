@@ -132,6 +132,14 @@ work_paths() {
     RUN=$WORK/run
     ZDIR=$WORK/zdb
 }
+# KSTAT (the pool's txgs) -> its last committed group.
+pool_txg() { awk '$3 == "C" {t = $1} END {print t}' "$1"; }
+# LOG AGED_HEAD G -> the catch-up's commits, oldest first: those above
+# AGED_HEAD on LOG (head first), up to the first whose group is past G.
+# Exit 1 when AGED_HEAD is not on LOG.
+backlog_of() { awk -F'\t' -v a="$2" -v g="$3" '$2 == a {f = 1; exit} {h[NR] = $2; gr[NR] = $4} END {if (!f) exit 1; for (i = NR - 1; i >= 1; i--) {print h[i]; if (gr[i] ~ /^[0-9]+$/ && gr[i] + 0 > g + 0) exit}}' "$1"; }
+# STATUS-FILE -> the uploader's counts, for a rig error's text.
+uploader_said() { awk '$1 ~ /^(cuts|uploaded|cuts_replaced|cuts_abandoned|upload_cuts_lost|upload_errors|upload_state)$/ {printf "%s%s %s", s, $1, $2; s = ", "}' "$OUT/$1"; }
 # PUT-LOG -> the hash of every commit object PUT ok in the whole run
 # (an orphan's lookup must not miss one PUT before the window's clock).
 commit_puts() { awk -F'\t' '$4 == "PUT" && $10 == "ok" && $5 ~ /\/commit\/[0-9a-f]+$/ { n = split($5, p, "/"); print p[n] }' "$1" | sort -u; }
@@ -340,6 +348,14 @@ churn churn-aging.tsv --max-bytes $((SIZE * AGING_MULT)) --max-seconds "$AGING_M
 wait_for "$CHURN_PID" $((AGING_MAX_S + 600)) || rig_error "the aging churn ended with $?: $(tail -n 2 "$OUT/churn.err")"
 CHURN_PID=""
 stop_load
+# The aging's end: the pool's last committed group, and head. The window
+# opens only once head's group is past it (below).
+z 60 zpool sync "$POOL"
+AGED_GROUP=$(pool_txg "/proc/spl/kstat/zfs/$POOL/txgs")
+[[ $AGED_GROUP =~ ^[0-9]+$ ]] || rig_error "the pool's txgs kstat names no committed group"
+C_AGED=$(head_commit)
+[[ $C_AGED =~ ^[0-9a-f]{64}$ ]] || rig_error "node B read no head at the aging's end"
+info aged_group "$AGED_GROUP" "the pool's last committed group when the aging ended"
 aged=$(written churn-aging.tsv)
 info aged_seconds $((SECONDS - t0))
 info aged_written "$aged" "bytes written by the aging churn"
@@ -353,9 +369,33 @@ info aged_fill_written "$(written churn-fill.tsv)"
 log "window: the load at $RATE MiB/s, a snapshot every $SNAP_S s"
 snaps "$SNAP_S" 12 snaps-window.tsv
 churn churn-window.tsv --rate "$RATE"
+t_load=$SECONDS
 sleep 60
-C0=$(head_commit)
-[[ $C0 =~ ^[0-9a-f]{64}$ ]] || rig_error "node B read no head at the window's opening"
+# The opening (plan §7, the review of #303): the uploader is far behind
+# the aging when it ends, and its first commit after it maps the whole
+# backlog. c0 is head once head's group is past the aging's last group,
+# so c1 .. cK are cuts of the window's load; the commits of the catch-up
+# are reported beside the window (backlog.txt, backlog_*), never in its
+# ratio. At most 30 minutes, then the rig's error with the uploader's
+# counts.
+C0=""
+for _ in $(seq 1 900); do
+    log_now
+    hg=$(head -n 1 "$WORK/log-now.tsv" | cut -f4)
+    if [[ $hg =~ ^[0-9]+$ ]] && [ "$hg" -gt "$AGED_GROUP" ]; then
+        C0=$(head -n 1 "$WORK/log-now.tsv" | cut -f2)
+        break
+    fi
+    sleep 2
+done
+if [ -z "$C0" ]; then
+    status status-close.txt
+    rig_error "head's group did not pass the aging's last group $AGED_GROUP in 30 minutes: the uploader did not catch up ($(uploader_said status-close.txt))"
+fi
+info catchup_seconds $((SECONDS - t_load)) "from the window's load starting to c0, the settling minute included"
+backlog_of "$WORK/log-now.tsv" "$C_AGED" "$AGED_GROUP" > "$WORK/backlog.list" \
+    || rig_error "head at the aging's end ($C_AGED) is not on head's chain"
+{ printf 'aged_group\t%s\n' "$AGED_GROUP"; sed 's/^/backlog\t/' "$WORK/backlog.list"; } > "$OUT/backlog.txt"
 echo "$C0" > "$OUT/c0.txt"
 echo "$K" > "$OUT/k.txt"
 status status-open.txt
@@ -369,8 +409,7 @@ if ! { [ -n "$above" ] && [ "$above" -ge "$K" ]; }; then
     # Not a verdict: no ratio over K commits can be read. What the
     # uploader did meanwhile says why.
     status status-close.txt
-    up=$(awk '$1 ~ /^(cuts|uploaded|cuts_replaced|cuts_abandoned|upload_cuts_lost|upload_errors|upload_state)$/ {printf "%s %s, ", $1, $2}' "$OUT/status-close.txt")
-    rig_error "head's chain holds ${above:-no} commits above c0 after 30 minutes (${up%, })"
+    rig_error "head's chain holds ${above:-no} commits above c0 after 30 minutes ($(uploader_said status-close.txt))"
 fi
 status status-close.txt
 info window_seconds $((SECONDS - w0))
@@ -504,6 +543,8 @@ one_commit() { # HEX VERIFY
     gzip -f "$OUT/zdb/$h.txt"
 }
 one_commit "${CS[0]}" map
+mapfile -t BL < <(sed -n 's/^backlog\t//p' "$OUT/backlog.txt")
+for h in "${BL[@]}"; do one_commit "$h" map; done
 for i in $(seq 1 "$K"); do
     how=plain
     if [ "$VERIFY_ALL" = 1 ] || [ "$i" = 1 ] || [ "$i" = "$K" ]; then how=verify; fi

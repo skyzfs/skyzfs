@@ -18,7 +18,7 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 - c0.txt: head's commit when the window opened. k.txt: K. log.tsv:
   `skyzfs-nodeb log` once the run was drained (head down).
 - map/HEX.tsv and map/HEX.rc: `skyzfs-nodeb map --commit HEX`, for the
-  window's commits and the one below them.
+  window's commits, the one below them and the backlog's commits.
 - get/HEX.txt and get/HEX.rc, zdbc/HEX.txt, zdb/HEX.txt and zdb/HEX.rc:
   the copy read back by hash, `zdb -C` and `zdb -bbbbb` on it. The
   subcommand `commit` reads them with the image, before the image is
@@ -26,6 +26,10 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
   zdb/HEX.txt; the judge reads only the facts).
 - listing.tsv: KEY SIZE of every object under the volume's prefix after
   the drain. status-open.txt, status-close.txt: `skyzfsd status`.
+- backlog.txt: `aged_group G` (the pool's last group when the aging
+  ended), then `backlog HEX` for each commit of the catch-up, oldest
+  first: above head at the aging's end, up to the first whose group is
+  past G. The window opens at or after that one (c0).
 - lost-phase.txt: present when the ctl_lost phase ran. seed.txt: `seed HEX`,
   the first commit of a new cut state on the aged image, or `none REASON`.
 - info.tsv: NAME VALUE [NOTE] lines the recording measured (param_*,
@@ -546,6 +550,56 @@ def pin_zdb(run, window):
     return True, f'{len(window)} traversals, leak check clean on the data vdev'
 
 
+def pin_after_catchup(run, window):
+    """window_after_catchup: c0's group is past the pool's last group at the aging's end, so c1 .. cK are
+    cuts of the window's load and not the aging's backlog (Q1: steady cuts of an aged pool)."""
+    groups = {c[0]: c[2] for c in run['log']}
+    g, ga = groups.get(run['c0']), run['aged_group']
+    if g is None or not g.isdigit():
+        return False, f"c0 {run['c0'][:16]} has no group in the log"
+    if int(g) <= ga:
+        return False, f"c0 {run['c0'][:16]} is of group {g}, not past the aging's last group {ga}"
+    return True, (f"c0 of group {g} past the aging's last group {ga}; c1 .. cK groups "
+                  f"{groups.get(window[0])} .. {groups.get(window[-1])}")
+
+
+def backlog_rows(run, cls, swaps):
+    """The catch-up's commits (backlog.txt: above head at the aging's end, up to the first past its last
+    group), reported beside the window and never in its ratio."""
+    parents = {c[0]: c[1] for c in run['log']}
+    groups = {c[0]: c[2] for c in run['log']}
+    hs = run['backlog']
+    u = orphan = lost = mapb = 0
+    for h in hs:
+        if h not in swaps:
+            raise RigError(f'no ok swap in the log for the backlog commit {h[:16]}')
+        m = run['maps'].get(h)
+        if m is None or m['rc'] != 0:
+            raise RigError(f'no map of the backlog commit {h[:16]}')
+        p = parents.get(h)
+        lo = swaps.get(p, 0) if p else 0
+        named = {sid for sid, _ in m['segments']}
+        for r in run['puts']:
+            if r['method'] != 'PUT' or not lo < r['seq'] <= swaps[h]:
+                continue
+            if r['key'] == run['refs_key'] and cls[r['seq']]['kind'] in ('lease', 'publish'):
+                continue
+            u += r['offered']
+            if r['outcome'] != 'ok':
+                lost += r['offered']
+            elif (kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment'
+                  and r['key'].rsplit('/', 1)[-1] not in named):
+                orphan += r['offered']
+        mapb += m['map_data']
+    span = (f"{hs[0][:16]} (group {groups.get(hs[0])}) .. {hs[-1][:16]} (group {groups.get(hs[-1])})"
+            if hs else 'none')
+    note = f"the catch-up after the aging (last group {run['aged_group']}): {span}; not in ratio_window"
+    return [('backlog_u', 'INFO', u, note), ('backlog_commits', 'INFO', len(hs), ''),
+            ('backlog_orphan', 'INFO', orphan, "ok segment PUTs the backlog's commits do not name"),
+            ('backlog_lost', 'INFO', lost, ''),
+            ('backlog_map', 'INFO', mapb, "map_data_bytes of the backlog's commits")]
+
+
 def pin_lost(run, cls, swaps, window):
     """u_lost_attributed: the two faults of the ctl_lost phase, after cK's swap."""
     if not run['lost_phase']:
@@ -832,6 +886,20 @@ def load(dirn):
     run['status_open'] = parse_status(read_text(os.path.join(dirn, 'status-open.txt'), ''))
     run['status_close'] = parse_status(read_text(os.path.join(dirn, 'status-close.txt'), ''))
     run['lost_phase'] = os.path.exists(os.path.join(dirn, 'lost-phase.txt'))
+    bl = os.path.join(dirn, 'backlog.txt')
+    if not os.path.exists(bl):
+        raise RigError("no backlog.txt: the window's opening after the catch-up is not recorded")
+    run['aged_group'], run['backlog'] = None, []
+    for ln in read_lines(bl):
+        w = ln.split('\t')
+        if w[0] == 'aged_group' and len(w) == 2 and w[1].isdigit():
+            run['aged_group'] = int(w[1])
+        elif w[0] == 'backlog' and len(w) == 2:
+            run['backlog'].append(w[1])
+        else:
+            raise RigError(f'a backlog.txt line the judge cannot read: {ln[:120]}')
+    if run['aged_group'] is None:
+        raise RigError("backlog.txt names no aged_group")
     run['info'] = [ln.split('\t') for ln in read_lines(os.path.join(dirn, 'info.tsv'))]
     return run
 
@@ -886,6 +954,7 @@ def judge(run):
     pin('zdb_leak_check', pin_zdb(run, window) if have_facts else (False, 'a commit has no facts'))
     ok, detail, _ = pin_lost(run, cls, swaps, window)
     pin('u_lost_attributed', (ok, detail))
+    pin('window_after_catchup', pin_after_catchup(run, window))
 
     # ---- the controls, on altered copies of the run's own files
     alt = copy.deepcopy(run)
@@ -1014,6 +1083,7 @@ def judge(run):
     ratio('ratio_window', U, L, 'ΣU / ΣL')
     ratio('ratio_no_lost', U - lost - orphan, L, '(ΣU - lost - orphan) / ΣL')
     ratio('ratio_alloc', U, alloc, 'ΣU / Σalloc, the trivial ratio, not the criterion')
+    rows.extend(backlog_rows(run, cls, swaps))
     rows.append(seed_row(run, cls, swaps))
     for x in run['info']:
         rows.append((x[0], 'INFO', x[1] if len(x) > 1 else '', x[2] if len(x) > 2 else ''))
