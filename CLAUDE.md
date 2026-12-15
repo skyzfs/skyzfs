@@ -94,8 +94,10 @@ Codex, and other people can take part.
    request. A finding that needs a decision (the design, scope, what a
    criterion means) goes to the lead when it comes up, not at the end.
    `main`'s ruleset requires a pull request with every review thread
-   resolved (no approvals) and a status check named `ci` on a head that
-   is up to date with `main`; it forbids deletion and force-push, and
+   resolved (no approvals) and the status check `changes` (the gate job of
+   `ci.yml`, `coverage.yml` and `e2e.yml`, which passes on a
+   documents-only pull request) on a head that is up to date with
+   `main`; it forbids deletion and force-push, and
    only repository admins can bypass it. Nobody pushes to `main`
    directly. The repository is public.
 5. **One open pull request per branch.** If the next work package must
