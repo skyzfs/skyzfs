@@ -50,7 +50,7 @@ A cut's ledger is charged once, by the **driver's `Step`** when the cut ends, so
 
 U (criterion 1) is `committed + lost_resent + lost_cut + abandoned + sdk_extra_cut` over the window; **not_a_cut** is outside U and exposed beside it. `lost` is split in two so the criterion can still be read both ways (the lead's ruling): `lost_resent` is earlier copies and lost races, `lost_cut` is cuts that never commit.
 
-`abandoned_held_bytes`: for the cuts a `Mismatch` abandons, the bytes of their content that were never sent (a `Mismatch` abandons cuts that have nothing uploaded), taken from each held cut's size as the driver knows it when it abandons **(check at code: the size the store reports for a held cut)**. It is not a PUT counter and is not in U; it lets a rig tell an abandonment that cost nothing on the wire from one that cost its upload. **Dropped at code (§7).**
+~~`abandoned_held_bytes`~~ **dropped** (see §7): a held cut's copies are never PUT, so the figure is not in U, and nothing the driver can call reports it; offset 1936 is a reserved slot.
 
 ### The SDK's retries (the bytes below the boundary)
 
