@@ -45,6 +45,12 @@
 #   store since M1.3t, and the rig names none: a build from before it
 #   (a negative control) is given `--store in-place` here by the
 #   workflow. The pins that rested on the log store are gone with it.
+# RIG_CLEAR_VARIANT: a measurement variant of check d's `zpool clear` in
+#   pin_clear_resumes_on_returned_device, judged as always (the input
+#   clear_variant). Empty: as always. no-sync-loop: the `zpool sync`
+#   loop of fail_setup is stopped, alone, after the device came back
+#   and before the clear (the reader and the writer go on), to see
+#   whether that loop is what the clear hangs on. d.3 is not changed.
 set -uo pipefail
 
 # shellcheck source=tests/lib/gnu-dd.sh
@@ -78,6 +84,7 @@ for c in $CHECKS; do
     case $c in a|b|c|d|e|g) n=$((n + 1)) ;; *) echo "RIG_CHECKS: '$c' is not a check; the checks are a b c d e g" >&2; exit 64 ;; esac
 done
 [ $n -gt 0 ] || { echo "RIG_CHECKS names no check" >&2; exit 64; }
+case ${RIG_CLEAR_VARIANT:-} in ''|no-sync-loop) ;; *) echo "RIG_CLEAR_VARIANT is empty or no-sync-loop: '$RIG_CLEAR_VARIANT'" >&2; exit 64 ;; esac
 [ -z "${RIG_STORE:-}" ] || { echo "RIG_STORE: the daemon has one store since M1.3t; a build from before it takes --store in RIG_SERVE_ARGS" >&2; exit 64; }
 KILLS=${RIG_KILLS:-20}
 HOLD_S=${RIG_HOLD_S:-300}
@@ -398,6 +405,7 @@ trap cleanup EXIT
 step "setup"
 rec impl "$IMPL: $SKYZFSD"
 [ "$IMPL" = reference ] || rec daemon_build "${RIG_DAEMON_REF:-the checkout under test}"
+[ -z "${RIG_CLEAR_VARIANT:-}" ] || rec clear_variant "$RIG_CLEAR_VARIANT (input clear_variant): check d's zpool clear is measured with this variant, judged as always"
 rec kernel "$(uname -r)"
 # The kernel reports a blocked task only so many times per boot (ten by
 # default) and then says nothing more: with the limit spent, a log
@@ -1373,6 +1381,29 @@ fail_wait() {
     [ "${FS_READS:-}" = observed ] && rerr=0
     [ "$st" = SUSPENDED ] && [ "$rerr" = 0 ] && [ "$werr" = 0 ]
 }
+# name: before check d's zpool clear. With RIG_CLEAR_VARIANT=no-sync-loop
+# the syncer loop of fail_setup is stopped (syncer_stop); with the
+# default nothing is done and nothing is recorded.
+clear_variant() {
+    case ${RIG_CLEAR_VARIANT:-} in
+        no-sync-loop) syncer_stop "$1" ;;
+    esac
+}
+# name: stop the syncer loop of fail_setup alone (the reader and the
+# writer go on), then wait up to 40 s for the loop's last `zpool sync`
+# of the pool to end (each runs under `lim 30`; one that sleeps in the
+# kernel is left behind and counted). -> rec NAME_clear_variant
+syncer_stop() {
+    local pool=skzd-$1 t0 n=0 left
+    t0=$(now_ms)
+    kill -9 "$FS_SYNCER" 2>/dev/null
+    left=$(pgrep -c -f "zpool sync $pool\$")
+    while [ "$left" != 0 ] && [ "$n" -lt 400 ]; do
+        sleep 0.1; n=$((n + 1))
+        left=$(pgrep -c -f "zpool sync $pool\$")
+    done
+    rec "${1}_clear_variant" "no-sync-loop: the syncer loop of fail_setup stopped $(( $(now_ms) - t0 )) ms before the clear; its zpool sync of $pool still running: $left; the reader and the writer go on"
+}
 fail_stop() { # name: stop the helpers of fail_setup; they may be blocked on a suspended pool
     touch "$WORK/$1.stop"
     kill -9 "$FS_READER" "$FS_WRITER" "$FS_SYNCER" 2>/dev/null
@@ -1417,6 +1448,7 @@ check_d() {
             for n in $(seq 1 60); do st1=$(pool_state skzd-d1); [ "$st1" = ONLINE ] && break; sleep 1; done
             obs device_back_without_clear "zed $(zed_state); the kept device answers again: pool $st0, then $st1 after $n s without zpool clear"
             before=$(grep -c . "$WORK/d1.record" || true)
+            clear_variant d1
             lim 120 zpool clear skzd-d1 > "$OUT/d1-clear.log" 2>&1; rc=$?
             for n in $(seq 1 30); do st1=$(pool_state skzd-d1); [ "$st1" = ONLINE ] && break; sleep 1; done
             v=""; lim 120 "$DD" if=/dev/zero of="$WORK/mnt/skzd-d1/after-clear" bs=1M count=4 conv=fsync status=none 2>/dev/null && v=1
