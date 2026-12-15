@@ -38,7 +38,7 @@ Each is its own pull request, test-first, vetted when it changes a format or the
 - **M4.5 Encryption: the design, then the build.** The design runs from the start, in parallel with Phase 1, because it is a document: B1 to B5 closed (the downgrade order and where the expectation is pinned; the volume key's first write by a conditional put with a key check value and a recovery key; which key a clone uses and what "volume" in the associated data names; commits adopted by listing bypassing every MAC; the plain metadata). Build after M4.4, so that GC is written once and encryption is then shown against it (a sweep reads commits, tree nodes and manifests, which D8 authenticates by a MAC or by hashes held in an authenticated object): SSUP v3, the frame layer in `put_sealed` and the resolver's ranged read, Argon2id key slots, SREF v2. "By default" means `create` makes an encrypted volume unless told not to; existing volumes stay plain. Rigs: node B restore of an encrypted volume, a tampered segment, a wrong key, GC over an encrypted volume.
 - **M4.6 The hydration walk yields to local I/O.** The throttle named in G2; rerun the M3.9 rig at `--hydrate=256` on the slow-disk arm64 runner that FAILED. Small.
 - **M4.7 Dirty-data sizing in the agent (§6.3).** The agent sets `zfs_dirty_data_max` from the smallest pool and the ARC. Needs the many-pools rig to mean anything; tuned there, since smaller groups cost flash writes (27% in the one configuration measured).
-- **M4.8 Second object API.** Behind the engine's `ObjectStore` trait; the lease, the refs swap and a volume's create all need a compare-and-swap, which every candidate has (If-Match, ETag, generation match). *Which API is Q4.* The rig runs the object-store conformance cases against an emulator beside MinIO.
+- **M4.8 Second object API. DEFERRED out of M4 by the owner (2026-12-15); it goes with M8's two object-store targets at once.** Notes kept for then: Behind the engine's `ObjectStore` trait; the lease, the refs swap and a volume's create all need a compare-and-swap, which every candidate has (If-Match, ETag, generation match). *Which API is Q4.* The rig runs the object-store conformance cases against an emulator beside MinIO.
 - **M4.9 Many pools on one node.** One daemon per volume stays (failure isolation, §3); the question is what twenty of them cost in threads, arenas and ublk queues, and whether one pool's burst stalls another through the shared ARC, the dirty limit or the CPU. Measure first with the metrics; change only what the numbers show. Rig: twenty small pools on one runner, a light load on each and a burst on one, the longest client-side probe latency of any other pool as the verdict (criterion 3). *The hosted runner's memory bounds the pool size; the rig says what size it used.*
 
 **Owed by §10 (testing, in parallel, none blocks another):**
@@ -46,7 +46,7 @@ Each is its own pull request, test-first, vetted when it changes a format or the
 - **M4.10 The reordering replay.** The replay rig's cut also reorders writes within a flush interval and tears a sector, as the simulated disk of the store's own tests does.
 - **M4.11 The aged pool and the large database.** The benchmark gains a database larger than RAM and an aged pool.
 - **M4.12 `PR_SET_IO_FLUSHER` and the allocation audit.** The daemon sets the flag; the audit lists what its I/O path allocates; the kernel rig's stress test with the flag.
-- **M4.13 Flush cost on real flash.** A measurement on a machine with a local flash device, with barriers on. Needs an owner machine (below); until then it stays open and M4 does not exit.
+- **M4.13 Flush cost on real flash. DEFERRED out of M4 by the owner (2026-12-15); it waits for a machine with local flash, and is due before M8 and in M6.** A measurement on a machine with a local flash device, with barriers on. M4 exits without it.
 
 **Phase 4: the exit.** M4.T1, the soak; M4.T2, the exit round on amd64 and arm64.
 
@@ -64,8 +64,8 @@ Testing: M4.T0, M4.T1, the rigs of each package. Coding: M4.1, M4.2, then M4.4 a
 ## What only the owner can decide
 
 - **Q2, the soak.** Accelerated on Actions (the proposal), or also a real seven days on a machine you provide, or restate the criterion as the accelerated one.
-- **Q4, the second object API.** Azure Blob (an emulator exists), Google Cloud Storage, or another. Proposal: Azure Blob first.
-- **16 KiB pages (item 23) and flush cost (M4.13).** Hosted runners cannot show either. One machine can serve both: a Linux machine with a local flash device, ideally arm64 with 16 KiB pages (an Apple Silicon Linux VM on an SSD, say), that you provide to testing. Otherwise a QEMU job under emulation for the pages, and the flush-cost measurement stays open and holds M4's exit.
+- **Q4, the second object API.** Closed 2026-12-15: deferred out of M4 (see M4.8).
+- **16 KiB pages (item 23) and flush cost (M4.13).** Closed for M4, 2026-12-15: flush cost is deferred (M4.13); 16 KiB pages stay a recorded gap (OWNER item 23's default) until the owner provides a machine.
 - **The CSI revision.** `skynbd-csi-design.md` is due (§2.2: both backends, a StorageClass parameter). Proposal: a design-only package alongside M4, build in a later milestone; or leave it for M8.
 
 ## Open for the review
