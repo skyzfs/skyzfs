@@ -37,7 +37,7 @@ nobody pushes to it or opens a pull request into it any more.
 
 | Session | Role | Branch |
 |---|---|---|
-| skyzfs lead | Plans work packages, merges pull requests, owns `docs/skyzfs-design.md` and `docs/skyzfs-impl-notes.md` | `main` (integration and release) |
+| skyzfs lead | Plans work packages, merges pull requests, owns `docs/skyzfs-design.md` and `docs/skyzfs-impl-notes.md` | its own branch; `main` is the integration and release branch |
 | skyzfs coding | Implements work packages | `skyzfs-coding` |
 | skyzfs testing | CI, test rigs and benchmarks, and running them | `skyzfs-testing` |
 | skyzfs review | Reviews pull requests and posts its findings on them. Does not change product code | none |
@@ -74,7 +74,12 @@ Codex, and other people can take part.
    ones block the merge, and sends the author and the lead a digest. The
    author answers every finding on the pull request, from whoever it
    comes: fix it with a new commit, or say why not; answer Codex on its
-   thread and resolve what is settled; then ask the reviewer for the
+   thread and resolve what is settled (GraphQL is not available, so
+   `gh api repos/skyzfs/skyzfs/pulls/N/ccr/review_threads` lists the
+   threads and `gh api -X POST
+   repos/skyzfs/skyzfs/pulls/N/ccr/comments/COMMENT_ID/resolve` resolves
+   one; write the number and id literally, one call per thread; never
+   resolve a reviewer's open finding); then ask the reviewer for the
    next look. Check a finding against the code before acting on it, a
    bot's above all. Do not force-push a branch that is under review.
 4. **Merge.** When the review says it can merge, CI is green on the
@@ -83,13 +88,18 @@ Codex, and other people can take part.
    with a merge commit. The author does not merge their own pull
    request. A finding that needs a decision (the design, scope, what a
    criterion means) goes to the lead when it comes up, not at the end.
+   `main` takes no direct push: its ruleset requires a pull request with
+   every review thread resolved (no approvals, no named status checks),
+   forbids deletion and force-push, and the repository is public.
 5. **One open pull request per branch.** If the next work package must
    start before the last has merged, branch off as `<branch>-<package>`
    (for example `skyzfs-coding-m1.2`) and tell the lead if your session
    cannot push it.
 
 The lead's own changes to the design document, the implementation
-notes and this guide go straight to `main`.
+notes and this guide go to `main` by a pull request like any other; the
+lead merges their own documents-only pull request once a design change
+has been vetted (below).
 
 **A design is vetted by review.** A change to `docs/skyzfs-design.md`, a
 design note (`docs/skyzfs-m3-notes.md`) or a decision (§10.1) is sent to
@@ -144,22 +154,22 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   of `skynbd-agent` and libclang because of the ublk binding
   (`skyzfs-ublk-sys`):
   `apt-get update && apt-get install -y --no-install-recommends libdevmapper-dev libudev-dev libclang-dev`.
-- **Two cargo features hold code that the workspace's tests do not
-  build.** `skyzfsd --features test-hooks` has the daemon's fault hooks
-  (the rigs use that build), and
-  `skyzfs-ublk-sys --features control-test-program` has the test
-  program `skyzfs-ublk-control`, its parse tests and the binding's
-  kernel tests. Run clippy and the tests with each as well as plain.
-  The kernel tests are ignored tests (root and the ublk driver); the
-  control rig is the workflow that runs them. A third feature,
-  `skyzfs-ublk-sys/refuse-fetch` (M1.3ah), holds the binding's path that
-  sends its own first fetches, so a test can make the driver refuse
-  one; both features above enable it, and the default daemon build
-  carries none of it. A fourth feature, `skyzfs-agent-cli/test-hooks`
-  (the program `skyzfs-agent`, M2.6c-3), holds the agent's test hooks
-  (`--kill-at`, `--trace-points`, `--expiry-s`, `--assist-after-s`); a
-  build without it refuses those options. Run clippy and the tests with
-  it as well. The agent rig (M2.T5) uses that build. CI builds it (#156).
+- **Four cargo features hold code that the workspace's tests do not
+  build.** Run clippy and the tests with each as well as plain.
+  - `skyzfsd --features test-hooks`: the daemon's fault hooks (the rigs
+    use that build).
+  - `skyzfs-ublk-sys --features control-test-program`: the test program
+    `skyzfs-ublk-control`, its parse tests and the binding's kernel
+    tests. The kernel tests are ignored tests (root and the ublk
+    driver); the control rig is the workflow that runs them.
+  - `skyzfs-ublk-sys/refuse-fetch` (M1.3ah): the binding's path that
+    sends its own first fetches, so a test can make the driver refuse
+    one. The two features above enable it; the default daemon build
+    carries none of it.
+  - `skyzfs-agent-cli/test-hooks` (the program `skyzfs-agent`,
+    M2.6c-3): the agent's test hooks (`--kill-at`, `--trace-points`,
+    `--expiry-s`, `--assist-after-s`); a build without it refuses those
+    options. The agent rig (M2.T5) uses that build. CI builds it (#156).
 - **Run `rustup update stable` before the local gates.** CI installs the
   current stable toolchain, and a container's can be months older. A
   newer clippy has lints an older one does not, so "clean locally" on
@@ -167,8 +177,8 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
 - **CI coverage.** `ci.yml`, `coverage.yml` and `e2e.yml` run on `main`
   and on every pull request, whatever its base. `skyzfs-ci.yml` runs
   shellcheck, fmt, clippy and the workspace tests on the pushes those
-  miss: a push to a `skyzfs-*` branch
-  that has no pull request open. On a `skyzfs-*` branch a newer push
+  miss: a push to a `skyzfs-*` branch that has no pull request open.
+  On a `skyzfs-*` branch a newer push
   cancels the run of the older one, and a cold build takes over ten
   minutes, so let a run finish before pushing again when you need it
   green.
@@ -200,8 +210,8 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   image": a failure on an unresolved name there is an outage.
 - **arm64.** amd64 and arm64 are both supported (design goal 8). The
   job `unit-arm64` in `ci.yml` and `skyzfs-ci.yml` runs clippy and the
-  tests natively on `ubuntu-26.04-arm`, plain and with each of the two
-  features below, on every pull request. The control rig and the daemon
+  tests natively on `ubuntu-26.04-arm`, plain and with each of the
+  features above, on every pull request. The control rig and the daemon
   rig (the daemon only, not the stand-in) also run on `ubuntu-26.04-arm`
   on a pull request that triggers them. `ubuntu-24.04-arm`, the
   stand-in on arm64 and the replay rig on arm64 run by dispatch (the
@@ -389,112 +399,6 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   `start` on a 4096-byte boundary, with one writer thread. Ubuntu 26.04 and
   26.04-arm on a pull request. Exit codes and `recordings.tsv` as the
   cut rig's.
-- **The daemon uploads** (M2.4c). `skyzfsd create --endpoint E --bucket B
-  --volume NAME` makes the volume in object storage (within 30 s, or finds
-  it exactly so and takes it) and writes the file `remote` in the volume's
-  directory; `serve` takes no store option, and a volume with no `remote`
-  uploads nothing. Credentials only from the environment
-  (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, else the
-  ambient chain), never on a command line. A serve takes the volume's
-  lease at its start (10 s limit): another holder's lease ends it with
-  **exit 10** and writes only `volume.start` (no status file), unless
-  `--serve-without-upload` serves without uploading; a store that does not
-  answer is served and the uploader takes the lease later. `--holder`
-  (default `<hostname>:<machine-id>`; a start with no machine id is
-  refused) must name one daemon only: never serve a copy of a volume's
-  files, a cloned VM image included, under the original's name.
-  `--lease-ttl-s` is 3 to 3600, 30 by default. The lease is let go at exit
-  0 and kept at any other exit. `serve` begins a sync of the intent map's header on the helper at each release (M2.4d; **on by default since Q7**, #133). `--no-intent-header-sync` turns it off, only with `--hold-cuts`; `--intent-header-sync` no longer exists and a start given it exits 2. A benchmark entry that passes `--hold-cuts` alone therefore runs with the sync on after #133 and off before it: rows with the same label on either side are not the same configuration. The sync's cost is read in tps and latency, not in `intent_header_sync_ns` alone (writes into just-released regions wait). Since F1 (#134) the refs row is version 2 (the 34 bytes of v1 plus the head's commit hash), judged and read by commit; the first commit after an upgrade is whole and writes v2; a downgrade to a daemon from before F1 stops uploads and is unsupported. Status is version 17 (M2.4e, 1032 bytes; version 16 is still read, with no holes) with `intent_header_sync`, the header's syncs and times, and the hole set's keys (`cut_holes`, `cut_hole_chunks`, `upload_zero_blocks`). M2.4e records the image's holes when a state begins, so that until the state's first cut is committed and let go a write into a hole makes no copy and a whole cut reads such a run as one zero extent: a seed of a sparse volume lands under a load; a volume with no holes (`create --zero-fill`, a preallocated or written-through image) or a sparse one with real overwrites during the seed can still be abandoned at the bound again and again. Status version 15 (before M2.4d) has the `upload_*` and
-  `lease_*` keys and `cuts_replaced`; cuts taken = uploaded + replaced +
-  abandoned + held over a window of one serve. The test-hooks build
-  refuses `release` in a daemon that uploads, and has `serve
-  --kill-at-upload put:N|swap:N` (SIGKILL after the Nth segment PUT, or
-  after the Nth commit's swap and before its release, with one line on
-  stderr), which the upload courses use instead of timing. Since M3.8
-  step 4b it also has `serve --kill-at-evict mark:N|page:N|sync:N|punch:N`
-  (SIGKILL inside the Nth eviction of a bounded `cache` volume, after its
-  marks' clear, its page write or its map sync, or after the Nth chunk's
-  punch, with one line on stderr), for a restart in the middle of an
-  eviction. Since M3.8 step 4c it also has `serve --plant
-  hold-error|no-fallback|no-evict|no-wake|punch-first`, one rule of the
-  holds or of eviction broken on purpose so that a rig shows its check
-  catches it (a hold fails the write and the volume; no write goes past
-  the bound; no pass; a held write runs again only on the once-a-second
-  timer; the punch before the map's pages and sync, so `--kill-at-evict
-  punch:N` loses a block); the last three only on a `cache` volume whose
-  file records a bound (refused on any other: they would change
-  nothing), and a default build refuses the option (exit 2). A sixth,
-  `--plant no-start-check`, is the uploader's: its driver skips the
-  start check (M3.8), so a `cache` volume restarted with no cut held
-  keeps eviction not allowed and judges nothing until a cut's check, as
-  before the check came (for testing's rigs that restart at the bound
-  with no cut); refused on a volume that is not `cache` and with
-  `--serve-without-upload` (exit 2). `--plant` may be given more than
-  once (`--plant no-wake --plant no-start-check`): each plant does what
-  it does alone and is refused as it would be alone; the same name
-  twice is refused, and so are two pairs where the second changes
-  nothing, `hold-error` with `no-wake` and `no-evict` with
-  `punch-first` (all exit 2). Since M3.7 (PR 1) `serve --hydrate[=MIB]`
-  (1 to 4096 MiB a second, 32 bare; any build) fetches a `cache`
-  volume's absent blocks in the background, below the foreground and
-  never past a hold or the free space a foreground write needs, with
-  eviction off, and then promotes it to `complete` (the volume file
-  rewritten by a new file, sync, rename and directory sync, and only
-  then `present.map` removed); on a `complete` volume it does nothing;
-  a bound that cannot hold every block is refused (exit 1). Status is
-  version 27 (`SKYZST27`, 1760 bytes: `cache_hydrate` and six more
-  after version 26's keys; 24 to 26 still read), and `skyzfs-agent
-  restore --hydrate[=MIB]` passes the flag to its serve. The
-  test-hooks build adds `serve --kill-at-promote new|rename|sync|remove`
-  and three plants, `promote-map-first`, `hydrate-evicts` and
-  `hydrate-overwrites`, on a usage line of their own (so the
-  `|punch-first]` edit still holds), each with `--hydrate` only; a third
-  refused pair is `no-evict` with `hydrate-evicts`. The M3 notes' "M3.7:
-  as built" has the rest. Since M3.7 (PR 2) `skyzfsd demote --dir DIR
-  [--bound BYTES]` makes a stopped `complete` volume a `cache` one with
-  every block present, its base head: only where the last serve kept the
-  intent map naming no region and head is the committed cut's commit
-  (exit 2 otherwise; 1 with no `remote`; 4 marked failed; 5 held or a
-  device present); the volume is never served with the policy switched
-  and the map not durable. The test-hooks build adds `demote
-  --kill-at-demote token|map|synced|new|rename|sync` and the plants
-  `demote-switch-first`, `demote-block-absent` and `demote-named-taken`
-  (demote's own `--plant`, not serve's). The walk of `--hydrate` has
-  eight fetches in flight since PR 2. The M3 notes' "M3.7 PR 2: as
-  built" has the rest. Since M3.10 (part 1) `skyzfsd rebase` takes
-  `--keep-local` beside `--discard-local` (exactly one): the volume's
-  content kept, every absent block fetched from the old base, the base
-  then the approved head; `--keep-local --abort --yes` rolls a keep back
-  before it gives the held cuts up (2 after). Exit 17 the old base cannot
-  be read, 18 too little free space (before the keep began nothing is
-  changed; while it fetched, the record is kept). Each batch made firm
-  says `keep: batch N firm` on stderr. The record is version 2 (248
-  bytes) for a keep only. The test-hooks build adds `--kill-at-rebase`
-  `fetch:N|firm|batch:N|copies|rebased` (with `--keep-local`) and
-  `abort` (with `--abort`), refusing (2) a point the rebase asked never
-  reaches, and `rebase --plant keep-base-early|keep-evict-early|
-  keep-copies-first|keep-no-slot-check|keep-no-refusal` (keep only). The
-  M3 notes' "M3.10 part 1: as built" has the rest. Since M3.10 (part 2)
-  `skyzfs-agent rebase` takes `--keep-local` too, and `--keep-local
-  --abort --yes`: the same lock (8), record (6), publish-under-way (1;
-  not for an abort) and pool checks (14) as the discard, then `skyzfsd
-  rebase --keep-local --pool-exported=agent` (an abort: `--keep-local
-  --abort --yes`), its 17 and 18 passed through as the agent's 17
-  (`OLD_BASE`) and 18 (`NO_SPACE`); a keep is let run 24 h, a discard
-  or an abort 15 min. The agent adds no test hook: rigs drive the
-  daemon's `--kill-at-rebase` and `--plant` on `skyzfsd` itself.
-  Since M3.9's preparation status is version 28 (`SKYZST28`, 1816
-  bytes; 24 to 27 still read): the counts of fills passed through at
-  ENOSPC and of the reads answered from them (`cache_enospc_passed`,
-  `cache_enospc_reads`, `cache_enospc_channel_reads`, none of them in
-  `cache_passed`), `cache_held_longest_ms`, `cache_fetching_bytes` and
-  its `_max`, and `held_max` after `held`; the agent's reads (the
-  channel's `read`) that wait for a fill at ENOSPC are answered from the
-  fetched content; a start in another boot deallocates dropped blocks in
-  whole write units only; and `demote --dry-run` checks everything and
-  changes nothing (exit 0, 2 refused, 1 cannot tell). The M3 notes'
-  "M3.9 prep: as built" has the rest, the G2 reading table and the
-  page-size audit.
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the
@@ -509,6 +413,143 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   `ctl_hole`). Both 26.04 images on a pull request that touches its
   files.
 - **The publish rig.** `skyzfs-publish-rig.yml` (M2.T7, `tests/kernel/publish_agent.py` is the stand-in agent) drives the daemon's channel (control protocol version 2, M2.6a) through six courses on Ubuntu 26.04: `pplain` (asks, refusals, a cut below G is never what `snap/t` names), `prewind` (a `-T` rewind with a publish waiting), `pkill`, `pkillman`, `pkillpub` (the daemon killed at each step of a publish), `pchannel` (refusals at the socket); node B imports what was published. It runs on a pull request that touches `tests/kernel/`, the daemon's crates or the workflow. Three controls must be caught; the table `EXPECTED` pins each course's words. A request asked with a count from before a take-over or a rewind is refused `rewound` and asked anew.
+- **The daemon uploads** (M2.4c; kept in the order the features came):
+  - `skyzfsd create --endpoint E --bucket B --volume NAME` makes the
+    volume in object storage (within 30 s, or finds it exactly so and
+    takes it) and writes the file `remote` in the volume's directory;
+    `serve` takes no store option, and a volume with no `remote` uploads
+    nothing. Credentials only from the environment (`AWS_ACCESS_KEY_ID`,
+    `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, else the ambient chain), never
+    on a command line. A serve takes the volume's lease at its start (10 s
+    limit): another holder's lease ends it with **exit 10** and writes
+    only `volume.start` (no status file), unless `--serve-without-upload`
+    serves without uploading; a store that does not answer is served and
+    the uploader takes the lease later. `--holder` (default
+    `<hostname>:<machine-id>`; a start with no machine id is refused) must
+    name one daemon only: never serve a copy of a volume's files, a cloned
+    VM image included, under the original's name. `--lease-ttl-s` is 3 to
+    3600, 30 by default. The lease is let go at exit 0 and kept at any
+    other exit.
+  - `serve` begins a sync of the intent map's header on the helper at each
+    release (M2.4d; **on by default since Q7**, #133).
+    `--no-intent-header-sync` turns it off, only with `--hold-cuts`;
+    `--intent-header-sync` no longer exists and a start given it exits 2.
+    A benchmark entry that passes `--hold-cuts` alone therefore runs with
+    the sync on after #133 and off before it: rows with the same label on
+    either side are not the same configuration. The sync's cost is read in
+    tps and latency, not in `intent_header_sync_ns` alone (writes into
+    just-released regions wait).
+  - Since F1 (#134) the refs row is version 2 (the 34 bytes of v1 plus the
+    head's commit hash), judged and read by commit; the first commit after
+    an upgrade is whole and writes v2; a downgrade to a daemon from before
+    F1 stops uploads and is unsupported.
+  - Status is version 28 now (`SKYZST28`, below; 24 to 27 are still read).
+    What the older versions added: Status is version 17 (M2.4e, 1032
+    bytes; version 16 is still read, with no holes) with
+    `intent_header_sync`, the header's syncs and times, and the hole set's
+    keys (`cut_holes`, `cut_hole_chunks`, `upload_zero_blocks`). M2.4e
+    records the image's holes when a state begins, so that until the
+    state's first cut is committed and let go a write into a hole makes no
+    copy and a whole cut reads such a run as one zero extent: a seed of a
+    sparse volume lands under a load; a volume with no holes (`create
+    --zero-fill`, a preallocated or written-through image) or a sparse one
+    with real overwrites during the seed can still be abandoned at the
+    bound again and again. Status version 15 (before M2.4d) added the
+    `upload_*` and `lease_*` keys and `cuts_replaced`; cuts taken =
+    uploaded + replaced + abandoned + held over a window of one serve.
+  - The test-hooks build refuses `release` in a daemon that uploads, and
+    has `serve --kill-at-upload put:N|swap:N` (SIGKILL after the Nth
+    segment PUT, or after the Nth commit's swap and before its release,
+    with one line on stderr), which the upload courses use instead of
+    timing.
+  - Since M3.8 step 4b it also has `serve --kill-at-evict
+    mark:N|page:N|sync:N|punch:N` (SIGKILL inside the Nth eviction of a
+    bounded `cache` volume, after its marks' clear, its page write or its
+    map sync, or after the Nth chunk's punch, with one line on stderr),
+    for a restart in the middle of an eviction.
+  - Since M3.8 step 4c it also has `serve --plant
+    hold-error|no-fallback|no-evict|no-wake|punch-first`, one rule of the
+    holds or of eviction broken on purpose so that a rig shows its check
+    catches it (a hold fails the write and the volume; no write goes past
+    the bound; no pass; a held write runs again only on the once-a-second
+    timer; the punch before the map's pages and sync, so `--kill-at-evict
+    punch:N` loses a block); the last three only on a `cache` volume whose
+    file records a bound (refused on any other: they would change
+    nothing), and a default build refuses the option (exit 2). A sixth,
+    `--plant no-start-check`, is the uploader's: its driver skips the
+    start check (M3.8), so a `cache` volume restarted with no cut held
+    keeps eviction not allowed and judges nothing until a cut's check, as
+    before the check came (for testing's rigs that restart at the bound
+    with no cut); refused on a volume that is not `cache` and with
+    `--serve-without-upload` (exit 2). `--plant` may be given more than
+    once (`--plant no-wake --plant no-start-check`): each plant does what
+    it does alone and is refused as it would be alone; the same name twice
+    is refused, and so are two pairs where the second changes nothing,
+    `hold-error` with `no-wake` and `no-evict` with `punch-first` (all
+    exit 2).
+  - Since M3.7 (PR 1) `serve --hydrate[=MIB]` (1 to 4096 MiB a second, 32
+    bare; any build) fetches a `cache` volume's absent blocks in the
+    background, below the foreground and never past a hold or the free
+    space a foreground write needs, with eviction off, and then promotes
+    it to `complete` (the volume file rewritten by a new file, sync,
+    rename and directory sync, and only then `present.map` removed); on a
+    `complete` volume it does nothing; a bound that cannot hold every
+    block is refused (exit 1). Status is version 27 (`SKYZST27`, 1760
+    bytes: `cache_hydrate` and six more after version 26's keys; 24 to 26
+    still read), and `skyzfs-agent restore --hydrate[=MIB]` passes the
+    flag to its serve. The test-hooks build adds `serve --kill-at-promote
+    new|rename|sync|remove` and three plants, `promote-map-first`,
+    `hydrate-evicts` and `hydrate-overwrites`, on a usage line of their
+    own (so the `|punch-first]` edit still holds), each with `--hydrate`
+    only; a third refused pair is `no-evict` with `hydrate-evicts`. The M3
+    notes' "M3.7: as built" has the rest.
+  - Since M3.7 (PR 2) `skyzfsd demote --dir DIR [--bound BYTES]` makes a
+    stopped `complete` volume a `cache` one with every block present, its
+    base head: only where the last serve kept the intent map naming no
+    region and head is the committed cut's commit (exit 2 otherwise; 1
+    with no `remote`; 4 marked failed; 5 held or a device present); the
+    volume is never served with the policy switched and the map not
+    durable. The test-hooks build adds `demote --kill-at-demote
+    token|map|synced|new|rename|sync` and the plants
+    `demote-switch-first`, `demote-block-absent` and `demote-named-taken`
+    (demote's own `--plant`, not serve's). The walk of `--hydrate` has
+    eight fetches in flight since PR 2. The M3 notes' "M3.7 PR 2: as
+    built" has the rest.
+  - Since M3.10 (part 1) `skyzfsd rebase` takes `--keep-local` beside
+    `--discard-local` (exactly one): the volume's content kept, every
+    absent block fetched from the old base, the base then the approved
+    head; `--keep-local --abort --yes` rolls a keep back before it gives
+    the held cuts up (2 after). Exit 17 the old base cannot be read, 18
+    too little free space (before the keep began nothing is changed; while
+    it fetched, the record is kept). Each batch made firm says `keep:
+    batch N firm` on stderr. The record is version 2 (248 bytes) for a
+    keep only. The test-hooks build adds `--kill-at-rebase`
+    `fetch:N|firm|batch:N|copies|rebased` (with `--keep-local`) and
+    `abort` (with `--abort`), refusing (2) a point the rebase asked never
+    reaches, and `rebase --plant keep-base-early|keep-evict-early|
+    keep-copies-first|keep-no-slot-check|keep-no-refusal` (keep only). The
+    M3 notes' "M3.10 part 1: as built" has the rest.
+  - Since M3.10 (part 2) `skyzfs-agent rebase` takes `--keep-local` too,
+    and `--keep-local --abort --yes`: the same lock (8), record (6),
+    publish-under-way (1; not for an abort) and pool checks (14) as the
+    discard, then `skyzfsd rebase --keep-local --pool-exported=agent` (an
+    abort: `--keep-local --abort --yes`), its 17 and 18 passed through as
+    the agent's 17 (`OLD_BASE`) and 18 (`NO_SPACE`); a keep is let run 24
+    h, a discard or an abort 15 min. The agent adds no test hook: rigs
+    drive the daemon's `--kill-at-rebase` and `--plant` on `skyzfsd`
+    itself.
+  - Since M3.9's preparation status is version 28 (`SKYZST28`, 1816 bytes;
+    24 to 27 still read): the counts of fills passed through at ENOSPC and
+    of the reads answered from them (`cache_enospc_passed`,
+    `cache_enospc_reads`, `cache_enospc_channel_reads`, none of them in
+    `cache_passed`), `cache_held_longest_ms`, `cache_fetching_bytes` and
+    its `_max`, and `held_max` after `held`; the agent's reads (the
+    channel's `read`) that wait for a fill at ENOSPC are answered from the
+    fetched content; a start in another boot deallocates dropped blocks in
+    whole write units only; and `demote --dry-run` checks everything and
+    changes nothing (exit 0, 2 refused, 1 cannot tell). The M3 notes'
+    "M3.9 prep: as built" has the rest, the G2 reading table and the
+    page-size audit.
 - **A pool whose device was deleted goes on reading ONLINE while it
   only writes**, and posts tens of thousands of events a second. A tool
   that reads `zpool events` from it does not come to an end: cut such a
