@@ -1,11 +1,11 @@
-# M4.T0, the efficiency harness: plan (testing, 2026-12-15; for the lead's vet before any code)
+# M4.T0, the efficiency harness: plan (testing, 2026-12-15; revised after the vet of #296)
 
-M4.T0 measures criterion 1 of design §9's M4 row, *bytes uploaded per cut within 1.5 times the live bytes ZFS reports*, as `docs/skyzfs-m4-notes.md` defines it (entry M4.T0 at line 23; "How each criterion is shown", item 1, lines 55 and 56; Q1 at line 73). This note says how, part by part: what exists on `main` today (file:line, at cabce476) and what is new. Its first run on `main` as it is gives the baseline. Nothing here changes a criterion. Points that need the lead are marked **[Q-n]** and gathered in §9.
+M4.T0 measures criterion 1 of design §9's M4 row, *bytes uploaded per cut within 1.5 times the live bytes ZFS reports*, as `docs/skyzfs-m4-notes.md` defines it (entry M4.T0 at line 23; "How each criterion is shown", item 1, lines 55 and 56; Q1 at line 73). This note says how, part by part: what exists on `main` today (file:line, checked at d047fa6e) and what is new. Its first run on `main` as it is gives the baseline. Nothing here changes a criterion. The vet (#296, comment 7727754997) and the lead's rulings settled the open questions; §9 records each answer as **[Q-n]**.
 
 Terms, as the M4 note uses them:
 
-- **Cut N**: the cut that commit N uploads. Commits are the uploaded cuts: cuts replaced before upload and abandoned cuts are folded into the next commit's map by design §5.2 (`docs/skyzfs-design.md` lines 314 and 318), so *K consecutive cuts* means K consecutive commits on head's chain **[Q-8]**.
-- **U(N)**: the body bytes of every PUT the daemon sends while cut N is being uploaded (§3).
+- **Cut N**: the cut that commit N uploads. Commits are the uploaded cuts: cuts replaced before upload and abandoned cuts are folded into the next commit's map by design §5.2 (`docs/skyzfs-design.md` lines 314 and 318), so *K consecutive cuts* means K consecutive commits on head's chain, all of one epoch **[Q-8]**.
+- **U(N)**: the object bytes of every PUT the daemon sends *for* cut N, retried and lost attempts included; lease and publish PUTs are not in U (§3).
 - **Map(N)**: the volume ranges whose content commit N changed (§5).
 - **L(N)**: the bytes of Map(N) that ZFS holds allocated in pool state N (§6).
 - **Ratio**: ΣU / ΣL over one window of K ≥ 20 consecutive commits (§7).
@@ -20,8 +20,11 @@ Terms, as the M4 note uses them:
 | A wrapper precedent (`FaultStore`) | `crates/skynbd-store/src/fault.rs:63` | the shape of a test-only wrapper |
 | Key scheme: `seg/`, `node/`, `commit/` | `crates/skynbd-engine/src/keys.rs:24`, `:42`, `:46` | classifying a PUT by its key |
 | The refs object, one key per volume | `crates/skynbd-refs/src/object_store.rs:38` | head swap, cut row and lease share it |
+| The refs object's body: a framed, uncompressed postcard of refs, pins, meta and owner | `crates/skynbd-format/src/lib.rs:86`, `:377` | telling a swap from a renewal (§3) |
+| The lease is renewed beside a cut's step, and each commit renews it too | `crates/skyzfs-upload/src/uploader.rs:927`; `crates/skyzfs-upload/src/lease.rs:19` | a renewal can fall between `commit/<N>` and its swap (§3) |
+| Lease and publish PUTs are not in U (#295's ruling) | `docs/skyzfs-m4-metrics-plan.md:21`, `:51` | what U counts (§3) |
 | A commit PUTs its segments, rewrites every leaf of each touched 128 MiB shard, PUTs the index and the commit | `crates/skynbd-engine/src/lib.rs:1876`, `:1904`, `:1953`, `:2061`; `bins/skyzfsd/src/upload.rs:113` | U's kinds; nodes re-PUT under the same key, which a listing cannot see |
-| Segments are raw bytes, 8 MiB at most, no header | `crates/skynbd-engine/src/lib.rs:518`, `:1533`, `:250` | Σ segment lengths bound Map(N)'s data bytes (§5) |
+| Segments are raw bytes, 8 MiB at most, no header; a commit's segment list is cleared only once it commits | `crates/skynbd-engine/src/lib.rs:518`, `:1533`, `:250`, `:2038` | Σ segment lengths bound Map(N)'s data bytes (§5) |
 | A commit names the segments it introduced, with their lengths | `crates/skynbd-format/src/lib.rs:114`, `:126` | the map rule (§5) and the counter's check (§3) |
 | A commit's extents, read from the public tree | `crates/skynbd-engine/src/maintenance.rs:568` (`commit_extents`, re-exported at `engine/src/lib.rs:49`) | the tree diff (§5) |
 | A target diff rebased to each run's start | `crates/skynbd-stream/src/lib.rs:147` (`send`), `:132` (`same_reading`) | the map's cross-check (§5) |
@@ -30,10 +33,12 @@ Terms, as the M4 note uses them:
 | node B: `get` by ref only; `log` prints head's chain | `bins/skyzfs-nodeb/src/main.rs:204`, `:244`, `:1208`, `:1304` | §4, §7 |
 | The watcher reads `get --ref head` and can miss cuts | `tests/kernel/cut_watch.py:20`, `:184` | why a read by hash is needed |
 | zdb on a copy from the bucket, with the log device beside it | `tests/kernel/nodeb_check.py:296`, `:385` | §6 |
-| zdb's block list parsed, 4 MiB DVA offset | `tests/kernel/replay_check.py:595`, `:610`, `:637` | §6 |
+| zdb's block list parsed, 4 MiB DVA offset, every copy's checksum read from the image | `tests/kernel/replay_check.py:595`, `:610`, `:637`, `:686` | §6 |
 | A daemon that uploads its own cuts to MinIO, its status, its drain | `tests/kernel/cut-record.sh:85`, `:795`, `:805`, `:1387` | the recording's skeleton (§2) |
 | A pool with a log device; autotrim on with a short batch | `tests/kernel/cut-record.sh:1043`, `:1131` | §2 |
 | MinIO on the runner, SigV4 by curl | `tests/bench/minio.sh:48`, `:71` | §3's listing |
+| amd64's root disk: about 14 GB free before the reclaim; no arm64 figure in the repository | `.github/workflows/topology-bench.yml:186` | §2's disk probe |
+| A start that begins a new cut state says so, with its reason | `bins/skyzfsd/src/serve.rs:1764` | the seed (§7) |
 | Status: cuts abandoned, replaced, and their balance | `crates/skyzfs-ublk/src/status.rs:239`, `:259` | the window's cut counts (§7) |
 | No aged pool, no churn workload anywhere | (none in `tests/bench/topology-bench.sh` or `tests/kernel/`) | new (§2) |
 | No GC runs in the daemon's path on `main` | `Engine::gc` (`engine/src/lib.rs:1395`) is called only from `crates/skynbd-api` | old commits stay readable (§7) |
@@ -42,7 +47,7 @@ Terms, as the M4 note uses them:
 
 New: `tests/kernel/churn.py` (the generator), `tests/kernel/eff-record.sh` (the recording), both driven by `.github/workflows/skyzfs-eff-rig.yml`.
 
-**Pool.** A volume of 4 GiB made by `skyzfsd create --endpoint --bucket --volume` (as `cut-record.sh:805`), sparse, served by a release build of `main` with default options. One data device on the volume and a 256 MiB log device on a loop file (design §6.1; as `cut-record.sh:1043`). `ashift=12`, `atime=off`, `compression=on` (lz4) with incompressible data, `recordsize=128K`, ZFS's trim tunables left at their defaults (the cut rig's batch of 4 at `cut-record.sh:1133` is not used: the harness measures the product). `autotrim=on` or `off` per job. On `main` a discard changes nothing in the store (design line 312), so the two arms should differ little; they are the baseline M4.2 is judged against.
+**Pool.** A volume of 4 GiB (dispatch input `vol_gib`; see the disk probe below) made by `skyzfsd create --endpoint --bucket --volume` (as `cut-record.sh:805`), sparse, served by a release build of `main` with default options. One data device on the volume and a 256 MiB log device on a loop file (design §6.1; as `cut-record.sh:1043`). `ashift=12`, `atime=off`, `compression=on` (lz4) with incompressible data, `recordsize=128K`, ZFS's trim tunables left at their defaults (the cut rig's batch of 4 at `cut-record.sh:1133` is not used: the harness measures the product). `autotrim=on` or `off` per job. On `main` a discard changes nothing in the store (design line 312), so the two arms should differ little; they are the baseline M4.2 is judged against.
 
 **The generator** (`churn.py`, deterministic from a seed): files of log-uniform sizes from 4 KiB to 8 MiB in 64 directories; operations drawn as 50% partial overwrites (a random 4 KiB to 1 MiB range of an existing file), 30% new files, 20% deletes, the mix steered to keep the pool's fill between 65% and 75%; `fsync` after one operation in ten; a rate limit in MiB/s; a line per second to `churn.tsv` (bytes written, deleted, files, fill). A snapshotter beside it runs `zfs snapshot` on the dataset every S seconds and destroys the oldest beyond a keep count.
 
@@ -52,39 +57,52 @@ New: `tests/kernel/churn.py` (the generator), `tests/kernel/eff-record.sh` (the 
 2. Churn at full speed, a snapshot every 2 s, keep 8, until the bytes written reach 2× the pool's size or 25 minutes pass. Fewer than 1.5× written is the rig's error (exit 2), since the pool would not be aged.
 3. Record `zpool list -Hp -o size,alloc,free,frag`, the snapshot count and `churn.tsv`'s totals as INFO lines (`aged_*`).
 
-**The window's load:** the generator at 6 MiB/s, a snapshot every 5 s, keep 12, for a settling minute and then until the window holds K commits (§7). Defaults: `K=20`, `S=5`, rate 6 MiB/s; all three are dispatch inputs **[Q-5]**.
+**The window's load:** the generator at 6 MiB/s, a snapshot every 5 s, keep 12, for a settling minute and then until the window holds K commits (§7). Defaults: `K=20`, `S=5`, rate 6 MiB/s; all three are dispatch inputs. Every parameter of the pool, the aging and the load is a line of the summary (`param_*`) **[Q-5]**.
 
-**Within a job limit.** Estimates for one job, to be replaced by the first run's figures: build (cached) 10 min, aging 15 to 25 min (about 11 GiB through the daemon and to MinIO), window 3 to 6 min, export and drain (as `cut-record.sh:795`, 300 s limit) 5 min, read-back and zdb (§6) 20 to 40 min, judge 2 min: about 90 minutes; `timeout-minutes: 180`. Disk: the bucket keeps every object (no GC), so about 15 GiB of MinIO data, the 4 GiB image and the read-back image. The recording puts MinIO's data and the volume on the filesystem with the most free space, records `df` in the summary, and refuses to start below 30 GiB free (exit 2). Whether the arm64 image has that much is not known yet **[Q-9]**.
+**Within a job limit.** Estimates for one job, to be replaced by the first run's figures: build (cached) 10 min, aging 15 to 25 min (about 11 GiB through the daemon and to MinIO), window 3 to 6 min, export and drain (as `cut-record.sh:795`, 300 s limit) 5 min, read-back and zdb (§6) 20 to 40 min, judge 2 min: about 90 minutes; `timeout-minutes: 180`. Disk: the bucket keeps every object (no GC), so about 15 GiB of MinIO data, the 4 GiB image and the read-back image. Most of that is aging traffic that no GC removes.
+
+**The disk probe, first.** The first dispatch of step 6 is a probe job on both images (input `probe: true`). After the same reclaim step as `topology-bench.yml:186`, it records `df -B1 --output=source,avail,target` for every mounted filesystem, and the free bytes of the largest, and runs nothing else. The disk a job needs is about `vol × (0.7 + aging multiple) + 1 GiB` for MinIO (the fill, the aging and the window's traffic, all kept), `2 × vol` for the image and the read-back, and 4 GiB of slack: about 24 GiB at 4 GiB and 2×. If either image has less, `vol_gib` drops to the largest power of two that fits **on both images**, so the figures of the two stay comparable, and the summary says so (`param_vol_gib`, `param_vol_why`). The aging multiple stays 2×. A pool under 4 GiB loses ZFS's deferral of reuse earlier (its reserve is 1/32 of the pool, at least 128 MiB; design §5.2), which the summary states beside the figures. In every run the recording puts MinIO's data and the volume on the filesystem with the most free space, records `df`, and refuses to start below the need for its `vol_gib` (exit 2) **[Q-9]**.
 
 ## 3. U: counting every PUT's size
 
-**Choice: a counting proxy in front of MinIO** (`tests/kernel/put_count.py`), not an in-process wrapper of `ObjectStore` **[Q-1]**. The daemon's `remote` file names the proxy's port as the endpoint; node B's reads go to MinIO directly and are not counted.
+**Choice: a counting proxy in front of MinIO** (`tests/kernel/put_count.py`), not an in-process wrapper of `ObjectStore` **[Q-1]**. The daemon's `remote` file names the proxy's port as the endpoint; node B's reads go to MinIO directly and are not counted. The proxy forwards `Host` unchanged, since SigV4 signs it (the client signs the proxy's address, which MinIO then receives).
 
 Reasons:
 
 - It counts **HTTP requests**, not trait calls. The S3 client retries inside one `put` (`s3.rs:37`, the SDK's standard retry mode). A wrapper of the trait sees one call per object, so it misses the bytes of retried attempts, which U must include.
 - It measures **the build under test as shipped**: a release build of `main`, unchanged. A wrapper would need `Objects` (`upload.rs:147`) to change type under a feature, so the measured daemon would be a test-hooks build.
-- Its count does not come from the code being measured, so it can later check M4.1's counters. Those count calls, so the two should differ by the retried attempts, and the comparison must allow for that.
+- Its count does not come from the code being measured, so it checks M4.1's counters once they exist. The comparison is exact while M4.1's `put_sdk_interceptor` reads 1, since #295 counts the SDK's extra attempts and tags them by view (`docs/skyzfs-m4-metrics-plan.md:59`). The two differ by the retried attempts only where it reads 0.
 
 Costs:
 
 - An extra local hop with Python copying the bodies. Expected to cost well under the uploader's own pace, but it can slow uploads, and slower uploads mean more replaced cuts. The first run also measures one window without the proxy, on the same runner and same seed. It compares commits per minute and the mean upload time from the status, reported as INFO (`proxy_cost_*`).
-- It cannot tell what a refs-object PUT carried. The head swap with the cut row, and a lease renewal, are PUTs of the same key (`object_store.rs:38`). All refs PUTs are counted in U as kind `refs` **[Q-2]**.
+- It cannot tell a refs-object PUT's caller from its key: the head swap with the cut row, a lease renewal and a publish are PUTs of the same key (`object_store.rs:38`). It keeps their bodies, and the judge tells them apart by what each changed (below) **[Q-2]**.
 - About 300 lines of HTTP/1.1 handling: keep-alive, `Content-Length`, `Transfer-Encoding: chunked`, `aws-chunked` bodies, and `Expect: 100-continue`. Anything else is answered 502 and logged `unsupported`, which is the rig's error.
 
 Rejected as well: `mc admin trace`, a debugging stream with no delivery promise whose format changes between releases.
 
-**What it records**, one line per request to `put-log.tsv`: `ns_begin ns_end method key body_bytes decoded_bytes status outcome`. Here `decoded_bytes` is `x-amz-decoded-content-length` where the body is `aws-chunked`, else equal to `body_bytes`. `outcome` is `ok` (2xx), `refused` (HTTP error) or `aborted` (the client or MinIO closed the connection mid-request; `body_bytes` is then what was forwarded). Every method is logged; U counts PUTs. At SIGTERM it writes a `total` line, and the judge recomputes it.
+**What it records**, one line per request to `put-log.tsv`: `seq ns_begin ns_end method key wire_bytes decoded_bytes status outcome`. Here `decoded_bytes` is the object's bytes: `x-amz-decoded-content-length` where the body is `aws-chunked`, else equal to `wire_bytes`. **U is counted in decoded bytes**; wire bytes (chunk signatures included) are a column of their own, INFO. `outcome` is `ok` (2xx), `refused` (HTTP error) or `aborted` (the client or MinIO closed the connection mid-request; the bytes are then what was forwarded). Every method is logged; U counts PUTs. The body of every PUT of the refs key, `ok` or not, is kept as `refs-bodies/<seq>.bin` (each is a few KiB). At SIGTERM it writes a `total` line, and the judge recomputes it.
 
-**Kinds**, by key: `segment` (`seg/`), `node` (`node/`), `commit` (`commit/`), `refs` (`refs`), `other` (`sb/`, `emap/`, `skyzfs/manifest/`, anything else, named in the summary). Two more classes cut across kind: **lost**, the bytes of every PUT whose outcome is not `ok`; and **orphan**, the bytes of successful segment PUTs whose segment no commit of the run names (an abandoned cut's segments, a lost attempt's early PUTs; `engine/src/lib.rs:1771`).
+**Faults it can inject**, for `ctl_lost` only (§8), armed by a file the recording writes after the window: `--abort-put N` closes both connections after half the body of the Nth segment PUT after arming, and `--refuse-put M` reads the Mth segment PUT's body and answers 503 without forwarding it. Both are counted as they happened, and the SDK's retry of the same key follows.
 
-**Attribution to cuts**, by key and order, not by clock. Cut N's PUTs run from the request after commit N−1's swap to commit N's swap inclusive. Commit N's swap is the first successful `refs` PUT after the successful PUT of `commit/<N>`. The uploader takes one step at a time, so its PUTs do not interleave across commits. The judge refuses (exit 2) a log in which a segment of commit N was PUT after `commit/<N>`.
+**Kinds**, by key: `segment` (`seg/`), `node` (`node/`), `commit` (`commit/`), `refs` (the refs key, a cut's swap only, below), `other` (`sb/`, `emap/`, `skyzfs/manifest/`, anything else, named in the summary). Two more classes cut across kind: **lost**, the bytes of every PUT charged to a cut whose outcome is not `ok`; and **orphan**, the bytes of successful segment PUTs whose segment no commit of the run names (an abandoned cut's segments, a lost attempt's early PUTs; `engine/src/lib.rs:1771`).
+
+**The refs PUTs, sorted by body** (the lead's ruling, after #295: lease and publish PUTs are "not part of a cut ... not in U", `docs/skyzfs-m4-metrics-plan.md:21`). Each kept body is decoded by a new `skyzfs-nodeb decode-refs --file F` (M4.T0a; the engine's own codec, `format/src/lib.rs:86`; exempt from the `--endpoint --bucket --volume` that every other command needs, `main.rs:234`). It prints `ref NAME HEX GEN`, `pin NAME HOLDER`, `meta KEY LEN BLAKE3` and `owner HOLDER EPOCH EXPIRES` lines. The judge compares each body with the state before it, the last `ok` body before it in `seq` order:
+
+- the `head` ref moves to commit N: **the swap of N**, in U as kind `refs`. The cut's row (meta `skyzfs/cut`, `crates/skyzfs-upload/src/row.rs:53`) moves in the same transaction, and a commit's own transaction also renews the lease (`lease.rs:19`); both changes are part of the swap;
+- only `owner` changes: **a lease renewal**, in `not_a_cut_lease`, shown beside U and not in it;
+- a `snap/*` ref, a pin, or a meta row under `skyzfs/snap/` (`crates/skyzfs-upload/src/publish.rs:145`) changes, with `head` unmoved: **a publish**, in `not_a_cut_publish`, which must read 0 here since no agent runs (otherwise the rig's error);
+- a refused or aborted PUT is classified by what its body would have written: a refused swap of N is the lost race of the cut in progress (in U, as lost), a refused renewal is the lease's (beside U);
+- anything else (no change at all, `head` moved together with a publish's rows, `head` moved to a commit that was never PUT) is **unclassified**, which fails `u_one_swap_per_commit`.
+
+**Attribution to cuts**, by key and order, not by clock. Commit N's swap is **the first `ok` refs PUT whose `head` names N**. Cut N's PUTs run from the request after commit N−1's swap to commit N's swap inclusive, less the lease's and the publishes' refs PUTs. A renewal can fall between `commit/<N>` and the swap (`uploader.rs:927`), which the body rule tells apart. The uploader's cut steps do not interleave across commits. The judge refuses (exit 2) a log in which a segment of commit N was PUT after `commit/<N>`. A replaced or abandoned cut's PUTs, orphans included, fall in the next commit's U (§7).
 
 **Checks of the counter** (pins, §8):
 
 - `u_segments_match`: for every commit in the window, each segment it names has a successful PUT whose `decoded_bytes` equals the commit's recorded length (`format/src/lib.rs:114`).
 - `u_listing_match`: after the drain, a ListObjectsV2 of the volume's prefix (curl with SigV4, as `minio.sh:71`, paged) shows each key's size equal to the last successful PUT of that key; no listed key written in this run lacks a PUT line; the listing's sum is at most the successful PUT bytes. The listing checks retained bytes only; U is not read from it (M4 note, line 55).
 - `u_total_match`: the proxy's `total` line equals the judge's sums.
+- `u_one_swap_per_commit`: every window commit has exactly one `ok` refs PUT that moves `head` to it; every refs PUT charged to a cut moves `head`; no refs PUT is unclassified.
 
 ## 4. `skyzfs-nodeb get --commit HEX`
 
@@ -113,10 +131,11 @@ The engine's committed index is private, but the tree is public: `commit_extents
 **Unit tests, written first** (in `bins/skyzfs-nodeb`, `skynbd-stream` as a dev-dependency):
 
 1. Random writes over three commits: rule A's runs of N equal the runs where `Engine::read` at N differs from N−1, and rule A's data bytes equal `skynbd_stream::send(N−1→N).data_bytes`.
-2. A write that straddles a 128 MiB shard boundary appears as two extents summing to the write.
-3. A block rewritten with the same content is in the map (new segment).
-4. A zero run over data at N is in the map as `zero`; a zero run over a hole is not.
-5. **Planted faults**, each a variant of the rule run by the test and required to be caught:
+2. A commit made after a failed commit: its `segments` include the failed attempt's (the engine keeps them until a commit lands, `engine/src/lib.rs:2038`), and rules A and B still agree. Segment ids are ULIDs, so a retry never reuses a lost attempt's key.
+3. A write that straddles a 128 MiB shard boundary appears as two extents summing to the write.
+4. A block rewritten with the same content is in the map (new segment).
+5. A zero run over data at N is in the map as `zero`; a zero run over a hole is not.
+6. **Planted faults**, each a variant of the rule run by the test and required to be caught:
    - the map including N−1's segments (rule A ≠ B, and `map_data_bytes > segments BYTES`);
    - a commit built by hand that re-references an old segment at a new place (rule A ≠ B, exit 4);
    - a diff without rebasing (rule B on a run split mid-extent gives a false change).
@@ -126,11 +145,12 @@ The engine's committed index is private, but the tree is public: `commit_extents
 For each commit N of the window, after the window has closed, the live pool has been exported and the daemon has drained:
 
 1. `skyzfs-nodeb get --commit N --out IMG` from MinIO directly. **A copy of the cut, never a held cut**: the uploader lets a cut go at commit and refuses `release`, so the daemon's own state is never read.
-2. `zdb -e -p DIR -bbbbb POOL`, with DIR holding IMG and a copy of the log device as created, as `nodeb_check.py:296` to `:307` and `:385` do (zdb has no `-m`). The live pool is exported first, so zdb never sees two pools of one GUID. Timeout 600 s, under `lim` (`tests/lib/lim.sh`).
-3. Parse the list with `replay_check.zdb_blocks` (`replay_check.py:637`). Every DVA gives a device range `[off + 4 MiB, off + 4 MiB + asize)` (`DVA_OFFSET`, `replay_check.py:610`), each copy counted. Embedded pointers have no bytes. A ganged block, an unreadable line or an incomplete list is the rig's error, as in the every-copy check **[Q-6]**.
-4. **"Allocated" is zdb's traversal from uberblock N** (every dataset and snapshot), which zdb's leak check (on by default without `-L`, `replay_check.py:595`) holds equal to the space maps. An exit for a leak or a double allocation is a verdict line, not a silent pass. Parsing the space-map records themselves (`zdb -mmmm`, with log space maps to replay) is not done **[Q-4]**.
-5. **L(N)** = the bytes of Map(N) ∩ allocated(N), by a sweep of the two sorted range lists. Also recorded: `alloc(N)`, the whole allocated space; `map(N)`; and `label(N)`, the map's bytes in `[0, 4 MiB)` and the last 512 KiB (labels, uberblocks, boot block). Those bytes are in U and never in L, and the figures say so.
-6. IMG is deleted before the next commit.
+2. `zdb -e -p DIR -C POOL` names the vdevs: the **data vdev's id** is the child whose path is IMG (the log device is the other). Then `zdb -e -p DIR -bbbbb POOL` (no `-L`, so the leak check runs), with DIR holding IMG and a copy of the log device as created, as `nodeb_check.py:296` to `:307` and `:385` do (zdb has no `-m`). The live pool is exported first, so zdb never sees two pools of one GUID. Timeout 600 s, under `lim` (`tests/lib/lim.sh`).
+3. Parse the list with `replay_check.zdb_blocks` (`replay_check.py:637`). **Only DVAs of the data vdev count.** Each gives a device range `[off + 4 MiB, off + 4 MiB + asize)` (`DVA_OFFSET`, `replay_check.py:610`), every copy taken. The ranges are merged into a union before the sweep, so no range is counted twice. Embedded pointers have no bytes. zdb's `ganged count` is recorded for every commit. A ganged block is the rig's error, as in the every-copy check: a gang DVA's asize grows by its members' while its offset is the header's, so `[off, off+asize)` would be wrong. If a run meets one, the fix is to read the members from the gang header, never to drop the commit **[Q-6]**. An unreadable line or an incomplete list is the rig's error too.
+4. **The offsets are verified** (`l_offsets_verified`). On the first and the last commit of the window (every commit with the dispatch input `verify_all`), every DVA that L counts is read from IMG at `off + DVA_OFFSET` and must pass its block's checksum, as `replay_check.every_copy_verdict` does (`replay_check.py:686`). The count of DVAs verified must equal the count L used and be above 0. This is also the evidence that the pool sits on the whole volume with no partition table, which `label(N)`'s ranges assume.
+5. **"Allocated" is zdb's traversal from uberblock N** (every dataset and snapshot), which zdb's leak check (`replay_check.py:595`) holds equal to the space maps; it must pass. A leak or a double allocation on the data vdev is a verdict line, not a silent pass. A leak that zdb reports *only* on the log vdev comes from the stand-in log device (blank but for its labels) and is the rig's matter: a line of its own, `zdb_leak_logvdev`, INFO, not a verdict on the data device. The space-map records are not parsed **[Q-4]**.
+6. **L(N)** = the bytes of Map(N) ∩ allocated(N), by a sweep of the two sorted range lists. Also recorded: `alloc(N)`, the whole allocated space; `map(N)`; and `label(N)`, the map's bytes in `[0, 4 MiB)` and the last 512 KiB (labels, uberblocks, boot block). Those bytes are in U and never in L, and the figures say so.
+7. IMG is deleted before the next commit.
 
 **Userland.** The harness runs on Ubuntu 26.04 and 26.04-arm, whose zdb is of the module's release. The recording prints `zfs version` (userland and kmod). A difference in major.minor is the rig's error (exit 64 for a missing feature, as the cut rig). Ubuntu 24.04 (zdb 2.2 beside a 2.4.1 module) is not in M4.T0. It would need the pool created with `compatibility=openzfs-2.2-linux`, which changes what is measured **[Q-9]**.
 
@@ -143,19 +163,19 @@ For each commit N of the window, after the window has closed, the live pool has 
   - `window_same_cuts` fails otherwise.
   - A change of epoch inside the window (a restart, a take-over) is the rig's error.
 - **GC.** None runs on `main` (§1). A commit of the window that `get --commit` cannot find (exit 3) is the rig's error and names GC. Once M4.4 exists, the rig either runs with its sweep off, or reads each commit as it lands (with `log` polled in place of `row`). That choice is M4.4's to make.
-- **The cuts behind the commits**, from the two status reads: `cuts_replaced` and `cuts_abandoned` in the window (`status.rs:239`, `:259`), INFO. A replaced or abandoned cut's map is in the next commit, and an abandoned cut's segments are in U as orphan bytes.
-- **The seed.** The ratio of the volume's first commit (the state's first cut, which maps the whole image but its holes) is reported as `ratio_seed`, INFO. On a volume created sparse just before `zpool create` that cut is small **[Q-3]**.
+- **The cuts behind the commits**, from the two status reads: the cuts taken, `cuts_replaced` and `cuts_abandoned` in the window (`status.rs:239`, `:259`), reported beside K, INFO. A replaced or abandoned cut's map is in the next commit, and its PUTs, orphans included, are in that commit's U.
+- **The seed** is the first commit of a *new cut state on an image that already holds the aged pool*, not the first commit of a fresh sparse volume. Which start begins a new state (`serve.rs:1764`, the "held cuts: a new state" reasons) is a question for coding. Until it is settled, `ratio_seed` reads **NOT MEASURED** with that reason, INFO either way **[Q-3]**.
 
 ## 8. Verdict shape and controls
 
 **Lines** (`results.tsv`, the summary's table):
 
-- `u_total` and `u_<kind>` for kind in segment, node, commit, refs, other; `u_lost`, `u_orphan`, `u_dead_in_commit`; `l_total`, `map_total`, `alloc_mean`, `label_total`.
+- `u_total` and `u_<kind>` for kind in segment, node, commit, refs, other; `u_lost`, `u_orphan`, `u_dead_in_commit`; `u_wire_total`; beside U and not in it, `not_a_cut_lease` and `not_a_cut_publish`; `l_total`, `map_total`, `alloc_mean`, `label_total`; `ganged_max`; `zdb_leak_logvdev`; the `param_*` lines and the cuts taken beside K.
 - `ratio_window` = ΣU / ΣL.
 - `ratio_no_lost` = (ΣU − lost − orphan) / ΣL.
 - `ratio_alloc` = ΣU / Σalloc. This is the trivial ratio, shown so that it is not mistaken for the criterion.
-- `ratio_seed`.
-- `cuts.tsv`, one line per commit: commit, parent, group, U by kind, map, L, alloc, label.
+- `ratio_seed` (NOT MEASURED until Q-3 is settled).
+- `cuts.tsv`, one line per commit: commit, parent, group, U by kind, lease bytes beside it, map, L, alloc, label, ganged count.
 
 **On `main` now:** every ratio is **INFO** (the baseline). The judge holds a table `RATIO_LIMIT = None`. Gate G6 (M4 note, line 29) sets it to 1.5, after which `ratio_window` PASSes at or under the limit and FAILs over it. That is a change to the table on purpose, as `EXPECTED` is in the other rigs.
 
@@ -169,6 +189,8 @@ For each commit N of the window, after the window has closed, the live pool has 
 | `map_rules_agree` | rule A = rule B for every commit | a tree diff wrong in either rule |
 | `map_within_segments` | `map_data_bytes ≤ segments BYTES`, every data extent in one of N's segments | a map that includes the old map |
 | `l_within_map` | L(N) ≤ map(N) for every N | an L taken over the whole allocated space |
+| `u_one_swap_per_commit` | §3: one `ok` swap per window commit; every refs PUT charged to a cut moves `head`; none unclassified | renewals charged to the cut; a swap picked by order alone |
+| `l_offsets_verified` | §6: every DVA L counts is of the data vdev and, on the verified commits, passes its checksum at `off + DVA_OFFSET`; counts equal and above 0 | a wrong base offset; the log vdev's DVAs mapped onto the data image |
 | `window_same_cuts` | U's commits = `log`'s c1…cK = L's commits | a window of mismatched cuts |
 | `l_from_bucket` | each zdb image is the `get --commit` output naming that commit | a read of anything but the copy |
 
@@ -180,38 +202,44 @@ For each commit N of the window, after the window has closed, the live pool has 
 | `ctl_oldmap` | Map(N) replaced by Map(N) ∪ Map(N−1) | `map_within_segments` |
 | `ctl_whole` | L(N) replaced by alloc(N) | `l_within_map` |
 | `ctl_shift` | L's commit list shifted by one | `window_same_cuts` |
-| `ctl_lost` | a short separate phase after the window, MinIO paused 20 s mid-upload (`minio.sh pause`) | `u_lost > 0` and its bytes attributed to the cut in progress (a runtime control, not a file alteration) |
+| `ctl_renewal_in_cut` | #295's plant "ledger by time window": every refs PUT between two swaps charged to the cut, renewals included | `u_one_swap_per_commit` |
+| `ctl_first_refs_swap` | the swap taken as the first `ok` refs PUT after `commit/<N>`, whatever its body | `u_one_swap_per_commit`, where a renewal fell between the two |
+| `ctl_offset` | `DVA_OFFSET` taken as 0 | `l_offsets_verified` |
+| `ctl_logvdev` | the vdev filter off, with the log vdev's DVAs in the listing (where the listing has none, copies of data-vdev lines relabelled to the log vdev's id) | `l_offsets_verified` |
+| `ctl_lost` | a runtime phase after cK's swap and before the export: the proxy aborts one segment PUT mid-body (`--abort-put`) and refuses another with 503 (`--refuse-put`) | `u_lost` equals the bytes the proxy cut or refused, each attributed to the cut in progress, and the SDK's retry of each key is `ok` (pin `u_lost_attributed`, judged on that phase only; its cut is outside the window) |
 
-The same alterations are unit tests of `eff_check.py` on small fixtures. The planted faults of §5 are unit tests of the map.
+`ctl_renewal_in_cut` needs a renewal inside the window; with the default lease (30 s, renewed every 10 s) a window of 20 commits holds several. A window with none makes that control the rig's error, never a pass. A renewal that lands between `commit/<N>` and its swap may not occur in a given run, so `ctl_first_refs_swap` is judged on the run only where one did (said in its line) and always in the fixtures.
+
+The same alterations are unit tests of `eff_check.py` on small fixtures, B1's and B2's controls included: a fixture with a renewal between `commit/<N>` and its swap, a refused swap, a refused renewal; a zdb listing with log-vdev DVAs and an image whose checksums pass only at the right offset. The planted faults of §5 are unit tests of the map.
 
 **Exit codes**, as the other rigs: 0, every pin PASS and every control CAUGHT (ratios INFO); 1, a pin FAIL or a control MISSED (a verdict); 2, the rig's own error; 64, a missing kernel feature.
 
 ## 9. Images, artifacts, order of work, open questions
 
-**Images and jobs.** Matrix: `ubuntu-26.04` and `ubuntu-26.04-arm` × `autotrim` on and off, four jobs, each aging its own pool from the same seed. Triggers: by dispatch (inputs `images`, `autotrim`, `k`, `rate_mib`, `snap_s`, `daemon_ref`), and on a pull request that touches the harness's files (26.04 only, both arms). The workflow follows the house rules: `tests/lib/apt-fallback.sh` after checkout, and summary lines that say which lines rest on the kernel. Artifacts are named `eff-rig-<image>-autotrim-<on|off>`: `put-log.tsv.gz`, `cuts.tsv`, `map-<N>.tsv.gz`, `zdb-<N>.txt.gz`, `churn.tsv`, the status reads, `results.tsv`, and the daemon's log.
+**Images and jobs.** Matrix: `ubuntu-26.04` and `ubuntu-26.04-arm` × `autotrim` on and off, four jobs, each aging its own pool from the same seed. Triggers: by dispatch (inputs `images`, `autotrim`, `k`, `rate_mib`, `snap_s`, `vol_gib`, `verify_all`, `probe`, `daemon_ref`), and on a pull request that touches the harness's files (26.04 only, both arms). The workflow follows the house rules: `tests/lib/apt-fallback.sh` after checkout, and summary lines that say which lines rest on the kernel. Artifacts are named `eff-rig-<image>-autotrim-<on|off>`: `put-log.tsv.gz`, `refs-bodies.tar.gz`, `cuts.tsv`, `map-<N>.tsv.gz`, `zdb-<N>.txt.gz`, `churn.tsv`, the status reads, `results.tsv`, and the daemon's log.
 
 **Order of work, test-first** (size in lines of code plus tests):
 
 | Step | What | Size |
 |---|---|---|
-| 1 | `get --commit` (§4): tests, then the code | ~120 + 150 |
+| 1 | `get --commit` (§4) and `decode-refs` (§3): tests, then the code | ~170 + 200 |
 | 2 | `map --commit` (§5): tests with the planted faults, then the code | ~250 + 300 |
-| 3 | `put_count.py` (§3) and `test_put_count.py`, against a fake upstream: plain, `aws-chunked`, chunked, keep-alive, `100-continue`, a client abort mid-body, an upstream 500 | ~300 + 250 |
+| 3 | `put_count.py` (§3) and `test_put_count.py`, against a fake upstream: plain, `aws-chunked`, chunked, keep-alive, `100-continue`, `Host` kept, a client abort mid-body, an upstream 500, the refs bodies kept, `--abort-put` and `--refuse-put` | ~350 + 300 |
 | 4 | `churn.py` and `test_churn.py`: seeded repeatability, the op mix, the fill band, the rate limit | ~250 + 150 |
-| 5 | `eff_check.py` and `test_eff_check.py`: attribution, the sweep, every pin and control on fixtures | ~450 + 450 |
-| 6 | `eff-record.sh` (shellcheck clean, `test_eff_record.sh` for its argument and disk checks), the workflow; one dispatch on 26.04, then all four | ~450 + 150 |
+| 5 | `eff_check.py` and `test_eff_check.py`: the refs classes, attribution, the vdev filter and offset check, the sweep, every pin and control on fixtures | ~550 + 550 |
+| 6 | `eff-record.sh` (shellcheck clean, `test_eff_record.sh` for its argument and disk checks), the workflow; first the disk probe on both images (§2), then one dispatch on 26.04, then all four | ~450 + 150 |
 | 7 | The baseline: two dispatches per image on one runner each (with and without the proxy, §3), figures to the lead for the notes | runs only |
 
-Steps 1 and 2 touch only `bins/skyzfs-nodeb` (a rig tool). No product crate changes. Steps 3 to 6 are under `tests/` and `.github/workflows/`. Packaging: one pull request for steps 1 and 2, one for steps 3 to 6 **[Q-7]**.
+Two sub-packages, one pull request each **[Q-7]**: **M4.T0a**, the node B tools (steps 1 and 2: `get --commit`, `decode-refs`, `map --commit`), touches only `bins/skyzfs-nodeb` (a rig tool), with no product crate changed; **M4.T0b**, the rig (steps 3 to 6: the proxy, the generator, the judge, the recording and the workflow, under `tests/` and `.github/workflows/`), opened once M4.T0a has merged. Step 7's runs and figures go to the lead after M4.T0b merges.
 
-**Open questions for the lead** (none could be settled from the code):
+**The questions, as the vet answered them** (#296, comment 7727754997, and the lead's rulings):
 
-- **[Q-1]** A counting proxy (chosen above) or an in-process wrapper of `ObjectStore`? M4.1's counters, once built, count calls, so they will be checked against the proxy with the SDK's retried attempts as the expected difference.
-- **[Q-2]** Lease renewals are PUTs of the refs object, the same key as the head swap. The proxy counts them all in U as `refs`. Accept, or exclude renewals? Excluding them needs the in-process wrapper or a decode of the refs object's body.
-- **[Q-3]** What is "the seed's ratio"? The volume's first commit on a fresh sparse volume is nearly empty. A whole cut of the aged pool needs a start that begins a new state on an aged volume, and which start does that (if any but `--acknowledge-failure` after a failure) is not established here.
-- **[Q-4]** Is "allocated" as zdb's traversal from uberblock N, held equal to the space maps by zdb's leak check, acceptable for "the blocks that zdb's space maps show allocated"?
-- **[Q-5]** The workload's parameters (6 MiB/s, a snapshot every 5 s with 12 kept, files of 4 KiB to 8 MiB, incompressible data, log device present, default trim batch). Is this the load criterion 1 is judged on, or does the owner want another (postgres, as in the benchmark)?
-- **[Q-6]** A gang block makes the read-back a rig error, as in the every-copy check. On an aged pool at 70% this is unlikely but possible. Is that acceptable, or should L count gang headers and members?
-- **[Q-7]** Two pull requests (the node B tools, then the rig), or one?
-- **[Q-8]** Is "K consecutive cuts" K consecutive commits, with replaced and abandoned cuts folded into the next commit's map and their bytes in its U?
-- **[Q-9]** Ubuntu 24.04 is out of M4.T0 (its zdb is 2.2). Whether the arm64 runner has the 30 GiB this needs is to be found in step 6. If it does not, the pool shrinks and the summary says so.
+- **[Q-1]** The proxy, accepted. U is in decoded bytes, with wire bytes in their own column; `Host` is forwarded unchanged. The match with M4.1's counters is exact while `put_sdk_interceptor` reads 1 (§3). The M4 note's wording at line 55 ("a test-only wrapper") is the lead's to amend.
+- **[Q-2]** Lease and publish PUTs are not in U. They are told apart by their bodies and shown beside U (§3), with `u_one_swap_per_commit` and two controls (§8).
+- **[Q-3]** The seed is the first commit of a new state on an image that already holds the aged pool. `ratio_seed` reads NOT MEASURED until coding says which start begins one (§7).
+- **[Q-4]** zdb's traversal, accepted with these conditions: no `-L` and the leak check passes; data-vdev DVAs only; ranges merged before the sweep; a leak only on the log vdev reported apart (§6).
+- **[Q-5]** Accepted as the baseline load, with its parameters in the summary. Postgres on an aged pool is M4.11's. Whether G6 judges on more than this load goes to the owner at G6.
+- **[Q-6]** A gang block stays the rig's error. The ganged count is recorded per commit, and the fix, if one is met, is reading the members (§6).
+- **[Q-7]** Two sub-packages, M4.T0a and M4.T0b (above).
+- **[Q-8]** Yes. K consecutive commits of one epoch, with the cuts taken reported beside K (§7).
+- **[Q-9]** 24.04 is out. The disk probe comes first, and a short image shrinks the pool on both (§2).
