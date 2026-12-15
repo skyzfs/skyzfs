@@ -1,76 +1,121 @@
 # M4.1 Metrics: plan
 
-Plan only, for the reviewer's vet before any code (`docs/skyzfs-m4-notes.md`, "M4.1 Metrics" and "How each criterion is shown", 1). Written 2026-12-15 against `main` at cabce476. Points marked **(check at code)** are assumptions to confirm before the first commit.
+Plan only, for the reviewer's vet before any code (`docs/skyzfs-m4-notes.md`, "M4.1 Metrics" and "How each criterion is shown", 1). Written 2026-12-15 against `main` at cabce476; revised after the vet of 0224facd (comment 7727524357) and the lead's rulings. Points marked **(check at code)** are assumptions to confirm before the first commit.
 
 ## What it is for
 
-Criterion 1 needs U, every byte the uploader PUT for a window of cuts, by kind, with the bytes of lost and abandoned attempts charged to the window. Until now U is taken from request sizes by a test-only wrapper (M4.T0). M4.1 counts the same bytes in the daemon, so the soak and many-pools rigs read a metrics endpoint and not the status file, and M4.T0's wrapper is the check on the counters.
+Criterion 1 needs U, every byte the uploader PUT *for the cuts of a window*, by kind, with the bytes of lost and abandoned attempts charged to the window. Until now U is taken from request sizes by a test-only wrapper (M4.T0). M4.1 counts the same bytes in the daemon, so the soak and many-pools rigs read a metrics endpoint and not the status file, and M4.T0's wrapper is the check on the counters.
 
 ## 1. The counters (all bytes)
 
-Counted at the one place every object leaves the daemon: a metering wrapper around `skynbd_store::ObjectStore` (`MeteredStore<S>`, a new type in `skynbd-store`, which delegates every call). It sees each `put` and `put_if` call with its data length, **per attempt**: a PUT that is retried is counted each time it is sent. It classifies the key by the layout in `skynbd_engine::keys` and `skynbd_refs::object_store::refs_key`:
+### Where, and who a PUT belongs to
+
+A metering wrapper, `MeteredStore<S>` (a new type in `skynbd-store`), around the `ObjectStore` the daemon builds in `connect` (`bins/skyzfsd/src/upload.rs`), **beneath** `ObjectRefStore::new`, so the engine's segment, node and commit PUTs, the refs row, the lease and the publishes all pass it (there is no multipart; conditional writes are `put_if`; nothing else in `serve` writes to the store). It overrides **every** trait method and delegates it, `put_if`, `get_versioned` and `list_with_mtime` included (their trait defaults return `Unsupported` or lose the mtime, so a missed one would silently break the refs and the lease).
+
+A time-scoped "ledger around each cut" would charge the wrong PUTs: the lease's renewal runs concurrently with a cut's step (`Uploader::keeping`), and publish steps alternate with the steps of a cut. So **each PUT is attributed by its caller, not by time**: the wrapper hands out *views* sharing one meter:
+
+- the **cut view**, tagged with the open cut's ledger, given to the engine of the cut that PUTs its segments, nodes, commit and refs row;
+- the **lease view** (take, renewal, release) given to the `Keeper`;
+- the **publish view** (publish transactions and retires, `Driver::step_publish`) given to the publishes.
+
+A PUT through the lease or publish view is **not part of a cut**. It is counted in its own bucket, **not in U** (the lead's ruling: Q1's "every byte the uploader PUT *for those cuts*"), and exposed separately. The commit's own CAS that loses a race with a renewal is the cut's (its cut view): it is a lost race of the cut (below).
+
+A PUT's size is **the bytes offered** (`data.len()` at the call), not bytes sent: a failed PUT's offered bytes are counted.
+
+### The kinds
+
+The wrapper classifies the key by `skynbd_engine::keys` and `skynbd_refs::object_store::refs_key`:
 
 | kind | key | note |
 |---|---|---|
-| `segment` | `.../seg/<id>` | the data segments |
+| `segment` | `.../seg/<id>` | data segments |
 | `node` | `.../node/<hash>` | tree nodes |
 | `commit` | `.../commit/<hash>` | the commit object |
-| `refs` | the refs row (`put_if` of `refs_key`) | replaced at every commit |
+| `refs` | `refs_key` (a `put_if`) | the row, replaced at every commit |
 | `other` | everything else (`sb/`, `snap/`, `obj/`, `emap/`, `base`, `index/`) | so the kinds sum to the total |
 
-The uploader marks a **cut ledger** around each cut: the bytes PUT by kind since the cut began. At the cut's end the ledger is charged to exactly one of three outcomes, so every PUT byte lands in one bucket:
+### The outcomes (the driver's own words)
 
-- **committed**: the cut's commit landed (the swap won);
-- **lost**: the attempt did not end in a commit: the cut died before its commit (`upload_cuts_lost`), a PUT failed and the cut was given up, or a PUT was sent again (the resent attempt's earlier copy is lost bytes);
-- **abandoned**: the cut was abandoned by the driver after PUTs had begun (mismatch, the copies' bound, a read or sync that failed).
+A cut's ledger is charged once, by the **driver's `Step`** when the cut ends, so the byte buckets agree with the counts the status already has:
 
-Also `abandoned_held_bytes`: the bytes of the abandoned cuts' content that were never sent (what the cut held), so a rig can tell a cut that cost nothing on the wire from one that cost its whole upload. The partition invariant, tested: `put_bytes_total = committed + lost + abandoned + in_flight`, where in flight is the open ledger.
+| bucket | the cut's `Step` | the status count it agrees with |
+|---|---|---|
+| **committed** | `Uploaded`, `UploadedNotHeld`, `Kept` | `upload_cuts` committed counts |
+| **lost_cut** | `Lost` (the copies' bound, a read or a sync that failed; the cut died before its commit) and `GaveUp` (a commit given up) | `upload_cuts_lost`, `upload_given_up` |
+| **abandoned** | `Mismatch`'s cuts (the only step that abandons) | `upload_abandoned_at_mismatch` |
 
-Counters are since the daemon's start, like the status's other counters; a restart resets them and the rig takes deltas from the metrics' `skyzfs_start_id` (the start token as a number) so it never differences across a restart. They are **not persisted**.
+**Repeats are tracked per key inside the ledger.** When a key is PUT again in one cut (a retry by the uploader's re-step), the earlier attempts of that key, and every `put_if` that lost its race (a CAS conflict), are **`lost_resent`**, *even when the cut commits*; the last attempt of the key goes to the cut's outcome. So a cut that retried a segment and then committed charges the earlier copy to `lost_resent` and the rest to `committed`. Each PUT byte lands in exactly one bucket.
+
+U (criterion 1) is `committed + lost_resent + lost_cut + abandoned + sdk_extra` over the window; **not_a_cut** is outside U and exposed beside it. `lost` is split in two so the criterion can still be read both ways (the lead's ruling): `lost_resent` is earlier copies and lost races, `lost_cut` is cuts that never commit.
+
+`abandoned_held_bytes`: for the cuts a `Mismatch` abandons, the bytes of their content that were never sent (a `Mismatch` abandons cuts that have nothing uploaded), taken from each held cut's size as the driver knows it when it abandons **(check at code: the size the store reports for a held cut)**. It is not a PUT counter and is not in U; it lets a rig tell an abandonment that cost nothing on the wire from one that cost its upload.
+
+### The SDK's retries (the bytes below the boundary)
+
+`S3Store` hands retries to the AWS SDK's standard retry mode, and `connect` sets no retry config, so the default of up to 3 attempts applies: one `put` call can send the body three times, and the wrapper sees one call. The plan **does not change the retry behaviour** (the lead's ruling). It counts the extra attempts **with an SDK interceptor** in `S3Store`'s client (the `read_before_transmit` hook of the operation's interceptor context, which sees each attempt and its body size) **(check at code; a spike test against a local server that fails the first attempt decides it in step 2's first commit)**. Its bytes are `put_bytes_sdk_extra` and belong in U. **If an interceptor is not feasible**, the plan states the gap: U is then bytes handed to the store, the SDK's sends may exceed it by up to 3x during an outage window, `put_sdk_interceptor` reads 0 and the rigs take the soak's outage windows as unmeasured for U; the criterion's harness (no store outage) is unaffected. Either way `put_sdk_interceptor` says which.
+
+### Restarts
+
+Counters are since the daemon's start. A restart resets them, and **bytes PUT between the last scrape and a `kill -9` are never recorded**, so a window that spans a kill cannot be measured from the counters; the rig keeps each window inside one start. Criterion 1's harness does not kill, and the soak's verdict rests on the store's contents, not on U. The start token (16 bytes, `START_LEN`) is a **label**, not a sample value. Persisting counters stays a later package.
+
+### The partition invariant, tested
+
+`put_bytes_total (all kinds) = committed + lost_resent + lost_cut + abandoned + not_a_cut + in_flight`, with in flight the bytes of open ledgers. The wrapper counts the total by kind; the ledger counts the buckets.
 
 ## 2. Status 28 -> 29
 
-Appended after version 28's last key (1816 bytes, `held_max` at 1808); nothing moves. **Version 29, `SKYZST29`, 1928 bytes**, 8 bytes each, little endian, 0 from a daemon before it and on a volume that does not upload:
+Appended after version 28's last key (1816 bytes, `held_max` at 1808); nothing moves. **Version 29, `SKYZST29`, 2008 bytes**, 8 bytes each, little endian, 0 from a daemon before it and on a volume that does not upload (24 fields after 1816):
 
 | offset | key |
 |---|---|
-| 1816, 1824, 1832, 1840, 1848 | `put_bytes_segment`, `put_bytes_node`, `put_bytes_commit`, `put_bytes_refs`, `put_bytes_other` (all attempts) |
-| 1856 | `put_bytes_committed` (the sum over committed cuts) |
-| 1864 | `put_bytes_lost` |
-| 1872 | `put_bytes_abandoned` |
-| 1880 | `abandoned_held_bytes` |
-| 1888, 1896, 1904, 1912 | `last_cut_bytes_segment`, `_node`, `_commit`, `_refs`: the last committed cut's bytes by kind (the per-cut figure the criterion's windows sum) |
-| 1920 | `last_cut`: its number (0 none yet) |
+| 1816 to 1848 | `put_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`: every offered byte by kind, all callers, all attempts |
+| 1856 to 1888 | `committed_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`: the committed cuts' bytes by kind (the per-kind U, without repeats) |
+| 1896 | `lost_resent_bytes` |
+| 1904 | `lost_cut_bytes` |
+| 1912 | `abandoned_bytes` |
+| 1920 | `not_a_cut_lease_bytes` |
+| 1928 | `not_a_cut_publish_bytes` |
+| 1936 | `abandoned_held_bytes` |
+| 1944 | `put_bytes_sdk_extra` |
+| 1952 | `put_sdk_interceptor` (1 where counted, else 0) |
+| 1960 | `last_cut`: the last committed cut's number (0 none yet) |
+| 1968 to 2000 | `last_cut_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`: **sampled** (see below) |
 
-Versions 24 to 28 still read (the new keys as 0), as 28 read 24 to 27; the agent's `hold.rs` reads 24 to 29; the printed status gains the keys after `held_max`; a version-29 reader of a version-28 file reads the same bytes it did. The pre-M4.1 `status/tests.rs` pattern: the layout, a round trip, each earlier version read, the magic and length refused otherwise. **(check at code)** that nothing else keys on the length 1816.
+The daemon's `status::decode` reads versions 8 to 28 today; **version 29 keeps all of them** (the new keys read 0 from an older file). The agent's `hold.rs` reads 24 to 28 and fails closed on an unknown version, so 29 is added there. 2008 is a length no version read now has, and no rig keys on 1816 **(check at code)**. Tests: the layout, a round trip, every earlier version read, the magic and length refused otherwise, the printed status.
+
+**Windows are differences of cumulative counters.** Criterion 1's K-cut windows take two looks and subtract the cumulative `committed_bytes_*`, `lost_*`, `abandoned_bytes` and `put_bytes_sdk_extra`, in the same snapshot as `uploaded`, `lost` and `abandoned_at_mismatch`, as the status file's own rule says ("a reader takes the difference of two looks"). `last_cut` and `last_cut_bytes_*` are **sampled** (at the status interval or the scrape) and miss cuts that commit faster than that; they are for a person reading one look, never for a window.
 
 ## 3. The Prometheus text endpoint
 
 Text exposition format 0.0.4, `GET /metrics` only, read-only (any other path or method: 404 or 405). Off by default.
 
-- **Daemon:** `skyzfsd serve --metrics-listen ADDR` (loopback only: a non-loopback address is refused, exit 2) or `--metrics-socket PATH` (Unix socket, mode 0600 in the volume's run directory by default). One listener per daemon; the volume is a label.
-- **Agent:** `skyzfs-agent run --metrics-listen ADDR | --metrics-socket PATH`, the agent's own counters: the rounds run and the last round's exit, publishes under way, whether a scrub pass-through is told, the agent's last failure note **(check at code: take only what the engine already holds)**. The agent does not relay the daemon's metrics; a rig scrapes both.
-- **Source:** the daemon renders from the **same snapshot struct** the status file is written from, taken from an `Arc` the queue's thread replaces at each status write, so the endpoint reads no lock the I/O path takes, runs on its own thread, and cannot show what the status does not. No new dependency: a small HTTP/1.0 responder on `std::net` / `std::os::unix::net`, bounded (one request at a time, 2 s read limit, a request over 4 KiB refused).
-- **Names:** `skyzfs_<status key>` with the label `volume="<name>"`. Counters (since start, only rising) are `..._total`; gauges and states keep the key. Text keys (`upload_why`, `upload_last_error`, the reasons) are **not** exposed as values; an enumeration (`upload_state`, `upload_rule`, `upload_checked`, `cache_hold`) is exposed as its number plus `skyzfs_<key>_info{...,value="<said word>"} 1`. A table in `status.rs` says for every key: counter, gauge, enumeration or text, so a new key cannot be added without saying.
-- **The new keys** are `skyzfs_put_bytes_total{kind="segment|node|commit|refs|other"}`, `skyzfs_put_bytes_outcome_total{outcome="committed|lost|abandoned"}`, `skyzfs_abandoned_held_bytes_total`, `skyzfs_last_cut_bytes{kind=...}`, `skyzfs_last_cut`.
-- **Existing status keys** appear **unchanged**: same value, same unit, name mapped by the rule above, so the rigs that parse the status file and those that scrape agree key for key. A test holds every numeric key of a status the daemon wrote to its metric, one by one.
+- **Daemon:** `skyzfsd serve --metrics-listen IP:PORT` (an **IP literal only**, no name lookup, **loopback only**: anything else is refused, exit 2) or `--metrics-socket PATH` (a Unix socket, mode 0600, in the volume's run directory by default). One listener per daemon; the volume is a label.
+- **Agent:** `skyzfs-agent run --metrics-listen ... | --metrics-socket ...`, with the agent's own **numeric** state only: the rounds run, the last round's exit code, publishes under way, whether a scrub pass-through is told **(check at code: take only what the engine already holds)**. Text such as the last failure note is not a value and is not exposed. The agent does not relay the daemon's metrics; a rig scrapes both.
+- **Source:** the daemon renders from the **same snapshot struct** the status file is written from. The snapshot's `Arc` is replaced by the status-publishing thread (`Board::publish`), so the endpoint reads no lock the I/O path takes, runs on its own thread, and cannot show what the status does not. No new dependency: a small HTTP/1.0 responder on `std::net` and `std::os::unix::net`, one request at a time, a **2 s read limit and a write limit** (a stalled scraper is dropped), a request over 4 KiB refused.
+- **Names:** `skyzfs_<status key>` with the label `volume="<name>"` and no other label except where a table below says. Counters (since start, only rising) are `..._total`; gauges and states keep the key. Text keys (`upload_why`, `upload_last_error`, the reasons) are **not** exposed as values; an enumeration (`upload_state`, `upload_rule`, `upload_checked`, `cache_hold`) is exposed as its number plus `skyzfs_<key>_info{volume=...,value="<said word>"} 1`. A table in `status.rs` says for every key: counter, gauge, enumeration or text, so a new key cannot be added without saying.
+- **The start token** is `skyzfs_start_info{volume=...,start="<hex>"} 1`, a label.
+- **The new keys:** `skyzfs_put_bytes_total{kind=...}`, `skyzfs_committed_bytes_total{kind=...}`, `skyzfs_lost_bytes_total{reason="resent|cut"}`, `skyzfs_abandoned_bytes_total`, `skyzfs_not_a_cut_bytes_total{source="lease|publish"}`, `skyzfs_abandoned_held_bytes_total`, `skyzfs_put_bytes_sdk_extra_total`, `skyzfs_put_sdk_interceptor`, and the gauges `skyzfs_last_cut`, `skyzfs_last_cut_bytes{kind=...}`.
+- **Existing status keys** appear **unchanged**: same value and unit, the name by the rule above. A test holds every numeric key of a status the daemon wrote to its metric, one by one.
 
 ## 4. Tests first
 
-1. The metering wrapper: each key's kind (a table over `keys.rs` and `refs_key`, including a key of no known prefix -> `other`); a failed PUT and a retried PUT each counted per attempt; reads, lists and deletes counted as nothing. Plant: classify by length; count only the first attempt.
-2. The ledger and the partition: a committed cut, a cut lost before its commit, an abandoned cut (each of its causes), a retried PUT; `total = committed + lost + abandoned + in_flight` after each; `last_cut_*` equals the committed cut's ledger. Plant: a lost cut charged as committed; an abandoned cut's bytes dropped.
-3. The counters against an independent count: the daemon's counters equal the byte sum a test-only recording store sees, on a run with a retry, a lost cut and an abandonment (the check M4.T0's wrapper gives the rigs).
-4. Status 29: layout, round trip, versions 24 to 28 read, other magics and lengths refused; the printed status.
-5. The endpoint: the exposition parses (a minimal parser in the test, labels and `# TYPE` lines); every numeric status key present with its value; `/metrics` only; loopback-only refusal; the socket's mode; a slow or oversized request is cut off and the I/O path is not blocked (a test holds a scrape open while requests run). Plant: a key missing from the table; a text key exposed as a value.
-6. The agent's endpoint, on its fake clock and fakes.
-7. Kernel rigs, not here: M4.T0's wrapper next to the counters on a real cut sequence (testing).
+1. **The wrapper:** each key's kind (a table over `keys.rs` and `refs_key`, a key of no known prefix -> `other`); a failed PUT's offered bytes counted; reads, lists, deletes and `exists` count nothing; **`skynbd-store`'s conformance cases run through the wrapper** (so `put_if`, `get_versioned`, `list_with_mtime` are delegated); the wrapper built in `connect` beneath `ObjectRefStore::new`. Plants: classify by length; skip delegating `put_if`.
+2. **Attribution (B1):** a lease renewal and a publish step falling inside a cut's steps are counted in their own buckets, never in the cut's; between cuts they still land in a bucket; the cut view's ledger and the others' are separate. Plant: **ledger by time window** (a renewal inside a cut charged to the cut).
+3. **Outcomes (B2):** one cut per `Step` (`Uploaded`, `UploadedNotHeld`, `Kept` -> committed; `Lost`, `GaveUp` -> `lost_cut`; `Mismatch` -> abandoned), each with its bytes equal to the status counts it agrees with; a retried segment and a lost `put_if` race inside a cut that commits: the earlier copy and the race in `lost_resent`, the rest committed; the partition holds after each. Plants: a bound or read failure charged to abandoned; the earlier copy charged to committed.
+4. **The counters against an independent count:** the daemon's counters equal the byte sum a test-only recording store sees on a run with a retry, a lost cut, an abandonment, a renewal and a publish (the check M4.T0's wrapper gives the rigs).
+5. **The SDK (B3):** the interceptor spike: a local server that fails the first attempt of a PUT; `put_bytes_sdk_extra` equals the extra body bytes and `put_sdk_interceptor` is 1; if not feasible, the test pins the fallback (the flag 0 and the stated gap). Plant: the extra attempts dropped.
+6. **Status 29:** as in section 2; versions 8 to 28 decode; the agent reads 24 to 29 and refuses an unknown one.
+7. **The endpoint:** the exposition parses (a minimal parser in the test, labels and `# TYPE` lines); every numeric status key present with its value, by the table; `/metrics` only; an IP literal only, non-loopback refused; the socket's mode; a slow reader and a stalled writer cut off with the I/O path not blocked (a scrape held open while requests run); text keys not exposed as values; the start token a label. Plants: a key missing from the table; a text key exposed as a value.
+8. **The agent's endpoint**, on its fake clock and fakes.
+9. **Kernel rigs, not here:** M4.T0's wrapper next to the counters on a real cut sequence (testing).
 
 ## 5. Out of scope
 
-Garbage collection and discard tracking; any change to what is uploaded; persisting counters across a restart; the agent relaying the daemon's metrics; authentication beyond loopback and the socket's mode; tracing.
+Garbage collection and discard tracking; any change to what is uploaded or to the retry behaviour; persisting counters across a restart; the agent relaying the daemon's metrics; authentication beyond loopback and the socket's mode; tracing.
 
-## 6. For the lead
+## 6. Rulings applied
 
-- Counting at the `ObjectStore` boundary means PUTs by any code path are seen, the refs row included, without touching the engine. The cost is that the uploader must tell the wrapper which cut a PUT belongs to (a ledger passed by handle). The alternative, counting in the engine's commit path, misses the refs row and the retries, so the plan does not take it.
-- "Lost" includes a resent PUT's earlier copy. If criterion 1 should charge only cuts that never commit, say so and `lost` splits in two.
-- Counters reset at a restart; the rig differences by `start_id`. If soak needs totals across restarts, that is a persisted file and a later package.
+- **Boundary:** the `ObjectStore` boundary, in `connect` beneath `ObjectRefStore` (the vet: it sees every PUT a serve makes), with attribution by caller (B1) and an SDK interceptor below it (B3).
+- **Lost** is split in two: `lost_resent` (earlier copies and lost CAS races, including in cuts that commit) and `lost_cut` (`Step::Lost` and `GaveUp`). U charges both.
+- **PUTs that belong to no cut** (lease, publishes) are exposed, not in U.
+- **Reset at restart** is acceptable; bytes between the last scrape and a `kill -9` are unrecorded and a window must stay inside one start.
