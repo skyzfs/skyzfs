@@ -128,3 +128,11 @@ Garbage collection and discard tracking; any change to what is uploaded or to th
 - **Lost** is split in two: `lost_resent` (earlier copies and lost CAS races, including in cuts that commit) and `lost_cut` (`Step::Lost` and `GaveUp`). U charges both.
 - **PUTs that belong to no cut** (lease, publishes) are exposed, not in U.
 - **Reset at restart** is acceptable; bytes between the last scrape and a `kill -9` are unrecorded and a window must stay inside one start.
+
+## 7. Where the code departed (M4.1 part A)
+
+- **The SDK's tag** is not a per-operation config override: each view has its own `S3Store` client, its interceptor fixed to that view (`S3Store::counting_resends`), three clients per serve. `put_sdk_interceptor` is 1.
+- **`abandoned_held_bytes` is 0.** The "check at code" found no size: the driver reaches the store through `Local`, whose `abandon_all` answers cut numbers only, and no call reports a held cut's size. The field is written 0 and so documented in `status.rs`; filling it needs a new call through the queued desk.
+- **The classifier** is `skynbd_engine::keys::kind_of`, handed to `Meter::new`: `skynbd-store` cannot depend on the engine.
+- **Outcomes not in §1's table:** `FoundCommitted` is committed; an error at a check stage (a slice the engine refused) is `lost_cut`; every other step at a check closes as abandoned with 0 bytes.
+- **The test `a_magic_at_another_versions_length_is_an_error`** gains `(SKYZST29, 2016)` in its array (§2 said unchanged), so that 29 is held against every other length too; nothing else in it changed.

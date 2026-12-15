@@ -1,0 +1,227 @@
+use super::*;
+use crate::{conformance, FaultOp, FaultStore, MemoryStore};
+
+/// A classifier for these tests, by the engine's names. The table over
+/// the engine's own key functions and `refs_key` is
+/// `skynbd_engine::keys`'s test.
+fn kind(key: &str) -> KeyKind {
+    if key.contains("/seg/") {
+        KeyKind::Segment
+    } else if key.contains("/node/") {
+        KeyKind::Node
+    } else if key.contains("/commit/") {
+        KeyKind::Commit
+    } else if key.ends_with("/refs") {
+        KeyKind::Refs
+    } else {
+        KeyKind::Other
+    }
+}
+
+fn bytes(n: usize) -> Bytes {
+    Bytes::from(vec![7u8; n])
+}
+
+/// The partition holds in `f`: every byte offered is in one bucket.
+fn partitioned(f: &Figures) {
+    assert_eq!(f.put_total(), f.partitioned(), "{f:?}");
+}
+
+/// Through every view, the store answers as the store beneath it: the
+/// conformance cases, the conditional ones (`put_if`, `get_versioned`)
+/// included, pass through the wrapper.
+///
+/// Plant: `put_if` (or `get_versioned`) not delegated, the trait's
+/// default left in place: the conditional cases fail with `Unsupported`.
+#[tokio::test]
+async fn the_conformance_cases_pass_through_every_view() {
+    for view in [View::Cut, View::Lease, View::Publish] {
+        let meter = Meter::new(kind);
+        let store = meter.view(MemoryStore::new(), view);
+        conformance::exercise_object_store(&store).await;
+        conformance::exercise_conditional_store(&store).await;
+        partitioned(&meter.figures());
+    }
+}
+
+/// `list_with_mtime` is delegated: the mtime of the store beneath, not
+/// the trait's default `None`.
+///
+/// Plant: `list_with_mtime` not delegated: the mtime reads `None`.
+#[tokio::test]
+async fn list_with_mtime_keeps_the_mtime() {
+    let meter = Meter::new(kind);
+    let store = meter.view(MemoryStore::new(), View::Cut);
+    store.put("v/seg/a", bytes(3)).await.expect("put");
+    let listed = store.list_with_mtime("v/").await.expect("list");
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].1.is_some(), "{listed:?}");
+}
+
+/// A key's kind is told by its name, never by its size: a large refs
+/// object, a small segment and a node of a segment's size each land in
+/// their own kind.
+///
+/// Plant: the kind told by the length (a large object taken for a
+/// segment): the refs bytes land in `segment`.
+#[tokio::test]
+async fn the_kind_is_the_keys() {
+    let meter = Meter::new(kind);
+    let store = meter.view(MemoryStore::new(), View::Cut);
+    store.put("v/seg/a", bytes(10)).await.expect("put");
+    store.put("v/node/b", bytes(8 << 20)).await.expect("put");
+    store.put("v/commit/c", bytes(300)).await.expect("put");
+    store
+        .put_if("v/refs", bytes(1 << 20), Precondition::IfNoneMatch)
+        .await
+        .expect("put_if");
+    store.put("v/sb/0", bytes(5)).await.expect("put");
+    let f = meter.figures();
+    assert_eq!(f.put_bytes, [10, 8 << 20, 300, 1 << 20, 5]);
+    partitioned(&f);
+}
+
+/// A PUT that fails is counted with its offered bytes; reads, lists,
+/// deletes and `exists` count nothing.
+///
+/// Plants: the bytes counted only on success; a GET counted.
+#[tokio::test]
+async fn a_failed_put_counts_and_a_read_does_not() {
+    let meter = Meter::new(kind);
+    let faults = FaultStore::new(MemoryStore::new());
+    let store = meter.view(faults.clone(), View::Cut);
+    store.put("v/seg/a", bytes(100)).await.expect("put");
+    faults.arm(FaultOp::Put, "", 0).await;
+    assert!(store.put("v/seg/b", bytes(40)).await.is_err());
+    assert!(store
+        .put_if("v/refs", bytes(9), Precondition::IfNoneMatch)
+        .await
+        .is_err());
+    faults.disarm().await;
+    let before = meter.figures();
+    assert_eq!(before.put_bytes, [140, 0, 0, 9, 0]);
+    store.get("v/seg/a", None).await.expect("get");
+    store.get("v/seg/a", Some(0..10)).await.expect("range");
+    store.exists("v/seg/a").await.expect("exists");
+    store.list("v/").await.expect("list");
+    store.list_with_mtime("v/").await.expect("list");
+    let _ = store.get_versioned("v/seg/a").await;
+    store.delete("v/seg/a").await.expect("delete");
+    assert_eq!(meter.figures(), before);
+    partitioned(&before);
+}
+
+/// The ledger of an attempt: a key PUT again charges its earlier copy to
+/// `lost_resent` and its last to the outcome, a `put_if` that lost its
+/// race is `lost_resent` even in a committed cut, and the ledger is
+/// empty after the close, whatever the outcome.
+///
+/// Plants: every copy charged to the outcome (the earlier copy in
+/// `committed`); a lost race left out of `lost_resent` (charged to the
+/// outcome as the key's last copy); the ledger not emptied at the close.
+#[tokio::test]
+async fn a_ledger_charges_repeats_and_races_to_lost_resent() {
+    let meter = Meter::new(kind);
+    let store = meter.view(MemoryStore::new(), View::Cut);
+    store.put("v/seg/a", bytes(100)).await.expect("put");
+    // The uploader's re-step PUTs it again.
+    store.put("v/seg/a", bytes(100)).await.expect("put again");
+    store.put("v/node/n", bytes(30)).await.expect("put");
+    store
+        .put_if("v/refs", bytes(50), Precondition::IfNoneMatch)
+        .await
+        .expect("the row");
+    // Another writer got there first: the race is lost.
+    let lost = store
+        .put_if("v/refs", bytes(51), Precondition::IfNoneMatch)
+        .await;
+    assert!(matches!(lost, Err(StoreError::PreconditionFailed(_))));
+    let open = meter.figures();
+    assert_eq!(open.in_flight, 331);
+    partitioned(&open);
+    meter.close(Outcome::Committed { cut: Some(4) });
+    let f = meter.figures();
+    assert_eq!(f.in_flight, 0);
+    assert_eq!(f.committed, [100, 30, 0, 50, 0]);
+    assert_eq!(f.lost_resent, 100 + 51);
+    assert_eq!((f.lost_cut, f.abandoned), (0, 0));
+    assert_eq!((f.last_cut, f.last_cut_bytes), (4, [100, 30, 0, 50, 0]));
+    partitioned(&f);
+
+    // The next attempt ends before its commit: its last copies are
+    // `lost_cut`, and the last cut stays.
+    store.put("v/seg/b", bytes(20)).await.expect("put");
+    store.put("v/seg/b", bytes(20)).await.expect("put again");
+    store.put("v/commit/c", bytes(7)).await.expect("put");
+    meter.close(Outcome::LostCut);
+    let f = meter.figures();
+    assert_eq!(f.in_flight, 0);
+    assert_eq!(f.lost_cut, 27);
+    assert_eq!(f.lost_resent, 151 + 20);
+    assert_eq!(f.committed, [100, 30, 0, 50, 0]);
+    assert_eq!(f.last_cut, 4);
+    partitioned(&f);
+
+    // A mismatch: whatever was open is abandoned (0 in the driver).
+    store.put("v/seg/c", bytes(3)).await.expect("put");
+    meter.close(Outcome::Abandoned);
+    let f = meter.figures();
+    assert_eq!((f.abandoned, f.in_flight), (3, 0));
+    partitioned(&f);
+
+    // A cut found committed: committed, not the last cut.
+    meter.close(Outcome::Committed { cut: None });
+    assert_eq!(meter.figures().last_cut, 4);
+}
+
+/// The lease's and the publishes' PUTs are counted in their own
+/// buckets, never in the open ledger, whenever they fall: here between
+/// two PUTs of a cut's attempt.
+///
+/// Plant: every view charged to the open ledger (attribution by time):
+/// the renewal's bytes land in `committed`.
+#[tokio::test]
+async fn the_lease_and_the_publishes_are_not_in_the_ledger() {
+    let meter = Meter::new(kind);
+    let objects = MemoryStore::new();
+    let cut = meter.view(objects.clone(), View::Cut);
+    let lease = meter.view(objects.clone(), View::Lease);
+    let publish = meter.view(objects, View::Publish);
+    cut.put("v/seg/a", bytes(100)).await.expect("put");
+    lease
+        .put_if("v/refs", bytes(60), Precondition::IfNoneMatch)
+        .await
+        .expect("the lease");
+    publish.put("v/snap/t", bytes(25)).await.expect("manifest");
+    let lost = lease
+        .put_if("v/refs", bytes(61), Precondition::IfNoneMatch)
+        .await;
+    assert!(lost.is_err(), "a lease's lost race is the lease's");
+    cut.put("v/commit/c", bytes(9)).await.expect("put");
+    assert_eq!(meter.figures().in_flight, 109);
+    meter.close(Outcome::Committed { cut: Some(1) });
+    let f = meter.figures();
+    assert_eq!(f.committed, [100, 0, 9, 0, 0]);
+    assert_eq!(f.lost_resent, 0);
+    assert_eq!(f.not_a_cut_lease, 121);
+    assert_eq!(f.not_a_cut_publish, 25);
+    assert_eq!(f.put_bytes, [100, 0, 9, 121, 25]);
+    partitioned(&f);
+}
+
+/// The SDK's resends and the held cuts abandoned are counted beside the
+/// partition, not in it.
+#[test]
+fn resends_and_held_bytes_are_outside_the_partition() {
+    let meter = Meter::new(kind);
+    meter.sdk_resent(true, 10);
+    meter.sdk_resent(false, 4);
+    meter.abandoned_held(4096);
+    meter.sdk_counting(SdkCounting::Tagged);
+    let f = meter.figures();
+    assert_eq!((f.sdk_extra_cut, f.sdk_extra_not_a_cut), (10, 4));
+    assert_eq!(f.abandoned_held, 4096);
+    assert_eq!(f.sdk_counting.code(), 1);
+    assert_eq!(f.put_total(), 0);
+    partitioned(&f);
+}

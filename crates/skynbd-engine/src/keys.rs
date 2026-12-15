@@ -1,5 +1,6 @@
 //! S3 key scheme (design §5.1). All keys live under `skynbd/v1/{vol}/`.
 
+use skynbd_store::KeyKind;
 use skynbd_types::{NodeHash, SegmentId, VolumeId};
 
 pub const PREFIX: &str = "skynbd/v1";
@@ -67,9 +68,71 @@ pub fn vol_index_prefix() -> String {
     format!("{PREFIX}/index/vol/")
 }
 
+/// What `key` holds, by its name (M4.1, the bytes PUT by kind): a
+/// volume's [`segment`], [`node`] or [`commit`], its refs object
+/// (`skynbd_refs::refs_key`), or anything else. Given to
+/// `skynbd_store::Meter::new`, which cannot see this crate.
+pub fn kind_of(key: &str) -> KeyKind {
+    let Some(rest) = key
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return KeyKind::Other;
+    };
+    // The volume's part, then what lies under it.
+    let Some((_, under)) = rest.split_once('/') else {
+        return KeyKind::Other;
+    };
+    if under.starts_with("seg/") {
+        KeyKind::Segment
+    } else if under.starts_with("node/") {
+        KeyKind::Node
+    } else if under.starts_with("commit/") {
+        KeyKind::Commit
+    } else if under == "refs" {
+        KeyKind::Refs
+    } else {
+        KeyKind::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each key the engine and the refs object write has its kind, and
+    /// a key of no known place is `other` (M4.1, test 1).
+    ///
+    /// Plants: `refs` matched as a prefix (a key under the volume named
+    /// `refs...` taken for the row); the volume's part not skipped (no
+    /// key read as a segment).
+    #[test]
+    fn each_key_has_its_kind() {
+        let vol = VolumeId(ulid::Ulid::from_parts(1, 2));
+        let seg = SegmentId(ulid::Ulid::from_parts(3, 4));
+        let snap = skynbd_types::SnapId(ulid::Ulid::from_parts(5, 6));
+        for (key, kind) in [
+            (segment(vol, seg), KeyKind::Segment),
+            (node(vol, &[0xAB; 32]), KeyKind::Node),
+            (commit(vol, &[1; 32]), KeyKind::Commit),
+            (skynbd_refs::refs_key(vol), KeyKind::Refs),
+            (superblock(vol, 0), KeyKind::Other),
+            (snapshot(vol, snap), KeyKind::Other),
+            (clone_base(vol), KeyKind::Other),
+            (cas_object(vol, &[2; 32]), KeyKind::Other),
+            (emap(vol, &[3; 32]), KeyKind::Other),
+            (vol_index("seg"), KeyKind::Other),
+            (format!("{}refsx", volume_prefix(vol)), KeyKind::Other),
+            (
+                format!("{}skyzfs/manifest/t", volume_prefix(vol)),
+                KeyKind::Other,
+            ),
+            ("seg/a".to_string(), KeyKind::Other),
+            ("elsewhere/v/seg/a".to_string(), KeyKind::Other),
+        ] {
+            assert_eq!(kind_of(&key), kind, "{key}");
+        }
+    }
 
     #[test]
     fn keys_are_stable_and_prefixed() {

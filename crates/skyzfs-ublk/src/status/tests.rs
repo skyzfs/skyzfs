@@ -180,6 +180,26 @@ fn sample_upload() -> UploadShown {
         holder: Text::new("node-a"),
         last_error: Text::new("object storage: gone"),
         publish: Some(sample_publish()),
+        bytes: Some(sample_put_bytes()),
+    }
+}
+
+/// The bytes PUT (M4.1), with every field set apart.
+fn sample_put_bytes() -> PutBytesShown {
+    PutBytesShown {
+        put: [200, 201, 202, 203, 204],
+        committed: [205, 206, 207, 208, 209],
+        lost_resent: 210,
+        lost_cut: 211,
+        abandoned: 212,
+        not_a_cut_lease: 213,
+        not_a_cut_publish: 214,
+        abandoned_held: 215,
+        sdk_extra_cut: 216,
+        sdk_extra_not_a_cut: 217,
+        sdk_interceptor: 1,
+        last_cut: 218,
+        last_cut_bytes: [219, 220, 221, 222, 223],
     }
 }
 
@@ -211,8 +231,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 1816);
-    assert_eq!(&bytes[..8], b"SKYZST28");
+    assert_eq!(bytes.len(), 2016);
+    assert_eq!(&bytes[..8], b"SKYZST29");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -352,6 +372,11 @@ fn the_file_has_the_documented_layout() {
         (1800, 131),
         (1808, 125),
     ]);
+    // The twenty-ninth version's (M4.1): the bytes PUT.
+    fields.extend((0..10).map(|i| (1816 + 8 * i, 200 + i as u64)));
+    fields.extend((0..8).map(|i| (1896 + 8 * i, 210 + i as u64)));
+    fields.extend([(1960, 1), (1968, 218)]);
+    fields.extend((0..5).map(|i| (1976 + 8 * i, 219 + i as u64)));
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
     }
@@ -547,7 +572,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 21] = [
+    let versions: [(&[u8; 8], usize); 22] = [
+        (b"SKYZST29", 2016),
         (b"SKYZST28", 1816),
         (b"SKYZST27", 1760),
         (b"SKYZST26", 1704),
@@ -798,6 +824,7 @@ fn without_hydration(status: &mut Status) {
 /// fetches' bytes (M3.9's preparation) and the most requests held at
 /// once.
 fn without_m39_prep(status: &mut Status) {
+    without_put_bytes(status);
     status.counters.in_flight_max = 0;
     if let Some(cache) = &mut status.shown.cache {
         cache.enospc_passed = 0;
@@ -806,6 +833,75 @@ fn without_m39_prep(status: &mut Status) {
         cache.held_longest_ms = 0;
         cache.fetching_bytes = 0;
         cache.fetching_bytes_max = 0;
+    }
+}
+
+/// What a file of the twenty-eighth version does not say: the bytes PUT
+/// (M4.1), which read as none, so that `status` prints none of their
+/// keys.
+fn without_put_bytes(status: &mut Status) {
+    if let Some(upload) = &mut status.shown.upload {
+        upload.bytes = None;
+    }
+}
+
+/// A file of the twenty-eighth version (1816 bytes, `SKYZST28`): this
+/// version's fields up to the most requests held at once, at the same
+/// places.
+fn twenty_eighth_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..1816].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST28");
+    bytes
+}
+
+/// A file of the twenty-eighth version is still read, every field at
+/// its place, with no bytes PUT, and `status` prints none of their keys;
+/// the twenty-ninth (M4.1) carries them at 1816 to 2008 and `status`
+/// prints the twenty-five right after `held_max`, in the file's order.
+///
+/// Mutants: the bytes read from past a file of the twenty-eighth
+/// version; a key printed for it; a key printed at another place; two
+/// fields swapped in the file; the version written as 28.
+#[test]
+fn a_file_of_the_twenty_eighth_version_is_read_with_no_bytes_put() {
+    let read = decode(&twenty_eighth_file()).expect("a status");
+    let mut expected = sample();
+    expected.version = 28;
+    without_put_bytes(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "status_version"), Some("28"));
+    assert_eq!(value(&lines, "held_max"), Some("125"));
+    for key in PUT_BYTES_KEYS {
+        assert_eq!(value(&lines, key), None, "{key}");
+    }
+
+    let bytes = encode(&sample());
+    assert_eq!((bytes.len(), &bytes[..8]), (2016, &b"SKYZST29"[..]));
+    let twenty_ninth = decode(&bytes).expect("a status");
+    assert_eq!(twenty_ninth, sample());
+    let lines = lines_of(&twenty_ninth);
+    assert_eq!(value(&lines, "status_version"), Some("29"));
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    let said = [
+        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217,
+        1, 218, 219, 220, 221, 222, 223,
+    ];
+    assert_eq!(PUT_BYTES_KEYS.len(), said.len());
+    let mut before = at("held_max");
+    for (key, said) in PUT_BYTES_KEYS.iter().zip(said) {
+        assert_eq!(value(&lines, key), Some(said.to_string().as_str()), "{key}");
+        assert_eq!(at(key), before + 1, "{key}");
+        before = at(key);
     }
 }
 
@@ -859,10 +955,13 @@ fn a_file_of_the_twenty_seventh_version_is_read_with_no_m39_fields() {
         assert_eq!(value(&lines, key), Some("0"), "{key}");
     }
 
-    let bytes = encode(&sample());
+    let bytes = twenty_eighth_file();
     assert_eq!((bytes.len(), &bytes[..8]), (1816, &b"SKYZST28"[..]));
     let twenty_eighth = decode(&bytes).expect("a status");
-    assert_eq!(twenty_eighth, sample());
+    let mut expected = sample();
+    expected.version = 28;
+    without_put_bytes(&mut expected);
+    assert_eq!(twenty_eighth, expected);
     let lines = lines_of(&twenty_eighth);
     assert_eq!(value(&lines, "status_version"), Some("28"));
     let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
@@ -1135,7 +1234,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
     );
 
     let current = decode(&encode(&sample())).expect("a status");
-    assert_eq!(current.version, 28);
+    assert_eq!(current.version, 29);
     let lines = lines_of(&current);
     let keys: Vec<&str> = lines
         .iter()
@@ -2747,6 +2846,31 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "refused",
             "held",
             "held_max",
+            "put_bytes_segment",
+            "put_bytes_node",
+            "put_bytes_commit",
+            "put_bytes_refs",
+            "put_bytes_other",
+            "committed_bytes_segment",
+            "committed_bytes_node",
+            "committed_bytes_commit",
+            "committed_bytes_refs",
+            "committed_bytes_other",
+            "lost_resent_bytes",
+            "lost_cut_bytes",
+            "abandoned_bytes",
+            "not_a_cut_lease_bytes",
+            "not_a_cut_publish_bytes",
+            "abandoned_held_bytes",
+            "put_bytes_sdk_extra_cut",
+            "put_bytes_sdk_extra_not_a_cut",
+            "put_sdk_interceptor",
+            "last_cut",
+            "last_cut_bytes_segment",
+            "last_cut_bytes_node",
+            "last_cut_bytes_commit",
+            "last_cut_bytes_refs",
+            "last_cut_bytes_other",
             "commands_aborted",
             "commands_failed",
             "last_command_failure",
@@ -3291,7 +3415,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_eighth = encode(&sample()).to_vec();
+    let mut twenty_ninth = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -3314,6 +3438,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("26", b"SKYZST26"),
         ("27", b"SKYZST27"),
         ("28", b"SKYZST28"),
+        ("29", b"SKYZST29"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3336,7 +3461,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "25" => twenty_fifth_file(),
             "26" => twenty_sixth_file(),
             "27" => twenty_seventh_file(),
-            _ => std::mem::take(&mut twenty_eighth),
+            "28" => twenty_eighth_file(),
+            _ => std::mem::take(&mut twenty_ninth),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -3351,7 +3477,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 28);
+    assert_eq!(VERSION, 29);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

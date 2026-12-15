@@ -8,6 +8,11 @@
 //! head and the cut's row together. A publish (M2.5) PUTs the manifests
 //! and makes one transaction of its own on the same refs, and a retire
 //! (M2.7b) deletes what a publish made there.
+//!
+//! The publishes and retires go through a store and refs of their own
+//! where the daemon gives them ([`EngineRemote::publishing_through`],
+//! M4.1): its meter's publish view, so that their PUTs are not counted
+//! as the cut's. The engine's are the cut view's.
 
 use skynbd_engine::{Engine, EngineConfig, EngineError};
 use skynbd_format::{Codec, CommitKind, SnapKind, SnapshotManifest};
@@ -237,22 +242,41 @@ pub trait Remote {
 pub struct EngineRemote<S, R> {
     store: S,
     refs: R,
+    /// The store and refs the publishes and retires go through: `store`
+    /// and `refs` unless [`EngineRemote::publishing_through`] gave others.
+    publish_store: S,
+    publish_refs: R,
     vol: VolumeId,
     cfg: EngineConfig,
     engine: Option<Engine<S, R>>,
 }
 
-impl<S, R> EngineRemote<S, R> {
-    /// The volume `vol` in `store`, its refs in `refs`. Nothing is read
-    /// until the first [`Remote::observe`].
+impl<S: Clone, R: Clone> EngineRemote<S, R> {
+    /// The volume `vol` in `store`, its refs in `refs`, for the engine
+    /// and the publishes alike. Nothing is read until the first
+    /// [`Remote::observe`].
     pub fn new(store: S, refs: R, vol: VolumeId, cfg: EngineConfig) -> Self {
         Self {
+            publish_store: store.clone(),
+            publish_refs: refs.clone(),
             store,
             refs,
             vol,
             cfg,
             engine: None,
         }
+    }
+}
+
+impl<S, R> EngineRemote<S, R> {
+    /// The remote, its publishes and retires (their manifests, their
+    /// transactions, their lookups) going through `store` and `refs`,
+    /// and the engine's cuts through those it was made with (M4.1: the
+    /// meter's publish view and its cut view).
+    pub fn publishing_through(mut self, store: S, refs: R) -> Self {
+        self.publish_store = store;
+        self.publish_refs = refs;
+        self
     }
 
     /// The engine, where one is open.
@@ -274,9 +298,9 @@ impl<S, R: RefStore> EngineRemote<S, R> {
         commit: CommitHash,
     ) -> Result<Vec<String>, RemoteError> {
         let mut holding = Vec::new();
-        for holder in self.refs.pins(self.vol, ref_name).await? {
+        for holder in self.publish_refs.pins(self.vol, ref_name).await? {
             let row = self
-                .refs
+                .publish_refs
                 .meta_get(self.vol, &pin_row_key(name, &holder))
                 .await?;
             let pinned = row.as_deref().and_then(decode_pin_row);
@@ -378,7 +402,7 @@ where
     }
 
     async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {
-        Ok(crate::look::find(&self.refs, self.vol, name).await?)
+        Ok(crate::look::find(&self.publish_refs, self.vol, name).await?)
     }
 
     async fn publish(
@@ -390,7 +414,7 @@ where
         // The manifests first, as `Engine::snapshot_create` PUTs its own
         // before the ref: a ref never names a snapshot whose manifest is
         // missing. A death between them leaves garbage, no ref.
-        self.store
+        self.publish_store
             .put(
                 &manifest_key(self.vol, snapshot.snap),
                 snapshot.manifest.to_vec().into(),
@@ -408,7 +432,7 @@ where
         let encoded = manifest
             .encode()
             .map_err(|e| RemoteError::Volume(format!("the snapshot's manifest: {e}")))?;
-        self.store
+        self.publish_store
             .put(
                 &skynbd_engine::keys::snapshot(self.vol, snapshot.snap),
                 encoded.into(),
@@ -425,7 +449,7 @@ where
                 value: snapshot.row.encode(),
             },
         ];
-        match self.refs.transact(self.vol, ops).await? {
+        match self.publish_refs.transact(self.vol, ops).await? {
             TxnOutcome::Committed => Ok(()),
             TxnOutcome::Conflict { .. } => Err(RemoteError::Conflict),
         }
@@ -433,7 +457,7 @@ where
 
     async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError> {
         let ref_name = snap_ref(name);
-        let mut current = self.refs.get(self.vol, &ref_name).await?;
+        let mut current = self.publish_refs.get(self.vol, &ref_name).await?;
         for _ in 0..RETIRE_TRIES {
             let Some(value) = current else {
                 return Ok(Retired::Gone);
@@ -455,14 +479,18 @@ where
                     key: snap_row_key(name),
                 },
             ];
-            let outcome = self.refs.transact(self.vol, ops).await.map_err(|e| {
-                match RemoteError::from(e) {
-                    // `LeaseLost` with no holder, which the engine maps
-                    // to a conflict: not `snap/T` moving.
-                    RemoteError::Conflict => RemoteError::Volume(NO_LEASE_ROW.into()),
-                    other => other,
-                }
-            })?;
+            let outcome = self
+                .publish_refs
+                .transact(self.vol, ops)
+                .await
+                .map_err(|e| {
+                    match RemoteError::from(e) {
+                        // `LeaseLost` with no holder, which the engine maps
+                        // to a conflict: not `snap/T` moving.
+                        RemoteError::Conflict => RemoteError::Volume(NO_LEASE_ROW.into()),
+                        other => other,
+                    }
+                })?;
             match outcome {
                 TxnOutcome::Committed => return Ok(Retired::Retired),
                 TxnOutcome::Conflict { actual, .. } => current = actual,

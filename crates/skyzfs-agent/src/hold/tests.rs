@@ -92,11 +92,11 @@ fn the_fields_are_read_where_the_daemon_writes_them() {
     );
 }
 
-/// The twenty-fourth to the twenty-sixth versions are read at the same
+/// The twenty-fourth to the twenty-ninth versions are read at the same
 /// places; earlier ones are no status; a file of another length, a
-/// foreign magic or a later version is an error. Mutants: v24 or v25 not
-/// read (v26 is what the daemon writes), an earlier version read as an
-/// error, a later one as no status, the length not checked.
+/// foreign magic or a later version is an error. Mutants: v24 to v28
+/// not read (v29 is what the daemon writes), an earlier version read as
+/// an error, a later one as no status, the length not checked.
 #[test]
 fn only_the_versions_with_the_fields_are_read() {
     let bytes = written(Some(CacheShown {
@@ -126,7 +126,10 @@ fn only_the_versions_with_the_fields_are_read() {
     let mut v27 = bytes[..1760].to_vec();
     v27[..8].copy_from_slice(b"SKYZST27");
     assert_eq!(decode(&v27), Ok(held));
-    assert_eq!((bytes.len(), &bytes[..8]), (1816, &b"SKYZST28"[..]));
+    let mut v28 = bytes[..1816].to_vec();
+    v28[..8].copy_from_slice(b"SKYZST28");
+    assert_eq!(decode(&v28), Ok(held));
+    assert_eq!((bytes.len(), &bytes[..8]), (2016, &b"SKYZST29"[..]));
     assert_eq!(decode(&bytes), Ok(held));
     for magic in [b"SKYZSTA8", b"SKYZSTA9", b"SKYZST10", b"SKYZST23"] {
         let mut old = vec![0u8; 1472];
@@ -134,18 +137,21 @@ fn only_the_versions_with_the_fields_are_read() {
         assert_eq!(decode(&old), Ok(None), "{magic:?}");
     }
     let mut later = bytes.clone();
-    later[..8].copy_from_slice(b"SKYZST29");
+    later[..8].copy_from_slice(b"SKYZST30");
     let mut foreign = bytes.clone();
     foreign[..8].copy_from_slice(b"NOTMINE!");
     let mut short = bytes.clone();
     short.pop();
     let mut v24_long = bytes.clone();
     v24_long[..8].copy_from_slice(b"SKYZST24");
+    let mut v28_long = bytes.clone();
+    v28_long[..8].copy_from_slice(b"SKYZST28");
     for bad in [
         later,
         foreign,
         short,
         v24_long,
+        v28_long,
         b"SKYZ".to_vec(),
         Vec::new(),
     ] {

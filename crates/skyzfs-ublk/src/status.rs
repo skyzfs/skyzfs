@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 1816
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2016
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,8 +18,28 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-eighth version (M3.9's preparation). It
-//! adds, after the twenty-seventh's fields, at the end of a `cache`
+//! This is the file's twenty-ninth version (M4.1, the bytes PUT;
+//! `docs/skyzfs-m4-metrics-plan.md` §2). It adds, after the
+//! twenty-eighth's last field (`held_max`, 1808), twenty-five counters
+//! of 8 bytes from 1816 to 2016: the bytes offered to object storage by
+//! kind (`put_bytes_*`), the committed cuts' bytes by kind
+//! (`committed_bytes_*`), the bytes of earlier copies and lost races
+//! (`lost_resent_bytes`), of attempts that ended before their commit
+//! (`lost_cut_bytes`) and of attempts abandoned (`abandoned_bytes`, 0 in
+//! the driver as built: a tripwire), the lease's and the publishes' bytes
+//! (`not_a_cut_*`), the held cuts' bytes abandoned (`abandoned_held_bytes`,
+//! 0 in this build: see its row), the SDK's resends (`put_bytes_sdk_extra_*`)
+//! and how they are counted (`put_sdk_interceptor`), and, sampled, the
+//! last committed cut and its bytes (`last_cut`, `last_cut_bytes_*`).
+//! Nothing is dropped or moved. The length is 2016, not 2008: the ninth
+//! version (`SKYZSTA9`) is 2008 bytes and is still read, and the decoder
+//! matches on the magic and the length together. The twenty-eighth
+//! (`SKYZST28`, 1816 bytes) and every version back to the eighth are
+//! still read, with the twenty-five as absent, and `status` prints their
+//! lines (after `held_max`) only for a file of this version. A volume that
+//! does not upload writes them as 0.
+//!
+//! The twenty-eighth version (M3.9's preparation) added, after the twenty-seventh's fields, at the end of a `cache`
 //! volume's part, the blocks a fill that met ENOSPC passed through
 //! (`cache_enospc_passed`, offset 1760) and the reads answered from
 //! them, the kernel's (`cache_enospc_reads`, 1768) and the channel's
@@ -29,7 +49,7 @@
 //! now and the most at once (`cache_fetching_bytes`, 1792,
 //! `cache_fetching_bytes_max`, 1800); and after the part, the most
 //! requests fetched and not committed at once (`held_max`, 1808, the
-//! pump's, beside `held` at 104). Nothing is dropped or moved. The
+//! pump's, beside `held` at 104). Nothing was dropped or moved. The
 //! twenty-seventh (`SKYZST27`, 1760 bytes), the twenty-sixth, the
 //! twenty-fifth and the twenty-fourth are still read, with the seven
 //! as 0, and `status` prints the six `cache_` lines as 0 for them and
@@ -206,7 +226,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST28` |
+//! | 0 | 8 | magic `SKYZST29` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -310,10 +330,24 @@
 //! | 1792 | 8 | `cache_fetching_bytes`: the bytes of the fetches under way now (a read's miss and its read-ahead, a channel's read, hydration's walk); each becomes a fill of at most as many bytes when it ends |
 //! | 1800 | 8 | `cache_fetching_bytes_max`: the most bytes of fetches under way at once since this daemon started serving |
 //! | 1808 | 8 | `held_max`: the most requests fetched and not committed at once since this daemon started serving (`held` is the count now): at most the depth (offset 14), and at the depth every tag was taken at some instant. 0 in a file of the twenty-seventh version or before, which has no such line |
+//! | 1816 | 40 | the bytes offered to object storage since this daemon started serving, by the key's kind: `put_bytes_segment`, `put_bytes_node`, `put_bytes_commit`, `put_bytes_refs` (the refs object, rewritten at each commit and each lease write) and `put_bytes_other` (everything else: superblock, manifests, snapshots). Every `put` and conditional `put` of every caller (the cuts, the lease, the publishes) and every attempt the uploader made, a failed one included, its body's length at the call (M4.1). From the twenty-ninth version on; the fields from here to 2016 are 0 on a volume that does not upload |
+//! | 1856 | 40 | the committed cuts' bytes by kind, without repeats: `committed_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`. For each key a committed attempt PUT, its last copy. Charged when the step that ends the attempt is taken (`Uploaded`, `UploadedNotHeld`, `Kept`, a cut found committed, and a stop after the commit landed) |
+//! | 1896 | 8 | `lost_resent_bytes`: the earlier copies of a key PUT again within one attempt of a cut (the uploader's re-step), and the conditional PUTs of a cut that lost their race, whatever the attempt's end |
+//! | 1904 | 8 | `lost_cut_bytes`: the last copies of the attempts that ended before their commit: a cut lost (`upload_cuts_lost`), a commit given up (`upload_given_up`), and a stop before the swap (which no count of the uploader's says) |
+//! | 1912 | 8 | `abandoned_bytes`: the last copies of the attempts a mismatch ended. No attempt PUTs before its check, so this is 0: a value above 0 is a defect of the counting or of the driver's order, not a measurement |
+//! | 1920 | 8 | `not_a_cut_lease_bytes`: the lease's PUTs (take, renewals, release); not part of a cut |
+//! | 1928 | 8 | `not_a_cut_publish_bytes`: the publishes' and retires' PUTs; not part of a cut |
+//! | 1936 | 8 | `abandoned_held_bytes`: the bytes of the held cuts a mismatch abandoned, never sent. 0 in this build: the store reports no size for a held cut (M4.1 part A's notes) |
+//! | 1944 | 8 | `put_bytes_sdk_extra_cut`: the bodies the AWS SDK sent again below the store for a cut's PUT (attempts after the first of one call). Not in `put_bytes_*` |
+//! | 1952 | 8 | `put_bytes_sdk_extra_not_a_cut`: the same for the lease's and the publishes' PUTs |
+//! | 1960 | 8 | `put_sdk_interceptor`: how the SDK's resends are counted: 0 not counted (the two fields above stay 0, and the SDK may have sent up to three times what the store was handed); 1 counted and told apart by caller; 2 counted and not told apart (every resend in `put_bytes_sdk_extra_cut`, an upper bound). Any other value is read as "not said" |
+//! | 1968 | 8 | `last_cut`: the last cut this daemon's uploader committed, its number in its cut state; 0 before the first. Sampled: a cut committed and followed by another between two writes of the file is never seen here |
+//! | 1976 | 40 | that cut's committed bytes by kind: `last_cut_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`. Sampled, as `last_cut` |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
-//! difference of two looks for a window; a longest time is of the whole
+//! difference of two looks for a window (the bytes too, but `last_cut`
+//! and `last_cut_bytes_*`, which are sampled); a longest time is of the whole
 //! time served and has no difference. What each number means exactly
 //! is at [`PumpTiming`].
 //!
@@ -361,13 +395,25 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST28";
+const MAGIC: &[u8; 8] = b"SKYZST29";
 /// The version this crate writes.
-pub const VERSION: u32 = 28;
-const LEN: usize = 1816;
+pub const VERSION: u32 = 29;
+const LEN: usize = 2016;
 
-/// Where the most requests in flight at once lies (version 28): after
-/// the `cache` part.
+/// Where the bytes PUT begin (version 29): after `held_max`,
+/// [`PUT_BYTES_FIELDS`] fields of 8 bytes, in the order of
+/// [`put_bytes_fields`].
+const PUT_BYTES_AT: usize = 1816;
+/// The fields of the bytes PUT.
+const PUT_BYTES_FIELDS: usize = 25;
+
+/// The twenty-eighth version, still read: up to `held_max`, at the same
+/// places, without the bytes PUT.
+const TWENTY_EIGHTH_MAGIC: &[u8; 8] = b"SKYZST28";
+const TWENTY_EIGHTH_LEN: usize = 1816;
+
+/// Where the most requests in flight at once lies (from version 28):
+/// after the `cache` part.
 const HELD_MAX_AT: usize = 1808;
 
 /// The twenty-seventh version, still read: up to hydration's last, at
@@ -1055,7 +1101,124 @@ pub struct UploadShown {
     /// The publishes (M2.5-2). `None` in a file of a version before the
     /// eighteenth.
     pub publish: Option<PublishShown>,
+    /// The bytes PUT (M4.1). `None` in a file of a version before the
+    /// twenty-ninth.
+    pub bytes: Option<PutBytesShown>,
 }
+
+/// The kinds the bytes PUT are split by, as the status names them.
+pub const PUT_KINDS: [&str; 5] = ["segment", "node", "commit", "refs", "other"];
+
+/// The bytes the daemon PUT to object storage since it started serving,
+/// as the status file says them (M4.1, version 29; the table in the
+/// [module docs](self)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PutBytesShown {
+    /// Every byte offered, by kind ([`PUT_KINDS`]).
+    pub put: [u64; 5],
+    /// The committed cuts' bytes, by kind, without repeats.
+    pub committed: [u64; 5],
+    /// Earlier copies and lost races.
+    pub lost_resent: u64,
+    /// The attempts that ended before their commit.
+    pub lost_cut: u64,
+    /// The attempts a mismatch ended: 0 (a tripwire).
+    pub abandoned: u64,
+    /// The lease's PUTs.
+    pub not_a_cut_lease: u64,
+    /// The publishes' and retires' PUTs.
+    pub not_a_cut_publish: u64,
+    /// The held cuts abandoned, never sent: 0 in this build.
+    pub abandoned_held: u64,
+    /// The SDK's resends of a cut's PUTs.
+    pub sdk_extra_cut: u64,
+    /// The SDK's resends of the lease's and the publishes' PUTs.
+    pub sdk_extra_not_a_cut: u64,
+    /// How the SDK's resends are counted: 0 not, 1 tagged, 2 untagged.
+    pub sdk_interceptor: u64,
+    /// The last cut committed; 0 before the first. Sampled.
+    pub last_cut: u64,
+    /// Its committed bytes, by kind. Sampled.
+    pub last_cut_bytes: [u64; 5],
+}
+
+/// The bytes PUT as the file holds them, in its order.
+fn put_bytes_fields(b: &PutBytesShown) -> [u64; PUT_BYTES_FIELDS] {
+    let mut fields = [0u64; PUT_BYTES_FIELDS];
+    let rest = [
+        b.lost_resent,
+        b.lost_cut,
+        b.abandoned,
+        b.not_a_cut_lease,
+        b.not_a_cut_publish,
+        b.abandoned_held,
+        b.sdk_extra_cut,
+        b.sdk_extra_not_a_cut,
+        b.sdk_interceptor,
+        b.last_cut,
+    ];
+    for (field, value) in fields.iter_mut().zip(
+        b.put
+            .iter()
+            .chain(&b.committed)
+            .chain(&rest)
+            .chain(&b.last_cut_bytes),
+    ) {
+        *field = *value;
+    }
+    fields
+}
+
+/// The bytes PUT from the file's fields, in the order of
+/// [`put_bytes_fields`].
+fn put_bytes_of(f: &[u64; PUT_BYTES_FIELDS]) -> PutBytesShown {
+    let kinds = |at: usize| -> [u64; 5] { std::array::from_fn(|i| f[at + i]) };
+    PutBytesShown {
+        put: kinds(0),
+        committed: kinds(5),
+        lost_resent: f[10],
+        lost_cut: f[11],
+        abandoned: f[12],
+        not_a_cut_lease: f[13],
+        not_a_cut_publish: f[14],
+        abandoned_held: f[15],
+        sdk_extra_cut: f[16],
+        sdk_extra_not_a_cut: f[17],
+        sdk_interceptor: f[18],
+        last_cut: f[19],
+        last_cut_bytes: kinds(20),
+    }
+}
+
+/// What `status` prints of the bytes PUT, in the order of
+/// [`put_bytes_fields`].
+const PUT_BYTES_KEYS: [&str; PUT_BYTES_FIELDS] = [
+    "put_bytes_segment",
+    "put_bytes_node",
+    "put_bytes_commit",
+    "put_bytes_refs",
+    "put_bytes_other",
+    "committed_bytes_segment",
+    "committed_bytes_node",
+    "committed_bytes_commit",
+    "committed_bytes_refs",
+    "committed_bytes_other",
+    "lost_resent_bytes",
+    "lost_cut_bytes",
+    "abandoned_bytes",
+    "not_a_cut_lease_bytes",
+    "not_a_cut_publish_bytes",
+    "abandoned_held_bytes",
+    "put_bytes_sdk_extra_cut",
+    "put_bytes_sdk_extra_not_a_cut",
+    "put_sdk_interceptor",
+    "last_cut",
+    "last_cut_bytes_segment",
+    "last_cut_bytes_node",
+    "last_cut_bytes_commit",
+    "last_cut_bytes_refs",
+    "last_cut_bytes_other",
+];
 
 /// The publishes since the daemon started serving, as the status file
 /// says them (M2.5-2).
@@ -1644,6 +1807,11 @@ fn encode(status: &Status) -> [u8; LEN] {
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
     bytes[HELD_MAX_AT..HELD_MAX_AT + 8].copy_from_slice(&c.in_flight_max.to_le_bytes());
+    let put = put_bytes_fields(&upload.bytes.unwrap_or_default());
+    for (i, field) in put.iter().enumerate() {
+        let at = PUT_BYTES_AT + 8 * i;
+        bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
+    }
     bytes
 }
 
@@ -1775,6 +1943,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        29
+    } else if is(TWENTY_EIGHTH_LEN, TWENTY_EIGHTH_MAGIC) {
         28
     } else if is(TWENTY_SEVENTH_LEN, TWENTY_SEVENTH_MAGIC) {
         27
@@ -1940,6 +2110,8 @@ fn decode(bytes: &[u8]) -> Option<Status> {
                     other: field(1432),
                 }),
             }),
+            bytes: (version >= 29)
+                .then(|| put_bytes_of(&std::array::from_fn(|i| field(PUT_BYTES_AT + 8 * i)))),
         });
         let channel = (version >= 18).then(|| ChannelShown {
             state: ChannelStateShown::of(field(1376)),
@@ -2634,6 +2806,13 @@ pub fn report(
         // The most held at once: only from a file that holds it.
         if s.version >= 28 {
             lines.push(("held_max", c.in_flight_max.to_string()));
+        }
+        // The bytes PUT (M4.1): only from a file that holds them, every
+        // key whether or not the daemon uploads.
+        if let Some(bytes) = s.shown.upload.and_then(|upload| upload.bytes) {
+            for (key, value) in PUT_BYTES_KEYS.iter().zip(put_bytes_fields(&bytes)) {
+                lines.push((key, value.to_string()));
+            }
         }
         // The commands the driver ended otherwise than OK: only from a
         // file that holds them, so that a file of an older version

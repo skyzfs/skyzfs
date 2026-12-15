@@ -2132,6 +2132,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 rewound,
                 inbox,
                 told,
+                // `begin` gives the meter of its views.
+                meter: None,
             };
             // The channel looks snapshots up in the volume's place.
             let remote = begun.remote().clone();

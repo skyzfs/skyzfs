@@ -9,7 +9,7 @@ repository.workspace = true
 [features]
 # S3 backend (aws-sdk-s3). Off by default to keep the inner dev loop fast;
 # CI enables it and runs the conformance suite against MinIO.
-s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
+s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-runtime-api"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -18,6 +18,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 aws-sdk-s3 = { version = "1", optional = true }
 aws-config = { version = "1", optional = true }
+# The SDK's interceptor reads the attempt and the operation from the
+# config bag (`RequestAttempts`, `Metadata`), which the SDK does not
+# re-export (M4.1, the resends counted).
+aws-smithy-runtime-api = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
