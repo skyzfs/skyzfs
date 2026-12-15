@@ -30,12 +30,14 @@ Read these before changing anything:
 ## Sessions and branches
 
 Four long-lived sessions work on this project. Each pushes only to its
-own branch, and every work package reaches `zfs-topology` through a pull
-request.
+own branch, and every work package reaches `main` through a pull
+request. Until 2026-12-15 the integration branch was `zfs-topology`; it was
+merged into `main` that day (skyzfs/skyzfs#290) and is kept only as history:
+nobody pushes to it or opens a pull request into it any more.
 
 | Session | Role | Branch |
 |---|---|---|
-| skyzfs lead | Plans work packages, merges pull requests, owns `docs/skyzfs-design.md` and `docs/skyzfs-impl-notes.md` | `zfs-topology` (integration) |
+| skyzfs lead | Plans work packages, merges pull requests, owns `docs/skyzfs-design.md` and `docs/skyzfs-impl-notes.md` | `main` (integration and release) |
 | skyzfs coding | Implements work packages | `skyzfs-coding` |
 | skyzfs testing | CI, test rigs and benchmarks, and running them | `skyzfs-testing` |
 | skyzfs review | Reviews pull requests and posts its findings on them. Does not change product code | none |
@@ -54,17 +56,17 @@ request.
 The user asked for this: a pull request is reviewed automatically by
 Codex, and other people can take part.
 
-1. **Start** from the tip of `origin/zfs-topology`. If your last pull
+1. **Start** from the tip of `origin/main`. If your last pull
    request has merged, restart your branch there:
-   `git fetch origin zfs-topology && git checkout -B <branch> origin/zfs-topology`,
+   `git fetch origin main && git checkout -B <branch> origin/main`,
    then push with `--force-with-lease`. Never stack new work on merged
    history.
 2. **Open the pull request yourself** when the work package is ready
-   for review: your branch into `zfs-topology`, never into `main`. The
+   for review: your branch into `main`. The
    title starts with the work package id (`M1.1: ...`). The description
    follows `.github/pull_request_template.md`. GraphQL is not available
    in cloud sessions, so use the REST API:
-   `gh api repos/skyzfs/skyzfs/pulls -f title=... -f head=<branch> -f base=zfs-topology -F body=@file`.
+   `gh api repos/skyzfs/skyzfs/pulls -f title=... -f head=<branch> -f base=main -F body=@file`.
    Then ask the review session for a review, with the link, the head
    and what you want judged in particular, and send the lead a digest.
 3. **Review.** Codex reviews on its own. The review session posts its
@@ -87,7 +89,7 @@ Codex, and other people can take part.
    cannot push it.
 
 The lead's own changes to the design document, the implementation
-notes and this guide go straight to `zfs-topology`.
+notes and this guide go straight to `main`.
 
 **A design is vetted by review.** A change to `docs/skyzfs-design.md`, a
 design note (`docs/skyzfs-m3-notes.md`) or a decision (§10.1) is sent to
@@ -126,12 +128,12 @@ it and does not repeat it.
   on. If a session may not open pull requests or post on GitHub by its
   own standing instructions, it says so once and waits for the user.
 
-The design is also open for outside review as a documents-only pull
-request into `main`, from the branch `skyzfs-design-docs`
-(skyzfs/skyzfs#2). The lead copies `docs/skyzfs-design.md`,
-`docs/skyzfs-impl-notes.md` and `docs/skynbd-postgres-study.md` to that
-branch whenever they change and answers its comments. Nobody else pushes
-there, and the user decides when it merges.
+The design was first opened for outside review as a documents-only pull
+request into `main` (skyzfs/skyzfs#2, merged 2026-12-15). The documents
+are now on `main` with the code, and the repository is public: a change
+to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
+`docs/skynbd-postgres-study.md` goes in as any other, and the branch
+`skyzfs-design-docs` is no longer synced.
 
 ## Easy to miss
 
@@ -165,7 +167,7 @@ there, and the user decides when it merges.
 - **CI coverage.** `ci.yml`, `coverage.yml` and `e2e.yml` run on `main`
   and on every pull request, whatever its base. `skyzfs-ci.yml` runs
   shellcheck, fmt, clippy and the workspace tests on the pushes those
-  miss: a merge into `zfs-topology`, and a push to a `skyzfs-*` branch
+  miss: a push to a `skyzfs-*` branch
   that has no pull request open. On a `skyzfs-*` branch a newer push
   cancels the run of the older one, and a cold build takes over ten
   minutes, so let a run finish before pushing again when you need it
@@ -280,7 +282,7 @@ there, and the user decides when it merges.
   named `daemon-rig-<image>-<server>`. **The jobs build the pull
   request merged with its base as the base was when the pull request
   was last pushed**: after another pull request has merged, the daemon
-  they drove is not the one on `zfs-topology`, and the rig is dispatched
+  they drove is not the one on `main`, and the rig is dispatched
   there after the merge. A green run is not a verdict on a
   failure with a request held: that one pin is WAITING, and the
   summary says so. Check g (M1.T23) puts the volume's
@@ -520,7 +522,7 @@ there, and the user decides when it merges.
   killed**, and `timeout(1)` waits for such a child. Scripts that touch a
   pool after a failure use `lim` from `tests/lib/lim.sh`, with the
   command's output in files and not in a command substitution.
-- **The benchmark runs by dispatch only** on `zfs-topology` and
+- **The benchmark runs by dispatch only** on `main` and
   `skyzfs-*` branches: dispatch `topology-bench.yml` with the branch as
   the ref. A push no longer starts it there. On any other branch but
   `main`, a push that touches `topology-bench.sh`, `tests/lib/gnu-dd.sh`

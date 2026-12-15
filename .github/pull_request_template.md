@@ -1,4 +1,4 @@
-<!-- One pull request per work package, into zfs-topology. Title: "<id>: <what it adds>", for example "M1.1: skyzfs-blk, the block target contract". Write for a reviewer who has not followed the project. -->
+<!-- One pull request per work package, into main. Title: "<id>: <what it adds>", for example "M1.1: skyzfs-blk, the block target contract". Write for a reviewer who has not followed the project. -->
 
 ## Work package
 
