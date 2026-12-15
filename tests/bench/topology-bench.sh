@@ -350,6 +350,23 @@
 #                           sets both to another ref runs the agent built
 #                           from the job's commit beside that ref's
 #                           daemon. Set neither in an entry
+#   TB_SKZ_AGENT_RATE_EVERY_S=S
+#                           with TB_SKZ_AGENT=1 only (M4.T1a, the soak's
+#                           rate measurement): the agent's tick is S
+#                           seconds (a whole number from 1, the agent's
+#                           own least) and not 60. Such a row is not "a
+#                           snapshot every minute": agent_noise.py gives
+#                           it no verdict, as it does any tick but 60.
+#                           Every row with the agent says its rounds'
+#                           times, the ticks they skipped and the latest
+#                           start in the window, in the summary's table
+#                           "The agent's rounds", which judges nothing
+#   TB_SKZ_AGENT_TRACE=1    with a rate tick other than 60 only: the agent
+#                           is the test-hooks build (TB_SKZ_AGENT_HOOKS_BIN,
+#                           which the workflow builds from the same
+#                           commit) with --trace-points skz-agent.trace,
+#                           so that the table also gives how long each
+#                           `zfs snapshot -r` of a publish took
 #   TB_SKYZFSD_COPY_LIMIT_S=600
 #                           seconds for each of the two steps that put the
 #                           pool image on the daemon's device: the copy
@@ -496,6 +513,7 @@ for p in sorted(glob.glob(os.path.join(out, '**', '*.json'), recursive=True)):
     # rows ran in on their machine. None outside a sequence.
     d = os.path.basename(os.path.dirname(p))
     r['_seq'] = int(d) if d.isdigit() else None
+    r['_dir'] = os.path.dirname(p)
     runs.append(r)
 order = ['nocache', 'baseline', 'twovol', 'twovol-origin', 'twovol-hydrated', 'bcache', 'opencas',
          'zfs', 'zfs-plain', 'zfs-l2arc', 'zfs-slog', 'zfs-slog-l2arc', 'zfs-slog-rcache',
@@ -937,6 +955,42 @@ elif any(r.get('agent', {}).get('asked') for r in runs):
     import agent_noise
     print('\n'.join(agent_noise.render_job(agent_noise.judge_job(
         sorted(runs, key=lambda r: (r['_seq'] is None, r['_seq'] or 0))))))
+# M4.T1a, the soak's rate measurement: the agent's rounds in each row
+# that had it. Information: it judges nothing.
+rated = [r for r in runs if 'rounds' in r.get('agent', {})]
+if rated:
+    print("\n### The agent's rounds (M4.T1a; information, judges nothing)\n")
+    print('Over the window: `tick` is `--every-s`, `ticks` the window over the tick, `rounds` the rounds that '
+          'completed in it (a round line is stamped as its round ends), `begun` those that began a publish, `published` the `snap/` lines; `took` is each round\'s '
+          '`took_ms` (mean, median, 90th percentile, longest), `skipped` the sum of the ticks the rounds ran past, '
+          '`late` the longest `late_ms`; `in flight` the `took_ms` of the round still running at the window\'s end '
+          '(the first round stamped after it, begun before it), read from the log once the agent has ended; `none` '
+          'where the next round began after the end, `not read` where no round line came after the end; the other '
+          'figures leave it out; `takes` the `zfs snapshot -r` calls of the publishes begun in the window, '
+          'from the trace (`--trace-points`, TB_SKZ_AGENT_TRACE=1; n/a without it), ms.\n')
+    print('| workload | row | tick s | keep | ticks | rounds | failed | bound | begun | published | took mean | '
+          'took p50 | took p90 | took longest | skipped | late longest | in flight | takes | take mean | take longest | tps |')
+    print('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+    import agent_rate
+    for r in sorted(rated, key=lambda r: (r['_seq'] is None, r['_seq'] or 0)):
+        a = r['agent']
+        def g(k, f='.0f'):
+            v = a.get(k)
+            return 'n/a' if v is None else format(v, f)
+        # The row was written while the agent still ran: its round in
+        # flight is read again from the log, complete by now (Codex P2
+        # on #297).
+        log_ = os.path.join(r['_dir'], 'skz-agent.out')
+        if 'window' in r and os.path.exists(log_):
+            a['in_flight_at_end'], a['took_ms_in_flight_at_end'] = agent_rate.in_flight(log_, r['window']['end'])
+        flight = a.get('in_flight_at_end') or 'n/a'
+        flight = g('took_ms_in_flight_at_end', 'd') if flight == 'took' else flight
+        print(f"| {r['workload']} | {label(r)} | {a['every_s']} | {a['keep']} | {g('ticks_in_window', 'd')} | "
+              f"{a['rounds']} | {a['rounds_failed']} | {a['rounds_bound']} | {g('rounds_begun', 'd')} | "
+              f"{a['published']} | {g('took_ms_mean')} | {g('took_ms_p50')} | {g('took_ms_p90')} | "
+              f"{g('took_ms_max')} | {g('skipped', 'd')} | {g('late_ms_max')} | {flight} | "
+              f"{g('take_ms_n', 'd')} | "
+              f"{g('take_ms_mean')} | {g('take_ms_max')} | {r['tps'] or 0:.0f} |")
 # Snapshots during the window. Phases of one topology ran on the same
 # stack and machine, in the order listed, so `vs none` compares like
 # with like; rows of different topologies are different machines.
@@ -1156,12 +1210,46 @@ SKZ_AGENT=${TB_SKZ_AGENT:-}
 [ -z "$SKZ_AGENT" ] || [ "$SKZ_AGENT" = 1 ] || { echo "TB_SKZ_AGENT is 1 or unset, not: $SKZ_AGENT" >&2; exit 64; }
 SKZ_AGENT_KEEP=${TB_SKZ_AGENT_KEEP:-2}
 # The criterion's minute: the agent's tick, and what the row says of it
-# (review of #190, N7). Not a setting.
+# (review of #190, N7). This one variable feeds both `--every-s` and the
+# row's `every_s`, so the row always says the tick the agent ran at. A
+# rate row (TB_SKZ_AGENT_RATE_EVERY_S, below) changes it; what keeps such
+# a row out of the criterion is agent_noise.py, which gives NO VERDICT at
+# any tick but 60, and not the build: an untraced rate row runs the
+# release build, which takes `--every-s 1` as well.
 SKZ_AGENT_EVERY=60
+# M4.T1a, the soak's rate measurement (docs/skyzfs-m4-notes.md, "How
+# each criterion is shown", 2): the agent at another tick, for its
+# rounds' times only (TB_SKZ_AGENT_RATE_EVERY_S). A row at any tick but
+# 60 s is not "a snapshot every minute": tests/bench/agent_noise.py gives
+# it no verdict under (b), so the criterion's rows keep the minute.
+SKZ_AGENT_RATE_EVERY=${TB_SKZ_AGENT_RATE_EVERY_S:-}
+SKZ_AGENT_TRACE=${TB_SKZ_AGENT_TRACE:-}
+[ -z "$SKZ_AGENT_TRACE" ] || [ "$SKZ_AGENT_TRACE" = 1 ] || { echo "TB_SKZ_AGENT_TRACE is 1 or unset, not: $SKZ_AGENT_TRACE" >&2; exit 64; }
+SKZ_AGENT_HOOKS_BIN=${TB_SKZ_AGENT_HOOKS_BIN:-}
+skz_agent_rate() { # TB_SKZ_AGENT_RATE_EVERY_S -> SKZ_AGENT_EVERY; 1 and why on stderr
+    [ -n "${SKZ_AGENT_RATE_EVERY:-}" ] || return 0
+    # The agent's own least is 1 s (`--every-s`, a whole number from 1).
+    [[ $SKZ_AGENT_RATE_EVERY =~ ^[1-9][0-9]*$ ]] \
+        || { echo "TB_SKZ_AGENT_RATE_EVERY_S is a whole number of seconds from 1, not: $SKZ_AGENT_RATE_EVERY" >&2; return 1; }
+    SKZ_AGENT_EVERY=$SKZ_AGENT_RATE_EVERY
+}
+skz_agent_rate || exit 64
 [[ $SKZ_AGENT_KEEP =~ ^[1-9][0-9]*$ ]] || { echo "TB_SKZ_AGENT_KEEP is a count of names from 1, not: $SKZ_AGENT_KEEP" >&2; exit 64; }
 SKZ_AGENT_BIN=${TB_SKZ_AGENT_BIN:-}
 skz_agent_check() { # -> 0, or 1 and why on stderr
-    [ "$SKZ_AGENT" = 1 ] || return 0
+    if [ "$SKZ_AGENT" != 1 ]; then
+        [ -z "${SKZ_AGENT_RATE_EVERY:-}${SKZ_AGENT_TRACE:-}" ] \
+            || { echo "TB_SKZ_AGENT_RATE_EVERY_S and TB_SKZ_AGENT_TRACE need TB_SKZ_AGENT=1" >&2; return 1; }
+        return 0
+    fi
+    # The trace is a test-hooks build of the agent: never beside a row
+    # of the criterion's minute, which is judged as the release build.
+    if [ "${SKZ_AGENT_TRACE:-}" = 1 ]; then
+        [ "$SKZ_AGENT_EVERY" != 60 ] \
+            || { echo "TB_SKZ_AGENT_TRACE=1 is for a rate tick (TB_SKZ_AGENT_RATE_EVERY_S other than 60) only" >&2; return 1; }
+        { [ -n "${SKZ_AGENT_HOOKS_BIN:-}" ] && [ -x "$SKZ_AGENT_HOOKS_BIN" ]; } \
+            || { echo "TB_SKZ_AGENT_TRACE=1 needs TB_SKZ_AGENT_HOOKS_BIN, the agent built with its test hooks: '${SKZ_AGENT_HOOKS_BIN:-}' is not a program" >&2; return 1; }
+    fi
     [ "$SKZ_UPLOAD" = 1 ] || { echo "TB_SKZ_AGENT=1 needs TB_SKZ_UPLOAD=1: a publish lands only through an uploaded cut" >&2; return 1; }
     [ "$SNAP_MODES" = none ] || { echo "TB_SKZ_AGENT=1 and TB_SNAP_MODES=$SNAP_MODES: the row would take two kinds of snapshot" >&2; return 1; }
     { [ -n "$SKZ_AGENT_BIN" ] && [ -x "$SKZ_AGENT_BIN" ]; } \
@@ -2014,9 +2102,16 @@ skz_agent_start() { # once per stack, before the first warm-up
     mkdir -p "$SKZ_AGENT_DIR"
     # The tick is the criterion's minute, set and not the agent's default
     # (review of #190, G2).
-    echo "agent keep $SKZ_AGENT_KEEP every_s $SKZ_AGENT_EVERY build ${TB_SKZ_AGENT_REF:-not said}" >> "$OUT/$TOPO.skzinfo"
-    "$SKZ_AGENT_BIN" run --volume "$SKZ_DIR" --run "$SKZ_RUN" --device "$SKZ_DEV" --pool "$ZFS_POOL" \
-        --dir "$SKZ_AGENT_DIR" --keep "$SKZ_AGENT_KEEP" --every-s "$SKZ_AGENT_EVERY" \
+    # The rate measurement's trace (M4.T1a): each point of the engine,
+    # `take before` and `take after` among them, on CLOCK_MONOTONIC.
+    local bin=$SKZ_AGENT_BIN trace=()
+    if [ "${SKZ_AGENT_TRACE:-}" = 1 ]; then
+        bin=$SKZ_AGENT_HOOKS_BIN
+        trace=(--trace-points "$OUT/skz-agent.trace")
+    fi
+    echo "agent keep $SKZ_AGENT_KEEP every_s $SKZ_AGENT_EVERY build ${TB_SKZ_AGENT_REF:-not said}${trace[*]:+ trace 1}" >> "$OUT/$TOPO.skzinfo"
+    "$bin" run --volume "$SKZ_DIR" --run "$SKZ_RUN" --device "$SKZ_DEV" --pool "$ZFS_POOL" \
+        --dir "$SKZ_AGENT_DIR" --keep "$SKZ_AGENT_KEEP" --every-s "$SKZ_AGENT_EVERY" "${trace[@]}" \
         > >(skz_stamp >> "$OUT/skz-agent.out") 2> >(skz_stamp >> "$OUT/skz-agent.err") &
     SKZ_AGENT_PID=$!
     # Its first round runs at once (705 ms at rest on the check run): the
@@ -3057,7 +3152,7 @@ run_workload() { # topology workload [snapshot mode]
     # daemon), whatever the knob says.
     case $topo in zfs-loop|zfs-ublk|zfs-skyzfsd) i=0 ;; *) i=$ORIGIN_DELAY_MS ;; esac
     TB_ROW_SLOWED="$([ -z "$SKZ_UP" ] || { [ "$SYSCALLS" != 1 ] || printf 'TB_SYSCALLS '; [ "$PERF_RECORD" != 1 ] || printf 'TB_PERF_RECORD'; })" \
-    TB_ROW_MEM_LIMIT="$MEM_LIMIT" TB_ROW_AGENT="$([ -z "$SKZ_UP" ] || echo "$SKZ_AGENT")" TB_ROW_AGENT_KEEP="$SKZ_AGENT_KEEP" TB_ROW_AGENT_EVERY="$SKZ_AGENT_EVERY" \
+    TB_ROW_MEM_LIMIT="$MEM_LIMIT" TB_ROW_AGENT="$([ -z "$SKZ_UP" ] || echo "$SKZ_AGENT")" TB_ROW_AGENT_KEEP="$SKZ_AGENT_KEEP" TB_ROW_AGENT_EVERY="$SKZ_AGENT_EVERY" TB_ROW_HERE="$HERE" \
     python3 - "$OUT/$tag" "$topo" "$wl" "$DURATION" "$mode" "$SNAP_INTERVAL" "$plog" "$OUT/$topo.fsync" "$LABEL" "$CLIENTS" "$i" "$SKZ_TIME_DIR" > "$OUT/$tag.json" <<'PY'
 import collections, glob, json, os, re, sys
 sys.path.insert(0, sys.argv[12])
@@ -3160,6 +3255,52 @@ if os.environ.get('TB_ROW_AGENT') == '1':
             'stderr_lines': len(errs),
             'stderr_first': errs[:3],
         })
+        # M4.T1a, the soak's rate measurement: the rounds' times, the
+        # ticks they skipped and the latest start, over the window.
+        def num(f, k):
+            v = kv(f, k)
+            return int(v) if (v or '').isdigit() else None
+        ranked = sorted(took)
+        def rank(q):
+            # nearest rank: the smallest value with at least q of them at or below it
+            return ranked[max(0, -(-len(ranked) * q // 100) - 1)] if ranked else None
+        late = [x for x in (num(f, 'late_ms') for f in rounds) if x is not None]
+        begun = [kv(f, 'begun') for f in rounds if kv(f, 'begun') not in (None, '-')]
+        every = ag['every_s']
+        ag.update({
+            'took_ms_mean': round(sum(took) / len(took), 1) if took else None,
+            'took_ms_p50': rank(50),
+            'took_ms_p90': rank(90),
+            'skipped': sum(x for x in (num(f, 'skipped') for f in rounds) if x is not None),
+            'late_ms_max': max(late, default=None),
+            'rounds_begun': len(begun),
+            'ticks_in_window': int((win['end'] - win['start']) // every) if every > 0 else None,
+        })
+        # The rounds above are those that completed in the window; the
+        # round still running at its end, as far as the log shows it now
+        # (tests/bench/agent_rate.py; the summary reads the log again).
+        sys.path.insert(0, os.environ['TB_ROW_HERE'])
+        import agent_rate
+        state, ms_ = agent_rate.in_flight(os.path.join(d_, 'skz-agent.out'), win['end'])
+        ag['in_flight_at_end'] = state
+        ag['took_ms_in_flight_at_end'] = ms_
+        # Each `zfs snapshot -r` of a publish begun in the window, where
+        # the agent ran with --trace-points (TB_SKZ_AGENT_TRACE): from
+        # `take before` to the `take after` that follows it.
+        tp = os.path.join(d_, 'skz-agent.trace')
+        if os.path.exists(tp):
+            names, opened, takes = set(begun), {}, []
+            for line in open(tp, errors='replace'):
+                f = line.rstrip('\n').split('\t')
+                if len(f) != 4 or not f[0].isdigit() or f[1] != 'take' or f[3] not in names:
+                    continue
+                if f[2] == 'before':
+                    opened[f[3]] = int(f[0])
+                elif f[2] == 'after' and f[3] in opened:
+                    takes.append((int(f[0]) - opened.pop(f[3])) / 1e6)
+            ag.update({'take_ms_n': len(takes),
+                       'take_ms_mean': round(sum(takes) / len(takes), 1) if takes else None,
+                       'take_ms_max': round(max(takes), 1) if takes else None})
     r['agent'] = ag
 for name in ad:
     d = [a - b for a, b in zip(ad[name], bd.get(name, [0]*len(ad[name])))]
