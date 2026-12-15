@@ -189,7 +189,9 @@
 //! could not decode the body. For the rig that is a verdict against
 //! what put the volume there, not its own error. Exit 2: anything else
 //! (a usage error, a store that does not answer, the local file, a
-//! clone given to `map`), the rig's own error.
+//! clone given to `map`), the rig's own error. `--commit` on a command
+//! other than `get` and `map`, and `--from` on one other than `log`,
+//! are usage errors: the command would read another commit.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
@@ -264,6 +266,15 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--from" => a.from = Some(commit_hash("--from", &v)?),
             _ => return Err(format!("unknown option {k}")),
         }
+    }
+    // A hash under an option the command does not read would be
+    // ignored, and the command would act on another commit (`log
+    // --commit H` reads head's log): refused (the review of #301).
+    if a.commit.is_some() && !matches!(a.cmd.as_str(), "get" | "map") {
+        return Err(format!("{} does not take --commit", a.cmd));
+    }
+    if a.from.is_some() && a.cmd != "log" {
+        return Err(format!("{} does not take --from", a.cmd));
     }
     if a.cmd == "decode-refs" {
         // A body read from a file: no store (M4.T0a).
@@ -4036,6 +4047,60 @@ mod tests {
         assert_eq!(decode_refs(&with(&bad)), Ok(4));
         assert!(decode_refs(&with(&dir.join("absent.bin"))).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refs body framed with a version this build does not know (the
+    /// codec's version is 1) is refused, and `decode-refs` ends with 4,
+    /// not with a reading of rows it may misread (the review of #301).
+    #[test]
+    fn decode_refs_refuses_an_unknown_frame_version() {
+        use skynbd_format::Codec;
+        let mut body = a_refs_object().encode().expect("encode");
+        assert_eq!(u16::from_le_bytes([body[4], body[5]]), 1);
+        body[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(decode_refs_lines(&body).is_err());
+        let dir =
+            std::env::temp_dir().join(format!("skyzfs-nodeb-decode-v2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let f = dir.join("v2.bin");
+        std::fs::write(&f, &body).expect("write");
+        let a = parse(&args(&format!("decode-refs --file {}", f.display()))).expect("parse");
+        assert_eq!(decode_refs(&a), Ok(4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An option that the command does not take is a usage error, even
+    /// with a valid hash: `--commit` on `log`, `--from` on `get` and
+    /// `map` (Codex on #301, P3). Before, each was read and ignored, so
+    /// `log --commit H` read head's log and not H's.
+    #[test]
+    fn a_hash_under_the_wrong_option_is_refused() {
+        let base = "--endpoint http://x --bucket b --volume v";
+        let h = "0123456789abcdef".repeat(4);
+        assert!(parse(&args(&format!("log {base} --commit {h}"))).is_err());
+        assert!(parse(&args(&format!("log {base} --from {h} --commit {h}"))).is_err());
+        assert!(parse(&args(&format!("get {base} --ref head --from {h} --out o"))).is_err());
+        assert!(parse(&args(&format!(
+            "get {base} --commit {h} --from {h} --out o"
+        )))
+        .is_err());
+        assert!(parse(&args(&format!("map {base} --commit {h} --from {h}"))).is_err());
+        for cmd in ["refs", "row", "pins --ref head", "clone-of"] {
+            assert!(
+                parse(&args(&format!("{cmd} {base} --commit {h}"))).is_err(),
+                "{cmd} --commit"
+            );
+            assert!(
+                parse(&args(&format!("{cmd} {base} --from {h}"))).is_err(),
+                "{cmd} --from"
+            );
+        }
+        assert!(parse(&args(&format!("decode-refs --file f --commit {h}"))).is_err());
+        assert!(parse(&args(&format!("decode-refs --file f --from {h}"))).is_err());
+        // The commands that take them still do.
+        assert!(parse(&args(&format!("log {base} --from {h}"))).is_ok());
+        assert!(parse(&args(&format!("get {base} --commit {h} --out o"))).is_ok());
+        assert!(parse(&args(&format!("map {base} --commit {h}"))).is_ok());
     }
 
     /// `decode-refs` needs `--file` and no store.

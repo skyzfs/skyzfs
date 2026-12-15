@@ -32,7 +32,10 @@
 //! be read (an object not there, that does not decode, or of another
 //! hash), or where the two rules disagree (the harness's
 //! `map_rules_agree`), with the first difference on stderr and nothing
-//! on stdout. Exit 2 for a clone and for a store that does not answer.
+//! on stdout. A commit that changed content-addressed (`Cas`) extents,
+//! which the uploader never writes, is outside rule A and inside rule B,
+//! so it ends with 4 as a disagreement (the review of #301).
+//! Exit 2 for a clone and for a store that does not answer.
 //! Fields are separated by tabs, as every other command's.
 
 use std::collections::HashSet;
