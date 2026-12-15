@@ -1,0 +1,269 @@
+name: skyzfs-eff-rig
+
+# The efficiency harness (M4.T0; docs/skyzfs-m4-t0-plan.md): criterion 1
+# of design §9's M4 row, ΣU / ΣL over K consecutive commits of an aged
+# pool. A pool on a volume that skyzfsd (a release build, default
+# options) serves and uploads to MinIO through a counting proxy
+# (tests/kernel/put_count.py), aged and churned (churn.py); each window
+# commit read back by hash by node B (bins/skyzfs-nodeb) for zdb; the
+# judge is tests/kernel/eff_check.py. tests/kernel/eff-record.sh says
+# what it does, step by step.
+#
+# Every ratio is INFO until gate G6 sets eff_check.RATIO_LIMIT. Exit 1
+# is a verdict (a pin FAIL or a control MISSED), exit 2 the rig's own
+# error, 64 a missing kernel feature. Read the summary's table, not the
+# colour. Lines resting on the kernel: L, alloc and the zdb lines (zdb
+# on the copy read back); on the server: U and every u_ line (the
+# proxy's count of what the daemon PUT); ctl_ lines show that a check
+# works.
+#
+# The disk probe runs first on every image (plan §2, Q-9): after the
+# same reclaim as topology-bench.yml, `df` of every filesystem and the
+# largest vol_gib that fits. The recording's vol_gib is the input's, or
+# the largest power of two that fits on all the images of the run when
+# the input's does not; the summary says which (param_vol_gib,
+# param_vol_why). With `probe: true` only the probe runs.
+#
+# Runs on a pull request that touches the harness's files (ubuntu-26.04,
+# autotrim on and off), on a push of the workflow to a testing branch
+# (the probe alone, both 26.04 images), and by dispatch.
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "a JSON list of images: ubuntu-26.04, ubuntu-26.04-arm"
+        default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
+      autotrim:
+        description: "on, off or both"
+        default: both
+      k:
+        description: "K, the window's commits (at least 20 for the criterion)"
+        default: "20"
+      rate_mib:
+        description: "the window's load in MiB/s"
+        default: "6"
+      snap_s:
+        description: "a snapshot every S seconds in the window"
+        default: "5"
+      vol_gib:
+        description: "the volume in GiB (a power of two); smaller where the probe says it does not fit"
+        default: "4"
+      verify_all:
+        description: "verify the offsets on every window commit, not the first and last only"
+        type: boolean
+        default: false
+      probe:
+        description: "the disk probe only"
+        type: boolean
+        default: false
+      daemon_ref:
+        description: "build skyzfsd from this commit (40 hex digits) and not the checkout. Empty: the checkout"
+        default: ""
+  pull_request:
+    paths:
+      - tests/kernel/eff*
+      - tests/kernel/test_eff*
+      - tests/kernel/put_count.py
+      - tests/kernel/test_put_count.py
+      - tests/kernel/churn.py
+      - tests/kernel/test_churn.py
+      - .github/workflows/skyzfs-eff-rig.yml
+  push:
+    branches: ['skyzfs-testing*']
+    paths:
+      - .github/workflows/skyzfs-eff-rig.yml
+
+concurrency:
+  group: eff-rig-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the proxy's, the generator's and the judge's logic (no kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 tests/kernel/test_put_count.py -v
+      - run: python3 tests/kernel/test_churn.py -v
+      - run: python3 tests/kernel/test_eff_check.py -v
+      - run: bash tests/kernel/test_eff_record.sh
+
+  plan:
+    name: which jobs
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+      arms: ${{ steps.plan.outputs.arms }}
+      record: ${{ steps.plan.outputs.record }}
+    steps:
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          IMAGES: ${{ inputs.images || '' }}
+          AUTOTRIM: ${{ inputs.autotrim || '' }}
+          PROBE: ${{ inputs.probe || false }}
+        run: |
+          case $EVENT in
+            pull_request) i='["ubuntu-26.04"]'; a=both; r=true ;;
+            push) i='["ubuntu-26.04","ubuntu-26.04-arm"]'; a=both; r=false ;;
+            *) i=${IMAGES:-'["ubuntu-26.04","ubuntu-26.04-arm"]'}; a=${AUTOTRIM:-both}
+               if [ "$PROBE" = true ]; then r=false; else r=true; fi ;;
+          esac
+          python3 -c 'import json, sys
+          v = json.loads(sys.argv[1])
+          assert isinstance(v, list) and v and all(x in ("ubuntu-26.04", "ubuntu-26.04-arm") for x in v), v' "$i"
+          case $a in on) arms='["on"]' ;; off) arms='["off"]' ;; both) arms='["on","off"]' ;;
+            *) echo "::error::autotrim is on, off or both: $a"; exit 64 ;; esac
+          { echo "images=$i"; echo "arms=$arms"; echo "record=$r"; } >> "$GITHUB_OUTPUT"
+
+  probe:
+    name: the disk probe, ${{ matrix.image }}
+    needs: plan
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Reclaim runner disk
+        # As topology-bench.yml: the record job does the same first.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+      - name: df
+        env:
+          EFF_VOL_GIB: ${{ inputs.vol_gib || '4' }}
+        run: |
+          mkdir -p probe
+          bash tests/kernel/eff-record.sh --probe | tee "probe/${{ matrix.image }}.txt"
+          { echo "## Disk probe, ${{ matrix.image }}"; echo; echo '```'; cat "probe/${{ matrix.image }}.txt"; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: eff-probe-${{ matrix.image }}
+          path: probe/
+
+  size:
+    name: the volume's size
+    needs: [plan, probe]
+    runs-on: ubuntu-latest
+    outputs:
+      vol_gib: ${{ steps.size.outputs.vol_gib }}
+      why: ${{ steps.size.outputs.why }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: eff-probe-*
+          merge-multiple: true
+          path: probe
+      - id: size
+        env:
+          WANT: ${{ inputs.vol_gib || '4' }}
+        run: |
+          [[ $WANT =~ ^(1|2|4|8|16|32|64)$ ]] || { echo "::error::vol_gib is a power of two, 1 to 64: $WANT"; exit 64; }
+          fit=$(awk '$1 == "fits_vol_gib" {print $2}' probe/*.txt | sort -n | head -n 1)
+          [[ $fit =~ ^[0-9]+$ ]] || { echo "::error::the probe named no size"; exit 2; }
+          if [ "$fit" -ge "$WANT" ]; then v=$WANT; why="the input's; it fits on every image of the run"
+          elif [ "$fit" -ge 1 ]; then v=$fit; why="the input's $WANT GiB does not fit on every image; $fit is the largest power of two that does"
+          else echo "::error::no volume of 1 GiB fits on every image"; exit 2; fi
+          { echo "vol_gib=$v"; echo "why=$why"; } >> "$GITHUB_OUTPUT"
+          { echo "## The volume"; echo; echo "$v GiB: $why."; cat probe/*.txt | grep -E '^(largest|fits)'; } >> "$GITHUB_STEP_SUMMARY"
+
+  record:
+    name: record and judge, ${{ matrix.image }}, autotrim ${{ matrix.autotrim }}
+    needs: [plan, size]
+    if: needs.plan.outputs.record == 'true'
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+        autotrim: ${{ fromJSON(needs.plan.outputs.arms) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          df -h
+      - name: Install ZFS and the ublk driver
+        run: |
+          . tests/lib/net-try.sh
+          mkdir -p eff-out
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux python3-numpy libdevmapper-dev libudev-dev libclang-dev' > eff-out/setup-apt.log 2>&1; then
+            tail -n 40 eff-out/setup-apt.log
+            { echo "## Efficiency rig: the rig's own error, not a verdict"; echo
+              echo "Installing the packages failed in $NET_TRIES tries: $(net_why eff-out/setup-apt.log)"; } > eff-out/summary.md
+            exit 2
+          fi
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe zfs
+          if ! sudo modprobe ublk_drv; then
+            { echo "## Efficiency rig: the rig's own error, not a verdict"; echo
+              echo "No ublk driver on this kernel ($(uname -r))."; } > eff-out/summary.md
+            exit 2
+          fi
+          uname -r; sudo zfs version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: eff-rig-${{ matrix.image }}
+      - name: Build skyzfsd (release, default features) and skyzfs-nodeb
+        env:
+          DAEMON_REF: ${{ inputs.daemon_ref || '' }}
+        run: |
+          cargo build --release --locked -p skyzfs-nodeb
+          if [ -z "$DAEMON_REF" ]; then
+            cargo build --release --locked -p skyzfsd
+            echo "SKYZFSD=$PWD/target/release/skyzfsd" >> "$GITHUB_ENV"
+            echo "DAEMON_DESC=the checkout $(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          else
+            [[ $DAEMON_REF =~ ^[0-9a-f]{40}$ ]] || { echo "::error::daemon_ref is a commit's 40 hex digits: '$DAEMON_REF'"; exit 64; }
+            git fetch --no-tags --depth=1 origin "$DAEMON_REF"
+            git worktree add --detach "$RUNNER_TEMP/daemon-src" "$DAEMON_REF"
+            (cd "$RUNNER_TEMP/daemon-src" && cargo build --release --locked -p skyzfsd)
+            echo "SKYZFSD=$RUNNER_TEMP/daemon-src/target/release/skyzfsd" >> "$GITHUB_ENV"
+            echo "DAEMON_DESC=$DAEMON_REF (input daemon_ref)" >> "$GITHUB_ENV"
+          fi
+      - name: Record and judge
+        env:
+          K: ${{ inputs.k || '20' }}
+          RATE: ${{ inputs.rate_mib || '6' }}
+          SNAP: ${{ inputs.snap_s || '5' }}
+          VERIFY_ALL: ${{ inputs.verify_all && '1' || '0' }}
+          VOL: ${{ needs.size.outputs.vol_gib }}
+          WHY: ${{ needs.size.outputs.why }}
+        run: |
+          sudo env EFF_SKYZFSD="$SKYZFSD" EFF_NODEB="$PWD/target/release/skyzfs-nodeb" EFF_DAEMON_DESC="$DAEMON_DESC" \
+            EFF_K="$K" EFF_RATE_MIB="$RATE" EFF_SNAP_S="$SNAP" EFF_VOL_GIB="$VOL" EFF_VOL_WHY="$WHY" \
+            EFF_AUTOTRIM="${{ matrix.autotrim }}" EFF_VERIFY_ALL="$VERIFY_ALL" \
+            bash tests/kernel/eff-record.sh "$PWD/eff-out"
+      - name: Summary
+        if: always()
+        run: |
+          sudo chmod -R a+rX eff-out 2>/dev/null || true
+          {
+            echo "## Efficiency rig (M4.T0), ${{ matrix.image }}, autotrim ${{ matrix.autotrim }}"; echo
+            if [ -s eff-out/summary.md ]; then cat eff-out/summary.md
+            elif [ -s eff-out/rig-error.txt ]; then echo "The rig's own error, not a verdict: $(cat eff-out/rig-error.txt)"
+            else echo "The rig did not get as far as a summary."; fi
+            if [ -s eff-out/info.tsv ]; then echo; echo '```'; cat eff-out/info.tsv; echo '```'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: eff-rig-${{ matrix.image }}-autotrim-${{ matrix.autotrim }}
+          path: |
+            eff-out/
+            !eff-out/put-log.tsv
+            !eff-out/churn-aging.tsv
+          retention-days: 90

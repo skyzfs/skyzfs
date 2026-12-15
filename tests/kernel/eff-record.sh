@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# The efficiency harness's recording (M4.T0b; docs/skyzfs-m4-t0-plan.md
+# §2, §6, §7): a pool on a volume that skyzfsd serves and uploads through
+# the counting proxy (put_count.py) to MinIO, aged, then a window of K
+# commits under a churning load, the ctl_lost phase, the seed, and each
+# window commit read back by hash for zdb. The judge is eff_check.py.
+#
+#   eff-record.sh OUT          record and judge; exit as the judge (0, 1, 2)
+#   eff-record.sh --probe      the disk probe: df, and the largest vol_gib
+#                              that fits (plan §2, Q-9)
+#   eff-record.sh --check OUT  the argument and disk checks only, no root
+#   eff-record.sh --need VOL_GIB MULT, --fits AVAIL: the disk rule's
+#                              figures (test_eff_record.sh)
+#
+# Knobs (environment): EFF_SKYZFSD (a release build), EFF_NODEB
+# (skyzfs-nodeb), EFF_K (20), EFF_RATE_MIB (6), EFF_SNAP_S (5),
+# EFF_VOL_GIB (4, a power of two), EFF_VOL_WHY (why that size),
+# EFF_AUTOTRIM (on|off), EFF_VERIFY_ALL (0|1), EFF_SEED (1), EFF_AGING_MULT
+# (2), EFF_AGING_MAX_S (1500), EFF_SEED_PHASE (1), EFF_WORK (default: a
+# directory on the mounted filesystem with the most free space). MinIO is
+# started here on WORK (tests/bench/minio.sh) with its local keys.
+#
+# The disk a run needs: vol x (0.7 + aging multiple) + 1 GiB for MinIO
+# (the fill, the aging and the window, all kept: no GC on main), 2 x vol
+# for the image and the read-back, and 4 GiB of slack. Below it the run
+# refuses to start, exit 2.
+#
+# The seed (plan §7, Q-3, coding's answer from skyzfs-local's
+# volume.rs): a new cut state begins when another open of the volume's
+# directory changes its 16-byte start token (volume.start) between two
+# serves; a plain restart takes the state over. After the window the
+# daemon is stopped, the token is written anew as any other open writes
+# it, and the next serve must say "held cuts: a new state"; the first
+# commit after it is the seed (seed.txt), and its start lines are kept
+# (seed-start.txt).
+#
+# Exit: the judge's (0 every pin PASS and control CAUGHT, 1 a verdict),
+# 2 the rig's own error, 64 a missing kernel feature or a usage error.
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=tests/lib/lim.sh
+. "$HERE/../lib/lim.sh"
+
+K=${EFF_K:-20}
+RATE=${EFF_RATE_MIB:-6}
+SNAP_S=${EFF_SNAP_S:-5}
+VOL_GIB=${EFF_VOL_GIB:-4}
+VOL_WHY=${EFF_VOL_WHY:-the default}
+AUTOTRIM=${EFF_AUTOTRIM:-on}
+VERIFY_ALL=${EFF_VERIFY_ALL:-0}
+SEED=${EFF_SEED:-1}
+AGING_MULT=${EFF_AGING_MULT:-2}
+AGING_MAX_S=${EFF_AGING_MAX_S:-1500}
+SEED_PHASE=${EFF_SEED_PHASE:-1}
+POOL=skzeff
+MNT=/skzeff
+PORT=9100
+BUCKET=skyzfs-eff
+VOLNAME=eff
+S3=http://127.0.0.1:9000
+
+usage() { echo "eff-record.sh: $*" >&2; exit 64; }
+
+# The arguments: each a number in its range, or exit 64.
+check_args() {
+    [[ $K =~ ^[1-9][0-9]*$ ]] || usage "EFF_K is a count: $K"
+    [[ $RATE =~ ^[1-9][0-9]*$ ]] || usage "EFF_RATE_MIB is whole MiB/s above 0: $RATE"
+    [[ $SNAP_S =~ ^[1-9][0-9]*$ ]] || usage "EFF_SNAP_S is whole seconds above 0: $SNAP_S"
+    [[ $VOL_GIB =~ ^(1|2|4|8|16|32|64)$ ]] || usage "EFF_VOL_GIB is a power of two, 1 to 64: $VOL_GIB"
+    [[ $AUTOTRIM =~ ^(on|off)$ ]] || usage "EFF_AUTOTRIM is on or off: $AUTOTRIM"
+    [[ $VERIFY_ALL =~ ^[01]$ ]] || usage "EFF_VERIFY_ALL is 0 or 1: $VERIFY_ALL"
+    [[ $SEED =~ ^[0-9]+$ ]] || usage "EFF_SEED is a number: $SEED"
+    [[ $AGING_MULT =~ ^[1-9]$ ]] || usage "EFF_AGING_MULT is 1 to 9: $AGING_MULT"
+    [[ $AGING_MAX_S =~ ^[1-9][0-9]*$ ]] || usage "EFF_AGING_MAX_S is whole seconds: $AGING_MAX_S"
+    [[ $SEED_PHASE =~ ^[01]$ ]] || usage "EFF_SEED_PHASE is 0 or 1: $SEED_PHASE"
+}
+
+# VOL_GIB MULT -> the bytes a run needs (above).
+need_bytes() {
+    local gib=$((1 << 30))
+    echo $(( $1 * gib * (7 + 10 * $2) / 10 + gib + 2 * $1 * gib + 4 * gib ))
+}
+
+# The mounted filesystem with the most free space: "AVAIL TARGET".
+largest_fs() {
+    df -B1 --output=avail,target -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null \
+        | tail -n +2 | sort -n | tail -n 1 | awk '{print $1, $2}'
+}
+
+# The largest power of two (1 to 64 GiB) whose need fits in AVAIL bytes, or 0.
+fits_vol_gib() {
+    local avail=$1 g best=0
+    for g in 1 2 4 8 16 32 64; do
+        [ "$(need_bytes "$g" "$AGING_MULT")" -le "$avail" ] && best=$g
+    done
+    echo "$best"
+}
+
+# WORK (where MinIO's data and the volume go) and whether it has room.
+check_disk() {
+    local avail target need
+    if [ -n "${EFF_WORK:-}" ]; then
+        WORK=$EFF_WORK
+        mkdir -p "$WORK"
+        # EFF_TEST_AVAIL stands in for df's figure in test_eff_record.sh.
+        avail=${EFF_TEST_AVAIL:-$(df -B1 --output=avail "$WORK" | tail -n 1 | tr -d ' ')}
+    else
+        read -r avail target < <(largest_fs)
+        WORK=${target%/}/skz-eff
+    fi
+    need=$(need_bytes "$VOL_GIB" "$AGING_MULT")
+    echo "disk_work $WORK avail $avail need $need vol_gib $VOL_GIB"
+    if [ "$avail" -lt "$need" ]; then
+        echo "eff-record.sh: $WORK has $avail bytes free, a run of $VOL_GIB GiB needs $need" >&2
+        exit 2
+    fi
+}
+
+probe() {
+    local avail target
+    df -B1 --output=source,avail,target
+    read -r avail target < <(largest_fs)
+    echo "largest $target $avail"
+    echo "fits_vol_gib $(fits_vol_gib "$avail")"
+}
+
+case "${1:-}" in
+    --probe) check_args; probe; exit 0 ;;
+    --check) OUT=${2:?usage: eff-record.sh --check OUT}; check_args; check_disk; exit 0 ;;
+    --need) check_args; need_bytes "${2:?VOL_GIB}" "${3:?MULT}"; exit 0 ;;
+    --fits) check_args; fits_vol_gib "${2:?AVAIL}"; exit 0 ;;
+    '' | -*) usage "usage: eff-record.sh OUT | --probe | --check OUT" ;;
+esac
+OUT=$1
+check_args
+[ "$(id -u)" = 0 ] || { echo "needs root" >&2; exit 64; }
+SKYZFSD=${EFF_SKYZFSD:?EFF_SKYZFSD names the daemon}
+NODEB=${EFF_NODEB:?EFF_NODEB names skyzfs-nodeb}
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+check_disk | tee "$OUT/disk.txt"
+df -B1 --output=source,avail,target > "$OUT/df.txt" 2>&1 || true
+VOL=$WORK/vol
+RUN=$WORK/run
+ZDIR=$WORK/zdb
+INFO=$OUT/info.tsv
+: > "$INFO"
+
+log() { echo "eff-record: $(date +%T) $*" >&2; }
+rig_error() {
+    log "the rig's own error: $*"
+    printf '%s\n' "$*" > "$OUT/rig-error.txt"
+    exit 2
+}
+info() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "$INFO"; }
+z() { local s=$1; shift; lim "$s" "$@" || rig_error "$* failed (status $?)"; }
+nodeb() { "$NODEB" "$1" --endpoint "$S3" --bucket "$BUCKET" --volume "$VOLNAME" "${@:2}"; }
+# PID SECS: wait for a child of this shell to end, at most SECS seconds
+# -> its status, or 124 when it has not ended (lim cannot wait for a
+# child of this shell: its command runs in a subshell).
+wait_for() {
+    local pid=$1 secs=$2 rc=0
+    for _ in $(seq 1 $((secs * 4))); do
+        kill -0 "$pid" 2>/dev/null || { wait "$pid" || rc=$?; return "$rc"; }
+        sleep 0.25
+    done
+    return 124
+}
+now_ns() { python3 -c 'import time; print(time.monotonic_ns())'; }
+head_commit() { nodeb log | head -n 1 | cut -f2; }
+
+SERVE_PID=""; PROXY_PID=""; CHURN_PID=""; SNAP_PID=""; LOOP=""
+# shellcheck disable=SC2329  # called by the trap
+cleanup() {
+    local rc=$?
+    set +e
+    touch "$WORK/churn.stop" "$WORK/snap.stop" 2>/dev/null
+    for p in "$CHURN_PID" "$SNAP_PID"; do [ -z "$p" ] || { kill "$p"; wait "$p"; } 2>/dev/null; done
+    lim 120 zpool export -f "$POOL" > /dev/null 2>&1
+    [ -z "$SERVE_PID" ] || { kill -TERM "$SERVE_PID"; wait "$SERVE_PID"; } 2>/dev/null
+    [ ! -d "$VOL" ] || lim 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN" > /dev/null 2>&1
+    [ -z "$PROXY_PID" ] || { kill -TERM "$PROXY_PID"; wait "$PROXY_PID"; } 2>/dev/null
+    [ -z "$LOOP" ] || losetup -d "$LOOP" 2>/dev/null
+    exit "$rc"
+}
+trap cleanup EXIT
+
+# ---- the machine
+for m in zfs ublk_drv; do modprobe "$m" 2>/dev/null || true; done
+[ -r /proc/spl/kstat/zfs/arcstats ] || { echo "the zfs kernel module is not loaded" >&2; exit 64; }
+[ -e /dev/ublk-control ] || { echo "no ublk driver" >&2; exit 64; }
+command -v zdb > /dev/null || { echo "no zdb" >&2; exit 64; }
+zfs version > "$OUT/zfs-version.txt" 2>&1 || true
+user=$(sed -n 's/^zfs-\([0-9]*\.[0-9]*\).*/\1/p' "$OUT/zfs-version.txt" | head -n 1)
+kmod=$(sed -n 's/^zfs-kmod-\([0-9]*\.[0-9]*\).*/\1/p' "$OUT/zfs-version.txt" | head -n 1)
+[ -n "$user" ] && [ "$user" = "$kmod" ] || { echo "zfs userland $user and module $kmod differ" >&2; exit 64; }
+timeout 60 zpool export -f "$POOL" 2>/dev/null || true
+rm -rf "${WORK:?}"; mkdir -p "$WORK" "$ZDIR" "$OUT/map" "$OUT/get" "$OUT/zdb" "$OUT/zdbc" "$OUT/refs-decoded"
+
+for kv in "vol_gib $VOL_GIB" "vol_why $VOL_WHY" "autotrim $AUTOTRIM" "k $K" "rate_mib $RATE" "snap_s $SNAP_S" \
+    "seed $SEED" "aging_mult $AGING_MULT" "aging_max_s $AGING_MAX_S" "fill 0.70, band 0.65 to 0.75" \
+    "pool ashift=12 atime=off compression=on(lz4) recordsize=128K, a 256 MiB log device on a loop file" \
+    "aging snapshot every 2 s keep 8; window snapshot every ${SNAP_S} s keep 12" "zfs $user" \
+    "daemon ${EFF_DAEMON_DESC:-the checkout}" "proxy on (put_count.py)"; do
+    info "param_${kv%% *}" "${kv#* }"
+done
+[ "$VOL_GIB" -ge 4 ] || info param_small_pool "under 4 GiB" "ZFS's reserve (1/32 of the pool, at least 128 MiB) is a larger share: its deferral of reuse ends earlier (design §5.2)"
+
+# ---- MinIO, the proxy, the volume
+bash "$HERE/../bench/minio.sh" up "$WORK/minio-data" "$BUCKET" > "$OUT/minio.log" 2>&1 \
+    || rig_error "MinIO did not come up: $(tail -n 2 "$OUT/minio.log")"
+VOLID=$(nodeb clone-of | sed -n 's/^volume\t//p')
+[ -n "$VOLID" ] || rig_error "node B named no volume id for $VOLNAME"
+REFS_KEY="skynbd/v1/$VOLID/refs"
+echo "$REFS_KEY" > "$OUT/refs-key.txt"
+python3 -I "$HERE/put_count.py" --listen 127.0.0.1:$PORT --upstream 127.0.0.1:9000 --bucket "$BUCKET" \
+    --refs-key "$REFS_KEY" --out "$OUT" --arm "$OUT/arm" --abort-put 1 --refuse-put 3 \
+    > "$OUT/proxy.out" 2> "$OUT/proxy.err" &
+PROXY_PID=$!
+for _ in $(seq 1 50); do grep -q '^listening ' "$OUT/proxy.out" && break; sleep 0.2; done
+grep -q '^listening ' "$OUT/proxy.out" || rig_error "the proxy did not listen: $(tail -n 2 "$OUT/proxy.err")"
+mkdir -p "$RUN"
+export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1
+timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VOL_GIB << 30)) --run-dir "$RUN" \
+    --endpoint "http://127.0.0.1:$PORT" --bucket "$BUCKET" --volume "$VOLNAME" > "$OUT/create.log" 2>&1 \
+    || rig_error "skyzfsd create failed: $(tail -n 2 "$OUT/create.log")"
+
+# K: serve the volume, the K-th instance; DEV is its device.
+serve_start() {
+    local k=$1 slog=$OUT/serve-$1.log
+    : > "$VOL.ready"; : > "$slog"
+    "$SKYZFSD" serve --dir "$VOL" --run-dir "$RUN" > "$VOL.ready" 2> "$slog" &
+    SERVE_PID=$!; DEV=""
+    for _ in $(seq 1 480); do
+        DEV=$(sed -n 's/^ready \(\/dev\/ublkb[0-9]*\)$/\1/p' "$VOL.ready" | head -n 1)
+        [ -z "$DEV" ] || [ ! -b "$DEV" ] || break
+        kill -0 "$SERVE_PID" 2>/dev/null || rig_error "skyzfsd serve $k ended before it was ready: $(tail -n 3 "$slog")"
+        sleep 0.25
+    done
+    [ -n "$DEV" ] && [ -b "$DEV" ] || rig_error "skyzfsd serve $k was not ready in 120 s"
+    log "serve $k on $DEV"
+}
+serve_stop() {
+    kill -TERM "$SERVE_PID" 2>/dev/null || rig_error "skyzfsd serve had ended before SIGTERM: $(tail -n 2 "$OUT"/serve-*.log)"
+    local rc=0
+    wait_for "$SERVE_PID" 60 || rc=$?
+    [ "$rc" = 0 ] || rig_error "skyzfsd serve ended with $rc on SIGTERM"
+    SERVE_PID=""
+    z 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN"
+}
+status() { timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$OUT/$1" 2>&1 || rig_error "status failed"; }
+# FILE: up to 300 s for the uploader to come to rest (upload_state idle,
+# no cut held), its status then in FILE.
+drain() {
+    local st="" t0=$SECONDS
+    for _ in $(seq 1 300); do
+        st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>&1) || st=""
+        grep -qx 'upload_state idle' <<< "$st" && grep -qx 'cuts_held 0' <<< "$st" && break
+        sleep 1
+    done
+    { echo "seconds $((SECONDS - t0))"; printf '%s\n' "$st"; } > "$OUT/$1"
+    grep -qx 'cuts_held 0' <<< "$st" || rig_error "the uploader did not drain in 300 s ($1)"
+}
+serve_start 1
+
+# ---- the pool
+truncate -s 256M "$WORK/log.img"
+LOOP=$(losetup --find --show "$WORK/log.img")
+z 120 zpool create -f -o ashift=12 -o cachefile=none -o autotrim="$AUTOTRIM" -O mountpoint="$MNT" \
+    -O atime=off -O compression=on -O recordsize=128K "$POOL" "$DEV" log "$LOOP"
+z 120 zpool export "$POOL"
+cp --sparse=always "$WORK/log.img" "$ZDIR/log-device.img"
+z 120 zpool import -d "$DEV" -d "$LOOP" -o cachefile=none "$POOL"
+SIZE=$(zpool list -Hp -o size "$POOL")
+
+# ---- aging (plan §2)
+churn() { # TSV ARGS...
+    local tsv=$1; shift
+    rm -f "$WORK/churn.stop"
+    python3 -I "$HERE/churn.py" run "$MNT" "$OUT/$tsv" --seed "$SEED" --stop "$WORK/churn.stop" "$@" \
+        2>> "$OUT/churn.err" &
+    CHURN_PID=$!
+}
+snaps() { # EVERY KEEP LOG
+    rm -f "$WORK/snap.stop"
+    python3 -I "$HERE/churn.py" snapshots "$POOL" "$OUT/$3" --every "$1" --keep "$2" --stop "$WORK/snap.stop" \
+        2>> "$OUT/snap.err" &
+    SNAP_PID=$!
+}
+stop_load() {
+    touch "$WORK/churn.stop" "$WORK/snap.stop"
+    local rc=0
+    if [ -n "$CHURN_PID" ]; then wait_for "$CHURN_PID" 600 || rc=$?; CHURN_PID=""; fi
+    [ "$rc" = 0 ] || rig_error "the generator ended with $rc: $(tail -n 2 "$OUT/churn.err")"
+    if [ -n "$SNAP_PID" ]; then wait_for "$SNAP_PID" 300 || rc=$?; SNAP_PID=""; fi
+    [ "$rc" = 0 ] || rig_error "the snapshotter ended with $rc: $(tail -n 2 "$OUT/snap.err")"
+}
+written() { awk -F'\t' '$1 == "end" {print $2}' "$OUT/$1" | tail -n 1; }
+
+log "aging: fill to 70%"
+t0=$SECONDS
+churn churn-fill.tsv --mode fill --target 0.70
+wait_for "$CHURN_PID" $((AGING_MAX_S + 600)) || rig_error "the fill ended with $?: $(tail -n 2 "$OUT/churn.err")"
+CHURN_PID=""
+log "aging: churn to ${AGING_MULT}x the pool ($SIZE bytes) or $AGING_MAX_S s"
+snaps 2 8 snaps-aging.tsv
+churn churn-aging.tsv --max-bytes $((SIZE * AGING_MULT)) --max-seconds "$AGING_MAX_S"
+wait_for "$CHURN_PID" $((AGING_MAX_S + 600)) || rig_error "the aging churn ended with $?: $(tail -n 2 "$OUT/churn.err")"
+CHURN_PID=""
+stop_load
+aged=$(written churn-aging.tsv)
+info aged_seconds $((SECONDS - t0))
+info aged_written "$aged" "bytes written by the aging churn"
+info aged_multiple "$(python3 -c "print(f'{$aged / $SIZE:.2f}')")"
+info aged_zpool "$(zpool list -Hp -o size,alloc,free,frag "$POOL" | tr '\t' ' ')" "size alloc free frag"
+info aged_snapshots "$(zfs list -H -t snapshot -o name -r "$POOL" | wc -l)"
+info aged_fill_written "$(written churn-fill.tsv)"
+[ "$((aged * 2))" -ge "$((SIZE * 3))" ] || rig_error "the aging wrote $aged bytes, under 1.5x the pool's $SIZE: the pool is not aged"
+
+# ---- the window (plan §7)
+log "window: the load at $RATE MiB/s, a snapshot every $SNAP_S s"
+snaps "$SNAP_S" 12 snaps-window.tsv
+churn churn-window.tsv --rate "$RATE"
+sleep 60
+C0=$(head_commit)
+[[ $C0 =~ ^[0-9a-f]{64}$ ]] || rig_error "node B read no head at the window's opening"
+echo "$C0" > "$OUT/c0.txt"
+echo "$K" > "$OUT/k.txt"
+status status-open.txt
+OPEN_NS=$(now_ns)
+w0=$SECONDS
+for _ in $(seq 1 900); do
+    above=$(nodeb log | awk -F'\t' -v c="$C0" '$2 == c {print NR - 1; exit}')
+    [ -n "$above" ] && [ "$above" -ge "$K" ] && break
+    sleep 2
+done
+[ -n "$above" ] && [ "$above" -ge "$K" ] || rig_error "head's chain holds ${above:-no} commits above c0 after 30 minutes"
+status status-close.txt
+info window_seconds $((SECONDS - w0))
+
+# ---- ctl_lost (plan §8): one segment PUT aborted at half, one refused 503
+touch "$OUT/arm"
+FAULT_HEAD=""
+for _ in $(seq 1 300); do
+    if awk -F'\t' '$4 == "PUT" && $5 ~ /\/seg\// && $10 == "aborted"' "$OUT/put-log.tsv" | grep -q . \
+        && awk -F'\t' '$4 == "PUT" && $5 ~ /\/seg\// && $10 == "refused"' "$OUT/put-log.tsv" | grep -q .; then
+        FAULT_HEAD=$(head_commit); break
+    fi
+    sleep 1
+done
+[ -n "$FAULT_HEAD" ] || rig_error "the ctl_lost phase did not see both faults in 300 s"
+# The cut in progress at the faults commits after the head read then.
+for _ in $(seq 1 300); do
+    above=$(nodeb log | awk -F'\t' -v c="$FAULT_HEAD" '$2 == c {print NR - 1; exit}')
+    [ -n "$above" ] && [ "$above" -ge 2 ] && break
+    sleep 1
+done
+[ -n "$above" ] && [ "$above" -ge 2 ] || rig_error "no two commits in 300 s after the ctl_lost faults"
+touch "$OUT/lost-phase.txt"
+stop_load
+
+# ---- the seed (plan §7, Q-3)
+z 300 zpool export "$POOL"
+drain drain.txt
+if [ "$SEED_PHASE" = 1 ]; then
+    BEFORE=$(head_commit)
+    serve_stop
+    # As any other open of the directory writes it (volume.rs: every open
+    # writes a new token, synced, before it changes anything else).
+    head -c 16 /dev/urandom > "$VOL/volume.start.new" && sync "$VOL/volume.start.new"
+    mv "$VOL/volume.start.new" "$VOL/volume.start" && sync "$VOL"
+    serve_start 2
+    grep -E 'held cuts:|intent map:' "$OUT/serve-2.log" > "$OUT/seed-start.txt" || true
+    if ! grep -q 'held cuts: a new state' "$OUT/seed-start.txt"; then
+        echo "none the serve after the token was written anew did not say a new cut state: $(head -c 300 "$OUT/seed-start.txt")" > "$OUT/seed.txt"
+        z 120 zpool import -d "$DEV" -d "$LOOP" -o cachefile=none "$POOL"
+    else
+        z 120 zpool import -d "$DEV" -d "$LOOP" -o cachefile=none "$POOL"
+        dd if=/dev/urandom of="$MNT/seed-mark" bs=1M count=4 status=none
+        z 60 zpool sync "$POOL"
+        for _ in $(seq 1 600); do
+            above=$(nodeb log | awk -F'\t' -v c="$BEFORE" '$2 == c {print NR - 1; exit}')
+            [ -n "$above" ] && [ "$above" -ge 1 ] && break
+            sleep 1
+        done
+        if [ -n "$above" ] && [ "$above" -ge 1 ]; then
+            echo "seed $(nodeb log | awk -F'\t' -v c="$BEFORE" '$3 == c {print $2; exit}')" > "$OUT/seed.txt"
+        else
+            echo "none no commit after the new state in 600 s" > "$OUT/seed.txt"
+        fi
+    fi
+    z 300 zpool export "$POOL"
+    drain drain-seed.txt
+fi
+serve_stop
+losetup -d "$LOOP"; LOOP=""
+
+# ---- the listing (MinIO directly), then the proxy's total
+PREFIX="skynbd/v1/$VOLID/"
+token=""; n=0
+mkdir -p "$OUT/listing"
+while :; do
+    q="list-type=2&prefix=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PREFIX")"
+    [ -z "$token" ] || q="$q&continuation-token=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$token")"
+    n=$((n + 1))
+    code=$(curl -s -o "$OUT/listing/page-$n.xml" -w '%{http_code}' --user minioadmin:minioadmin \
+        --aws-sigv4 "aws:amz:us-east-1:s3" "$S3/$BUCKET?$q")
+    [ "$code" = 200 ] || rig_error "the listing answered $code"
+    token=$(python3 -c '
+import sys, xml.etree.ElementTree as ET
+r = ET.parse(sys.argv[1]).getroot()
+ns = r.tag.split("}")[0] + "}" if r.tag.startswith("{") else ""
+t = r.find(ns + "IsTruncated")
+c = r.find(ns + "NextContinuationToken")
+print(c.text if t is not None and t.text == "true" and c is not None else "")' "$OUT/listing/page-$n.xml")
+    [ -n "$token" ] || break
+done
+python3 -I "$HERE/eff_check.py" listing "$OUT"/listing/page-*.xml > "$OUT/listing.tsv"
+kill -TERM "$PROXY_PID"
+wait_for "$PROXY_PID" 60 || rig_error "the proxy did not end on SIGTERM"
+PROXY_PID=""
+
+# ---- node B: the log, the refs bodies, the commits' parents
+nodeb log > "$OUT/log.tsv" || rig_error "node B's log ended with $?"
+for f in "$OUT"/refs-bodies/*.bin; do
+    [ -e "$f" ] || continue
+    s=$(basename "$f" .bin)
+    rc=0
+    "$NODEB" decode-refs --file "$f" > "$OUT/refs-decoded/$s.tsv" 2> /dev/null || rc=$?
+    echo "$rc" > "$OUT/refs-decoded/$s.rc"
+done
+cp "$OUT/log.tsv" "$OUT/commits.tsv"
+cp "$OUT/log.tsv" "$WORK/chain.tsv"
+awk -F'\t' -v t="$OPEN_NS" '$4 == "PUT" && $10 == "ok" && $5 ~ /\/commit\/[0-9a-f]+$/ && $2 >= t {
+    n = split($5, p, "/"); print p[n] }' "$OUT/put-log.tsv" | sort -u | while read -r h; do
+    grep -q "^commit	$h	" "$WORK/chain.tsv" && continue
+    rc=0
+    line=$(nodeb log --from "$h" | head -n 1) || rc=$?
+    if [ "$rc" = 0 ] && [ -n "$line" ]; then echo "$line"; else printf 'unreadable\t%s\n' "$h"; fi
+done >> "$OUT/commits.tsv"
+
+# ---- each window commit read back by hash (plan §6)
+mapfile -t CS < <(python3 -I "$HERE/eff_check.py" window "$OUT") || rig_error "the window could not be read"
+[ "${#CS[@]}" -eq $((K + 1)) ] || rig_error "the window holds ${#CS[@]} commits with c0, not K+1"
+SEEDC=""
+if grep -q '^seed ' "$OUT/seed.txt" 2>/dev/null; then SEEDC=$(cut -d' ' -f2 "$OUT/seed.txt"); fi
+one_commit() { # HEX VERIFY
+    local h=$1 rc=0
+    nodeb map --commit "$h" > "$OUT/map/$h.tsv" 2> "$OUT/map/$h.err" || rc=$?
+    echo "$rc" > "$OUT/map/$h.rc"
+    [ "$2" != map ] || return 0
+    rm -f "$ZDIR/nodeb.img"
+    rc=0
+    nodeb get --commit "$h" --out "$ZDIR/nodeb.img" > "$OUT/get/$h.txt" 2>&1 || rc=$?
+    echo "$rc" > "$OUT/get/$h.rc"
+    rc=0
+    lim 600 zdb -e -p "$ZDIR" -C "$POOL" > "$OUT/zdbc/$h.txt" 2>&1 || rc=$?
+    rc=0
+    lim 600 zdb -e -p "$ZDIR" -bbbbb "$POOL" > "$OUT/zdb/$h.txt" 2>&1 || rc=$?
+    echo "$rc" > "$OUT/zdb/$h.rc"
+    local v=()
+    [ "$2" != verify ] || v=(--verify)
+    python3 -I "$HERE/eff_check.py" commit "$OUT" "$h" "$ZDIR/nodeb.img" "${v[@]}" > /dev/null 2> "$OUT/facts-$h.err" \
+        || rig_error "the facts of $h: $(tail -n 1 "$OUT/facts-$h.err")"
+    rm -f "$ZDIR/nodeb.img"
+}
+one_commit "${CS[0]}" map
+for i in $(seq 1 "$K"); do
+    how=plain
+    if [ "$VERIFY_ALL" = 1 ] || [ "$i" = 1 ] || [ "$i" = "$K" ]; then how=verify; fi
+    log "commit $i of $K: ${CS[$i]}"
+    one_commit "${CS[$i]}" "$how"
+done
+[ -z "$SEEDC" ] || one_commit "$SEEDC" plain
+
+# ---- the judge
+rc=0
+python3 -I "$HERE/eff_check.py" judge "$OUT" > "$OUT/judge.txt" 2> "$OUT/judge.err" || rc=$?
+for f in put-log.tsv churn-aging.tsv; do gzip -kf "$OUT/$f"; done
+tar -C "$OUT" -czf "$OUT/refs-bodies.tar.gz" refs-bodies refs-decoded && rm -rf "${OUT:?}/refs-bodies"
+log "the judge ended with $rc"
+exit "$rc"

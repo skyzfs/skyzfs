@@ -528,6 +528,31 @@ class TestRefsRaces(unittest.TestCase):
                          'unclassified')
 
 
+class TestSeed(unittest.TestCase):
+    def test_the_seed_is_u_over_l_of_its_commit(self):
+        fx = base()
+        fx.renew()
+        seed = fx.commit(9, segs=4)
+        d = fx.write(3)
+        try:
+            import json
+            with open(os.path.join(d, 'seed.txt'), 'w') as f:
+                f.write(f'seed {seed}\n')
+            with open(os.path.join(d, 'facts', f'{seed}.json'), 'w') as f:
+                json.dump({'l': 1000}, f)
+            rows, _, code = eff_check.judge(eff_check.load(d))
+            r = {x[0]: x for x in rows}
+            self.assertEqual(r['ratio_seed'][1], 'INFO')
+            self.assertAlmostEqual(float(r['ratio_seed'][2]), (4 * SEG_LEN + 4096 + 500 + 300) / 1000, places=3)
+            with open(os.path.join(d, 'seed.txt'), 'w') as f:
+                f.write('none the serve did not say a new state\n')
+            r = {x[0]: x for x in eff_check.judge(eff_check.load(d))[0]}
+            self.assertEqual(r['ratio_seed'][1:], ('NOT MEASURED', '', 'the serve did not say a new state'))
+            self.assertEqual(eff_check.main(['window', d]), 0)
+        finally:
+            shutil.rmtree(d)
+
+
 class TestPlantedPins(unittest.TestCase):
     """A planted fault per pin: each must FAIL it."""
 

@@ -1,0 +1,53 @@
+#!/bin/bash
+# Tests of the efficiency harness's recording (eff-record.sh): its
+# argument checks, the disk rule (plan §2, Q-9), and its wiring into the
+# workflow. No kernel, no root.
+# Run: bash tests/kernel/test_eff_record.sh
+# shellcheck disable=SC2016
+HERE=$(cd "$(dirname "$0")" && pwd)
+SCRIPT=$HERE/eff-record.sh
+WF=$HERE/../../.github/workflows/skyzfs-eff-rig.yml
+fails=0
+is() { # name got want
+    if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fails=$((fails + 1)); fi
+}
+rc_of() { local rc=0; env "$@" bash "$SCRIPT" --check "$T/out" > /dev/null 2>&1 || rc=$?; echo "$rc"; }
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+G=$((1 << 30))
+
+# The disk rule: vol x (0.7 + multiple) + 1 GiB, 2 x vol, 4 GiB.
+is "need at 4 GiB and 2x is about 24 GiB" "$(bash "$SCRIPT" --need 4 2)" $((4 * G * 27 / 10 + G + 8 * G + 4 * G))
+is "need at 1 GiB and 2x" "$(bash "$SCRIPT" --need 1 2)" $((G * 27 / 10 + G + 2 * G + 4 * G))
+need4=$(bash "$SCRIPT" --need 4 2)
+need2=$(bash "$SCRIPT" --need 2 2)
+is "fits: exactly the need of 4 GiB" "$(bash "$SCRIPT" --fits "$need4")" 4
+is "fits: one byte under it drops to 2" "$(bash "$SCRIPT" --fits $((need4 - 1)))" 2
+is "fits: under the need of 2 GiB drops to 1" "$(bash "$SCRIPT" --fits $((need2 - 1)))" 1
+is "fits: under the need of 1 GiB is 0" "$(bash "$SCRIPT" --fits 1000)" 0
+
+# The disk check refuses below the need with 2, and takes it at the need.
+is "check: at the need" "$(rc_of EFF_WORK="$T/w" EFF_TEST_AVAIL="$need4")" 0
+is "check: a byte under the need is the rig's error" "$(rc_of EFF_WORK="$T/w" EFF_TEST_AVAIL=$((need4 - 1)))" 2
+is "check: 2 GiB at its need" "$(rc_of EFF_WORK="$T/w" EFF_VOL_GIB=2 EFF_TEST_AVAIL="$need2")" 0
+
+# The arguments: each out of its range is a usage error, 64.
+for bad in EFF_K=0 EFF_K=x EFF_RATE_MIB=0 EFF_SNAP_S=-1 EFF_VOL_GIB=3 EFF_VOL_GIB=128 EFF_AUTOTRIM=yes \
+    EFF_VERIFY_ALL=2 EFF_SEED=a EFF_AGING_MULT=0 EFF_AGING_MAX_S=0 EFF_SEED_PHASE=x; do
+    is "argument $bad" "$(rc_of "$bad" EFF_WORK="$T/w" EFF_TEST_AVAIL="$need4")" 64
+done
+rc=0; bash "$SCRIPT" > /dev/null 2>&1 || rc=$?
+is "no argument" "$rc" 64
+rc=0; bash "$SCRIPT" "$T/out" > /dev/null 2>&1 || rc=$?
+[ "$(id -u)" = 0 ] || is "a recording needs root" "$rc" 64
+
+# The workflow's wiring: the probe, the inputs passed on, the artifact.
+is "workflow: the probe runs --probe" "$(grep -c 'bash tests/kernel/eff-record.sh --probe' "$WF")" 1
+for v in EFF_K EFF_RATE_MIB EFF_SNAP_S EFF_VOL_GIB EFF_AUTOTRIM EFF_VERIFY_ALL EFF_SKYZFSD EFF_NODEB; do
+    is "workflow passes $v" "$(grep -c "$v=" "$WF")" 1
+done
+is "workflow: artifacts named eff-rig-IMAGE-autotrim-ARM" \
+    "$(grep -c 'name: eff-rig-${{ matrix.image }}-autotrim-${{ matrix.autotrim }}' "$WF")" 1
+is "workflow: the package mirrors' fallback after checkout" "$(grep -c 'bash tests/lib/apt-fallback.sh' "$WF")" 2
+[ "$fails" = 0 ] || { echo "$fails failed"; exit 1; }
+echo "all passed"

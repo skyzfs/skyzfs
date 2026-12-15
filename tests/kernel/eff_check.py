@@ -4,6 +4,7 @@
     eff_check.py commit DIR HEX IMAGE [--verify]   one window commit's facts, while its copy is on disk
     eff_check.py judge DIR                          the pins, the controls, the ratios -> exit 0, 1 or 2
     eff_check.py listing PAGE.xml...                ListObjectsV2 pages -> KEY<TAB>SIZE lines
+    eff_check.py window DIR                         c0, then the window's commits, one a line
 
 What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 
@@ -24,7 +25,8 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
   deleted, and writes facts/HEX.json.
 - listing.tsv: KEY SIZE of every object under the volume's prefix after
   the drain. status-open.txt, status-close.txt: `skyzfsd status`.
-- lost-phase.txt: present when the ctl_lost phase ran.
+- lost-phase.txt: present when the ctl_lost phase ran. seed.txt: `seed HEX`,
+  the first commit of a new cut state on the aged image, or `none REASON`.
 - info.tsv: NAME VALUE [NOTE] lines the recording measured (param_*,
   aged_*, proxy_cost_*, seed_*), copied into the results as INFO.
 
@@ -439,9 +441,10 @@ def pin_one_swap(run, cls, swap_pick, window, charged, parents=None):
         if parent != c['base_head']:
             return False, (f"the refs PUT seq {r['seq']} ({r['outcome']}) moves head from "
                            f"{str(c['base_head'])[:16]} to {c['new_head'][:16]}, whose parent is {str(parent)[:16]}")
-    bad = [s for s, c in cls.items() if c['kind'] == 'unclassified']
+    lo, hi = swap_pick.get(run['c0'], 0), swap_pick.get(window[-1], 0)
+    bad = [s for s, c in cls.items() if c['kind'] == 'unclassified' and lo < s <= hi]
     if bad:
-        return False, f'{len(bad)} refs PUTs unclassified, the first seq {min(bad)}'
+        return False, f'{len(bad)} refs PUTs in the window unclassified, the first seq {min(bad)}'
     return True, f'{len(window)} swaps, {sum(1 for r in charged if r["key"] == run["refs_key"])} refs PUTs charged'
 
 
@@ -984,7 +987,11 @@ def judge(run):
              ('ganged_max', max((run['facts'][h]['ganged'] for h in window), default=0) if have_facts else 0, ''),
              ('zdb_leak_logvdev', sum(run['facts'][h]['leaks_log'] for h in window) if have_facts else 0,
               "leaks zdb reports only on the stand-in log device: the rig's matter"),
-             ('window_k', len(window), f'c1 {window[0][:16]} .. cK {window[-1][:16]}')]
+             ('window_k', len(window), f'c1 {window[0][:16]} .. cK {window[-1][:16]}'),
+             ('refs_unclassified_outside',
+              sum(1 for s, c in cls.items() if c['kind'] == 'unclassified'
+                  and not swaps[run['c0']] < s <= swaps[window[-1]]),
+              'refs PUTs outside the window that no class fits (the create, a start): not judged')]
     so, sc = run['status_open'], run['status_close']
     for key in ('cuts', 'cuts_replaced', 'cuts_abandoned', 'uploaded', 'upload_cuts_lost'):
         if key in so and key in sc and so[key].isdigit() and sc[key].isdigit():
@@ -1002,9 +1009,7 @@ def judge(run):
     ratio('ratio_window', U, L, 'ΣU / ΣL')
     ratio('ratio_no_lost', U - lost - orphan, L, '(ΣU - lost - orphan) / ΣL')
     ratio('ratio_alloc', U, alloc, 'ΣU / Σalloc, the trivial ratio, not the criterion')
-    seed = [x for x in run['info'] if x and x[0] == 'ratio_seed']
-    if not seed:
-        rows.append(('ratio_seed', 'NOT MEASURED', '', 'the recording measured no seed (plan §7, Q-3)'))
+    rows.append(seed_row(run, cls, swaps))
     for x in run['info']:
         rows.append((x[0], 'INFO', x[1] if len(x) > 1 else '', x[2] if len(x) > 2 else ''))
 
@@ -1020,6 +1025,27 @@ def judge(run):
                            f.get('alloc', ''), f.get('label', ''), f.get('ganged', '')])
     bad = any(v in ('FAIL', 'MISSED') for _, v, _, _ in rows)
     return rows, cut_rows, 1 if bad else 0
+
+
+def seed_row(run, cls, swaps):
+    """ratio_seed: U / L of the first commit of a new cut state on the aged image (plan §7, Q-3), from
+    seed.txt (`seed HEX`, or `none REASON`)."""
+    w = (read_text(os.path.join(run['dir'], 'seed.txt'), '') or '').split(None, 1)
+    if not w:
+        return ('ratio_seed', 'NOT MEASURED', '', 'the recording ran no seed phase')
+    if w[0] != 'seed':
+        return ('ratio_seed', 'NOT MEASURED', '', (w[1] if len(w) > 1 else '').strip())
+    h = w[1].strip()
+    if h not in swaps or h not in run['facts']:
+        return ('ratio_seed', 'NOT MEASURED', '', f'the seed {h[:16]} has no swap or no facts')
+    lo = max((s for s in swaps.values() if s < swaps[h]), default=0)
+    puts = [r for r in run['puts'] if r['method'] == 'PUT' and lo < r['seq'] <= swaps[h]
+            and not (r['key'] == run['refs_key'] and cls[r['seq']]['kind'] in ('lease', 'publish'))]
+    u, lv = sum(r['offered'] for r in puts), run['facts'][h]['l']
+    if lv <= 0:
+        return ('ratio_seed', 'NOT MEASURED', '', f'the seed {h[:16]} has L 0 (U {u})')
+    return ('ratio_seed', 'INFO', f'{u / lv:.3f}', f'U {u} / L {lv} of the seed {h[:16]}, the first commit of a '
+            'new cut state on the aged image')
 
 
 CUT_COLS = ['commit', 'parent', 'group'] + [f'u_{k}' for k in KINDS] + ['u_lost', 'u_orphan', 'lease', 'map', 'l',
@@ -1068,6 +1094,16 @@ def main(argv):
         for r in rows:
             print('\t'.join(str(x) for x in r))
         return code
+    if len(argv) == 2 and argv[0] == 'window':
+        try:
+            run = {'log': parse_log(read_lines(os.path.join(argv[1], 'log.tsv'))),
+                   'c0': (read_text(os.path.join(argv[1], 'c0.txt'), '') or '').strip(),
+                   'k': int((read_text(os.path.join(argv[1], 'k.txt'), '0') or '0').strip())}
+            print('\n'.join([run['c0']] + window_of(run)))
+        except RigError as e:
+            print(f'eff_check: rig error: {e}', file=sys.stderr)
+            return 2
+        return 0
     if len(argv) >= 2 and argv[0] == 'listing':
         pages = []
         for p in argv[1:]:
