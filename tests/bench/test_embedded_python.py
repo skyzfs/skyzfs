@@ -454,7 +454,7 @@ class Embedded(unittest.TestCase):
         self.assertIn('The judge of a snapshot every minute against none (M2.T4) is in the summary of the job', one.stdout)
 
     def test_the_agents_rounds_at_a_rate_tick(self):
-        """M4.T0a, the soak's rate measurement: a row with the agent says
+        """M4.T1a, the soak's rate measurement: a row with the agent says
         its rounds' times in the window (mean, the median, the 90th
         percentile, the longest), the ticks they skipped, the latest
         start, the rounds that began a publish, and, where the agent ran
@@ -469,7 +469,8 @@ class Embedded(unittest.TestCase):
                '1004.0 round 4 failed took_ms=600 late_ms=400 skipped=0 begun=- under_way=8 synced=0 bound=0\n'
                '1005.0 round 5 ok took_ms=1000 late_ms=0 skipped=1 begun=t3 under_way=1 synced=0 bound=0\n'
                '1006.0 snap/t1 ' + 'c' * 64 + '\n'
-               '1700.0 round 6 ok took_ms=9000 late_ms=0 skipped=9 begun=t9 under_way=0 synced=0 bound=0\n')
+               '1601.0 round 6 ok took_ms=1500 late_ms=0 skipped=0 begun=t8 under_way=1 synced=0 bound=0\n'
+               '1700.0 round 7 ok took_ms=9000 late_ms=0 skipped=9 begun=t9 under_way=0 synced=0 bound=0\n')
         # CLOCK_MONOTONIC ns, tab-separated: ns, effect, side, name. t0
         # and t9 were begun outside the window; t2's take ran twice.
         trace = ('100000000\ttake\tbefore\tt0\n900000000\ttake\tafter\tt0\n'
@@ -501,6 +502,14 @@ class Embedded(unittest.TestCase):
             self.assertEqual(a['late_ms_max'], 400)
             self.assertEqual(a['rounds_begun'], 3)
             self.assertEqual(a['ticks_in_window'], 600)
+            # Codex P2 on #297: the round running at the window's end (begun
+            # at 1599.5, stamped at 1601) is said apart, the next one not
+            self.assertEqual(a['took_ms_in_flight_at_end'], 1500)
+            with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
+                f.write(''.join(x for x in out.splitlines(True) if not x.startswith('1601.0 ')))
+            self.assertIsNone(self.row(d, looks, env)['agent']['took_ms_in_flight_at_end'])
+            with open(os.path.join(d, 'skz-agent.out'), 'w') as f:
+                f.write(out)
             # no trace: no take figures
             self.assertNotIn('take_ms_n', a)
             with open(os.path.join(d, 'skz-agent.trace'), 'w') as f:
@@ -519,12 +528,12 @@ class Embedded(unittest.TestCase):
                                text=True, timeout=120)
             one = self.summarize_one_run(os.path.join(d, 'out', '1'))
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
-        self.assertIn("### The agent's rounds (M4.T0a; information, judges nothing)", p.stdout)
+        self.assertIn("### The agent's rounds (M4.T1a; information, judges nothing)", p.stdout)
         self.assertIn('| tpcb | zfs-skyzfsd [x] | 1 | 2 | 600 | 4 | 1 | 0 | 3 | 1 | 1250 | 1000 | 2400 | 2400 | 3 | '
-                      '400 | 3 | 603 | 940 | 3002 |', p.stdout)
+                      '400 | 1500 | 3 | 603 | 940 | 3002 |', p.stdout)
         self.assertIn("its agent's tick was 1 s, not 60 s", p.stdout)
         self.assertEqual(one.returncode, 0, one.stderr[-2000:])
-        self.assertIn("### The agent's rounds (M4.T0a; information, judges nothing)", one.stdout)
+        self.assertIn("### The agent's rounds (M4.T1a; information, judges nothing)", one.stdout)
 
     def test_a_row_after_a_failed_row_says_so(self):
         # The workflow sets TB_EARLIER_FAILED on the rows of a sequence

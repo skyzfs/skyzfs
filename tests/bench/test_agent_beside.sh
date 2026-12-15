@@ -146,7 +146,7 @@ check "stop: under set -e, an agent that has ended is still read" \
 check "the agent's tick is the criterion's minute, and the row is told it" \
     'grep -qx "SKZ_AGENT_EVERY=60" "$script" && grep -q "TB_ROW_AGENT_EVERY=\"\$SKZ_AGENT_EVERY\"" "$script"'
 
-# --- the rate measurement (M4.T0a): another tick, and the take's trace
+# --- the rate measurement (M4.T1a): another tick, and the take's trace
 rate() { SKZ_AGENT_RATE_EVERY=$1; SKZ_AGENT_EVERY=60; skz_agent_rate 2> "$tt/err"; echo "$? $SKZ_AGENT_EVERY"; }
 setup
 check "rate: unset leaves the criterion's minute" '[ "$(rate "")" = "0 60" ]'
