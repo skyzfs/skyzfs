@@ -921,12 +921,14 @@ class Report(unittest.TestCase):
 
 
 class StartFoundAbandoned(unittest.TestCase):
-    """swap:1 may also find (1, 0) when the cut held at the kill was abandoned at the copy bound (design §5.2,
-    "The copies have a bound, and at the bound the cut goes, not the writes", and D7): #313's cache rig on
-    ubuntu-26.04, run 49762921584 attempt 1, cswap: advanced 39, uploaded 38, found 0, cuts_abandoned 2, no
-    mismatch, no cut lost, no commit gone. A deliberate loosening, and only that far."""
+    """swap:1 may also find (1, 0) when serve 3's start fired M4.2's start rule (docs/skyzfs-m4-discard-plan.md,
+    "A rewind makes the next cut whole": it abandons every held cut after a kill between an applied uberblock and
+    its flush, and the next cut is whole): #313's cache rig on ubuntu-26.04, run 49762921584 attempt 1, cswap:
+    advanced 39, uploaded 38, found 0, discard_start_whole 1, cuts_abandoned 2, no mismatch, no cut lost, no
+    commit gone. A deliberate loosening, and only that far."""
 
-    CLEAN = {'cuts_abandoned': '2', 'upload_mismatches': '0', 'upload_cuts_lost': '0', 'upload_committed_gone': '0'}
+    CLEAN = {'discard_start_whole': '1', 'cuts_abandoned': '2', 'upload_mismatches': '0', 'upload_cuts_lost': '0',
+             'upload_committed_gone': '0'}
 
     def judge(self, point, adv, found, **end):
         f = facts(point)
@@ -936,9 +938,20 @@ class StartFoundAbandoned(unittest.TestCase):
     def test_abandoned_with_no_loss_passes_and_says_its_path(self):
         v, d = self.judge('swap:1', '4', '0', **self.CLEAN)
         self.assertEqual(v, 'ok', d)
-        self.assertIn('the abandoned path', d)
-        self.assertIn('cuts_abandoned 2', d)
-        self.assertIn('design §5.2', d)
+        self.assertIn("the start rule's path", d)
+        self.assertIn('discard_start_whole 1, cuts_abandoned 2', d)
+        self.assertIn('docs/skyzfs-m4-discard-plan.md', d)
+        self.assertNotIn('D7', d)
+
+    def test_cuts_abandoned_without_the_start_rule_stays_failed(self):
+        # An abandonment elsewhere in serve 3 (the copy bound, a failed flush) is not the start's.
+        for fired in ('0', None):
+            end = dict(self.CLEAN, discard_start_whole=fired)
+            if fired is None:
+                del end['discard_start_whole']
+            v, d = self.judge('swap:1', '4', '0', **end)
+            self.assertEqual(v, 'FAILED', (fired, d))
+            self.assertIn("not the start rule's path", d)
 
     def test_none_abandoned_stays_failed(self):
         for abandoned in ('0', None):
