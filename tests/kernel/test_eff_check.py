@@ -1474,14 +1474,15 @@ class TestStoreFull(unittest.TestCase):
         self.assertEqual(code, 1)
 
     def test_507s_before_ck_with_upload_errors_all_507_are_the_store_and_exit_0(self):
-        fx = store_fx(store={'cause': '507', 'n507': 1},
-                      status={'upload_errors': 7, 'upload_state': 'backoff',
+        # Two errors, two PUTs refused 507: each error has its 507 (the review of #310).
+        fx = store_fx(store={'cause': '507', 'n507': 2},
+                      status={'upload_errors': 2, 'upload_state': 'backoff',
                               'upload_last_error': 'object storage: store: backend error: put: service error'})
-        seg = next(r for r in fx.lines if '/seg/' in r['key'])
-        seg['outcome'], seg['status'] = 'refused', '507'
+        for seg in [r for r in fx.lines if '/seg/' in r['key']][:2]:
+            seg['outcome'], seg['status'] = 'refused', '507'
         code, rows, _ = judge_store(fx)
         self.assertEqual(code, 0, rows)
-        self.assertIn('refused PUTs by status: 507 x1', rows['store_room'][3])
+        self.assertIn('refused PUTs by status: 507 x2', rows['store_room'][3])
 
     def test_a_refusal_other_than_507_is_the_rigs_error(self):
         fx = store_fx(status={'upload_errors': 2})
@@ -1494,7 +1495,7 @@ class TestStoreFull(unittest.TestCase):
     def test_upload_errors_with_no_507_are_the_rigs_error(self):
         code, _, summary = judge_store(store_fx(status={'upload_errors': 3}))
         self.assertEqual(code, 2)
-        self.assertIn('store full, with upload errors', summary)
+        self.assertIn('store full, with upload errors beyond the PUTs refused 507 (3 > 0)', summary)
 
     def test_a_proxy_fault_or_a_missing_counter_is_the_rigs_error(self):
         code, _, summary = judge_store(store_fx(notes=[(5, 'seq 40: aborted in the answer')]))
@@ -1516,6 +1517,165 @@ class TestStoreFull(unittest.TestCase):
         for text in (said, summary):
             self.assertIn('store full, with upload errors', text)
             self.assertIn('upload_errors 3', text)
+
+
+class TestReview310(unittest.TestCase):
+    """The review of #310 (issuecomment-7760152984): the store's cause, lost_cut_bytes, the wording."""
+
+    def test_upload_errors_beyond_the_507s_are_the_rigs_error(self):
+        # One PUT refused 507 and three upload errors: two are not the store's.
+        fx = store_fx(store={'cause': '507', 'n507': 1}, status={'upload_errors': 3})
+        seg = next(r for r in fx.lines if '/seg/' in r['key'])
+        seg['outcome'], seg['status'] = 'refused', '507'
+        code, _, summary = judge_store(fx)
+        self.assertEqual(code, 2)
+        self.assertIn('store full, with upload errors beyond the PUTs refused 507 (3 > 1)', summary)
+        code, said, _ = store_now(fx)
+        self.assertEqual(code, 2)
+        self.assertIn('upload errors beyond the PUTs refused 507', said)
+
+    def test_upload_errors_up_to_the_507s_are_the_store(self):
+        fx = store_fx(store={'cause': '507', 'n507': 3}, status={'upload_errors': 2})
+        for seg in [r for r in fx.lines if '/seg/' in r['key']][:3]:
+            seg['outcome'], seg['status'] = 'refused', '507'
+        code, rows, _ = judge_store(fx)
+        self.assertEqual(code, 0, rows)
+
+    def test_the_not_measured_line_names_lost_cut_bytes(self):
+        code, rows, summary = judge_store(store_fx(status={'lost_cut_bytes': 29058228224}))
+        self.assertEqual(code, 0)
+        first = summary.splitlines()[0]
+        self.assertTrue(first.startswith('Exit 0: NOT MEASURED (store full)'), first)
+        self.assertIn('lost_cut_bytes 29058228224', first)
+        self.assertEqual(rows['stop_lost_cut_bytes'][2], '29058228224')
+        self.assertIn('lost_cut_bytes 29058228224', rows['store_room'][3])
+
+    def test_no_lost_cut_bytes_is_said(self):
+        code, _, summary = judge_store(store_fx())
+        self.assertEqual(code, 0)
+        self.assertIn('lost_cut_bytes not in the status', summary.splitlines()[0])
+
+    def test_the_phase_is_worded_after_ck(self):
+        fx = base()
+        fx.store.update(phase='after_ck')
+        rows, _, _, _ = run_fx(fx)
+        self.assertIn('room at the last check, after cK:', rows['store_room'][3])
+        fx = base()
+        fx.store.update(state='full', phase='after_ck', cause='cap')
+        code, rows, _ = judge_dir(fx, extra=seed_none('store full'))
+        self.assertIn('cap after cK:', rows['store_room'][3])
+        self.assertNotIn('after ck', rows['store_room'][3])
+
+    def test_the_catch_up_phase_is_worded(self):
+        fx = store_fx(store={'phase': 'catchup'})
+        fx.catchup.update(state='store_full', head_group=95, aged_group=99, seconds=600)
+        code, rows, _ = judge_store(fx)
+        self.assertIn('store full: cap in the catch-up:', rows['store_room'][3])
+
+
+def attempt_dir(root, run, image, autotrim, exit_code=0, head=None, rows=(), lost=None):
+    """One record job's artifact as step 7 downloads it: ROOT/RUN/eff-rig-IMAGE-autotrim-X/."""
+    d = os.path.join(root, str(run), f'eff-rig-{image}-autotrim-{autotrim}')
+    os.makedirs(d)
+    if exit_code is None:
+        return d
+    head = head or {0: 'every pin PASS, every control CAUGHT; the ratios are INFO (the baseline)',
+                    1: 'a verdict: a pin FAIL or a control MISSED',
+                    2: "the rig's own error, not a verdict: x"}[exit_code]
+    with open(os.path.join(d, 'summary.md'), 'w') as f:
+        f.write(f'Exit {exit_code}: {head}.\n\n')
+    with open(os.path.join(d, 'results.tsv'), 'w') as f:
+        f.write(''.join('\t'.join(r) + '\n' for r in rows))
+    if lost is not None:
+        with open(os.path.join(d, 'status-close.txt'), 'w') as f:
+            f.write(f'lost_cut_bytes {lost}\nuploaded 6\n')
+    return d
+
+
+def opened(ratio, tail='1.100', c1='1.010'):
+    return [('ratio_window', 'INFO', ratio, 'x'), ('tail_ratio', 'INFO', tail, ''),
+            ('window_first_cuts', 'INFO', f'c1 {c1}, c2 1.002', '')]
+
+
+FULL = 'NOT MEASURED (store full): the store filled before cK, lost_cut_bytes 29058228224'
+BOUND = 'NOT MEASURED (uploader did not catch up within 30 min): the catch-up bound was hit'
+NM = [('ratio_window', 'NOT MEASURED', '', 'store full')]
+
+
+def attempts(root):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = eff_check.main(['attempts', root])
+    lines = [ln.split('\t') for ln in out.getvalue().splitlines()]
+    return code, [ln for ln in lines if ln[0] == 'attempt'], {(ln[1], ln[2]): ln for ln in lines if ln[0] == 'row'}
+
+
+class TestAttempts(unittest.TestCase):
+    """docs/skyzfs-m4-t0c-plan.md §5: step 7's attempt rule, read from the artifacts."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def test_each_attempts_outcome_and_figures(self):
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'off', rows=opened('1.006', '1.026', '1.014'), lost=4400000000)
+        attempt_dir(self.root, 12, 'ubuntu-26.04', 'off', head=FULL, rows=NM, lost=29058228224)
+        attempt_dir(self.root, 13, 'ubuntu-26.04', 'off', head=BOUND, rows=NM, lost=70000000000)
+        attempt_dir(self.root, 14, 'ubuntu-26.04', 'off', exit_code=2)
+        attempt_dir(self.root, 15, 'ubuntu-26.04', 'off', exit_code=None)          # no summary at all
+        code, att, _ = attempts(self.root)
+        self.assertEqual(code, 0)
+        self.assertEqual([a[3:] for a in att], [
+            ['11', 'opened', '1.006', '1.026', '1.014', '4400000000'],
+            ['12', 'catch-up failed (store full)', '-', '-', '-', '29058228224'],
+            ['13', 'catch-up failed (bound)', '-', '-', '-', '70000000000'],
+            ['14', 'rig error', '-', '-', '-', '-'],
+            ['15', 'rig error', '-', '-', '-', '-']])
+
+    def test_a_rows_rate_counts_failed_catch_ups_and_not_rig_errors(self):
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'off', rows=opened('1.006'))
+        attempt_dir(self.root, 12, 'ubuntu-26.04', 'off', head=FULL, rows=NM)
+        attempt_dir(self.root, 13, 'ubuntu-26.04', 'off', head=BOUND, rows=NM)
+        attempt_dir(self.root, 14, 'ubuntu-26.04', 'off', exit_code=2)
+        _, _, rows = attempts(self.root)
+        self.assertEqual(rows[('ubuntu-26.04', 'off')][3:], ['3', '1', '1/3', '1.006', '1'])
+
+    def test_a_rows_ratio_is_the_median_of_its_opened_windows(self):
+        for run, r in ((11, '1.006'), (12, '1.300'), (13, '1.010')):
+            attempt_dir(self.root, run, 'ubuntu-26.04', 'on', rows=opened(r))
+        _, _, rows = attempts(self.root)
+        self.assertEqual(rows[('ubuntu-26.04', 'on')][3:], ['3', '3', '3/3', '1.010', '3'])
+
+    def test_a_row_with_no_window_is_not_measured(self):
+        attempt_dir(self.root, 11, 'ubuntu-26.04-arm', 'on', head=FULL, rows=NM)
+        attempt_dir(self.root, 12, 'ubuntu-26.04-arm', 'on', head=FULL, rows=NM)
+        _, _, rows = attempts(self.root)
+        self.assertEqual(rows[('ubuntu-26.04-arm', 'on')][3:], ['2', '0', '0/2', 'NOT MEASURED', '0'])
+
+    def test_rows_are_kept_apart_by_image_and_autotrim(self):
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'on', rows=opened('1.006'))
+        attempt_dir(self.root, 11, 'ubuntu-26.04-arm', 'on', head=FULL, rows=NM)
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'off', rows=opened('1.020'))
+        _, _, rows = attempts(self.root)
+        self.assertEqual(sorted(rows),
+                         [('ubuntu-26.04', 'off'), ('ubuntu-26.04', 'on'), ('ubuntu-26.04-arm', 'on')])
+        self.assertEqual(rows[('ubuntu-26.04-arm', 'on')][5], '0/1')
+        self.assertEqual(rows[('ubuntu-26.04', 'off')][6], '1.020')
+
+    def test_a_verdict_is_exit_1_and_never_averaged_away(self):
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'on', rows=opened('1.006'))
+        attempt_dir(self.root, 12, 'ubuntu-26.04', 'on', exit_code=1)
+        code, att, rows = attempts(self.root)
+        self.assertEqual(code, 1)
+        self.assertEqual(att[1][4], 'verdict')
+        self.assertEqual(rows[('ubuntu-26.04', 'on')][3:5], ['2', '1'])
+
+    def test_an_exit_0_it_cannot_read_is_the_rigs_error(self):
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'on', head='something else', rows=NM)
+        code, _, _ = attempts(self.root)
+        self.assertEqual(code, 2)
 
 
 if __name__ == '__main__':

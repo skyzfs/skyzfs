@@ -7,6 +7,9 @@
     eff_check.py window DIR                         c0, then the window's commits, one a line
     eff_check.py bound DIR                          at the catch-up bound: 0 when it is the only cause, else 2
     eff_check.py store DIR                          at a full store: 0 when it is the only cause, else 2
+    eff_check.py attempts ROOT                      step 7's attempts, ROOT/RUN/eff-rig-IMAGE-autotrim-X/
+                                                    (docs/skyzfs-m4-t0c-plan.md §5): each attempt's
+                                                    outcome, each row's window-open rate and median
 
 What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 
@@ -59,11 +62,18 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 Writes results.tsv (NAME VERDICT VALUE DETAIL), cuts.tsv and summary.md.
 Exit 0: every pin PASS and every control CAUGHT, the ratios INFO; 1: a
 pin FAIL or a control MISSED (a verdict); 2: the rig's own error.
+
+`attempts` prints `attempt IMAGE AUTOTRIM RUN OUTCOME RATIO_WINDOW
+TAIL_RATIO C1 LOST_CUT_BYTES` for each job and `row IMAGE AUTOTRIM
+COUNTED OPENED RATE MEDIAN N` for each row ('-' where a figure does not
+apply); exit 1 when an attempt is a verdict, 2 on an exit-0 summary it
+cannot read.
 """
 import copy
 import json
 import os
 import re
+import statistics
 import sys
 import xml.etree.ElementTree as ET
 
@@ -650,8 +660,11 @@ def full_before_ck(s):
     return s['state'] == 'full' and s['phase'] != 'after_ck'
 
 
+PHASE_WORDS = {'catchup': 'in the catch-up', 'window': 'in the window', 'after_ck': 'after cK'}
+
+
 def store_words(s):
-    return (f"{s['cause']} in the {s['phase'].replace('_', ' ')}: bucket {s['bucket']} bytes against {s['limit']} "
+    return (f"{s['cause']} {PHASE_WORDS[s['phase']]}: bucket {s['bucket']} bytes against {s['limit']} "
             f"(cap {s['cap']}), fs_free {s['fs_free']} against the floor {s['floor']} (reserve {s['reserve']}), "
             f"{s['n507']} PUTs refused 507")
 
@@ -673,7 +686,7 @@ def pin_store_room(run, swaps, window):
         return False, f"store.txt records a full store before cK ({store_words(s)}), yet the window was read"
     if s['state'] == 'full':
         return True, f'room through cK; after it: {store_words(s)} (the seed is given up)'
-    return True, f"room at the last check, in the {s['phase'].replace('_', ' ')}: bucket {s['bucket']} of {s['limit']}"
+    return True, f"room at the last check, {PHASE_WORDS[s['phase']]}: bucket {s['bucket']} of {s['limit']}"
 
 
 def pin_clear_of_catchup(run):
@@ -1367,19 +1380,28 @@ def bound_cause(c, st, notes, puts, prefix, refs_key):
     return cause, 'catch-up bound hit' + (f', with {cause}' if cause else '') + ': ' + figures
 
 
+def lost_words(st):
+    v = st.get('lost_cut_bytes', '')
+    return f'lost_cut_bytes {v}' if v.isdigit() else 'lost_cut_bytes not in the status'
+
+
 def store_cause(s, st, notes, puts, prefix, refs_key):
     """A full store's reading -> (cause, text), as bound_cause: cause '' when the store is the only cause.
-    Upload errors whose refused PUTs are all 507 belong to it; a refused status other than 507, upload errors
-    with no 507, a proxy fault or a missing counter do not (docs/skyzfs-m4-t0c-plan.md §2)."""
+    Upload errors belong to it only when each has its PUT refused 507: no more errors than such PUTs in the
+    log as read now (the status at the stop is read before, so the log holds every 507 it counted). A refused
+    status other than 507, errors beyond the 507s (with no 507, every error), a proxy fault or a missing
+    counter do not (docs/skyzfs-m4-t0c-plan.md §2; the review of #310)."""
     at = puts[:s['put_lines']]
     notes = notes[:s['proxy_notes']]
     missing, errors, refused, text = uploader_at(st, notes, at, prefix, refs_key, 'at the stop')
+    n507 = len(refused_507({'puts': puts}))
     other = sorted(k for k in refused if k != '507')
     cause = ('counters missing: ' + ', '.join(missing) if missing
              else 'refused PUTs other than 507: ' + ', '.join(other) if other
-             else 'upload errors' if errors > 0 and '507' not in refused
+             else f'upload errors beyond the PUTs refused 507 ({errors} > {n507})' if errors > n507
              else 'proxy faults' if notes or any(r['outcome'] == 'unsupported' for r in at) else '')
-    return cause, 'store full' + (f', with {cause}' if cause else '') + ': ' + store_words(s) + '; ' + text
+    return cause, ('store full' + (f', with {cause}' if cause else '') + ': ' + store_words(s) + '; ' + text
+                   + '; ' + lost_words(st))
 
 
 def load_bound(dirn):
@@ -1440,7 +1462,14 @@ def load_store(dirn, at_stop=False):
     """What a run stopped by a full store before cK leaves: as load_hit, and store.txt. at_stop: the PUT log
     only up to store.txt's put_lines (the proxy still running)."""
     s = read_store(dirn)
-    puts, total = read_put_log(os.path.join(dirn, 'put-log.tsv'), limit=s['put_lines'] if at_stop else None)
+    path = os.path.join(dirn, 'put-log.tsv')
+    try:
+        puts, total = read_put_log(path)
+    except RigError:
+        if not at_stop:
+            raise
+        # The proxy still runs: its last line may be half written.
+        puts, total = read_put_log(path, limit=max(len(read_lines(path)) - 1, s['put_lines']))
     refs_key = (read_text(os.path.join(dirn, 'refs-key.txt'), '') or '').strip()
     if not refs_key.endswith('/refs'):
         raise RigError(f'refs-key.txt names {refs_key!r}, not a refs key')
@@ -1479,13 +1508,70 @@ def judge_store(run):
         rows.append((name, 'NOT MEASURED', '', 'no window read: the store filled before cK'))
     for k in ('fs_free', 'reserve', 'floor', 'bucket', 'cap', 'limit', 'n507'):
         rows.append((f'store_{k}', 'INFO', s[k], 'at the stop'))
-    for k in HIT_COUNTERS + ('upload_cuts_lost', 'upload_state'):
+    for k in HIT_COUNTERS + ('upload_cuts_lost', 'upload_state', 'lost_cut_bytes'):
         if k in st:
             rows.append((f'stop_{k}', 'INFO', st[k], 'the status at the stop'))
     for x in run['info']:
         rows.append((x[0], 'INFO', x[1] if len(x) > 1 else '', x[2] if len(x) > 2 else ''))
     bad = any(v in ('FAIL', 'MISSED') for _, v, _, _ in rows)
     return rows, [], 1 if bad else 0
+
+
+ATTEMPT_DIR = re.compile(r'^eff-rig-(.+)-autotrim-(on|off)$')
+
+
+def attempt_of(dirn):
+    """One record job's artifact -> (outcome, ratio_window, tail_ratio, c1, lost_cut_bytes), '-' where none
+    (docs/skyzfs-m4-t0c-plan.md §5)."""
+    first = (read_text(os.path.join(dirn, 'summary.md'), '') or '').split('\n', 1)[0]
+    rows = {}
+    if os.path.exists(os.path.join(dirn, 'results.tsv')):
+        rows = {w[0]: w for w in (ln.split('\t') for ln in read_lines(os.path.join(dirn, 'results.tsv')))}
+    st = parse_status(read_text(os.path.join(dirn, 'status-close.txt'), '') or '')
+    lost = st.get('lost_cut_bytes', '-') if st.get('lost_cut_bytes', '').isdigit() else '-'
+    m = re.match(r'^Exit (\d+): (.*)$', first)
+    if not m or m.group(1) == '2':
+        return 'rig error', '-', '-', '-', lost
+    if m.group(1) == '1':
+        return 'verdict', '-', '-', '-', lost
+    if m.group(1) != '0':
+        raise RigError(f'{dirn}: a summary the judge cannot read: {first[:120]}')
+    rw = rows.get('ratio_window', [])
+    if len(rw) > 2 and rw[1] == 'INFO':
+        tail = rows.get('tail_ratio', ['', '', '-'])[2] or '-'
+        c1 = re.match(r'^c1 ([0-9.]+)', rows.get('window_first_cuts', ['', '', ''])[2])
+        return 'opened', rw[2], tail, c1.group(1) if c1 else '-', lost
+    if m.group(2).startswith('NOT MEASURED (store full)'):
+        return 'catch-up failed (store full)', '-', '-', '-', lost
+    if m.group(2).startswith('NOT MEASURED (uploader did not catch up'):
+        return 'catch-up failed (bound)', '-', '-', '-', lost
+    raise RigError(f'{dirn}: exit 0 with no window and no known cause: {first[:120]}')
+
+
+def attempts(root):
+    """ROOT/RUN/eff-rig-IMAGE-autotrim-X/ -> (attempt lines, row lines, exit code). A row counts every attempt
+    but a rig error; its rate is opened / counted, its ratio the median ratio_window of its opened windows."""
+    att = []
+    for run in sorted(os.listdir(root)):
+        rd = os.path.join(root, run)
+        if not os.path.isdir(rd):
+            continue
+        for name in sorted(os.listdir(rd)):
+            m = ATTEMPT_DIR.match(name)
+            if m and os.path.isdir(os.path.join(rd, name)):
+                att.append((m.group(1), m.group(2), run) + attempt_of(os.path.join(rd, name)))
+    by = {}
+    for a in att:
+        by.setdefault((a[0], a[1]), []).append(a)
+    rows = []
+    for (image, autotrim), xs in sorted(by.items()):
+        counted = [a for a in xs if a[3] != 'rig error']
+        ratios = [float(a[4]) for a in counted if a[3] == 'opened']
+        med = f'{statistics.median(ratios):.3f}' if ratios else 'NOT MEASURED'
+        rows.append(('row', image, autotrim, len(counted), len(ratios), f'{len(ratios)}/{len(counted)}', med,
+                     len(ratios)))
+    code = 1 if any(a[3] == 'verdict' for a in att) else 0
+    return [('attempt',) + a for a in att], rows, code
 
 
 def write_out(dirn, rows, cut_rows, code, why='', head0=None):
@@ -1527,9 +1613,10 @@ def main(argv):
                 head0 = ('NOT MEASURED (uploader did not catch up within 30 min): the catch-up bound was hit, '
                          'its cause is the bound alone, and every pin that can be read PASS')
             elif state == 'store_full' or full_before_ck(read_store(argv[1])):
-                rows, cut_rows, code = judge_store(load_store(argv[1]))
+                run = load_store(argv[1])
+                rows, cut_rows, code = judge_store(run)
                 head0 = ('NOT MEASURED (store full): the store filled before cK, its cause is the store alone, '
-                         'and every pin that can be read PASS')
+                         f"and every pin that can be read PASS; {lost_words(run['status_close'])}")
             else:
                 rows, cut_rows, code = judge(load(argv[1]))
         except RigError as e:
@@ -1573,6 +1660,15 @@ def main(argv):
                       text)
             return 2
         return 0
+    if len(argv) == 2 and argv[0] == 'attempts':
+        try:
+            att, rows, code = attempts(argv[1])
+        except RigError as e:
+            print(f'eff_check: rig error: {e}', file=sys.stderr)
+            return 2
+        for r in att + rows:
+            print('\t'.join(str(x) for x in r))
+        return code
     if len(argv) == 2 and argv[0] == 'window':
         try:
             run = {'log': parse_log(read_lines(os.path.join(argv[1], 'log.tsv'))),
