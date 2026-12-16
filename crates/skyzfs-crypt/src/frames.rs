@@ -18,6 +18,7 @@ use ring::aead;
 
 use crate::error::{AuthKind, CryptError};
 use crate::keys::{aead_key, nonce, KeyId, LineageKey, SegmentId, VolumeId, KEY_LEN};
+use crate::plant::{planted, Plant};
 
 /// The length of a frame's GCM tag, in bytes.
 pub const TAG_LEN: usize = 16;
@@ -137,33 +138,47 @@ impl LineageKey {
     ) -> Result<aead::LessSafeKey, CryptError> {
         let suite = [self.suite.number()];
         let (key_id, frame) = (key_id.be(), self.frame.be());
-        let key = self.derive(&[SEGMENT_LABEL, &suite, namespace, &key_id, segment, &frame])?;
+        let key = if planted(Plant::KeyNoNamespace) {
+            self.derive(&[SEGMENT_LABEL, &suite, &key_id, segment, &frame])?
+        } else {
+            self.derive(&[SEGMENT_LABEL, &suite, namespace, &key_id, segment, &frame])?
+        };
         let bytes: &[u8; KEY_LEN] = &key;
         aead_key(bytes)
     }
 
     /// The associated data of frame `index` (§3.2: format version ‖ suite
     /// ‖ namespace volume id ‖ key id ‖ segment id ‖ F ‖ frame index).
+    /// `last` is the plant P4's flag only.
     fn frame_aad(
         &self,
         namespace: &VolumeId,
         segment: &SegmentId,
         key_id: KeyId,
         index: u64,
+        last: bool,
     ) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(2 + 16 + 4 + 16 + 4 + 8);
+        let mut aad = Vec::with_capacity(2 + 16 + 4 + 16 + 4 + 8 + 1);
         aad.push(FRAME_FORMAT);
         aad.push(self.suite.number());
         aad.extend_from_slice(namespace);
         aad.extend_from_slice(&key_id.be());
         aad.extend_from_slice(segment);
         aad.extend_from_slice(&self.frame.be());
-        aad.extend_from_slice(&index.to_be_bytes());
+        if !planted(Plant::AadNoIndex) {
+            aad.extend_from_slice(&index.to_be_bytes());
+        }
+        if planted(Plant::LastFrameFlag) {
+            aad.push(u8::from(last));
+        }
         aad
     }
 
     /// The nonce of frame `index`: the index as 96 bits, big-endian.
     fn frame_nonce(index: u64) -> aead::Nonce {
+        if planted(Plant::NonceZero) || planted(Plant::AadNoIndex) {
+            return nonce(0);
+        }
         nonce(index)
     }
 
@@ -182,8 +197,9 @@ impl LineageKey {
         let f = self.frame.bytes() as usize;
         let n = plain.len() as u64;
         let mut out = Vec::with_capacity(self.frame.stored_len(n) as usize);
+        let frames = self.frame.frames(n);
         for (index, chunk) in (0u64..).zip(plain.chunks(f)) {
-            let aad = self.frame_aad(namespace, segment, self.key_id, index);
+            let aad = self.frame_aad(namespace, segment, self.key_id, index, index + 1 == frames);
             let at = out.len();
             out.extend_from_slice(chunk);
             let tag = key
@@ -239,10 +255,44 @@ impl LineageKey {
                     chunk.len()
                 )));
             }
+            let last = (chunk.len() as u64) < self.frame.stored_bytes();
             buf.clear();
             buf.extend_from_slice(chunk);
-            let len = self.open_frame(&key, namespace, segment, index, &mut buf)?;
-            out.extend_from_slice(&buf[..len]);
+            let opened = self.open_frame(&key, namespace, segment, index, last, &mut buf);
+            match opened {
+                Ok(len) => out.extend_from_slice(&buf[..len]),
+                Err(e) => {
+                    if !planted(Plant::TrialKeyIds) {
+                        return Err(e);
+                    }
+                    // Plant P20: a failed frame tried again under other
+                    // key ids, what review N8 forbids.
+                    let mut found = false;
+                    for other in 1..=4u32 {
+                        let other = KeyId(other);
+                        if other == self.key_id {
+                            continue;
+                        }
+                        let key = self.segment_key(namespace, segment, other)?;
+                        buf.clear();
+                        buf.extend_from_slice(chunk);
+                        let aad = self.frame_aad(namespace, segment, other, index, last);
+                        if let Ok(p) = key.open_in_place(
+                            Self::frame_nonce(index),
+                            aead::Aad::from(aad.as_slice()),
+                            &mut buf,
+                        ) {
+                            let len = p.len();
+                            out.extend_from_slice(&buf[..len]);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(e);
+                    }
+                }
+            }
         }
         let base = widened.frames.start * f;
         let ends = base + out.len() as u64;
@@ -263,9 +313,10 @@ impl LineageKey {
         namespace: &VolumeId,
         segment: &SegmentId,
         index: u64,
+        last: bool,
         buf: &mut [u8],
     ) -> Result<usize, CryptError> {
-        let aad = self.frame_aad(namespace, segment, self.key_id, index);
+        let aad = self.frame_aad(namespace, segment, self.key_id, index, last);
         key.open_in_place(
             Self::frame_nonce(index),
             aead::Aad::from(aad.as_slice()),

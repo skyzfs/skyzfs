@@ -17,6 +17,7 @@ use crate::{
 mod frames;
 mod kat;
 mod objects;
+mod plants;
 mod slots;
 
 /// F, in bytes.

@@ -15,6 +15,7 @@ use ring::aead;
 use crate::error::{AuthKind, CryptError};
 use crate::frames::TAG_LEN;
 use crate::keys::{aead_key, nonce, LineageKey, VolumeId, KEY_LEN};
+use crate::plant::{planted, Plant};
 
 /// The length of a sealed object's salt, in bytes.
 pub const SALT_LEN: usize = 32;
@@ -89,7 +90,9 @@ impl LineageKey {
         body: &[u8],
     ) -> Result<Vec<u8>, CryptError> {
         let mut salt = [0u8; SALT_LEN];
-        getrandom::fill(&mut salt).map_err(|e| CryptError::NoRandomness(e.to_string()))?;
+        if !planted(Plant::ObjFixedSalt) {
+            getrandom::fill(&mut salt).map_err(|e| CryptError::NoRandomness(e.to_string()))?;
+        }
         self.seal_object_with_salt(kind, volume, header, body, &salt)
     }
 

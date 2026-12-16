@@ -55,6 +55,7 @@ mod error;
 mod frames;
 mod keys;
 mod object;
+mod plant;
 mod slots;
 
 pub use error::{AuthKind, CryptError};

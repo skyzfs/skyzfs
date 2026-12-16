@@ -19,6 +19,7 @@ use crate::error::{AuthKind, CryptError};
 use crate::frames::{FrameSize, TAG_LEN};
 use crate::keys::{aead_key, nonce, Kcv, KeyId, LineageKey, Suite, VolumeId, VolumeKey, KEY_LEN};
 use crate::object::SALT_LEN;
+use crate::plant::{planted, Plant};
 
 /// The number of slot positions in a superblock.
 pub const SLOT_POSITIONS: usize = 8;
@@ -341,16 +342,18 @@ pub fn open_slot(
     kdf.derive(passphrase, &slot.salt, slot.params, &mut out)
         .map_err(only_kdf)?;
     let check_is = bool::from(out[KEY_LEN..].ct_eq(&slot.check));
-    if !check_is {
+    if !check_is && !planted(Plant::WrapNotCommitting) {
         return Err(CryptError::DoesNotOpen);
     }
     let aad = slot_aad(lineage, position, slot.kind, &slot.params, key_id);
     unwrap_key(&kek(&out).map_err(only_kdf)?, &slot.wrapped, &aad)
 }
 
-/// Whether a slot is one this build can open within the bounds.
+/// Whether a slot is one this build can open within the bounds. Under the
+/// plant P6 the parameters are not bounded.
 fn slot_bounded(slot: &Slot) -> bool {
-    slot.kind == SlotKind::Passphrase.number() && slot.params.within_bounds()
+    slot.kind == SlotKind::Passphrase.number()
+        && (slot.params.within_bounds() || planted(Plant::KdfBeforeBounds))
 }
 
 /// Every error as [`CryptError::DoesNotOpen`], but a KDF that could not
