@@ -326,7 +326,7 @@ where
     let unknown: Vec<&str> = rows
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| *key != skyzfs_upload::ROW_KEY || key.is_empty())
+        .filter(|key| *key != skyzfs_upload::ROW_KEY && *key != base_pin_key)
         .collect();
     if !unknown.is_empty() {
         return Err(refused(format!(
@@ -466,7 +466,7 @@ where
     // off here leaves only objects a commit left in the store still
     // reaches whole, and its pins on the source, which keep what the
     // clone reads; the same command takes up the rest.
-    if held.is_none() {
+    if held.is_some() {
         let gone = skynbd_engine::sweep::delete_volume_top_down(
             store,
             vol,
