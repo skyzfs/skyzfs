@@ -202,3 +202,73 @@ async fn fsck_reports_an_emap_that_disagrees() {
         "{report:?}"
     );
 }
+
+/// The emap of one commit put under another's name, as a writer of the
+/// bucket can (encryption design §1: nothing ties an emap's columns to
+/// the tree). Renamed, not copied: the header names `onto`.
+async fn plant_emap<S: ObjectStore>(
+    store: &S,
+    vol: VolumeId,
+    from: &skynbd_types::CommitHash,
+    onto: &skynbd_types::CommitHash,
+) {
+    let raw = store.get(&keys::emap(vol, from), None).await.unwrap();
+    let header = skynbd_format::decode_emap_header(&raw).unwrap();
+    let body = skynbd_format::emap_header_end(&raw).unwrap();
+    let shards = header
+        .shards
+        .iter()
+        .map(|&(off, len)| {
+            (len > 0).then(|| {
+                let at = body + off as usize;
+                skynbd_format::decode_emap_shard(&raw[at..at + len as usize]).unwrap()
+            })
+        })
+        .collect();
+    let planted =
+        skynbd_format::encode_emap(*onto, header.shard_bytes, header.objects, shards).unwrap();
+    store
+        .put(&keys::emap(vol, onto), planted.into())
+        .await
+        .unwrap();
+}
+
+/// What a planted emap does (M4.5b): an open that takes emaps serves
+/// the planted map's bytes as head's, and one with `use_emap: false`
+/// (every SkyZFS open) walks head's tree and reads head's. The tree is
+/// always there: an emap is a copy of it, never the only one.
+#[tokio::test]
+async fn a_planted_emap_is_taken_only_where_emaps_are() {
+    let (store, refs, vol) = fixture().await;
+    let first = refs.get(vol, "head").await.unwrap().unwrap().commit;
+    let mut eng = Engine::open(store.clone(), refs.clone(), vol, cfg())
+        .await
+        .unwrap();
+    eng.write(0, &pattern(8192, 0xD)).unwrap();
+    let head = eng.commit(CommitKind::Flush).await.unwrap();
+    plant_emap(&store, vol, &first, &head).await;
+
+    let taking = Engine::open(store.clone(), refs.clone(), vol, cfg())
+        .await
+        .unwrap();
+    let mut planted = pattern(8192, 0xA);
+    planted[512..1024].fill(0);
+    assert_eq!(
+        taking.read(0, 8192).await.unwrap(),
+        planted,
+        "the control: an open that takes emaps serves the planted map"
+    );
+
+    let walking = Engine::open(
+        store.clone(),
+        refs.clone(),
+        vol,
+        EngineConfig {
+            use_emap: false,
+            ..cfg()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(walking.read(0, 8192).await.unwrap(), pattern(8192, 0xD));
+}
