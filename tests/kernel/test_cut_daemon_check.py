@@ -730,6 +730,54 @@ class HeldLines(HeldFixture):
         self.assertNotIn('held_across_start', lines)
         self.assertNotIn('carried_across_failure', lines)
 
+    def test_the_start_rule_at_the_take_over_is_the_precondition_not_reached(self):
+        """takeover: when the take-over's start fired M4.2's start rule and
+        abandoned the held cuts (status-start-2.txt), no cut can be held
+        across it. held_across_start stays the rig's ERROR (exit 2, never
+        INFO), and says the precondition was not reached and why, naming
+        the rule (#313's run 49802595017 on arm64: cuts_held 2,
+        cuts_abandoned 2, discard_start_whole 1 at start 2)."""
+        fired = START_STATUS + 'cuts_held 2\ncuts_abandoned 2\ndiscard_start_whole 1\n'
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, fired))
+        v, t = lines['held_across_start']
+        self.assertEqual((rc, v), ((0, True), 'ERROR'), t)
+        self.assertIn('precondition not reached: the start rule (M4.2, discard_start_whole 1) abandoned the held '
+                      'cuts', t)
+        self.assertIn('cuts_abandoned 2', t)
+        # cuts_abandoned risen across the kill with no start-whole counted: the same words
+        rose = START_STATUS + 'cuts_held 0\ncuts_abandoned 2\ndiscard_start_whole 0\n'
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, rose))
+        v, t = lines['held_across_start']
+        self.assertEqual((rc, v), ((0, True), 'ERROR'), t)
+        self.assertIn('precondition not reached: the start rule (M4.2, discard_start_whole 0) abandoned the held '
+                      'cuts', t)
+        # the rule counted with no cut abandoned (none was held then): the same words
+        alone = START_STATUS + 'cuts_held 0\ncuts_abandoned 0\ndiscard_start_whole 1\n'
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, alone))
+        self.assertIn('precondition not reached: the start rule (M4.2, discard_start_whole 1)',
+                      lines['held_across_start'][1])
+        # a start that abandoned nothing keeps the floor's own words
+        calm = START_STATUS + 'cuts_held 2\ncuts_abandoned 0\ndiscard_start_whole 0\n'
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, calm))
+        v, t = lines['held_across_start']
+        self.assertEqual((rc, v), ((0, True), 'ERROR'), t)
+        self.assertNotIn('precondition', t)
+        self.assertIn('the recording is there to show copies surviving a start', t)
+        # the third start's own abandonment ((b) kills with a mark held) is not the take-over's
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, calm, fired))
+        self.assertNotIn('precondition', lines['held_across_start'][1])
+
+    def test_a_cut_held_across_the_take_over_stays_info_whatever_start_2_says(self):
+        from unittest import mock
+        fired = START_STATUS + 'cuts_held 2\ncuts_abandoned 2\ndiscard_start_whole 1\n'
+        calm = START_STATUS + 'cuts_held 2\ncuts_abandoned 0\ndiscard_start_whole 0\n'
+        for start2 in (calm, fired):
+            with mock.patch.object(cdc, 'held_across_start', lambda *a: [(9, 1, 2, 3)]):
+                rc, lines = self.lines(name='takeover', starts=(START_STATUS, start2))
+            self.assertEqual((rc, lines['held_across_start']), ((0, False), (
+                'INFO', 'cut 9, counted by instance 1 and written by instance 2: 3 blocks from copies instance 1 '
+                'made')))
+
     def test_a_held_cut_the_daemon_could_not_read(self):
         """The holder's VERDICT (cut_hold.py: a refused read of a cut still
         being uploaded) is a FAIL line, not the rig's error, and nothing

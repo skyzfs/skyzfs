@@ -954,6 +954,26 @@ rec_rewind() {
 # root block pointer at -uuuu only, as `rootbp =`; 2.4 as `bp =`.
 newest_ub() { timeout 60 zdb -e -p "$DEV" -uuuu "$POOL" 2> /dev/null; }
 groups_written() { awk 'NR > 2 && $3 == "C" && $6 > 0 { print $1 }' "/proc/spl/kstat/zfs/$POOL/txgs"; }
+# KSTAT (a pool's txgs) -> "NEWEST quiet" when every group is committed but
+# the open one, which has nothing dirty, else "NEWEST busy": a group
+# quiescing or syncing may have an uberblock applied and not yet flushed.
+txg_state() { awk 'NR > 2 { last = $1; if ($3 != "C" && !($3 == "O" && $4 == 0)) busy = 1 } END { print last, (busy ? "busy" : "quiet") }' "$1"; }
+# Waits (at most 60 s) for POOL to be quiet at two reads a second apart
+# with the same newest group: no uberblock applied and not flushed, so a
+# kill now does not fire M4.2's start rule at the next start (a start
+# whose newest cut is below the rings' top abandons every held cut and
+# makes the next cut whole: docs/skyzfs-m4-discard-plan.md, "A rewind
+# makes the next cut whole"). Status 1 when it never was.
+pool_quiet() {
+    local a b k
+    for k in $(seq 1 60); do
+        a=$(txg_state "/proc/spl/kstat/zfs/$POOL/txgs")
+        sleep 1
+        b=$(txg_state "/proc/spl/kstat/zfs/$POOL/txgs")
+        [ "$a" = "$b" ] && [ "${a##* }" = quiet ] && return 0
+    done
+    return 1
+}
 rec_rewindsync() {
     local groups t old k t0 top
     create_pool
@@ -1287,18 +1307,24 @@ rec_takeover() {
     done
     kill -0 "$w" 2>/dev/null || rig_error "the writer had ended before the kill: $(tail -n 2 "$RDIR/takeover-writer.log")"
     [ "$n" -ge 40 ] || rig_error "$POOL wrote $n groups in 300 s after the holder left; the kill waits for 40"
-    log "takeover: the kill after $n groups written since the holder left (the newest committed then $g0)"
-    kill_serve
-    serve_start 2
-    holder_start
-    sleep 3
+    # The writer stops, the pool is synced and quiet, and only then the
+    # kill: one between an applied uberblock and its flush fires M4.2's
+    # start rule at the take-over, which abandons the held cuts, and
+    # held_across_start then has nothing to show (#313's run 49802595017
+    # on arm64, twice). The rig had not been updated for that rule.
     touch "$WORK/writer.stop"
     for k in $(seq 1 300); do kill -0 "$w" 2>/dev/null || break; sleep 1; done
     if kill -0 "$w" 2>/dev/null; then
         kill -9 "$w" 2>/dev/null
-        rig_error "the writer did not end 300 s after the take-over"
+        rig_error "the writer did not end 300 s after it was told to stop"
     fi
-    wait "$w" || rig_error "the writer failed across the take-over: $(tail -n 2 "$RDIR/takeover-writer.log")"
+    wait "$w" || rig_error "the writer failed before the take-over: $(tail -n 2 "$RDIR/takeover-writer.log")"
+    z 60 zpool sync "$POOL"
+    pool_quiet || rig_error "$POOL was not quiet within 60 s of its sync before the take-over: $(txg_state "/proc/spl/kstat/zfs/$POOL/txgs")"
+    log "takeover: the kill after $n groups written since the holder left (the newest committed then $g0), the pool synced and quiet ($(txg_state "/proc/spl/kstat/zfs/$POOL/txgs"))"
+    kill_serve
+    serve_start 2
+    holder_start
     load 1
     # (b)
     holder_leave
