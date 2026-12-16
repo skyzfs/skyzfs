@@ -141,7 +141,8 @@ Per `docs/skyzfs-m4-gc-design.md` (#308), in its build order: M4.4b the engine, 
   - Also built: `fsck_exact` and `delete_volume_top_down`. `Engine::sweep` refuses with `DirtyGc` while the engine holds writes not committed.
 - **The pins** (`skyzfs-upload/src/gc.rs`).
   - `skyzfs/basepin/<volume id>` (version 1, 34 bytes) names a `cache` volume's base. Every commit of a `cache` volume puts it, naming the commit the cut went onto. Before a `cache` volume's first sweep its uploader writes the row in a transaction of its own where the row does not name the base already (the upgrade window). A volume with no base recorded (`complete`) deletes the row it finds before its first sweep, once a serve. `delete --clone` deletes the row with the head.
-  - `skyzfs/reader/<id>` is a reader pin: up to 8 commits and an expiry on the store's clock. `ReaderPin::take` compares the row the lookup read by putting it back onto itself (`MetaCas`), never by swapping a ref onto itself. `renew`, `valid` and `release` are its other calls.
+  - `skyzfs/reader/<id>` is a reader pin: up to 8 commits and an expiry on the store's clock. `ReaderPin::take` compares the row the lookup read by putting it back onto itself (`MetaCas`), never by swapping a ref onto itself. `renew`, `valid` and `release` are its other calls. Each write of the row writes it twice, the second guarded by the first, with the expiry counted from the time the first write gave the refs object: counted from the object's previous write, as first built, a renewal on a volume nobody else wrote extended nothing.
+  - **Node B's reads** (`bins/skyzfs-nodeb/src/pin.rs`). `get --ref`, `get --commit` and `map` take a reader pin (`nodeb-<ULID>`, 120 s) before their first object read. The row compared is the lead's decision: the snapshot row `skyzfs/snap/<t>` for `snap/<t>`, the cut row `skyzfs/cut` for head, for any other ref and for a commit by hash. Where the row moved, the reader looks up again, 16 times at most. Once the pin has landed, the ref is read again and must still name the commit held (this also covers a ref moved without its row, or a volume with no row, whose absence is compared). The commit is then opened by its hash. The pin is checked before the open, before each 4 MiB chunk and after the last. It is renewed when a third or less of its time is left, never past its deadline. It is let go at the end. A pin that cannot be taken or kept ends the read with 2, the rig's own error. A commit by hash is pinned only while it is head, with its parent for `map` (M4.T0's N−1 and N). Any other commit is read with no pin, as before, with a line on stderr. `get`'s stdout lines are unchanged. Node B now needs write access to the refs object to read.
   - `Roots` roots every pin row, every reader pin not expired, the base pins, the snapshot rows and manifests by rule, and the uploader's own roots (`InProcess`): the publishes' known window, pending and ready publishes, and the base the fetcher reads.
 - **The run** (`driver.rs`, `uploader.rs`).
   - The sweep runs at rest only: no cut under upload and no slice in flight.
@@ -175,7 +176,7 @@ Per `docs/skyzfs-m4-gc-design.md` (#308), in its build order: M4.4b the engine, 
   - `PENDING_MANIFESTS_NOT_ROOTED`: the publishes' roots only;
   - `BASEPIN_NOT_ROOTED`: another holder's sweep;
   - `PIN_BY_SELF_SWAP`: the uploader's next commit fails;
-  - `READER_IGNORES_EXPIRY`;
+  - `READER_IGNORES_EXPIRY`: in process, and on node B (below);
   - `LOST_IGNORED`, `UNSURE_IGNORED`, `LEASE_BY_WALL_CLOCK`: the gate, with a test clock stepped back;
   - `SWEEP_PER_ROUND`: the uploader's cadence.
 - Daemon tests:
@@ -183,7 +184,10 @@ Per `docs/skyzfs-m4-gc-design.md` (#308), in its build order: M4.4b the engine, 
   - control: the verb and its three answers;
   - the status's mapping of every key;
   - `delete --clone` with a base pin row and objects (22 tests).
-- Node B: `log` and `get --commit` after a sweep (test 8).
+- Node B: `log` and `get --commit` after a sweep (test 8). The reader pins (`pin.rs`, 8 tests: tests 1 and 2 on node B). A `get` of `snap/t` paused across a retire with no pin check, two moves of head and two sweeps reads every block, and the next sweep after its release collects the commit. `get --commit` of head and `map` of head (holding N−1 and N) are paused the same way and read whole. An older commit is read with no pin. A long read renews its pin, with a later expiry each time. Each plant is caught:
+  - `READER_IGNORES_EXPIRY`: a pin that ran out while the reader was paused, and a sweep took the commit. The reader must stop before it opens anything; the planted one renews the row it still finds and reads on, into a false exit 4;
+  - `READER_OPENS_BEFORE_PIN` (new, bit 9): `snap/t` published again while the reader is between its lookup and its pin, and two sweeps. The reader's compare fails, it looks up again and reads the new commit whole; the planted one reads the commit it opened first, which is gone;
+  - `PIN_BY_SELF_SWAP`: a `get` of head and a `map` of head. The writer's next commit, opened before the read, must land, and fails under the plant.
 
 **Departures from the design.**
 1. The gate is asked before every DELETE, in every phase, not only before node and commit DELETEs.
@@ -198,7 +202,7 @@ Per `docs/skyzfs-m4-gc-design.md` (#308), in its build order: M4.4b the engine, 
 10. The publishes' known window is always rooted in process, so a daemon keeps the commits of its last 64 cuts.
 11. `PENDING_MANIFESTS_NOT_ROOTED` is caught by the roots' content only: a pending publish PUTs its manifests again at each attempt.
 12. Objects left by a `delete --clone` of an earlier build are collected only by a later `delete --clone` of the same clone.
-13. **Not built: reader pins in `skyzfs-nodeb get` and `map`**, and the plant of a reader that opens before its pin (tests 1 and 2). The pin, its renewal and its expiry are built and tested in process. Which row a `snap/<t>` reader compares (the snapshot row or the cut row) is a choice for whoever owns `skyzfs-nodeb`.
+13. Reader pins in `skyzfs-nodeb get` and `map` are built (above), with the row each compares as the lead decided. Tests 1 and 2 run on node B, in process, on a memory store; the clone's paused restore (test 1 through `skyzfsd clone`) has no test of its own here. A commit by hash that is not head is read with no pin (§5's "not offered"); such a read belongs between two sweeps. A reader pin left on a clone by a node B that was killed blocks `delete --clone` (which refuses any row but the cut row and the base pin) until the row is deleted, even after it has expired.
 14. Stray pins are reported by name in the report's `stray`, without their age or the bytes only they keep.
 
 **What only a rig can show (for testing).**
@@ -211,6 +215,8 @@ Per `docs/skyzfs-m4-gc-design.md` (#308), in its build order: M4.4b the engine, 
 - An unforced `sweep` before the first sweep runs at once.
 - The upgrade window on a bucket written by the previous build.
 - How long the stop takes on the soak's volume: the mark, the DELETEs and the 60 s limit.
+- Node B's pinned reads against a daemon that sweeps on MinIO: `get --ref snap/t` and `get --ref head` paused across a retire and forced sweeps (`skyzfsd sweep --force`), reading every block; the pin's transactions racing the uploader's commits without failing one; a node B killed mid-read, whose pin then expires and lets the sweep collect.
+- M4.T0's read-back (`map` and `get --commit` of each window commit) now writes reader pin rows into the refs object while the commit read is head. The efficiency harness's `eff_check.py` counts a refs body with an unknown meta row as `weird`; where the proxy still records bodies during the read-back, its table may move.
 
 ## M4.2b: as built (the held-cut content judge)
 
