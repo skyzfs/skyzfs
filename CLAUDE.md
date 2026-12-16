@@ -453,7 +453,7 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     head's commit hash), judged and read by commit; the first commit after
     an upgrade is whole and writes v2; a downgrade to a daemon from before
     F1 stops uploads and is unsupported.
-  - Status is version 29 now (`SKYZST29`, below; 24 to 28 are still read).
+  - Status is version 30 now (`SKYZST30`, below; 8 to 29 are still read).
     What the older versions added: version 17 (M2.4e, 1032
     bytes; version 16 is still read, with no holes) added
     `intent_header_sync`, the header's syncs and times, and the hole set's
@@ -522,7 +522,13 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     durable. The test-hooks build adds `demote --kill-at-demote
     token|map|synced|new|rename|sync` and the plants
     `demote-switch-first`, `demote-block-absent` and `demote-named-taken`
-    (demote's own `--plant`, not serve's). The walk of `--hydrate` has
+    (demote's own `--plant`, not serve's), and since M4.2
+    `demote-unnamed`. Since M4.2 step 1 also names every region of the
+    intent map: the next serve's first cut uploads every block and
+    nothing is evicted until it is committed, and a demotion stopped
+    while the volume is still `complete` is refused (2) until a cut is
+    uploaded (`intent_named 0`); `--dry-run` prints a line that says so.
+    The walk of `--hydrate` has
     eight fetches in flight since PR 2. The M3 notes' "M3.7 PR 2: as
     built" has the rest.
   - Since M3.10 (part 1) `skyzfsd rebase` takes `--keep-local` beside
@@ -570,6 +576,32 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     `put_bytes_sdk_extra_cut` and `_not_a_cut`, `put_sdk_interceptor` (1:
     counted and told by view), and the sampled `last_cut` and
     `last_cut_bytes_*`). Windows are differences of two looks.
+  - **Discard tracking** (M4.2, `docs/skyzfs-m4-discard-plan.md`): on a
+    `complete` volume that holds cuts, a discard sets a bit `D` per block
+    in the open map (on the queue's thread, in arrival order; a write or
+    write-zeroes clears it), a cut reads its `D` blocks as zeros and
+    uploads them as holes with no read; copies stay decided by `C` alone.
+    `D` is in memory only: a restart forgets it (a cut then carries
+    content). A `cache` volume notes no discard. A cut that follows a
+    rewind (the first of its fall, or a group not above the cut before)
+    abandons every held cut, marks the open epoch whole and clears every
+    `D`; a start does it once where the restored newest cut follows a
+    rewind and the top is not the mark's state. Status is version 30
+    (`SKYZST30`, 2048 bytes; the agent's `hold.rs` reads 24 to 30):
+    `upload_discard_saved_blocks` in the slot at 1936 (no longer
+    reserved), and `upload_discard_holes`, `discard_ops`,
+    `discard_blocks`, `discard_start_whole` at 2016 to 2040 (0 in a file
+    of an older version). The holder's map listing (`cut_map`) names a
+    held cut's `D`-only blocks too. The test-hooks build adds `serve
+    --plant discard-keeps-on-write|give-no-mask|d-not-cleared-at-let-go|
+    d-by-c-summary|rewind-keeps-d|rewind-not-whole|no-rewind-start-check`
+    and `serve --kill-at-freeze mark` (SIGKILL after a cut that follows a
+    rewind is frozen and before the open epoch is marked whole), each
+    refusing the serve (exit 1) on a `cache` volume and on one that
+    holds no cuts; a default build refuses them (exit 2).
+    `skyzfs-agent run` prints one line at its first round when the
+    pool's `autotrim` is off (no refusal). The M4 notes' "M4.2: as
+    built" has the rest.
   - **The meter** (M4.1, `docs/skyzfs-m4-metrics-plan.md`):
     `skynbd_store::MeteredStore` is a view (cut, lease or publish) of one
     `Meter` per serve, beneath each `ObjectRefStore`, over an `S3Store`
