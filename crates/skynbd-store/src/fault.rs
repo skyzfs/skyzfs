@@ -194,6 +194,11 @@ impl<S: ObjectStore> ObjectStore for FaultStore<S> {
             .await
     }
 
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<crate::Listed>> {
+        self.gated(FaultOp::Any, prefix, self.inner.list_sized(prefix))
+            .await
+    }
+
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String)> {
         self.gated(FaultOp::Any, key, self.inner.get_versioned(key))
             .await

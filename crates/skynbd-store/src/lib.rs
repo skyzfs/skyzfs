@@ -158,6 +158,9 @@ impl<T: ObjectStore + ?Sized> ObjectStore for Arc<T> {
     async fn list_with_mtime(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>> {
         (**self).list_with_mtime(prefix).await
     }
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>> {
+        (**self).list_sized(prefix).await
+    }
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String)> {
         (**self).get_versioned(key).await
     }
@@ -247,6 +250,21 @@ impl ObjectStore for MemoryStore {
             .range(prefix.to_string()..)
             .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, (_, _, m))| (k.clone(), Some(*m)))
+            .collect())
+    }
+
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, (data, _, m))| Listed {
+                key: k.clone(),
+                mtime: Some(*m),
+                size: Some(data.len() as u64),
+            })
             .collect())
     }
 

@@ -878,6 +878,10 @@ impl<S: ObjectStore> ObjectStore for KillStore<S> {
         self.inner.list_with_mtime(prefix).await
     }
 
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<skynbd_store::Listed>> {
+        self.inner.list_sized(prefix).await
+    }
+
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String)> {
         self.inner.get_versioned(key).await
     }
