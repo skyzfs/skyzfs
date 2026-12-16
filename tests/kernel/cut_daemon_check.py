@@ -1527,6 +1527,30 @@ def bound_lines(put, rdir, name, rc, errored):
     return (rc if ok else 1), errored
 
 
+def start_rule_at_take_over(rdir):
+    """takeover's take-over (the second start): the words for a start that
+    fired M4.2's start rule and abandoned the held cuts, read from its
+    status once it was ready (status-start-2.txt), or ''. After a kill
+    between an applied uberblock and its flush the start abandons every
+    held cut and makes the next cut whole (docs/skyzfs-m4-discard-plan.md,
+    "A rewind makes the next cut whole": "It also fires at ordinary
+    stops"), so no cut is held across it: held_across_start's precondition
+    is not reached, which is the rig's error, not a verdict. The
+    recording syncs the pool and waits for it to be quiet before the kill
+    so that this does not happen; these words say it did."""
+    path = os.path.join(rdir, 'status-start-2.txt')
+    if not os.path.exists(path):
+        return ''
+    st = read_status(read_file(rdir, 'status-start-2.txt'))
+    fired, ab = st.get('discard_start_whole', ''), st.get('cuts_abandoned', '')
+    if not ((fired.isdigit() and int(fired) >= 1) or (ab.isdigit() and int(ab) >= 1)):
+        return ''
+    return (f'precondition not reached: the start rule (M4.2, discard_start_whole {fired or "not said"}) '
+            f'abandoned the held cuts at the take-over (status-start-2.txt: cuts_held {st.get("cuts_held")!r}, '
+            f'cuts_abandoned {ab or "not said"}), so no cut could be held across it; the recording is there to '
+            'show copies surviving a start')
+
+
 def held_lines(put, rdir, instances, records, dcuts, status, dev, name='', begun=None):
     """The second stage's lines, where the holder ran -> (1 when a line is a
     verdict against the daemon, else 0; whether a line is the rig's ERROR).
@@ -1656,11 +1680,12 @@ def held_lines(put, rdir, instances, records, dcuts, status, dev, name='', begun
             f"the write-zeroes: {', '.join(f'cut {n} ({z} blocks)' for n, z in held_over)}")
     if name == 'takeover':
         across = [x for x in held_across_start(records, dcuts, written, blocks) if x[3]]
+        none = (start_rule_at_take_over(rdir) or 'no cut was written by a later instance than the one that '
+                "counted it with a block from an earlier instance's copy: the recording is there to show copies "
+                'surviving a start')
         put('held_across_start', 'INFO' if across else 'ERROR', '; '.join(
             f'cut {n}, counted by instance {c} and written by instance {w}: {b} blocks from copies instance {c} '
-            'made' for n, c, w, b in across) if across else
-            'no cut was written by a later instance than the one that counted it with a block from an earlier '
-            "instance's copy: the recording is there to show copies surviving a start")
+            'made' for n, c, w, b in across) if across else none)
         errored = errored or not across
     if any(begun[1:]):
         got = across_failure(dcuts, written, blocks)
