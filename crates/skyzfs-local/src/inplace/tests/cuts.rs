@@ -12,10 +12,10 @@ use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
 use super::*;
 
 const KIB: u64 = 1 << 10;
-const SLOT: u64 = 4 * KIB;
+pub(super) const SLOT: u64 = 4 * KIB;
 
 /// Where label `label`'s ring begins on the tests' volume.
-fn ring(label: usize) -> u64 {
+pub(super) fn ring(label: usize) -> u64 {
     Labels::for_size(1 << 20)
         .rings()
         .nth(label)
@@ -38,7 +38,7 @@ fn uberblock(txg: u64, root: u64) -> Buf {
 }
 
 /// The same with the uberblock's time set to `timestamp`.
-fn stamped(txg: u64, root: u64, timestamp: u64) -> Buf {
+pub(super) fn stamped(txg: u64, root: u64, timestamp: u64) -> Buf {
     let mut slot = uberblock(txg, root);
     slot[32..40].copy_from_slice(&timestamp.to_le_bytes());
     slot
@@ -55,7 +55,7 @@ fn multihost(txg: u64, root: u64, timestamp: u64, seq: u64) -> Buf {
 
 /// The uberblock write of group `txg` and root `root` to label `label`,
 /// in the slot the group chooses.
-fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
+pub(super) fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
     slot_write(
         ring(label) + (txg % (RING_SLOTS)) * SLOT,
         uberblock(txg, root),
@@ -64,7 +64,7 @@ fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
 
 /// The write of `data`, one slot, at `offset`, with its label checksum
 /// as ZFS's write of a slot puts it there.
-fn slot_write(offset: u64, mut data: Buf) -> Op {
+pub(super) fn slot_write(offset: u64, mut data: Buf) -> Op {
     seal(&mut data, offset, ByteOrder::Little);
     Op::Write { offset, data }
 }
@@ -1209,7 +1209,7 @@ pub(super) const TEST_BOUND: u64 = 64 * BLOCK;
 pub(super) const TEST_INTENT_REGION: u64 = 64 * BLOCK;
 /// The I/O on the caller's thread: a death at a store of the region
 /// falls at the same point of a request every time.
-const ON_CALLER: IoMode = OTHER_IO[1];
+pub(super) const ON_CALLER: IoMode = OTHER_IO[1];
 
 /// A region for the cut state of the tests' volume.
 pub(super) fn region() -> state::MemRegion {
@@ -1304,7 +1304,7 @@ pub(super) fn group(store: &mut InPlace<SimDisk>, id: u64, txg: u64, root: u64) 
 /// Block `block` of held cut `number` as the cut holds it: from its own
 /// map, or else from the held cuts before it, the oldest of which holds
 /// the whole volume in these tests.
-fn cut_block(store: &mut InPlace<SimDisk>, number: u64, block: u64) -> Vec<u8> {
+pub(super) fn cut_block(store: &mut InPlace<SimDisk>, number: u64, block: u64) -> Vec<u8> {
     let held = store.held_cuts();
     let mut buf = Buf::filled(1, 0xEE);
     for cut in held.iter().rev().filter(|c| c.number <= number) {
@@ -2562,7 +2562,10 @@ fn a_held_cut_is_taken_up_only_where_its_state_is_trusted() {
 /// that the flush ZFS sends after the marked write cuts its group; a
 /// start on a created device drops it, since no client of the old
 /// device can send that flush to the new one (M2.2b). Keeping it is
-/// noticed.
+/// noticed. Since M4.2 each start finds cut 7 below the rings' top
+/// (group 8, applied and not cut) and acts as a rewind's trigger does:
+/// cut 7 is abandoned, and only the cut of group 8, where the mark is
+/// kept, is held.
 #[test]
 fn a_start_on_a_created_device_keeps_no_mark() {
     let after_the_next_flush = |mutants: u128, taken_over: bool| -> Vec<u64> {
@@ -2583,11 +2586,11 @@ fn a_start_on_a_created_device_keeps_no_mark() {
         assert!(run(&mut store, 201, Op::Flush).result.is_ok());
         store.held_cuts().iter().map(|c| c.state.txg).collect()
     };
-    assert_eq!(after_the_next_flush(0, true), [7, 8]);
-    assert_eq!(after_the_next_flush(0, false), [7]);
+    assert_eq!(after_the_next_flush(0, true), [8]);
+    assert_eq!(after_the_next_flush(0, false), Vec::<u64>::new());
     assert_eq!(
         after_the_next_flush(Mutants::MARK_KEPT_ON_CREATED, false),
-        [7, 8],
+        [8],
         "a mark kept on a created device is not noticed"
     );
 }
@@ -2944,10 +2947,21 @@ fn a_slot_known_not_to_verify_is_followed_by_the_rest_of_its_bytes() {
     );
 }
 
+/// What [`lost_in_a_cut`] saw: whether the store died, the count and
+/// the cuts held at the end, and, where it died, what the next start
+/// restored (the count and the newest cut's group) and whether that
+/// start fired a rewind's whole cut.
+struct LostInACut {
+    died: bool,
+    count: u64,
+    held: Vec<(u64, u64)>,
+    restored: Option<(u64, u64)>,
+    fired: u64,
+}
+
 /// What a death at store `death` of group 8's flush leaves, after the
-/// next instance has had the flush again: whether the run died, the
-/// count, and the held cuts' numbers and groups.
-fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>) {
+/// next instance has had the flush again.
+fn lost_in_a_cut(death: u64) -> LostInACut {
     state::tests::quiet_deaths();
     let disk = created(33, 0);
     let region = region();
@@ -2976,10 +2990,15 @@ fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>) {
         Err(payload) if payload.downcast_ref::<state::Lost>().is_some() => true,
         Err(payload) => std::panic::resume_unwind(payload),
     };
+    let mut fired = 0;
+    let mut restored = None;
     if died {
         drop(store);
         disk.kill();
         store = start_on(&disk, 0, &region, ON_CALLER);
+        fired = store.discard_figures().start_whole;
+        let cuts = store.cuts();
+        restored = Some((cuts.count, cuts.newest.map_or(0, |c| c.group)));
         // The flush's completion never went out: the kernel issues it again.
         assert!(run(&mut store, 211, Op::Flush).result.is_ok());
     }
@@ -2989,30 +3008,99 @@ fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>) {
         .iter()
         .map(|c| (c.number, c.state.txg))
         .collect();
-    (died, store.cuts().count, held)
+    LostInACut {
+        died,
+        count: store.cuts().count,
+        held,
+        restored,
+        fired,
+    }
 }
 
 /// A death at any store of a cut's flush, through the store: the
 /// kernel issues the flush again, and the group is cut once. Fails where
 /// the start keeps a mark the newest cut took, or leaves the newest
 /// cut's state unmade, or where the next instance is not given the
-/// count (the review of #98, S2).
+/// count (the review of #98, S2). Since M4.2 a death before the
+/// freeze's `put_newest` stores cut 2 as the newest cut leaves cut 1
+/// below the rings' top, and the start acts as a rewind's trigger does:
+/// cut 1 is abandoned and cut 2 alone is held. It fires there and only
+/// there: at every death before `put_newest`'s store (the start then
+/// restores cut 1, group 7, as the newest), and at no death from that
+/// store on (cut 2, group 8, the rings' top, restored). Fails where the
+/// start fires at a death at or after `put_newest`, or not at one
+/// before it.
 #[test]
 fn a_death_at_any_store_of_a_cuts_flush_cuts_the_group_once() {
     let mut death = 0;
+    // The deaths whose start fired, and the restored (count, newest
+    // group) of each death.
+    let mut fired_at = Vec::new();
+    let mut restored_at = Vec::new();
     loop {
-        let (died, count, held) = lost_in_a_cut(death);
+        let LostInACut {
+            died,
+            count,
+            held,
+            restored,
+            fired,
+        } = lost_in_a_cut(death);
+        let want = if fired == 1 {
+            vec![(2, 8)]
+        } else {
+            vec![(1, 7), (2, 8)]
+        };
         assert_eq!(
-            (count, held.clone()),
-            (2, vec![(1, 7), (2, 8)]),
-            "death at store {death}: count {count}, held {held:?}"
+            (count, held.clone(), fired <= 1),
+            (2, want, true),
+            "death at store {death}: count {count}, held {held:?}, fired {fired}"
         );
         if !died {
             break;
         }
+        let Some((restored_count, newest)) = restored else {
+            panic!("death at store {death}: no start");
+        };
+        // Before `put_newest` the newest cut is cut 1 (group 7), from it
+        // cut 2 (group 8); nothing else is restored.
+        assert!(
+            (restored_count, newest) == (1, 7) || (restored_count, newest) == (2, 8),
+            "death at store {death}: restored count {restored_count}, newest group {newest}"
+        );
+        // The start fires exactly where the newest cut restored is
+        // below the rings' top, group 8: before `put_newest`.
+        assert_eq!(
+            fired,
+            u64::from(newest == 7),
+            "death at store {death}: restored count {restored_count}, newest group {newest}"
+        );
+        if fired == 1 {
+            fired_at.push(death);
+        }
+        restored_at.push((restored_count, newest));
         death += 1;
     }
     assert!(death > 20, "{death} stores");
+    // The deaths that fire are the first ones, up to a boundary `k`,
+    // and none after it.
+    let k = fired_at.len();
+    assert!(
+        k > 0 && k < restored_at.len(),
+        "{k} of {death} starts fired"
+    );
+    assert_eq!(
+        fired_at,
+        (0..k as u64).collect::<Vec<_>>(),
+        "the starts that fired are not the first {k} deaths"
+    );
+    // The boundary is `put_newest`, the one store that makes cut 2
+    // (group 8) the newest: the last death that fires restored cut 1,
+    // the first that does not restored cut 2.
+    assert_eq!(
+        (restored_at[k - 1].1, restored_at[k].1),
+        (7, 8),
+        "death {k}: the boundary is not the freeze's put_newest: {restored_at:?}"
+    );
 }
 
 /// ZFS writes labels 0 and 2 and flushes, which cuts the group; the

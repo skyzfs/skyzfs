@@ -32,16 +32,31 @@
 //!
 //! # The steps ([`Step`]), each a kill point of the test build
 //!
-//! 1. **Token**: the intent map's header names a new start token,
-//!    written and the file synced, then the token is written to
-//!    `volume.start`, synced. The held cuts' state of the last serve was
-//!    made for a `complete` volume (a state assumes its volume's policy
-//!    for good: `state.rs`, `present_only`), and the new token keeps the
-//!    next start from taking it up; the intent map, re-stamped, is taken
-//!    up all the same, so the next serve's first cut holds only what is
-//!    written after the demotion, and eviction may begin at once. The
-//!    re-stamp is sound: nothing wrote the image since the last start
-//!    that kept the map, and nothing does here.
+//! 1. **Token**: the intent map's header names a new start token, and
+//!    the map names every region (M4.2), written and the file synced,
+//!    then the token is written to `volume.start`, synced. The held
+//!    cuts' state of the last serve was made for a `complete` volume (a
+//!    state assumes its volume's policy for good: `state.rs`,
+//!    `present_only`), and the new token keeps the next start from
+//!    taking it up; the intent map, re-stamped, is taken up all the
+//!    same. The re-stamp is sound: nothing wrote the image since the
+//!    last start that kept the map, and nothing does here.
+//!
+//!    Every region is named because head may hold holes of discards
+//!    (M4.2: a `complete` volume's cut carries a discarded block as a
+//!    zero extent) over blocks the image still holds with their trimmed
+//!    content. Eviction takes a present block that no map names for
+//!    what head holds, which for such a block it is not, and a rewound
+//!    pool (`-T`) may read it. Named, every region keeps every chunk
+//!    from eviction (`candidate` in `evict.rs`), and the next start
+//!    counts every present block in its open map: the first cut of the
+//!    `cache` volume carries every block's content, one whole upload,
+//!    and eviction waits until that cut is committed and let go, which
+//!    clears the names. The start check and a cut's check allow
+//!    eviction before that (the upload driver), so the names, not the
+//!    allowance, are what hold it: the mismatch's mechanism
+//!    (`name_every_region_at_mismatch` in `evict.rs`), the lead's
+//!    decision (a) of the M4.2 plan.
 //!
 //!    A death inside this step, between its two writes (the kill point
 //!    is after both), leaves the map under the new token and
@@ -61,6 +76,12 @@
 //!    before the map's sync leaves its header as it was (nothing
 //!    changed), re-stamped (as above) or torn, which is distrusted and
 //!    refused the same way.
+//!
+//!    A demotion stopped after this step, while the volume is still
+//!    `complete`, is refused too (M4.2): the map names every region
+//!    ([`NotDemotable::NotUploaded`]), the next serve uploads every
+//!    block as `complete`, and `demote` runs once a cut taken since is
+//!    committed and let go.
 //! 2. **Map**: `present.map` written with every block present and firm,
 //!    in no boot, its base the head given; a map left by an earlier
 //!    demotion cut short is removed first.
@@ -77,9 +98,10 @@
 //! the map is whole and durable. A death after it leaves a `cache`
 //! volume with every block present. Either is whole, and every block
 //! reads as before. A demotion stopped after a step, while the volume
-//! is still `complete`, is ended by [`demote`] run again: both tokens
-//! were written, so [`demotable`] finds the map kept by the last start.
-//! One cut off inside step 1 is not (above).
+//! is still `complete`, is not ended by [`demote`] run again (M4.2):
+//! the map names every region, so [`demotable`] refuses until a cut
+//! taken since is committed and let go. One cut off inside step 1 is
+//! refused as well (above).
 
 use std::io;
 use std::ops::ControlFlow;
@@ -158,11 +180,20 @@ pub enum Plant {
     /// `demote-named-taken`: a volume whose intent map names regions
     /// (writes not uploaded, held cuts) is demoted all the same.
     NamedTaken,
+    /// `demote-unnamed` (M4.2): step 1 re-stamps the intent map without
+    /// naming every region, so eviction may take a block under a hole
+    /// of a discard in head for what head holds.
+    Unnamed,
 }
 
 impl Plant {
     /// Every plant.
-    pub const ALL: [Plant; 3] = [Plant::SwitchFirst, Plant::BlockAbsent, Plant::NamedTaken];
+    pub const ALL: [Plant; 4] = [
+        Plant::SwitchFirst,
+        Plant::BlockAbsent,
+        Plant::NamedTaken,
+        Plant::Unnamed,
+    ];
 
     /// Its name.
     pub fn name(self) -> &'static str {
@@ -170,6 +201,7 @@ impl Plant {
             Plant::SwitchFirst => "demote-switch-first",
             Plant::BlockAbsent => "demote-block-absent",
             Plant::NamedTaken => "demote-named-taken",
+            Plant::Unnamed => "demote-unnamed",
         }
     }
 
@@ -184,6 +216,7 @@ impl Plant {
             Plant::SwitchFirst => DemoteMutants::SWITCH_FIRST,
             Plant::BlockAbsent => DemoteMutants::BLOCK_ABSENT,
             Plant::NamedTaken => DemoteMutants::NAMED_TAKEN,
+            Plant::Unnamed => DemoteMutants::UNNAMED,
         }
     }
 }
@@ -208,6 +241,9 @@ impl DemoteMutants {
     /// The new start token is written, and the intent map is not
     /// re-stamped with it: the next start does not take the map up.
     pub(crate) const INTENT_NOT_STAMPED: u8 = 1 << 5;
+    /// Step 1 re-stamps the intent map without naming every region
+    /// (M4.2).
+    pub(crate) const UNNAMED: u8 = 1 << 6;
 
     fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
@@ -470,6 +506,9 @@ pub(crate) fn demote_with<D: Dir>(
         if !m.has(DemoteMutants::INTENT_NOT_STAMPED) {
             let mut map = read_intent(dir, &volume).map_err(io::Error::other)?;
             map.kept_by(token);
+            if !m.has(DemoteMutants::UNNAMED) {
+                map.set(0, volume.size / BLOCK_SIZE);
+            }
             let mut file = dir.open(intent::INTENT_NAME)?;
             for (at, page) in map.write_begin() {
                 file.write_at(at, &page)?;

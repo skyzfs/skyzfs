@@ -3672,6 +3672,28 @@ fn a_barred_command_runs_as_given() {
     }
 }
 
+/// The pool's `autotrim` (M4.2) is read as on or off, within a read's
+/// limit; any other value is an error. Mutants: the line feed kept;
+/// the value taken as on whatever it says.
+#[test]
+fn the_pools_autotrim_is_read_as_on_or_off() {
+    let get = "zpool get -H -p -o value autotrim tank";
+    for (said, want) in [("on\n", Ok(true)), ("off\n", Ok(false))] {
+        let mut fake = Fake::default();
+        fake.ok(get, said);
+        let mut zfs = cli(fake);
+        assert_eq!(zfs.autotrim("tank"), want, "{said}");
+        assert_eq!(zfs.host().words(), [get]);
+        assert_eq!(zfs.host().ran[0].limit, Limits::default().read);
+    }
+    let mut fake = Fake::default();
+    fake.ok(get, "-\n");
+    match cli(fake).autotrim("tank") {
+        Err(ZfsError::Other(why)) => assert!(why.contains("neither on nor off"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A user property set locally on the pool's root is read as its value,
 /// one not set as none; a value is set with `zfs set`, none with `zfs
 /// inherit`. Mutants: the source not limited to local; the line feed

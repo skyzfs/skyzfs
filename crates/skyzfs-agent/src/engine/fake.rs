@@ -579,6 +579,11 @@ pub struct World {
     /// Whether a scrub is under way ([`Zfs::scrubbing`]): set by a
     /// scrub begun, and by a test.
     pub scrubbing: bool,
+    /// The pool's `autotrim` (M4.2), `None` for an adapter that offers
+    /// no answer ([`Zfs::autotrim`]).
+    pub autotrim: Option<bool>,
+    /// The reads of [`World::autotrim`].
+    pub autotrim_reads: u64,
     /// The user properties set locally on the pool's root
     /// ([`Zfs::local`]).
     pub user_props: BTreeMap<String, String>,
@@ -615,6 +620,8 @@ impl World {
             scrub_refused: false,
             barred: Vec::new(),
             scrubbing: false,
+            autotrim: None,
+            autotrim_reads: 0,
             user_props: BTreeMap::new(),
             others: Vec::new(),
             imported_fails: None,
@@ -1935,6 +1942,17 @@ impl Zfs for FakeZfs {
     fn scrubbing(&mut self, pool: &str) -> Result<bool, ZfsError> {
         self.pool(pool, |_| ())?;
         Ok(self.0.borrow().scrubbing)
+    }
+
+    /// [`World::autotrim`]: none offers no answer, as an adapter that
+    /// offers none.
+    fn autotrim(&mut self, pool: &str) -> Result<bool, ZfsError> {
+        self.pool(pool, |_| ())?;
+        let mut world = self.0.borrow_mut();
+        world.autotrim_reads += 1;
+        world
+            .autotrim
+            .ok_or_else(|| ZfsError::Other("zpool get autotrim: not offered".into()))
     }
 
     /// The world's pool, while imported, as [`POOL`] on the leaf

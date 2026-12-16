@@ -1330,6 +1330,40 @@ fn a_round_line_says_what_the_round_did() {
     );
 }
 
+/// The notice on `autotrim` (M4.2): with it off, one line at the first
+/// round and none after, the publishes going on as with it on; with it
+/// on, or not to be read, no line. Mutants: the notice at every round;
+/// a refusal in its place; the notice where it is on.
+#[test]
+fn run_says_once_at_its_first_round_that_autotrim_is_off() {
+    for autotrim in [Some(false), Some(true), None] {
+        let world = World::new(Mode::Busy);
+        world.borrow_mut().autotrim = autotrim;
+        let keep = MemKeep::default();
+        let mut agent = agent_on(&world, FakeDaemon(world.clone()), &keep);
+        let start = mono(&world);
+        let every = Duration::from_secs(60);
+        let (code, out, err) = scheduled(&mut agent, every, &mut until(&world, start + 150_000));
+        assert_eq!(code, exit::PUBLISHED, "{autotrim:?}: {out}{err}");
+        assert_eq!(rounds(&out).len(), 3, "{autotrim:?}: {out}");
+        assert!(
+            rounds(&out).iter().all(|r| r.contains(" ok ")),
+            "{autotrim:?}: {out}"
+        );
+        assert_eq!(world.borrow().refs.len(), 3, "{autotrim:?}");
+        let want = match autotrim {
+            Some(false) => format!(
+                "skyzfs-agent: round 1: {}\n",
+                crate::program::autotrim_notice(POOL)
+            ),
+            _ => String::new(),
+        };
+        assert_eq!(err, want, "{autotrim:?}");
+        assert_eq!(world.borrow().autotrim_reads, 1, "{autotrim:?}");
+    }
+    assert!(crate::program::autotrim_notice("tank").contains("zpool set autotrim=on tank"));
+}
+
 /// A round at each tick, each begins a publish that is published within
 /// it, and its outcome line comes before its round line. Mutant: the
 /// first round not at once, ticks paced by the time a round took (not

@@ -209,6 +209,9 @@ pub enum Step {
         /// image when the cut state began that nothing wrote up to the
         /// cut's instant (M2.4e).
         zeroes: u64,
+        /// The blocks written as zeros with nothing read because the cut
+        /// holds them as discarded (M4.2).
+        discards: u64,
     },
     /// The copies the cut was read from are durable.
     CopiesSynced {
@@ -391,6 +394,14 @@ pub struct Figures {
     /// when the cut state began that nothing wrote up to the cut's instant
     /// (M2.4e). Not in `blocks`.
     pub zero_blocks: u64,
+    /// Their blocks discarded after a write in the cut's epochs (M4.2):
+    /// written as zeros, a hole, where their content would have been
+    /// read and sent. Not in `blocks` nor `zero_blocks`.
+    pub discard_saved_blocks: u64,
+    /// Their blocks discarded and not written in the cut's epochs
+    /// (M4.2): a hole over content committed before, which no read or
+    /// PUT was due for. Not in `blocks` nor `zero_blocks`.
+    pub discard_holes: u64,
     /// The cuts the check found committed already, let go with nothing
     /// uploaded.
     pub found_committed: u64,
@@ -450,6 +461,12 @@ struct Upload {
     blocks: u64,
     /// The blocks written as zeros so far, with nothing read.
     zeroes: u64,
+    /// The discarded blocks written as holes so far whose read was saved
+    /// (M4.2).
+    discard_saved: u64,
+    /// The discarded blocks written as holes so far over content
+    /// committed before (M4.2).
+    discard_holes: u64,
     /// A `cache` volume's token for its pending record and row, drawn
     /// at the first commit and kept for every retry of it; `None` until
     /// then, and always for a `complete` volume.
@@ -873,6 +890,8 @@ impl<L: Local, R: Remote> Driver<L, R> {
                     copied: false,
                     blocks: 0,
                     zeroes: 0,
+                    discard_saved: 0,
+                    discard_holes: 0,
                     token: None,
                 };
                 let began = Step::Began {
@@ -1064,7 +1083,8 @@ impl<L: Local, R: Remote> Driver<L, R> {
             Ok(slice) => slice,
             Err(e) => return (Stage::Check, Ok(self.lost(&upload, e.to_string()))),
         };
-        if let Err(e) = write_slice(&mut self.remote, &slice.blocks, &slice.zeroes, &self.buf) {
+        let holes = [&slice.zeroes[..], &slice.discards[..]];
+        if let Err(e) = write_slice(&mut self.remote, &slice.blocks, &holes, &self.buf) {
             // Not reached for a cut of this volume: the engine refuses only
             // a write past its end. Its writes are dropped with the cut.
             self.remote.discard();
@@ -1072,8 +1092,11 @@ impl<L: Local, R: Remote> Driver<L, R> {
         }
         let blocks = slice.blocks.len() as u64;
         let zeroes = slice.zeroes.iter().map(|&(_, count)| count).sum::<u64>();
+        let discards = slice.discards.iter().map(|&(_, count)| count).sum::<u64>();
         upload.blocks += blocks;
         upload.zeroes += zeroes;
+        upload.discard_saved += slice.discard_saved;
+        upload.discard_holes += discards.saturating_sub(slice.discard_saved);
         upload.copied |= slice.copied;
         let next = match slice.next {
             Some(from) => {
@@ -1095,6 +1118,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 number,
                 blocks,
                 zeroes,
+                discards,
             }),
         )
     }
@@ -1232,6 +1256,8 @@ impl<L: Local, R: Remote> Driver<L, R> {
         self.figures.uploaded += 1;
         self.figures.blocks += upload.blocks;
         self.figures.zero_blocks += upload.zeroes;
+        self.figures.discard_saved_blocks += upload.discard_saved;
+        self.figures.discard_holes += upload.discard_holes;
         self.figures.last_rule = Some(upload.rule);
         if upload.rule == Rule::Whole {
             self.figures.uploaded_whole += 1;
@@ -1295,13 +1321,15 @@ fn head_of(named: &Named, seen: &Observed) -> Option<CommitHash> {
 
 /// Write a slice into the engine: its blocks, a block of `buf` each in
 /// order, each run of adjacent blocks in one write and each run of all-zero
-/// blocks as one zero extent; then its runs of zeros (`(first, count)`),
-/// each as one zero extent. The two never share a block (the store reads
-/// no block it names as zeros), so their order does not matter.
+/// blocks as one zero extent; then its runs of zeros (`(first, count)`:
+/// the image's holes, and the blocks the cut holds as discarded, M4.2),
+/// each as one zero extent. They never share a block with `blocks` (the
+/// store reads no block it names as zeros), so their order does not
+/// matter.
 fn write_slice<R: Remote>(
     remote: &mut R,
     blocks: &[u64],
-    zeroes: &[(u64, u64)],
+    holes: &[&[(u64, u64)]],
     buf: &[u8],
 ) -> Result<(), RemoteError> {
     let data = |i: usize| &buf[i * BLOCK_USIZE..(i + 1) * BLOCK_USIZE];
@@ -1320,7 +1348,7 @@ fn write_slice<R: Remote>(
         }
         i = end;
     }
-    for &(first, count) in zeroes {
+    for &(first, count) in holes.iter().copied().flatten() {
         remote.write_zeroes(first * BLOCK_SIZE, count * BLOCK_SIZE)?;
     }
     Ok(())

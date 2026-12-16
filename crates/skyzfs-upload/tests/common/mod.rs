@@ -346,6 +346,20 @@ impl Fixture {
         self.run(store, write_op(block, byte));
     }
 
+    /// Discard blocks `first` to `first + count` (M4.2): the next cut
+    /// holds them as holes, and object storage reads zeros for them.
+    pub fn discard(&mut self, store: &mut InPlace<SimDisk>, first: u64, count: u64) {
+        let at = (first * BLOCK) as usize;
+        self.now[at..at + (count * BLOCK) as usize].fill(0);
+        self.run(
+            store,
+            Op::Discard {
+                offset: first * BLOCK,
+                len: count * BLOCK,
+            },
+        );
+    }
+
     /// Block `block` was written full of `byte` elsewhere ([`Racing`]).
     pub fn wrote(&mut self, block: u64, byte: u8) {
         let at = (block * BLOCK) as usize;
