@@ -797,11 +797,145 @@ pub(crate) async fn sweep<S: ObjectStore, R: RefStore>(
     params: &SweepParams,
     gate: &dyn Gate,
 ) -> SweepReport {
-    let _ = (store, refs, resolver, vol, policy, params, gate);
-    SweepReport {
-        ended: Some(SweepEnd::Done),
-        ..SweepReport::default()
+    let began = Instant::now();
+    let deadline = began + params.limit;
+    let mut report = SweepReport::default();
+    let marked = match tokio::time::timeout_at(
+        deadline,
+        mark(store, refs, resolver, vol, policy, params, false),
+    )
+    .await
+    {
+        Ok(Ok(marked)) => marked,
+        Ok(Err(MarkEnd::Refused(why))) => {
+            report.ended = Some(SweepEnd::Refused(why));
+            report.mark = began.elapsed();
+            report.took = report.mark;
+            return report;
+        }
+        Ok(Err(MarkEnd::GaveUp(why))) => {
+            report.ended = Some(SweepEnd::GaveUp {
+                at: Stage::Mark,
+                why,
+            });
+            report.mark = began.elapsed();
+            report.took = report.mark;
+            return report;
+        }
+        Err(_) => {
+            report.ended = Some(SweepEnd::GaveUp {
+                at: Stage::Mark,
+                why: format!("the stop's limit of {:?} was reached", params.limit),
+            });
+            report.mark = began.elapsed();
+            report.took = report.mark;
+            return report;
+        }
+    };
+    report.mark = began.elapsed();
+    report.reference_ms = Some(marked.reference);
+    report.roots = marked.roots;
+    report.young = marked.young;
+    report.live_objects = marked.live.len();
+    report.gets = marked.gets;
+    report.stray = marked.stray.clone();
+
+    // The dead slices, from the live segments' sizes.
+    let mut segment_sizes: HashMap<&str, Option<u64>> = HashMap::new();
+    for l in &marked.listed[Phase::Segments.index()] {
+        segment_sizes.insert(&l.key, l.size);
     }
+    for (key, live) in &marked.live_bytes {
+        match segment_sizes.get(key.as_str()) {
+            Some(Some(size)) => {
+                report.live_slice_bytes += live;
+                report.dead_slice_bytes += size.saturating_sub(*live);
+            }
+            Some(None) => report.unsized_segments += 1,
+            None => {}
+        }
+    }
+
+    let order: Vec<Phase> = if params.plants.has(Plants::BOTTOM_UP) {
+        Phase::ALL.into_iter().rev().collect()
+    } else {
+        Phase::ALL.to_vec()
+    };
+    let mut deleted: HashSet<String> = HashSet::new();
+    let mut ended = SweepEnd::Done;
+    for phase in order {
+        let doomed: Vec<&Listed> = marked.listed[phase.index()]
+            .iter()
+            .filter(|l| !marked.live.contains(&l.key) && !marked.keep.contains(&l.key))
+            .filter(|l| old(l, marked.reference, params))
+            .collect();
+        let answered = std::sync::atomic::AtomicU64::new(0);
+        let answered = &answered;
+        let outcomes: Vec<(Sent, &Listed)> =
+            futures_util::stream::iter(doomed.into_iter().map(|l| async move {
+                let now = Instant::now();
+                let past = now >= deadline && !params.plants.has(Plants::LIMIT_MARK_ONLY);
+                if past || !gate.may_delete(phase) {
+                    return (Sent::GivenUp, l);
+                }
+                let limit = if params.plants.has(Plants::LIMIT_MARK_ONLY) {
+                    params.delete_limit
+                } else {
+                    params
+                        .delete_limit
+                        .min(deadline.saturating_duration_since(now))
+                };
+                let sent = if params.plants.has(Plants::NO_DELETE_LIMIT) {
+                    Ok(store.delete(&l.key).await)
+                } else {
+                    tokio::time::timeout(limit, store.delete(&l.key)).await
+                };
+                match sent {
+                    Ok(Ok(())) => {
+                        let n = answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        gate.answered(phase, n);
+                        (Sent::Deleted(l.size.unwrap_or(0)), l)
+                    }
+                    Ok(Err(_)) => (Sent::Failed, l),
+                    Err(_) => (Sent::GivenUp, l),
+                }
+            }))
+            .buffer_unordered(params.concurrency.max(1))
+            .collect()
+            .await;
+        let count = &mut report.phases[phase.index()];
+        for (sent, l) in outcomes {
+            match sent {
+                Sent::Deleted(bytes) => {
+                    count.deleted += 1;
+                    count.bytes += bytes;
+                    deleted.insert(l.key.clone());
+                }
+                Sent::GivenUp => count.given_up += 1,
+                Sent::Failed => count.failed += 1,
+            }
+        }
+        if (count.given_up > 0 || count.failed > 0) && matches!(ended, SweepEnd::Done) {
+            ended = SweepEnd::GaveUp {
+                at: Stage::Phase(phase),
+                why: format!(
+                    "{} DELETEs given up and {} failed",
+                    count.given_up, count.failed
+                ),
+            };
+            if !params.plants.has(Plants::PHASE_NOT_DRAINED) {
+                break;
+            }
+        }
+    }
+    report.segment_bytes = marked.listed[Phase::Segments.index()]
+        .iter()
+        .filter(|l| !deleted.contains(&l.key))
+        .filter_map(|l| l.size)
+        .sum();
+    report.ended = Some(ended);
+    report.took = began.elapsed();
+    report
 }
 
 /// [`crate::Engine::sweep`] with no engine: the volume's base chain read
@@ -851,8 +985,56 @@ pub async fn fsck_exact<S: ObjectStore, R: RefStore>(
     vol: VolumeId,
     policy: &dyn RootPolicy,
 ) -> Result<ExactReport> {
-    let _ = (store, refs, vol, policy);
-    Ok(ExactReport::default())
+    let resolver = Resolver::for_volume(store, vol).await?;
+    let params = SweepParams {
+        age_margin_ms: 0,
+        ..SweepParams::default()
+    };
+    let marked = match mark(store, refs, &resolver, vol, policy, &params, true).await {
+        Ok(m) => m,
+        Err(MarkEnd::Refused(why) | MarkEnd::GaveUp(why)) => {
+            return Ok(ExactReport {
+                refused: Some(why),
+                ..ExactReport::default()
+            })
+        }
+    };
+    let mut report = ExactReport {
+        missing: marked.missing.clone(),
+        ..ExactReport::default()
+    };
+    // Every commit left in the store has its closure, live or not.
+    for l in &marked.listed[Phase::Commits.index()] {
+        if marked.live.contains(&l.key) {
+            continue;
+        }
+        let Some(hash) = l.key.rsplit('/').next().and_then(parse_hash) else {
+            continue;
+        };
+        let mut m = Mark::new(store, &resolver, vol, true);
+        m.probe = true;
+        if let Err(e) = m.commit(&hash).await {
+            // A commit left that cannot be read whole is what fsck is
+            // for: it is reported, not an error of the check.
+            report.missing.push(format!("{}: {e}", l.key));
+        }
+        report.missing.extend(m.missing);
+    }
+    let prefix = keys::volume_prefix(vol);
+    let fixed = |k: &str| {
+        k == refs_key(vol)
+            || k == keys::clone_base(vol)
+            || k.strip_prefix(&prefix)
+                .is_some_and(|r| r.starts_with("sb/"))
+    };
+    for key in store.list(&prefix).await? {
+        if !fixed(&key) && !marked.live.contains(&key) && !marked.keep.contains(&key) {
+            report.extra.push(key);
+        }
+    }
+    report.missing.sort();
+    report.missing.dedup();
+    Ok(report)
 }
 
 /// Delete every key under `vol`'s prefix, top-down (`snap/` and
@@ -868,6 +1050,54 @@ pub async fn delete_volume_top_down<S: ObjectStore>(
     params: &SweepParams,
     gate: &dyn Gate,
 ) -> Result<u64> {
-    let _ = (store, vol, params, gate);
-    Ok(0)
+    let mut total = 0u64;
+    let prefix = keys::volume_prefix(vol);
+    let refs = refs_key(vol);
+    let mut phases: Vec<(Option<Phase>, Vec<String>)> = Vec::new();
+    for phase in Phase::ALL {
+        let mut keys = Vec::new();
+        for p in phase.prefixes(vol) {
+            keys.extend(store.list(&p).await?);
+        }
+        phases.push((Some(phase), keys));
+    }
+    let rest: Vec<String> = store
+        .list(&prefix)
+        .await?
+        .into_iter()
+        .filter(|k| *k != refs)
+        .filter(|k| {
+            !Phase::ALL
+                .iter()
+                .any(|p| p.prefixes(vol).iter().any(|pre| k.starts_with(pre)))
+        })
+        .collect();
+    phases.push((None, rest));
+    for (phase, keys) in phases {
+        let results: Vec<bool> = futures_util::stream::iter(keys.iter().map(|k| async move {
+            if let Some(p) = phase {
+                if !gate.may_delete(p) {
+                    return false;
+                }
+            }
+            matches!(
+                tokio::time::timeout(params.delete_limit, store.delete(k)).await,
+                Ok(Ok(()))
+            )
+        }))
+        .buffer_unordered(params.concurrency.max(1))
+        .collect()
+        .await;
+        let ok = results.iter().filter(|r| **r).count() as u64;
+        total += ok;
+        if ok != keys.len() as u64 {
+            return Err(EngineError::Corrupt(format!(
+                "{} of {} DELETEs of {} did not succeed: run the delete again",
+                keys.len() as u64 - ok,
+                keys.len(),
+                phase.map(Phase::name).unwrap_or("the rest")
+            )));
+        }
+    }
+    Ok(total)
 }

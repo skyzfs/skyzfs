@@ -600,8 +600,8 @@ async fn a_take_between_the_renewals_read_and_its_write_is_not_undone() {
 /// more, and `one_version` false.
 #[tokio::test]
 async fn the_rows_come_from_one_get() {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use skynbd_refs::{RefOp, RefStore};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[derive(Clone, Default)]
     struct Counting(MemoryStore, Arc<AtomicU64>);

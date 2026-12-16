@@ -33,7 +33,9 @@ fn cfg() -> EngineConfig {
 }
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| seed.wrapping_mul(31).wrapping_add(i as u8)).collect()
+    (0..len)
+        .map(|i| seed.wrapping_mul(31).wrapping_add(i as u8))
+        .collect()
 }
 
 /// A memory store with a clock of the test's own: each PUT is stamped
@@ -95,7 +97,10 @@ impl ObjectStore for Clocked {
         }
         self.inner.delete(key).await
     }
-    async fn list_with_mtime(&self, prefix: &str) -> skynbd_store::Result<Vec<(String, Option<u64>)>> {
+    async fn list_with_mtime(
+        &self,
+        prefix: &str,
+    ) -> skynbd_store::Result<Vec<(String, Option<u64>)>> {
         Ok(self
             .list_sized(prefix)
             .await?
@@ -118,7 +123,12 @@ impl ObjectStore for Clocked {
     async fn get_versioned(&self, key: &str) -> skynbd_store::Result<(Bytes, String)> {
         self.inner.get_versioned(key).await
     }
-    async fn put_if(&self, key: &str, data: Bytes, pre: Precondition) -> skynbd_store::Result<String> {
+    async fn put_if(
+        &self,
+        key: &str,
+        data: Bytes,
+        pre: Precondition,
+    ) -> skynbd_store::Result<String> {
         let v = self.inner.put_if(key, data, pre).await?;
         self.stamp(key);
         Ok(v)
@@ -263,7 +273,12 @@ impl World {
         self.sweep_gated(policy, params, &Open).await
     }
 
-    async fn sweep_gated(&self, policy: &Policy, params: &SweepParams, gate: &dyn Gate) -> SweepReport {
+    async fn sweep_gated(
+        &self,
+        policy: &Policy,
+        params: &SweepParams,
+        gate: &dyn Gate,
+    ) -> SweepReport {
         sweep_volume(&self.store, &self.refs, self.vol, policy, params, gate)
             .await
             .expect("sweep")
@@ -318,8 +333,18 @@ async fn pruned_to_the_roots(plants: u32) -> Result<(), String> {
     w.meta("root/x", c[2].to_vec()).await;
     let policy = Policy::default();
     let report = w.sweep(&policy, &params(plants)).await;
-    check(report.ended == Some(SweepEnd::Done), format!("{:?}", report.ended))?;
-    for (i, keep) in [(1, true), (2, true), (3, false), (4, true), (5, true), (0, false)] {
+    check(
+        report.ended == Some(SweepEnd::Done),
+        format!("{:?}", report.ended),
+    )?;
+    for (i, keep) in [
+        (1, true),
+        (2, true),
+        (3, false),
+        (4, true),
+        (5, true),
+        (0, false),
+    ] {
         check(
             w.has(&w.commit_key(&c[i])).await == keep,
             format!("commit {i} kept: {}", !keep),
@@ -350,9 +375,15 @@ async fn killed_in_each_phase(plants: u32) -> Result<(), String> {
         // Garbage manifests: a failed publish's.
         for i in 0..3 {
             let key = format!("{}snap/{i:026}", w.prefix());
-            w.store.put(&key, Bytes::from_static(b"m")).await.map_err(|e| e.to_string())?;
+            w.store
+                .put(&key, Bytes::from_static(b"m"))
+                .await
+                .map_err(|e| e.to_string())?;
             let key = format!("{}skyzfs/manifest/{i:026}", w.prefix());
-            w.store.put(&key, Bytes::from_static(b"z")).await.map_err(|e| e.to_string())?;
+            w.store
+                .put(&key, Bytes::from_static(b"z"))
+                .await
+                .map_err(|e| e.to_string())?;
         }
         w.meta("touch", vec![1]).await;
         let substr = match phase {
@@ -369,14 +400,20 @@ async fn killed_in_each_phase(plants: u32) -> Result<(), String> {
         let after = w.exact(&policy).await;
         check(
             after.missing.is_empty(),
-            format!("killed at {phase:?} {n}: a commit left misses {:?}", after.missing),
+            format!(
+                "killed at {phase:?} {n}: a commit left misses {:?}",
+                after.missing
+            ),
         )?;
         check(
             !matches!(killed.ended, Some(SweepEnd::Done)),
             format!("killed at {phase:?} {n}: the sweep says done"),
         )?;
         let again = w.sweep(&policy, &params(plants)).await;
-        check(again.ended == Some(SweepEnd::Done), format!("{:?}", again.ended))?;
+        check(
+            again.ended == Some(SweepEnd::Done),
+            format!("{:?}", again.ended),
+        )?;
         let exact = w.exact(&policy).await;
         check(exact.exact(), format!("after the next sweep: {exact:?}"))?;
         w.reads(5).await.ok();
@@ -392,7 +429,10 @@ async fn limit_reached_in_a_phase(plants: u32) -> Result<(), String> {
     let w = World::new().await;
     for i in 0..60 {
         let key = format!("{}seg/{:026}", w.prefix(), i);
-        w.store.put(&key, Bytes::from_static(b"s")).await.map_err(|e| e.to_string())?;
+        w.store
+            .put(&key, Bytes::from_static(b"s"))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     w.meta("touch", vec![1]).await;
     *w.clocked.delay.lock().expect("lock") = Some(Duration::from_secs(1));
@@ -423,7 +463,10 @@ async fn limit_reached_in_a_phase(plants: u32) -> Result<(), String> {
     )?;
     *w.clocked.delay.lock().expect("lock") = None;
     let second = w.sweep(&policy, &p).await;
-    check(second.ended == Some(SweepEnd::Done), format!("{:?}", second.ended))?;
+    check(
+        second.ended == Some(SweepEnd::Done),
+        format!("{:?}", second.ended),
+    )?;
     check(
         segs.deleted + second.phase(Phase::Segments).deleted == 60,
         "the second sweep collects what the first left",
@@ -447,10 +490,19 @@ async fn a_delete_never_answered(plants: u32) -> Result<(), String> {
     let report = tokio::time::timeout(Duration::from_secs(30), w.sweep(&policy, &p))
         .await
         .map_err(|_| "the sweep waited for a DELETE with no answer".to_string())?;
-    check(report.phase(Phase::Commits).given_up == 1, format!("{report:?}"))?;
-    check(report.phase(Phase::Nodes).deleted == 0, "a node deleted after a commit given up")?;
+    check(
+        report.phase(Phase::Commits).given_up == 1,
+        format!("{report:?}"),
+    )?;
+    check(
+        report.phase(Phase::Nodes).deleted == 0,
+        "a node deleted after a commit given up",
+    )?;
     *w.clocked.hang.lock().expect("lock") = None;
-    check(w.exact(&policy).await.missing.is_empty(), "a commit misses its closure")
+    check(
+        w.exact(&policy).await.missing.is_empty(),
+        "a commit misses its closure",
+    )
 }
 
 /// Garbage younger than the reference less the margin is kept: written
@@ -464,21 +516,36 @@ async fn young_garbage_kept(plants: u32) -> Result<(), String> {
     w.meta("touch", vec![1]).await;
     // A new holder's segment and node, PUT after the refs object.
     let seg = format!("{}seg/{:026}", w.prefix(), 77);
-    w.store.put(&seg, Bytes::from_static(b"new")).await.map_err(|e| e.to_string())?;
+    w.store
+        .put(&seg, Bytes::from_static(b"new"))
+        .await
+        .map_err(|e| e.to_string())?;
     let node = format!("{}node/{}", w.prefix(), "cd".repeat(32));
-    w.store.put(&node, Bytes::from_static(b"new")).await.map_err(|e| e.to_string())?;
+    w.store
+        .put(&node, Bytes::from_static(b"new"))
+        .await
+        .map_err(|e| e.to_string())?;
     // A key that begins with the refs key, written later still.
     let later = format!("{}.later", refs_key(w.vol));
-    w.store.put(&later, Bytes::from_static(b"x")).await.map_err(|e| e.to_string())?;
+    w.store
+        .put(&later, Bytes::from_static(b"x"))
+        .await
+        .map_err(|e| e.to_string())?;
     let p = SweepParams {
         node_clock: Arc::new(|| u64::MAX / 2),
         ..params(plants)
     };
     let report = w.sweep(&Policy::default(), &p).await;
-    check(report.ended == Some(SweepEnd::Done), format!("{:?}", report.ended))?;
+    check(
+        report.ended == Some(SweepEnd::Done),
+        format!("{:?}", report.ended),
+    )?;
     check(w.has(&seg).await, "a young segment deleted")?;
     check(w.has(&node).await, "a young node deleted")?;
-    check(!w.has(&w.commit_key(&w.commits[1])).await, "old garbage kept")
+    check(
+        !w.has(&w.commit_key(&w.commits[1])).await,
+        "old garbage kept",
+    )
 }
 
 /// A young commit is a root: a commit a new holder made, not named by
@@ -498,11 +565,17 @@ async fn young_commit_rooted(plants: u32) -> Result<(), String> {
     young.created_at_ms += 1;
     let hash = young.content_hash().map_err(|e| e.to_string())?;
     w.store
-        .put(&w.commit_key(&hash), young.encode().map_err(|e| e.to_string())?.into())
+        .put(
+            &w.commit_key(&hash),
+            young.encode().map_err(|e| e.to_string())?.into(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     let report = w.sweep(&Policy::default(), &params(plants)).await;
-    check(report.ended == Some(SweepEnd::Done), format!("{:?}", report.ended))?;
+    check(
+        report.ended == Some(SweepEnd::Done),
+        format!("{:?}", report.ended),
+    )?;
     check(!w.has(&w.commit_key(&old)).await, "the dead commit kept")?;
     let exact = w.exact(&Policy::default()).await;
     check(
@@ -526,15 +599,27 @@ async fn young_commit_unwalkable(plants: u32) -> Result<(), String> {
     young.shard_index = [0xee; 32];
     let hash = young.content_hash().map_err(|e| e.to_string())?;
     w.store
-        .put(&w.commit_key(&hash), young.encode().map_err(|e| e.to_string())?.into())
+        .put(
+            &w.commit_key(&hash),
+            young.encode().map_err(|e| e.to_string())?.into(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     let report = w.sweep(&Policy::default(), &params(plants)).await;
     check(
-        matches!(report.ended, Some(SweepEnd::GaveUp { at: Stage::Mark, .. })),
+        matches!(
+            report.ended,
+            Some(SweepEnd::GaveUp {
+                at: Stage::Mark,
+                ..
+            })
+        ),
         format!("{:?}", report.ended),
     )?;
-    check(report.deleted() == 0, "deleted while a young commit could not be walked")
+    check(
+        report.deleted() == 0,
+        "deleted while a young commit could not be walked",
+    )
 }
 
 /// An engine holding segments PUT and not committed refuses to sweep
@@ -548,7 +633,11 @@ async fn a_dirty_engine_refuses(plants: u32) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     w.eng.put_sealed().await.map_err(|e| e.to_string())?;
     w.meta("touch", vec![1]).await;
-    match w.eng.sweep(&Policy::default(), &params(plants), &Open).await {
+    match w
+        .eng
+        .sweep(&Policy::default(), &params(plants), &Open)
+        .await
+    {
         Err(EngineError::DirtyGc) => Ok(()),
         Err(e) => Err(e.to_string()),
         Ok(_) => {
@@ -571,7 +660,11 @@ async fn rows_in_pieces_refused(plants: u32) -> Result<(), String> {
     struct Pieces(Refs);
     #[async_trait::async_trait]
     impl RefStore for Pieces {
-        async fn get(&self, v: VolumeId, n: &str) -> skynbd_refs::Result<Option<skynbd_refs::RefValue>> {
+        async fn get(
+            &self,
+            v: VolumeId,
+            n: &str,
+        ) -> skynbd_refs::Result<Option<skynbd_refs::RefValue>> {
             self.0.get(v, n).await
         }
         async fn compare_and_swap(
@@ -583,13 +676,20 @@ async fn rows_in_pieces_refused(plants: u32) -> Result<(), String> {
         ) -> skynbd_refs::Result<skynbd_refs::CasOutcome> {
             self.0.compare_and_swap(v, n, e, c).await
         }
-        async fn list(&self, v: VolumeId) -> skynbd_refs::Result<Vec<(String, skynbd_refs::RefValue)>> {
+        async fn list(
+            &self,
+            v: VolumeId,
+        ) -> skynbd_refs::Result<Vec<(String, skynbd_refs::RefValue)>> {
             self.0.list(v).await
         }
         fn watch(&self) -> tokio::sync::broadcast::Receiver<skynbd_refs::RefEvent> {
             self.0.watch()
         }
-        async fn transact(&self, v: VolumeId, o: Vec<RefOp>) -> skynbd_refs::Result<skynbd_refs::TxnOutcome> {
+        async fn transact(
+            &self,
+            v: VolumeId,
+            o: Vec<RefOp>,
+        ) -> skynbd_refs::Result<skynbd_refs::TxnOutcome> {
             self.0.transact(v, o).await
         }
         async fn transact_as(
@@ -607,10 +707,19 @@ async fn rows_in_pieces_refused(plants: u32) -> Result<(), String> {
         async fn meta_get(&self, v: VolumeId, k: &str) -> skynbd_refs::Result<Option<Vec<u8>>> {
             self.0.meta_get(v, k).await
         }
-        async fn meta_list(&self, v: VolumeId, p: &str) -> skynbd_refs::Result<Vec<(String, Vec<u8>)>> {
+        async fn meta_list(
+            &self,
+            v: VolumeId,
+            p: &str,
+        ) -> skynbd_refs::Result<Vec<(String, Vec<u8>)>> {
             self.0.meta_list(v, p).await
         }
-        async fn lease_acquire(&self, v: VolumeId, h: &str, t: u64) -> skynbd_refs::Result<skynbd_refs::LeaseOutcome> {
+        async fn lease_acquire(
+            &self,
+            v: VolumeId,
+            h: &str,
+            t: u64,
+        ) -> skynbd_refs::Result<skynbd_refs::LeaseOutcome> {
             self.0.lease_acquire(v, h, t).await
         }
         async fn lease_renew(
@@ -675,20 +784,32 @@ async fn a_rowless_clone_pin(plants: u32) -> Result<(), String> {
             format!("{:?}", refused.ended),
         )?;
     }
-    check(w.has(&w.commit_key(&held)).await, "the pinned commit deleted on a guess")?;
+    check(
+        w.has(&w.commit_key(&held)).await,
+        "the pinned commit deleted on a guess",
+    )?;
     let base = CloneBase {
         base_vol: w.vol,
         base_commit: held,
         created_at_ms: 1,
     };
     w.store
-        .put(&keys::clone_base(clone), base.encode().map_err(|e| e.to_string())?.into())
+        .put(
+            &keys::clone_base(clone),
+            base.encode().map_err(|e| e.to_string())?.into(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     w.meta("touch", vec![2]).await;
     let report = w.sweep(&Policy::default(), &params(plants)).await;
-    check(report.ended == Some(SweepEnd::Done), format!("{:?}", report.ended))?;
-    check(w.has(&w.commit_key(&held)).await, "the clone's base commit deleted")?;
+    check(
+        report.ended == Some(SweepEnd::Done),
+        format!("{:?}", report.ended),
+    )?;
+    check(
+        w.has(&w.commit_key(&held)).await,
+        "the clone's base commit deleted",
+    )?;
     check(!w.has(&w.commit_key(&w.commits[2])).await, "garbage kept")
 }
 
@@ -700,16 +821,30 @@ async fn the_mark_fetches_each_node_once(plants: u32) -> Result<(), String> {
     // A wide tree: four shards written, then eight commits each touching
     // one shard, a snapshot on each.
     for shard in 0..4u64 {
-        w.commit(shard * 64 * KIB, 8 * KIB as usize, shard as u8).await;
+        w.commit(shard * 64 * KIB, 8 * KIB as usize, shard as u8)
+            .await;
     }
     for i in 0..8u64 {
-        let c = w.commit((i % 4) * 64 * KIB + 8 * KIB, 4 * KIB as usize, 50 + i as u8).await;
+        let c = w
+            .commit((i % 4) * 64 * KIB + 8 * KIB, 4 * KIB as usize, 50 + i as u8)
+            .await;
         w.set_ref(&format!("snap/s{i}"), c).await;
     }
     let report = w.sweep(&Policy::default(), &params(plants)).await;
-    check(report.ended == Some(SweepEnd::Done), format!("{:?}", report.ended))?;
-    let nodes = w.store.list(&format!("{}node/", w.prefix())).await.map_err(|e| e.to_string())?;
-    let commits = w.store.list(&format!("{}commit/", w.prefix())).await.map_err(|e| e.to_string())?;
+    check(
+        report.ended == Some(SweepEnd::Done),
+        format!("{:?}", report.ended),
+    )?;
+    let nodes = w
+        .store
+        .list(&format!("{}node/", w.prefix()))
+        .await
+        .map_err(|e| e.to_string())?;
+    let commits = w
+        .store
+        .list(&format!("{}commit/", w.prefix()))
+        .await
+        .map_err(|e| e.to_string())?;
     let distinct = (nodes.len() + commits.len()) as u64;
     check(
         report.gets <= distinct,
@@ -734,19 +869,31 @@ async fn manifests_and_extras(plants: u32) -> Result<(), String> {
         format!("{p}seg/{:026}", 5),
     ];
     for key in extras.iter().chain([&live, &live_snap]) {
-        w.store.put(key, Bytes::from_static(b"x")).await.map_err(|e| e.to_string())?;
+        w.store
+            .put(key, Bytes::from_static(b"x"))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     w.meta("keep/1", live.clone().into_bytes()).await;
     w.meta("keep/2", live_snap.clone().into_bytes()).await;
     let policy = Policy::default();
     let before = w.exact(&policy).await;
-    check(before.extra.len() >= extras.len(), format!("extras not seen: {before:?}"))?;
+    check(
+        before.extra.len() >= extras.len(),
+        format!("extras not seen: {before:?}"),
+    )?;
     let report = w.sweep(&policy, &params(plants)).await;
-    check(report.ended == Some(SweepEnd::Done), format!("{:?}", report.ended))?;
+    check(
+        report.ended == Some(SweepEnd::Done),
+        format!("{:?}", report.ended),
+    )?;
     for key in &extras {
         check(!w.has(key).await, format!("{key} kept"))?;
     }
-    check(w.has(&live).await && w.has(&live_snap).await, "a live manifest deleted")?;
+    check(
+        w.has(&live).await && w.has(&live_snap).await,
+        "a live manifest deleted",
+    )?;
     let exact = w.exact(&policy).await;
     check(exact.exact(), format!("{exact:?}"))
 }
@@ -755,21 +902,61 @@ type Scenario = fn(u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Re
 
 fn scenarios() -> Vec<(&'static str, Scenario, u32)> {
     vec![
-        ("pruned_to_the_roots", |p| Box::pin(pruned_to_the_roots(p)), Plants::PARENT_NOT_ROOTED),
-        ("killed_in_each_phase", |p| Box::pin(killed_in_each_phase(p)), Plants::BOTTOM_UP),
-        ("killed_in_each_phase", |p| Box::pin(killed_in_each_phase(p)), Plants::PHASE_NOT_DRAINED),
-        ("young_garbage_kept", |p| Box::pin(young_garbage_kept(p)), Plants::NO_AGE_RULE),
-        ("young_garbage_kept", |p| Box::pin(young_garbage_kept(p)), Plants::NODE_CLOCK),
-        ("young_garbage_kept", |p| Box::pin(young_garbage_kept(p)), Plants::REFS_BY_PREFIX),
-        ("young_commit_rooted", |p| Box::pin(young_commit_rooted(p)), Plants::YOUNG_NOT_ROOTED),
+        (
+            "pruned_to_the_roots",
+            |p| Box::pin(pruned_to_the_roots(p)),
+            Plants::PARENT_NOT_ROOTED,
+        ),
+        (
+            "killed_in_each_phase",
+            |p| Box::pin(killed_in_each_phase(p)),
+            Plants::BOTTOM_UP,
+        ),
+        (
+            "killed_in_each_phase",
+            |p| Box::pin(killed_in_each_phase(p)),
+            Plants::PHASE_NOT_DRAINED,
+        ),
+        (
+            "young_garbage_kept",
+            |p| Box::pin(young_garbage_kept(p)),
+            Plants::NO_AGE_RULE,
+        ),
+        (
+            "young_garbage_kept",
+            |p| Box::pin(young_garbage_kept(p)),
+            Plants::NODE_CLOCK,
+        ),
+        (
+            "young_garbage_kept",
+            |p| Box::pin(young_garbage_kept(p)),
+            Plants::REFS_BY_PREFIX,
+        ),
+        (
+            "young_commit_rooted",
+            |p| Box::pin(young_commit_rooted(p)),
+            Plants::YOUNG_NOT_ROOTED,
+        ),
         (
             "young_commit_unwalkable",
             |p| Box::pin(young_commit_unwalkable(p)),
             Plants::YOUNG_WALK_SKIPPED,
         ),
-        ("a_dirty_engine_refuses", |p| Box::pin(a_dirty_engine_refuses(p)), Plants::DIRTY_SWEPT),
-        ("rows_in_pieces_refused", |p| Box::pin(rows_in_pieces_refused(p)), Plants::ROWS_IN_PIECES),
-        ("a_rowless_clone_pin", |p| Box::pin(a_rowless_clone_pin(p)), Plants::ROWLESS_IGNORED),
+        (
+            "a_dirty_engine_refuses",
+            |p| Box::pin(a_dirty_engine_refuses(p)),
+            Plants::DIRTY_SWEPT,
+        ),
+        (
+            "rows_in_pieces_refused",
+            |p| Box::pin(rows_in_pieces_refused(p)),
+            Plants::ROWS_IN_PIECES,
+        ),
+        (
+            "a_rowless_clone_pin",
+            |p| Box::pin(a_rowless_clone_pin(p)),
+            Plants::ROWLESS_IGNORED,
+        ),
         (
             "the_mark_fetches_each_node_once",
             |p| Box::pin(the_mark_fetches_each_node_once(p)),
@@ -852,12 +1039,16 @@ async fn the_tests_notice_each_defect_of_the_sweep() {
 
 #[tokio::test(start_paused = true)]
 async fn the_limit_on_the_mark_only_is_noticed() {
-    assert!(limit_reached_in_a_phase(Plants::LIMIT_MARK_ONLY).await.is_err());
+    assert!(limit_reached_in_a_phase(Plants::LIMIT_MARK_ONLY)
+        .await
+        .is_err());
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_delete_with_no_limit_is_noticed() {
-    assert!(a_delete_never_answered(Plants::NO_DELETE_LIMIT).await.is_err());
+    assert!(a_delete_never_answered(Plants::NO_DELETE_LIMIT)
+        .await
+        .is_err());
 }
 
 /// A gate that says no sends no DELETE, and the sweep ends at the first
@@ -910,7 +1101,11 @@ async fn the_dead_slices_are_reported() {
     w.meta("touch", vec![1]).await;
     let report = w.sweep(&Policy::default(), &params(0)).await;
     assert_eq!(report.ended, Some(SweepEnd::Done));
-    let segs = w.store.list_sized(&format!("{}seg/", w.prefix())).await.unwrap();
+    let segs = w
+        .store
+        .list_sized(&format!("{}seg/", w.prefix()))
+        .await
+        .unwrap();
     let total: u64 = segs.iter().filter_map(|l| l.size).sum();
     assert_eq!(report.segment_bytes, total);
     // Head (3) and its parent (2) are roots: the 4 KiB segment is a
@@ -929,9 +1124,11 @@ async fn a_volume_deleted_top_down() {
     w.history().await;
     w.store.arm_after(FaultOp::Delete, "/commit/", 1).await;
     let p = params(0);
-    assert!(skynbd_engine::sweep::delete_volume_top_down(&w.store, w.vol, &p, &Open)
-        .await
-        .is_err());
+    assert!(
+        skynbd_engine::sweep::delete_volume_top_down(&w.store, w.vol, &p, &Open)
+            .await
+            .is_err()
+    );
     w.store.disarm().await;
     // Every commit left has its closure: nothing below commits went.
     let nodes = w.store.list(&format!("{}node/", w.prefix())).await.unwrap();
