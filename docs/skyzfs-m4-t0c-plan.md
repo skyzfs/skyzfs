@@ -20,38 +20,67 @@ c0 is the catch-up's last commit. It maps the aging's backlog (7.6 to 23.9 GB) a
 - **T**, the tail, is B's child.
 - The new **c0 is T**. The window c1..cK is the K commits after T, so K keeps its meaning (K commits whose maps hold only the window's load) and stays 20.
 - The recording waits for head's group to pass G (as now). It then waits for T, and for K more commits.
-- B is reported among the backlog's commits (`backlog_*`, as now). T gets lines of its own, INFO, never inside ratio_window: `tail_u`, `tail_l`, `tail_map`, `tail_groups` (T's parent's group + 1 .. T's group) and `tail_ratio`.
+- B is reported among the backlog's commits (`backlog_*`, as now). T gets lines of its own, INFO, never inside ratio_window: `tail_u`, `tail_l`, `tail_map`, `tail_groups` (T's parent's group + 1 .. T's group) and `tail_ratio`. Today c0 is only mapped (`one_commit "${CS[0]}" map`, `eff-record.sh:589`). For `tail_l`, T is also read back with `get` and checked with `zdb`, as the window's commits are. That adds one read-back to the 20 a job makes today.
 
 **The pin `window_clear_of_catchup`** reads groups from node B's log. Its bound is exact: c0's parent is B. That is, c0's parent's group is past G and c0's grandparent's group is not. It keeps `window_after_catchup` (c0's group past G). Plants:
 
 - c0 = B, a window that includes the tail: the parent's group is not past G, so the pin must FAIL.
 - c0 = T's child, a window that skips two commits: the grandparent's group is past G, so the pin must FAIL.
 
-**The window's first cuts, as INFO** (the lead's answer on this plan). One commit skipped is enough for now, and there is no adaptive rule. Every window prints the ratios of its first four cuts, c1..c4 (c2..c5 in #303's numbering, where c1 was the tail), as `window_first_cuts`. A window whose first cut is above 1.10 gets the line `window_c2_high` (the lead's name, after #303's numbering). That line is INFO and not a failure. It is revisited once there is data.
+**The window's first cuts, as INFO** (the lead's answer on this plan). One commit skipped is enough for now, and there is no adaptive rule. Every window prints the ratios of its first four cuts, c1..c4 (c2..c5 in #303's numbering, where c1 was the tail), as `window_first_cuts`. A window whose first cut, c1, is above 1.10 gets the line `window_first_cut_high`, with c1's hash and ratio. That line is INFO and not a failure. It is revisited once there is data.
 
 **Rows already published** (the #303 description, plan §7 and §8's runs) describe a window that includes the tail. **M4 step 7's baseline is not taken from them.** Their "without c1" figures are ΣU / ΣL over c2..cK, 19 commits and not K = 20. They are information only.
 
 ## 2. A full store
 
-**Evidence.** One filesystem holds MinIO's data (`WORK/minio-data`), the volume's image and the read-back copies: `/`, about 120 GB free at the start on ubuntu-26.04 and 123 GB on ubuntu-26.04-arm (`df.txt`). Main has no GC, so the bucket keeps every segment. Figures:
+**Evidence.** One filesystem holds MinIO's data (`WORK/minio-data`), the volume's image and the read-back copies: `/`. At the start, `disk.txt` shows 120,350,834,688 bytes (112.1 GiB) free on ubuntu-26.04 and 123,196,448,768 bytes (114.7 GiB) on ubuntu-26.04-arm. Main has no GC, so the bucket keeps every segment.
 
-- **Completed jobs.** In the 21 jobs since 075018dd that completed (4 GiB, K = 20, 6 MiB/s, aging multiple 2), the bucket held **12.9 to 29.1 GB** at the end (bytes listed). The backlog alone was 7.6 to 23.9 GB, and the window 0.2 to 0.6 GB.
+- **Completed jobs.** In the 21 jobs since 075018dd that completed (4 GiB, K = 20, 6 MiB/s, aging multiple 2), the bucket held **12.9 to 29.1 GB** at the end (bytes listed). The backlog alone was 7.6 to 23.9 GB, the window 0.2 to 0.6 GB and the seed 3.92 to 4.02 GB. At the window's opening the bucket held at most about 24.7 GB (23.0 GiB; 9648319a, arm, autotrim on).
 - **Jobs that did not catch up within the 30-minute bound.** They PUT 72.7 GB (f00eacf8, all ok) and 117 GB (de86d53d).
-- **The de86d53d job.** MinIO refused 81 segment PUTs with **507**. The daemon's free-space hold, at 1.5 GB free under its reserve of 5.0 GB (`serve-1.log`), held the pool's writes, so the generator stopped.
-- **The disk rule** (`eff-record.sh` `need_bytes`) budgets vol × (0.7 + multiple) + 1 GiB for the bucket: 11.8 GiB at 4 GiB, against the 29.1 GB seen. It passes only because the runners have about 120 GB.
+- **The de86d53d job.** MinIO refused 81 segment PUTs with **507**. The daemon's free-space hold, at 1.5 GB free under its reserve, held the pool's writes, so the generator stopped.
+- **The disk rule** (`eff-record.sh` `need_bytes`) budgets vol × (0.7 + multiple) + 1 GiB for the bucket: 11.8 GiB at 4 GiB, against the 29.1 GB seen. Today the read-back (vol plus the log device's copy, 4.25 GiB at vol 4) fits only in the daemon's reserve, which is freed when the serve stops. It passes only because the runners have about 120 GB.
 
-**Budget per job and image.** The bucket gets **8 × vol**: 32 GiB at 4 GiB, above the 29.1 GB seen (the lead accepted this). It rests on 21 jobs, all at 4 GiB. The rig fails closed, NOT MEASURED (store full), rather than exceed it. With 2 × vol for the image and the read-back and 4 GiB of slack, as now, a 4 GiB run then needs 44 GiB, which fits on both images. The workload is unchanged: vol 4 GiB, K 20, 6 MiB/s and aging multiple 2 stay as they are. The floor below stops a catch-up that would fill the disk before it fills, and a job stays within about 45 minutes. The rig does no GC and deletes nothing from the bucket.
+**The reserve R is read, not assumed.** The daemon's free-space reserve is `FLOOR_MULTIPLE` (3) × `zfs_dirty_data_max` (`crates/skyzfs-local/src/inplace/bound.rs:29,54`, `inplace/space.rs:207`), so it follows the runner's RAM. The runs show 5,028,970,496 bytes on ubuntu-26.04 and 5,016,387,584 on ubuntu-26.04-arm (4.68 and 4.67 GiB). For a complete volume, `skyzfsd status` prints `cache_reserve` and `cache_fs_free`. The rig reads them at every poll, takes R from `cache_reserve`, and refuses 0 as the rig's error. There is no daemon change and no new key. Before the serve, the start check computes R the same way from `/sys/module/zfs/parameters/zfs_dirty_data_max`. At the window's open the rig checks that figure against `cache_reserve`, and a difference is the rig's error. The daemon's log line on the hold (`bins/skyzfsd/src/serve.rs:888`) appears only once free space is under the reserve. If present, it is copied as INFO.
 
-**The floor.** F = R + W, where:
+**The bucket's cap C = 8 × vol** (32 GiB at 4 GiB, accepted by the lead) is a **run-time cap**:
 
-- R is the daemon's free-space reserve, 5.0 GB (5016387584 bytes in run 49671923224's log), a documented constant in the rig. There is no daemon change and no new status key in M4. When the daemon's log has its free-space line, the rig checks the constant against it. A log with no such line is INFO and not an error.
-- W is the window's allowance: 2 GiB (three times the largest window seen), plus 1.5 × vol for the seed after the window, plus the ctl_lost phase.
+- At every poll, the rig reads the bucket's bytes: the sum of the offered bytes of the ok PUTs in the PUT log so far. That over-counts a key PUT twice, so the cap errs closed.
+- Until cK's swap, the cap must also leave room for what is still to come, W:
+  - the window, 2 GiB (three times the largest seen);
+  - the seed after the window, 1.5 × vol (6 GiB at 4 GiB; the largest seen is 4.02 GB);
+  - the ctl_lost phase's faulted and retried PUTs, at most four segments of 8 MiB, allowed 64 MiB. Its commits fall in the window's allowance.
+- W is 8.06 GiB at 4 GiB, so the run is **store full** when the bucket passes C − W = 23.9 GiB before cK. After cK, the run is store full when the bucket passes C.
+- C rests on 21 jobs, all at 4 GiB and aging multiple 2. With another multiple, the rig refuses to start (the rig's error) until a run shows that multiple's bucket.
+- The largest bucket seen at a window's opening, 23.0 GiB, is close to the 23.9 GiB trip. So a share of runs may end store full, which is NOT MEASURED and not a false figure.
 
-The rig reads the free space itself, with df of MinIO's data directory, at every poll of the catch-up wait and of the window wait. If the free space drops below F, the recording stops at once, as at the bound: it writes `catchup.txt` with state `store_full`, takes the counts, stops the load and the daemon, and runs the judge.
+**The free-space floor.** F = R + RB + max(0, C − bucket) + S, where:
 
-**A 507 before cK's swap** means the store is full whatever df says (MinIO keeps a free floor of its own). The judge then reads no ratio. Its 507s are the rig's store and not the daemon's cost.
+- RB is the read-back still to come, vol + 0.25 GiB;
+- S is 4 GiB of slack;
+- the max term is the bucket's remaining room under its cap.
 
-**The pin line `store_room`.** PASS when free space stayed ≥ F at every poll through cK and no PUT before cK's swap got a 507. Otherwise **NOT MEASURED (store full)**, a cause of its own beside the catch-up bound. The line gives the free space, F, the bytes listed so far, the segment PUTs and the 507 count.
+At every poll the run is store full when `cache_fs_free` < F. With the start check below, this trips only when something besides the image and the bucket takes the disk.
+
+**The start check.** It needs image + C + RB + R + S = vol + 8 × vol + (vol + 0.25 GiB) + R + 4 GiB:
+
+| runner | free at the start | R | need at vol 4 | spare |
+|---|---|---|---|---|
+| ubuntu-26.04 | 112.1 GiB | 4.68 GiB | 4 + 32 + 4.25 + 4.68 + 4 = 48.9 GiB | 63.2 GiB |
+| ubuntu-26.04-arm | 114.7 GiB | 4.67 GiB | 4 + 32 + 4.25 + 4.67 + 4 = 48.9 GiB | 65.8 GiB |
+
+At vol 8 the need is 8 + 64 + 8.25 + 4.7 + 4 = 89.0 GiB, which still fits. vol 16 does not. `--need VOL MULT` gives this figure for multiple 2 and refuses any other multiple.
+
+**A 507 before cK's swap** means the store is full whatever the counts say (MinIO keeps a free floor of its own). The window is then not read. Its 507s are the rig's store and not the daemon's cost. A 507 after cK's swap (in the ctl_lost phase or the seed) leaves the window measured, and `ratio_seed` reads NOT MEASURED (store full).
+
+**Where it is recorded.**
+
+- A store full in the catch-up wait ends it as the bound does. `catchup.txt` gets the state `store_full`, and `read_catchup` accepts it beside `opened` and `bound_hit`.
+- A store full in the window wait leaves `catchup.txt` at `opened`, which `catchup_bound_hit` judges as now.
+- Every case writes a new file, `store.txt`, with:
+  - the state (`room` or `full`) and the phase (catch-up, window, after cK);
+  - `cache_fs_free`, R, F, the bucket's bytes, C, W;
+  - the count of 507s, and the PUT log's line at that moment.
+- **The pin line `store_room`** reads `store.txt`. PASS when the state is `room` and no PUT before cK's swap got a 507. Otherwise **NOT MEASURED (store full)**, a cause of its own beside the catch-up bound. The pins that need a window read NOT MEASURED, as in `judge_hit`.
 
 **Exits.** These follow the bound's rule, as the lead ruled on #303:
 
@@ -67,33 +96,48 @@ The rig reads the free space itself, with df of MinIO's data directory, at every
 Each test fails on the wrong behaviour, and each pin has a planted fault:
 
 1. **`window_clear_of_catchup`.** PASS on the base fixture (c0 = T). FAIL on c0 = B and on c0 = T's child (the two plants).
-   `window_first_cuts` exact on a fixture. `window_c2_high` appears when the first cut is above 1.10 and not at 1.10, and leaves the exit unchanged. A plant that drops the flag must fail its test.
+   `window_first_cuts` exact on a fixture. `window_first_cut_high` appears when c1 is above 1.10 and not at 1.10, and leaves the exit unchanged. A plant that drops the flag must fail its test.
 2. **The tail's lines.** `tail_*` exact on a fixture. A mutation that puts T into the window's sums fails `ratio_window`'s exact value. The tail is never in `u_total`.
 3. **The recording's waits.** A fixture of the loops with a stubbed log: the recording waits for T and then K commits above T, and c0.txt names T. Both waits are bounded by the clock; this fails on the 900-poll window wait.
-4. **`store_room`.** One PASS fixture, and three NOT MEASURED (store full) cases:
-   - free space below F at a poll: exit 0;
+4. **`store_room`.** One PASS fixture, and five NOT MEASURED (store full) cases:
+   - the bucket past C − W before cK: exit 0;
+   - `cache_fs_free` under F at a poll: exit 0;
    - the same with u_total disagreeing, or the refs chain broken: exit 1 (planted by fixing either pin at PASS);
-   - a 507 before cK's swap, with upload errors all 507: exit 0.
+   - a 507 before cK's swap, with upload errors all 507: exit 0;
+   - `catchup.txt` at `store_full`: read, not refused.
 
-   A 500 refused before cK's swap, or upload errors with a non-507 refusal, ends with exit 2. Plants: F ignored, the 507 count ignored.
-5. **The disk rule.** `--need 4 2` gives 44 GiB, and `--check` refuses one byte under it.
-6. **The free-space read.** `EFF_TEST_FREE` stands in for df in the fixture. The reserve's cross-check: a log line that agrees is INFO, one that differs is flagged, and a log with no line is INFO.
+   The cases that must not read store full, or must end otherwise:
+   - a 507 after cK's swap: the window measured, `ratio_seed` NOT MEASURED;
+   - a 500 refused before cK's swap, or upload errors with a non-507 refusal: exit 2;
+   - `cache_reserve` 0, or one that differs from the start check's: exit 2.
 
-**Runs.** The PR's own run (26.04, both autotrim settings). Then one dispatch of `skyzfs-eff-rig.yml` with images `["ubuntu-26.04","ubuntu-26.04-arm"]` and autotrim both: four record jobs, 13 to 20 minutes each when the window opens and up to about 45 when the run stops at the bound or the floor. About an hour of wall time.
+   Plants: the cap ignored, W ignored, F ignored, every 507 counted (it must fail on the 507 after cK).
+5. **The start check.** `--need 4 2` gives 4 + 32 + 4.25 GiB + R + 4 with R from `EFF_TEST_DIRTY_MAX`. `--check` refuses one byte under it, and refuses multiple 3.
+6. **The free-space and bucket reads.** `EFF_TEST_STATUS` stands in for `skyzfsd status` in the fixture, and the bucket's bytes come from a fixture PUT log.
+
+**Runs.** These runs verify M4.T0c and are not step 7 (§4). The PR's own run (26.04, both autotrim settings). Then one dispatch of `skyzfs-eff-rig.yml` with images `["ubuntu-26.04","ubuntu-26.04-arm"]` and autotrim both: four record jobs, 13 to 20 minutes each when the window opens and up to about 45 when the run stops at the bound or the floor. About an hour of wall time.
 
 ## 4. Decided, not done, and unsure
 
 The lead's answers on this plan:
 
-1. One commit skipped is enough for now. `window_first_cuts` and `window_c2_high` (§1) give the data to revisit it.
-2. No daemon change. The rig reads the free space itself and keeps the reserve as a documented constant (§2).
-3. 8 × vol (32 GiB) is accepted. It rests on 21 jobs at 4 GiB, and the rig fails closed (§2).
+1. One commit skipped is enough for now. `window_first_cuts` and `window_first_cut_high` (§1) give the data to revisit it.
+2. No daemon change. The rig takes R and the free space from `skyzfsd status` (`cache_reserve`, `cache_fs_free`), so nothing is hard-coded. This replaces the earlier answer of a 5.0 GB constant (§2).
+3. 8 × vol (32 GiB) is accepted as a run-time cap. It rests on 21 jobs at 4 GiB and multiple 2, and the rig fails closed (§2).
 4. **Step 7 takes its baseline from the rows that give one:** 26.04 with autotrim on and off, and arm with autotrim off. Arm with autotrim on opened a window in 1 run of 3. It stays NOT MEASURED until M4.4's GC or a decision on the load. No number is given for it.
+
+**What step 7 and criterion 1 can claim.**
+
+- **This PR's dispatch is not step 7.** It verifies M4.T0c. Step 7 (`docs/skyzfs-m4-t0-plan.md:252`) is two dispatches per image, each on one runner: one with the proxy and one without (§3 of that plan, `proxy_cost_*`, not built yet). The baseline is not taken until both have run, after M4.T0c merges.
+- **Run counts.** In step 7 each baseline row (image × autotrim) rests on **one** window from the dispatch with the proxy. Runner noise between runs is not measured by it. If the lead wants more runs per row, step 7 says so before it runs.
+- **4 KiB pages only.** Every figure is from runners with 4 KiB pages (`docs/skyzfs-m4-notes.md` line 13: 16 and 64 KiB pages are the owner's item 23, and hosted runners have 4 KiB only).
+- **No judgment of criterion 1.** `RATIO_LIMIT` stays `None`, so every ratio is INFO and nothing here judges ≤ 1.5 ×.
+- **G6.** Until M4.4, G6 has no arm row with autotrim on to judge.
 5. The rig does no GC and deletes nothing from the bucket.
 
 Not done: all of it. This PR is the plan only. The code, its tests and the runs follow in the M4.T0c PR.
 
 Unsure:
 
-- If T itself uploads slowly, T's child could carry a tail too. `window_c2_high` will show it, and the rule is revisited with that data.
-- 8 × vol is not shown at sizes other than 4 GiB.
+- If T itself uploads slowly, T's child could carry a tail too. `window_first_cut_high` will show it, and the rule is revisited with that data.
+- 8 × vol is not shown at sizes other than 4 GiB, nor at other aging multiples. The largest bucket seen at a window's opening (23.0 GiB) is close to the 23.9 GiB trip, so some runs may end store full.
