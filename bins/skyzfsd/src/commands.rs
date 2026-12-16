@@ -870,10 +870,9 @@ fn clone_with_blocks(
 /// clone (M3.5b). The delete's own refusals: a clone in use is exit 5,
 /// anything else exit 1.
 ///
-/// On success one line: `deleted the clone REMOTE, of SOURCE: WHAT. Its
-/// commits and segments are left in the bucket`, or, where nothing was
-/// left, `nothing to delete: the clone REMOTE, of SOURCE, has nothing
-/// left in object storage`.
+/// On success one line: `deleted the clone REMOTE, of SOURCE: WHAT`,
+/// what including its commits, nodes and segments, deleted top-down
+/// (M4.4, Q6), or, where nothing was left, `nothing to delete: ...`.
 pub fn delete_clone(
     deleting: &Deleting,
     delete: impl FnOnce(&Remote, &str) -> Result<Deleted, NotDeleted>,
@@ -891,17 +890,15 @@ pub fn delete_clone(
         Ok(deleted) if deleted.nothing() => Output::said(
             Exit::Done,
             &format!(
-                "nothing to delete: no head, superblock, clone base or pin of the clone \
-                 {remote}, of {source}, is left in object storage (its commits and segments are \
-                 left in the bucket)"
+                "nothing to delete: no head, row, superblock, clone base or pin of the clone \
+                 {remote}, of {source}, is left in object storage"
             ),
             "",
         ),
         Ok(deleted) => Output::said(
             Exit::Done,
             &format!(
-                "deleted the clone {remote}, of {source}: {}. Its commits and segments are \
-                 left in the bucket",
+                "deleted the clone {remote}, of {source}: {}",
                 deleted.said(source)
             ),
             "",

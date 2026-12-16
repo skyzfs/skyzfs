@@ -2395,7 +2395,7 @@ fn delete_clone_takes_a_place_a_source_and_a_directory() {
         }
         assert!(plain(&format!("{line} --kill-at {}", step.name())).is_err());
     }
-    assert!(HOOKS_USAGE.contains("delete ... [--kill-at lease|head|superblock|clone-base|pins]"));
+    assert!(HOOKS_USAGE.contains("delete ... [--kill-at lease|head|superblock|clone-base|objects|pins]"));
     assert!(matches!(
         hooked(&format!("{line} --kill-at pin")),
         Err(UsageError::Value(..))

@@ -7,11 +7,15 @@
 //! clone base, its commits and segments, its lease row where it was
 //! served, and the pin `clone:<name>` on a snapshot of its source with
 //! that pin's row ([`super::pin_holder`], `skyzfs_upload::publish::pin_row_key`).
-//! The delete takes away the head with the row, the superblock, the
-//! clone base and every pin `clone:<name>` on the source with its row,
-//! in that order ([`delete`]). Its commits and segments are left in the
-//! bucket: nothing in this version removes them (left to retention, M3
-//! notes L4). The lease row is kept, so that the epochs of the name only
+//! The delete takes away the head with the row and the clone's base pin
+//! row where it is a `cache` volume's (`skyzfs/basepin/`, M4.4), the
+//! superblock, the clone base, every other object under the clone's
+//! prefix but its refs object, top-down (`snap/` and
+//! `skyzfs/manifest/`, `commit/`, `node/`, `seg/`, then the rest: M4.4,
+//! the design note's Q6), and every pin `clone:<name>` on the source
+//! with its row, in that order ([`delete`]): the source's pin goes last,
+//! so that the source keeps what the clone reads until nothing of the
+//! clone is left. The lease row is kept, so that the epochs of the name only
 //! grow (the lead's ruling on #233's question 1). Kept as it was, it
 //! would not fence the daemon that served the deleted clone: a lease
 //! released or run out is renewed by its holder at its epoch
@@ -79,7 +83,7 @@
 //!   off; a clone writes its pin before its superblock, and this delete
 //!   lets its pins go after its superblock).
 //! - A clone with refs other than its head or meta rows other than the
-//!   row of its last upload: snapshots of the clone published (whose
+//!   row of its last upload and its own base pin row: snapshots of the clone published (whose
 //!   own clones would read through them), or rows this version does not
 //!   know. The conservative reading where the design is silent: the
 //!   delete takes away only what it knows a clone has.
@@ -132,17 +136,20 @@ pub enum DeleteStep {
     Superblock,
     /// The clone base is gone.
     CloneBase,
+    /// Every other object under the clone's prefix is gone, top-down.
+    Objects,
     /// The pins on the source and their rows are gone.
     Pins,
 }
 
 impl DeleteStep {
     /// Every step, in the order the delete takes them.
-    pub const ALL: [DeleteStep; 5] = [
+    pub const ALL: [DeleteStep; 6] = [
         DeleteStep::Lease,
         DeleteStep::Head,
         DeleteStep::Superblock,
         DeleteStep::CloneBase,
+        DeleteStep::Objects,
         DeleteStep::Pins,
     ];
 
@@ -153,6 +160,7 @@ impl DeleteStep {
             DeleteStep::Head => "head",
             DeleteStep::CloneBase => "clone-base",
             DeleteStep::Superblock => "superblock",
+            DeleteStep::Objects => "objects",
             DeleteStep::Pins => "pins",
         }
     }
@@ -174,10 +182,15 @@ pub struct Deleted {
     pub head: bool,
     /// The row of the last upload.
     pub row: bool,
+    /// The base pin row of a `cache` clone (M4.4).
+    pub base_pin: bool,
     /// The clone base.
     pub clone_base: bool,
     /// The superblock.
     pub superblock: bool,
+    /// The other objects under the clone's prefix, deleted top-down: its
+    /// commits, nodes and segments (M4.4, Q6).
+    pub objects: u64,
     /// The snapshots of the source whose pin `clone:<name>` was let go,
     /// with its row, in the order of their names.
     pub pins: Vec<String>,
@@ -202,11 +215,19 @@ impl Deleted {
         if self.row {
             parts.push("the row of its last upload".to_owned());
         }
+        if self.base_pin {
+            parts.push("its base pin".to_owned());
+        }
         if self.superblock {
             parts.push("its superblock".to_owned());
         }
         if self.clone_base {
             parts.push("its clone base".to_owned());
+        }
+        match self.objects {
+            0 => {}
+            1 => parts.push("1 more object".to_owned()),
+            n => parts.push(format!("{n} more objects")),
         }
         match self.pins.as_slice() {
             [] => {}
@@ -301,10 +322,11 @@ where
         .meta_list(vol, "")
         .await
         .map_err(|e| failed("its rows", &e))?;
+    let base_pin_key = skyzfs_upload::gc::basepin_key(vol);
     let unknown: Vec<&str> = rows
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| *key != skyzfs_upload::ROW_KEY)
+        .filter(|key| *key != skyzfs_upload::ROW_KEY || key.is_empty())
         .collect();
     if !unknown.is_empty() {
         return Err(refused(format!(
@@ -312,7 +334,8 @@ where
             unknown.join(", ")
         )));
     }
-    let row = rows.len() != unknown.len();
+    let row = rows.iter().any(|(key, _)| key == skyzfs_upload::ROW_KEY);
+    let base_pin = rows.iter().any(|(key, _)| *key == base_pin_key);
     let head = refs
         .get(vol, "head")
         .await
@@ -380,7 +403,8 @@ where
     // nothing under it gets no lease row.
     let let_go =
         matches!(&lease, Some(lease) if lease.holder == HOLDER && lease.expires_at_ms == 0);
-    let anything = head.is_some() || row || superblock || base.is_some() || !pins.is_empty();
+    let anything =
+        head.is_some() || row || base_pin || superblock || base.is_some() || !pins.is_empty();
     let held = if !anything && (lease.is_none() || let_go) {
         None
     } else {
@@ -406,15 +430,16 @@ where
             Some(taken.epoch)
         }
     };
-    if head.is_some() || row {
-        head_and_row(refs, vol, head, row, held, &named)
+    if head.is_some() || row || base_pin {
+        let (row_gone, pin_gone) = head_and_row(refs, vol, head, (row, base_pin), held, &named)
             .await
             .map_err(|e| match e {
                 HeadNotDeleted::Moved(why) => NotDeleted::InUse(why),
                 HeadNotDeleted::Failed(e) => cut(&deleted, "its head", &e),
             })?;
         deleted.head = head.is_some();
-        deleted.row = row;
+        deleted.row = row_gone;
+        deleted.base_pin = pin_gone;
         reached(DeleteStep::Head);
     }
     // The superblock before the clone base: a name left with a clone base
@@ -436,6 +461,24 @@ where
             .map_err(|e| cut(&deleted, "its clone base", &e))?;
         deleted.clone_base = true;
         reached(DeleteStep::CloneBase);
+    }
+    // What is left under the clone's prefix, top-down (Q6): a delete cut
+    // off here leaves only objects a commit left in the store still
+    // reaches whole, and its pins on the source, which keep what the
+    // clone reads; the same command takes up the rest.
+    if held.is_none() {
+        let gone = skynbd_engine::sweep::delete_volume_top_down(
+            store,
+            vol,
+            &skynbd_engine::sweep::SweepParams::default(),
+            &skynbd_engine::sweep::Open,
+        )
+        .await
+        .map_err(|e| cut(&deleted, "its objects", &e))?;
+        deleted.objects = gone;
+        if gone > 0 {
+            reached(DeleteStep::Objects);
+        }
     }
     if !pins.is_empty() {
         let holder = pin_holder(&remote.name);
@@ -483,8 +526,9 @@ enum HeadNotDeleted {
     Failed(skynbd_refs::RefError),
 }
 
-/// Delete the head `head` of `vol` (`named` in words) and, where `row`,
-/// the row of its last upload, in one transaction: fenced by the lease
+/// Delete the head `head` of `vol` (`named` in words) and, where
+/// `rows.0`, the row of its last upload, and where `rows.1` its base pin
+/// row, in one transaction: fenced by the lease
 /// where the delete holds it (`held`, its epoch), so that it lands only
 /// while no daemon has taken the lease from the delete. A conflict is
 /// read again: where the head is gone already (the transaction landed,
@@ -495,11 +539,13 @@ async fn head_and_row<R: RefStore>(
     refs: &R,
     vol: VolumeId,
     head: Option<skynbd_refs::RefValue>,
-    row: bool,
+    rows: (bool, bool),
     held: Option<u64>,
     named: &str,
-) -> Result<(), HeadNotDeleted> {
-    let (mut head, mut row) = (head, row);
+) -> Result<(bool, bool), HeadNotDeleted> {
+    let pin_key = skyzfs_upload::gc::basepin_key(vol);
+    let (mut head, (mut row, mut pin)) = (head, rows);
+    let mut gone = (false, false);
     for _ in 0..2 {
         let mut ops = Vec::new();
         if let Some(head) = &head {
@@ -514,15 +560,20 @@ async fn head_and_row<R: RefStore>(
                 key: skyzfs_upload::ROW_KEY.into(),
             });
         }
+        if pin {
+            ops.push(RefOp::MetaDelete {
+                key: pin_key.clone(),
+            });
+        }
         if ops.is_empty() {
-            return Ok(());
+            return Ok(gone);
         }
         let landed = match held {
             Some(epoch) => refs.transact_as(vol, ops, HOLDER, epoch).await,
             None => refs.transact(vol, ops).await,
         };
         match landed {
-            Ok(TxnOutcome::Committed) => return Ok(()),
+            Ok(TxnOutcome::Committed) => return Ok((gone.0 || row, gone.1 || pin)),
             Ok(TxnOutcome::Conflict { .. }) => {}
             Err(skynbd_refs::RefError::LeaseLost { holder, epoch, .. }) => {
                 return Err(HeadNotDeleted::Moved(format!(
@@ -543,12 +594,15 @@ async fn head_and_row<R: RefStore>(
             )));
         }
         head = None;
-        row = refs
-            .meta_list(vol, skyzfs_upload::ROW_KEY)
+        let rows = refs
+            .meta_list(vol, "")
             .await
-            .map_err(HeadNotDeleted::Failed)?
-            .iter()
-            .any(|(key, _)| key == skyzfs_upload::ROW_KEY);
+            .map_err(HeadNotDeleted::Failed)?;
+        let now_row = rows.iter().any(|(key, _)| key == skyzfs_upload::ROW_KEY);
+        let now_pin = rows.iter().any(|(key, _)| *key == pin_key);
+        // What was there and is gone now went with the head's delete.
+        gone = (gone.0 || (row && !now_row), gone.1 || (pin && !now_pin));
+        (row, pin) = (now_row, now_pin);
     }
     Err(HeadNotDeleted::Moved(format!(
         "{named}: its row changed while it was being deleted: a daemon uploads to it. \

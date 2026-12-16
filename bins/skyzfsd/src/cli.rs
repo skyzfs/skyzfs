@@ -200,7 +200,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head [--bound BYTES]]
   skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
                  (manifest with --manifest-out only)
-  skyzfsd delete ... [--kill-at lease|head|superblock|clone-base|pins]
+  skyzfsd delete ... [--kill-at lease|head|superblock|clone-base|objects|pins]
   skyzfsd serve  ... [--fail-log-after N] [--hold-one-request SECONDS:read|write:OFFSET]
                  [--hold-one-request SECONDS:flush] [--boot-id-file PATH]
                  [--commit-delay-ms N] [--request-log PATH] [--request-log-content hash|whole]

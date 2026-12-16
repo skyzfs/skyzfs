@@ -3437,8 +3437,10 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
         fenced: None,
         head: true,
         row: false,
+        base_pin: false,
         clone_base: true,
         superblock: true,
+        objects: 12,
         pins: vec!["t".into(), "u".into()],
     };
     for (dir, answer, exit, out, err) in [
@@ -3453,8 +3455,8 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
             Some(gone.clone()),
             Ok(Deleted::default()),
             Exit::Done,
-            "nothing to delete: no head, superblock, clone base or pin of the clone volume \
-             pg-clone (",
+            "nothing to delete: no head, row, superblock, clone base or pin of the clone \
+             volume pg-clone (",
             "",
         ),
         (
@@ -3494,16 +3496,18 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
             fenced: Some(3),
             head: true,
             row: true,
+            base_pin: true,
             clone_base: true,
             superblock: true,
+            objects: 12,
             pins: vec!["t".into(), "u".into()],
         })
     });
     assert!(
         output.out.ends_with(
-            ", of pg-data: its lease, taken over at epoch 3, its head, the row of its last upload, its superblock, its clone base \
-             and its pins on the snapshots t, u of pg-data. Its commits and segments are left \
-             in the bucket\n"
+            ", of pg-data: its lease, taken over at epoch 3, its head, the row of its last \
+             upload, its base pin, its superblock, its clone base, 12 more objects and its pins \
+             on the snapshots t, u of pg-data\n"
         ),
         "{}",
         output.out
