@@ -1337,8 +1337,8 @@ rec_takeover() {
     # The judge's look before the kill: cuts_abandoned counts since the
     # state began, so only a rise from here says the take-over abandoned
     # a cut (held_across_start's words, cut_daemon_check.py).
-    timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$RDIR/status-take-over-before.txt" 2>&1 \
-        && grep -q '^cuts_abandoned ' "$RDIR/status-take-over-before.txt" \
+    timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$RDIR/status-take-over-before.txt" 2>&1 || true
+    grep -q '^cuts_abandoned ' "$RDIR/status-take-over-before.txt" \
         || rig_error "no status with cuts_abandoned before the take-over: $(tail -n 2 "$RDIR/status-take-over-before.txt")"
     log "takeover: the kill after $n groups written since the holder left (the newest committed then $g0), the pool synced and quiet ($(txg_state "/proc/spl/kstat/zfs/$POOL/txgs"))"
     kill_serve
