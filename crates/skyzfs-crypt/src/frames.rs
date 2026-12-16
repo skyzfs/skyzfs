@@ -24,6 +24,10 @@ pub const TAG_LEN: usize = 16;
 /// The frame layout's version, the first byte of every frame's
 /// associated data.
 pub const FRAME_FORMAT: u8 = 1;
+/// The segment key's HKDF label (§3.2). Named once: it holds `seg/`, which
+/// the engine's list of the places that name a segment's object key
+/// (`SEGMENT_KEY_SITES`, M4.5b) knows as a label, with no key and no I/O.
+const SEGMENT_LABEL: &[u8] = b"skyzfs/seg/v1";
 
 /// The plaintext size of a frame, from the fixed set that SSUP v3 may
 /// record (§3.3, Q1): {64 KiB} in v1.
@@ -100,7 +104,24 @@ impl FrameSize {
     /// bytes, from the first frame's start to the last frame's end
     /// (§3.4). An empty range holds no frame.
     pub fn widen(self, plain: Range<u64>) -> Result<Widened, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        if plain.start > plain.end {
+            return Err(CryptError::BadRange(plain));
+        }
+        let first = plain.start / self.bytes();
+        let end = if plain.start == plain.end {
+            first
+        } else {
+            (plain.end - 1) / self.bytes() + 1
+        };
+        let start = first.checked_mul(self.stored_bytes());
+        let stop = end.checked_mul(self.stored_bytes());
+        match (start, stop) {
+            (Some(start), Some(stop)) => Ok(Widened {
+                frames: first..end,
+                stored: start..stop,
+            }),
+            _ => Err(CryptError::BadRange(plain)),
+        }
     }
 }
 
@@ -114,7 +135,11 @@ impl LineageKey {
         segment: &SegmentId,
         key_id: KeyId,
     ) -> Result<aead::LessSafeKey, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let suite = [self.suite.number()];
+        let (key_id, frame) = (key_id.be(), self.frame.be());
+        let key = self.derive(&[SEGMENT_LABEL, &suite, namespace, &key_id, segment, &frame])?;
+        let bytes: &[u8; KEY_LEN] = &key;
+        aead_key(bytes)
     }
 
     /// The associated data of frame `index` (§3.2: format version ‖ suite
@@ -153,7 +178,24 @@ impl LineageKey {
         segment: &SegmentId,
         plain: &[u8],
     ) -> Result<Vec<u8>, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let key = self.segment_key(namespace, segment, self.key_id)?;
+        let f = self.frame.bytes() as usize;
+        let n = plain.len() as u64;
+        let mut out = Vec::with_capacity(self.frame.stored_len(n) as usize);
+        for (index, chunk) in (0u64..).zip(plain.chunks(f)) {
+            let aad = self.frame_aad(namespace, segment, self.key_id, index);
+            let at = out.len();
+            out.extend_from_slice(chunk);
+            let tag = key
+                .seal_in_place_separate_tag(
+                    Self::frame_nonce(index),
+                    aead::Aad::from(aad.as_slice()),
+                    &mut out[at..],
+                )
+                .map_err(|_| CryptError::Crypto("AES-256-GCM seal of a frame"))?;
+            out.extend_from_slice(tag.as_ref());
+        }
+        Ok(out)
     }
 
     /// The plaintext range `plain` of segment `segment` found under
@@ -174,7 +216,43 @@ impl LineageKey {
         plain: Range<u64>,
         stored: &[u8],
     ) -> Result<Vec<u8>, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let widened = self.frame.widen(plain.clone())?;
+        let asked = widened.stored.end - widened.stored.start;
+        if stored.len() as u64 > asked {
+            return Err(CryptError::Frames(format!(
+                "{} bytes for frames of {asked}",
+                stored.len()
+            )));
+        }
+        if plain.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = self.segment_key(namespace, segment, self.key_id)?;
+        let f = self.frame.bytes();
+        let mut out = Vec::with_capacity(stored.len());
+        let mut buf = Vec::with_capacity(self.frame.stored_bytes() as usize);
+        let chunks = stored.chunks(self.frame.stored_bytes() as usize);
+        for (index, chunk) in (widened.frames.start..).zip(chunks) {
+            if chunk.len() <= TAG_LEN {
+                return Err(CryptError::Frames(format!(
+                    "frame {index} of {} bytes",
+                    chunk.len()
+                )));
+            }
+            buf.clear();
+            buf.extend_from_slice(chunk);
+            let len = self.open_frame(&key, namespace, segment, index, &mut buf)?;
+            out.extend_from_slice(&buf[..len]);
+        }
+        let base = widened.frames.start * f;
+        let ends = base + out.len() as u64;
+        if plain.end > ends {
+            return Err(CryptError::Short { asked: plain, ends });
+        }
+        let from = (plain.start - base) as usize;
+        out.truncate((plain.end - base) as usize);
+        out.drain(..from);
+        Ok(out)
     }
 
     /// Open frame `index` in place in `buf` (ciphertext and tag): the
@@ -187,6 +265,13 @@ impl LineageKey {
         index: u64,
         buf: &mut [u8],
     ) -> Result<usize, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let aad = self.frame_aad(namespace, segment, self.key_id, index);
+        key.open_in_place(
+            Self::frame_nonce(index),
+            aead::Aad::from(aad.as_slice()),
+            buf,
+        )
+        .map(|p| p.len())
+        .map_err(|_| CryptError::Auth(AuthKind::Frame))
     }
 }

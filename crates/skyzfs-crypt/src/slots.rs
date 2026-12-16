@@ -17,9 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{AuthKind, CryptError};
 use crate::frames::{FrameSize, TAG_LEN};
-use crate::keys::{
-    aead_key, nonce, Kcv, KeyId, LineageKey, Suite, VolumeId, VolumeKey, KEY_LEN,
-};
+use crate::keys::{aead_key, nonce, Kcv, KeyId, LineageKey, Suite, VolumeId, VolumeKey, KEY_LEN};
 use crate::object::SALT_LEN;
 
 /// The number of slot positions in a superblock.
@@ -82,7 +80,14 @@ impl SlotParams {
 
     /// [`SlotParams::within_bounds`], as an error that says which.
     pub fn check(&self) -> Result<(), CryptError> {
-        Err(CryptError::Crypto("not built"))
+        if self.within_bounds() {
+            return Ok(());
+        }
+        let (lo, hi) = (Self::FLOOR, Self::CEILING);
+        Err(CryptError::Params(format!(
+            "m {} KiB, t {}, p {}: each must be from m {} t {} p {} to m {} t {} p {}",
+            self.m_kib, self.t, self.p, lo.m_kib, lo.t, lo.p, hi.m_kib, hi.t, hi.p
+        )))
     }
 
     fn be(&self) -> [u8; 12] {
@@ -212,7 +217,21 @@ impl Kdf for Argon2id {
         params: SlotParams,
         out: &mut [u8; KDF_OUT_LEN],
     ) -> Result<(), CryptError> {
-        Err(CryptError::Crypto("not built"))
+        params.check()?;
+        let argon = argon2::Params::new(params.m_kib, params.t, params.p, Some(KDF_OUT_LEN))
+            .map_err(|e| CryptError::Params(e.to_string()))?;
+        let blocks_wanted = argon.block_count();
+        let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon);
+        let mut blocks: Vec<argon2::Block> = Vec::new();
+        blocks
+            .try_reserve_exact(blocks_wanted)
+            .map_err(|e| CryptError::Kdf(format!("{} KiB: {e}", params.m_kib)))?;
+        blocks.resize(blocks_wanted, argon2::Block::default());
+        let hashed =
+            argon.hash_password_into_with_memory(passphrase.as_bytes(), salt, out, &mut blocks);
+        blocks.zeroize();
+        drop(blocks);
+        hashed.map_err(|e| CryptError::Kdf(e.to_string()))
     }
 }
 
@@ -236,16 +255,23 @@ fn slot_aad(
 
 /// The KEK of a KDF's output.
 fn kek(out: &[u8; KDF_OUT_LEN]) -> Result<aead::LessSafeKey, CryptError> {
-    Err(CryptError::Crypto("not built"))
+    let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
+    bytes.copy_from_slice(&out[..KEY_LEN]);
+    aead_key(&bytes)
 }
 
 /// The volume key that `wrapped` holds under `kek`.
-fn unwrap(
+fn unwrap_key(
     kek: &aead::LessSafeKey,
     wrapped: &[u8; WRAPPED_LEN],
     aad: &[u8],
 ) -> Result<VolumeKey, CryptError> {
-    Err(CryptError::Crypto("not built"))
+    let mut buf = Zeroizing::new(*wrapped);
+    let opened = kek
+        .open_in_place(nonce(0), aead::Aad::from(aad), buf.as_mut())
+        .map_err(|_| CryptError::DoesNotOpen)?;
+    let bytes: &[u8; KEY_LEN] = (&*opened).try_into().map_err(|_| CryptError::DoesNotOpen)?;
+    Ok(VolumeKey::from_bytes(bytes))
 }
 
 /// A new passphrase slot at `position` that wraps `key`'s volume key,
@@ -260,7 +286,39 @@ pub fn make_passphrase_slot(
     position: SlotPosition,
     params: SlotParams,
 ) -> Result<Slot, CryptError> {
-    Err(CryptError::Crypto("not built"))
+    params.check()?;
+    let mut salt = [0u8; SALT_LEN];
+    getrandom::fill(&mut salt).map_err(|e| CryptError::NoRandomness(e.to_string()))?;
+    let mut out = Zeroizing::new([0u8; KDF_OUT_LEN]);
+    kdf.derive(passphrase, &salt, params, &mut out)?;
+    let kek = kek(&out)?;
+    let kind = SlotKind::Passphrase.number();
+    let aad = slot_aad(&key.lineage, position, kind, &params, key.key_id);
+    let mut wrapped = [0u8; WRAPPED_LEN];
+    wrapped[..KEY_LEN].copy_from_slice(key.vk.expose());
+    let tag = kek
+        .seal_in_place_separate_tag(
+            nonce(0),
+            aead::Aad::from(aad.as_slice()),
+            &mut wrapped[..KEY_LEN],
+        )
+        .map_err(|_| CryptError::Crypto("AES-256-GCM wrap of a volume key"))?;
+    wrapped[KEY_LEN..].copy_from_slice(tag.as_ref());
+    let mut check = [0u8; CHECK_LEN];
+    check.copy_from_slice(&out[KEY_LEN..]);
+    let again = unwrap_key(&kek, &wrapped, &aad)
+        .map_err(|_| CryptError::Crypto("a new slot that does not unwrap"))?;
+    let again = LineageKey::new(again, key.lineage, key.key_id, key.suite, key.frame);
+    if !again.kcv_is(&key.kcv()?)? {
+        return Err(CryptError::Crypto("a new slot that wraps another key"));
+    }
+    Ok(Slot {
+        kind,
+        params,
+        salt,
+        check,
+        wrapped,
+    })
 }
 
 /// The volume key that `slot`, at `position` of a superblock of lineage
@@ -276,7 +334,18 @@ pub fn open_slot(
     key_id: KeyId,
     position: SlotPosition,
 ) -> Result<VolumeKey, CryptError> {
-    Err(CryptError::Crypto("not built"))
+    if !slot_bounded(slot) {
+        return Err(CryptError::DoesNotOpen);
+    }
+    let mut out = Zeroizing::new([0u8; KDF_OUT_LEN]);
+    kdf.derive(passphrase, &slot.salt, slot.params, &mut out)
+        .map_err(only_kdf)?;
+    let check_is = bool::from(out[KEY_LEN..].ct_eq(&slot.check));
+    if !check_is {
+        return Err(CryptError::DoesNotOpen);
+    }
+    let aad = slot_aad(lineage, position, slot.kind, &slot.params, key_id);
+    unwrap_key(&kek(&out).map_err(only_kdf)?, &slot.wrapped, &aad)
 }
 
 /// Whether a slot is one this build can open within the bounds.
@@ -381,7 +450,32 @@ pub fn unlock(
     choice: SlotChoice,
     expect: Option<&Expectation>,
 ) -> Result<LineageKey, CryptError> {
-    Err(CryptError::Crypto("not built"))
+    let (suite, frame) = header.bounded().ok_or(CryptError::DoesNotOpen)?;
+    let key_id = KeyId(header.key_id);
+    let tried: Vec<SlotPosition> = match choice {
+        SlotChoice::At(at) => vec![at],
+        SlotChoice::Each => SlotPosition::all().collect(),
+    };
+    let mut vk = None;
+    for at in tried {
+        let Some(slot) = &header.slots[usize::from(at.get())] else {
+            continue;
+        };
+        match open_slot(kdf, passphrase, slot, &header.lineage, key_id, at) {
+            Ok(key) => {
+                vk = Some(key);
+                break;
+            }
+            Err(CryptError::Kdf(why)) => return Err(CryptError::Kdf(why)),
+            Err(_) => continue,
+        }
+    }
+    let vk = vk.ok_or(CryptError::DoesNotOpen)?;
+    let key = LineageKey::new(vk, header.lineage, key_id, suite, frame);
+    match verify_mac_kcv(&key, header, mac, expect) {
+        Ok(()) => Ok(key),
+        Err(_) => Err(CryptError::DoesNotOpen),
+    }
 }
 
 /// Step 8 of a start (§5): a superblock that differs from the local copy,
@@ -396,7 +490,16 @@ pub fn verify_header(
     mac: HeaderMac<'_>,
     expect: Option<&Expectation>,
 ) -> Result<(), CryptError> {
-    Err(CryptError::Crypto("not built"))
+    let refused = CryptError::Auth(AuthKind::Superblock);
+    let (suite, frame) = header.bounded().ok_or(refused.clone())?;
+    if suite != key.suite
+        || frame != key.frame
+        || header.lineage != key.lineage
+        || KeyId(header.key_id) != key.key_id
+    {
+        return Err(refused);
+    }
+    verify_mac_kcv(key, header, mac, expect).map_err(|_| refused)
 }
 
 /// Step 5: the MAC, the KCV, and `expect`.
@@ -406,5 +509,17 @@ fn verify_mac_kcv(
     mac: HeaderMac<'_>,
     expect: Option<&Expectation>,
 ) -> Result<(), CryptError> {
-    Err(CryptError::Crypto("not built"))
+    key.verify_superblock_mac(mac.volume, mac.signed, mac.mac)?;
+    if !key.kcv_is(&header.kcv)? {
+        return Err(CryptError::DoesNotOpen);
+    }
+    if let Some(expect) = expect {
+        if expect.lineage != header.lineage
+            || expect.key_id != KeyId(header.key_id)
+            || expect.kcv != header.kcv
+        {
+            return Err(CryptError::DoesNotOpen);
+        }
+    }
+    Ok(())
 }

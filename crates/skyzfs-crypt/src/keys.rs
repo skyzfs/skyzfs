@@ -76,7 +76,11 @@ pub struct VolumeKey {
 impl VolumeKey {
     /// A new volume key, from the operating system.
     pub fn generate() -> Result<VolumeKey, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let mut key = VolumeKey {
+            bytes: [0; KEY_LEN],
+        };
+        getrandom::fill(&mut key.bytes).map_err(|e| CryptError::NoRandomness(e.to_string()))?;
+        Ok(key)
     }
 
     /// The volume key whose bytes are `bytes` (a copy: the caller clears
@@ -140,12 +144,17 @@ pub(crate) fn hkdf_sha256(
     info: &[&[u8]],
     out: &mut [u8],
 ) -> Result<(), CryptError> {
-    Err(CryptError::Crypto("not built"))
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(ikm);
+    prk.expand(info, Len(out.len()))
+        .and_then(|okm| okm.fill(out))
+        .map_err(|_| CryptError::Crypto("HKDF output length"))
 }
 
 /// One AES-256-GCM key, from its bytes.
 pub(crate) fn aead_key(bytes: &[u8; KEY_LEN]) -> Result<aead::LessSafeKey, CryptError> {
-    Err(CryptError::Crypto("not built"))
+    aead::UnboundKey::new(&aead::AES_256_GCM, bytes)
+        .map(aead::LessSafeKey::new)
+        .map_err(|_| CryptError::Crypto("AES-256-GCM key length"))
 }
 
 /// The 96-bit nonce whose last eight bytes are `n`, big-endian.
@@ -195,23 +204,31 @@ impl LineageKey {
 
     /// A key derived from the volume key under the lineage id with `info`
     /// (§3.2), in a buffer cleared on drop.
-    pub(crate) fn derive(
-        &self,
-        info: &[&[u8]],
-    ) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptError> {
-        Err(CryptError::Crypto("not built"))
+    pub(crate) fn derive(&self, info: &[&[u8]]) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptError> {
+        let mut out = Zeroizing::new([0u8; KEY_LEN]);
+        hkdf_sha256(&self.lineage, self.vk.expose(), info, out.as_mut())?;
+        Ok(out)
     }
 
     /// The key check value (§3.1): the first 16 bytes of
     /// HMAC-SHA256(HKDF(VK, `"skyzfs/kcv/v1"`), lineage id ‖ key id).
     pub fn kcv(&self) -> Result<Kcv, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let key = self.derive(&[b"skyzfs/kcv/v1"])?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, key.as_ref());
+        let mut ctx = hmac::Context::with_key(&key);
+        ctx.update(&self.lineage);
+        ctx.update(&self.key_id.be());
+        let tag = ctx.sign();
+        let mut kcv = [0u8; KCV_LEN];
+        kcv.copy_from_slice(&tag.as_ref()[..KCV_LEN]);
+        Ok(kcv)
     }
 
     /// The superblock's MAC key for `volume` (§3.2:
     /// `"skyzfs/sb/v1"` ‖ volume id ‖ key id).
     fn superblock_key(&self, volume: &VolumeId) -> Result<hmac::Key, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let key = self.derive(&[b"skyzfs/sb/v1", volume, &self.key_id.be()])?;
+        Ok(hmac::Key::new(hmac::HMAC_SHA256, key.as_ref()))
     }
 
     /// The MAC of a superblock of `volume` (the reader's own id, §3.2)
@@ -222,7 +239,10 @@ impl LineageKey {
         volume: &VolumeId,
         signed: &[u8],
     ) -> Result<[u8; MAC_LEN], CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let tag = hmac::sign(&self.superblock_key(volume)?, signed);
+        let mut mac = [0u8; MAC_LEN];
+        mac.copy_from_slice(tag.as_ref());
+        Ok(mac)
     }
 
     /// Whether `mac` is the MAC of `signed` for `volume`, compared in
@@ -233,11 +253,12 @@ impl LineageKey {
         signed: &[u8],
         mac: &[u8],
     ) -> Result<(), CryptError> {
-        Err(CryptError::Crypto("not built"))
+        hmac::verify(&self.superblock_key(volume)?, signed, mac)
+            .map_err(|_| CryptError::Auth(AuthKind::Superblock))
     }
 
     /// Whether `kcv` is this key's, in constant time.
     pub(crate) fn kcv_is(&self, kcv: &Kcv) -> Result<bool, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        Ok(bool::from(self.kcv()?.ct_eq(kcv)))
     }
 }

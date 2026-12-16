@@ -55,7 +55,15 @@ impl LineageKey {
         volume: &VolumeId,
         salt: &[u8],
     ) -> Result<aead::LessSafeKey, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let key = self.derive(&[
+            b"skyzfs/obj/v1",
+            &[kind.number()],
+            volume,
+            &self.key_id.be(),
+            salt,
+        ])?;
+        let bytes: &[u8; KEY_LEN] = &key;
+        aead_key(bytes)
     }
 
     /// The associated data of an object of `kind` of `volume` whose frame
@@ -80,7 +88,9 @@ impl LineageKey {
         header: &[u8],
         body: &[u8],
     ) -> Result<Vec<u8>, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let mut salt = [0u8; SALT_LEN];
+        getrandom::fill(&mut salt).map_err(|e| CryptError::NoRandomness(e.to_string()))?;
+        self.seal_object_with_salt(kind, volume, header, body, &salt)
     }
 
     /// [`LineageKey::seal_object`] with the salt given: for known-answer
@@ -94,7 +104,20 @@ impl LineageKey {
         body: &[u8],
         salt: &[u8; SALT_LEN],
     ) -> Result<Vec<u8>, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        let key = self.object_key(kind, volume, salt)?;
+        let aad = self.object_aad(kind, volume, header);
+        let mut out = Vec::with_capacity(OBJECT_OVERHEAD + body.len());
+        out.extend_from_slice(salt);
+        out.extend_from_slice(body);
+        let tag = key
+            .seal_in_place_separate_tag(
+                nonce(0),
+                aead::Aad::from(aad.as_slice()),
+                &mut out[SALT_LEN..],
+            )
+            .map_err(|_| CryptError::Crypto("AES-256-GCM seal of an object"))?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(out)
     }
 
     /// The body of `sealed` (what follows the frame header `header`),
@@ -109,6 +132,18 @@ impl LineageKey {
         header: &[u8],
         sealed: &[u8],
     ) -> Result<Vec<u8>, CryptError> {
-        Err(CryptError::Crypto("not built"))
+        if sealed.len() < OBJECT_OVERHEAD {
+            return Err(CryptError::Auth(AuthKind::Object));
+        }
+        let (salt, rest) = sealed.split_at(SALT_LEN);
+        let key = self.object_key(kind, volume, salt)?;
+        let aad = self.object_aad(kind, volume, header);
+        let mut buf = rest.to_vec();
+        let len = key
+            .open_in_place(nonce(0), aead::Aad::from(aad.as_slice()), &mut buf)
+            .map_err(|_| CryptError::Auth(AuthKind::Object))?
+            .len();
+        buf.truncate(len);
+        Ok(buf)
     }
 }
