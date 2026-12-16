@@ -627,6 +627,18 @@ where
         if self.engine.is_none() {
             self.observe().await?;
         }
+        // This daemon's own base pin row is not reported as another's.
+        let own;
+        let roots = match (&roots.instance, &self.instance) {
+            (None, Some(instance)) => {
+                own = crate::gc::Roots {
+                    instance: Some(instance.clone()),
+                    ..roots.clone()
+                };
+                &own
+            }
+            _ => roots,
+        };
         let engine = self.engine()?;
         let report = engine.sweep(roots, params, gate).await?;
         if report.ended == Some(skynbd_engine::sweep::SweepEnd::Done) {

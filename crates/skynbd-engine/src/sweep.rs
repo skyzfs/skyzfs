@@ -792,6 +792,34 @@ async fn mark<S: ObjectStore, R: RefStore>(
             }
         }
     }
+    // Rows reported by name and age (§6), kept or not; one whose commit
+    // is gone was said above.
+    for (c, what) in &roots.reported {
+        let gone = format!("{what}: its commit is gone");
+        if stray.contains(&gone) {
+            continue;
+        }
+        let listed = listed[Phase::Commits.index()]
+            .iter()
+            .find(|l| names_commit(&l.key, c));
+        stray.push(match listed {
+            Some(l) => {
+                let kept = if m.live.contains(&l.key) {
+                    "kept"
+                } else {
+                    "not kept"
+                };
+                match l.mtime {
+                    Some(put) => format!(
+                        "{what}: {kept}; its commit put {} ms before the sweep's reference",
+                        reference.saturating_sub(put)
+                    ),
+                    None => format!("{what}: {kept}; its commit listed with no time"),
+                }
+            }
+            None => format!("{what}: its commit is not under this volume, its age unknown"),
+        });
+    }
     let live_bytes = m.live_bytes();
     Ok(Marked {
         live: m.live,

@@ -270,13 +270,19 @@ impl RootPolicy for Roots {
                 }
             }
             // 4. Base pins, every instance's; one whose commit is gone
-            // keeps nothing and is stray.
+            // keeps nothing and is stray. Every row but the sweeping
+            // daemon's own is reported by name and age (§6).
             if let Some(instance) = key.strip_prefix(BASEPIN_PREFIX) {
                 match decode_basepin(value) {
-                    Some(c) if !self.plants.has(GcPlants::BASEPIN_NOT_ROOTED) => {
-                        set.if_present.push((c, format!("base pin {instance}")));
+                    Some(c) => {
+                        let words = format!("base pin {instance}");
+                        if self.instance.as_deref() != Some(instance) {
+                            set.reported.push((c, words.clone()));
+                        }
+                        if !self.plants.has(GcPlants::BASEPIN_NOT_ROOTED) {
+                            set.if_present.push((c, words));
+                        }
                     }
-                    Some(_) => {}
                     None => refuse(&mut set, format!("the base pin row {key} cannot be read")),
                 }
             }
