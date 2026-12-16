@@ -78,12 +78,16 @@ workflow with the new digest, then a pull request changes the file.
 **The mirror workflow** (`skyzfs-minio-mirror.yml`, dispatch only, the
 only one with `packages: write`, by `GITHUB_TOKEN`; the testing session
 dispatches it after it merges and before any pull request that moves
-the pin): (a) copies from
-`docker://docker.io/pgsty/minio@sha256:PIN`, never from the tag, with
-`skopeo copy --all --preserve-digests` (every instance, attestations
-included; it fails rather than re-encode), or `crane copy` if skopeo is
-missing, never `docker buildx imagetools create` (it rebuilds the
-index); (b) pushes with the release name as tag, so no cleanup of
+the pin) uses skopeo alone, for the copy and for every check: one tool,
+so nothing is copied by one tool and checked by another. It runs
+`skopeo --version` first and, if skopeo is missing, installs it with
+apt (after `apt-fallback.sh`) or stops before copying anything; the
+cost is that apt install, a few seconds, on an image without it. No
+`crane`, and never `docker buildx imagetools create` (it rebuilds the
+index). (a) It copies from `docker://docker.io/pgsty/minio@sha256:PIN`,
+never from the tag, with `skopeo copy --all --preserve-digests` (every
+instance, attestations included; it fails rather than re-encode);
+(b) pushes with the release name as tag, so no cleanup of
 untagged versions can remove it; (c) checks `sha256sum` of `skopeo
 inspect --raw` of the copy's index against the pin, and (d) of each
 child manifest the index names against its digest; (e) pulls the copy
@@ -91,8 +95,28 @@ by digest with no login on amd64 and arm64.
 
 ## 3. What a job does: the copy, then Docker Hub
 
-A new script, `tests/lib/minio-image.sh`, run by each site before its
-`docker run`, in the conventions of `apt-fallback.sh`:
+A new script, `tests/lib/minio-image.sh`, in the conventions of
+`apt-fallback.sh`. It runs as a workflow step of its own, before the
+step that starts MinIO, at every site: the 11 that run `docker run`
+and each workflow that calls `minio.sh up`. That way its words reach
+the job's log and summary whatever the later step does with its
+output; `minio.sh up` also calls it, and then finds the image present
+and says nothing. Of the callers of `minio.sh up`, only the efficiency
+rig loses the script's output if it is left to `minio.sh`:
+`skyzfs-eff-rig.yml:248-251` runs the recorder under `sudo env`, which
+does not pass `GITHUB_STEP_SUMMARY`, and `tests/kernel/eff-record.sh:348`
+sends `minio.sh up`'s output to `minio.log`, which no step reads. It
+needs the step of its own before the recorder. The others call it from
+a workflow step, with the summary set and the output in the job's log:
+`skyzfs-store-delay.yml:79`, `skyzfs-m39-restore.yml:130`,
+`.github/actions/m39-node/action.yml:96` (for `skyzfs-m39-pilot.yml`),
+`topology-bench.yml:328` and `:473` (MinIO started anew after each
+upload row: the image is present by then). They get the step too, so
+that every site says the same thing in the same place.
+`tests/kernel/m39-pilot.sh`, `m39-restore.sh` and
+`tests/bench/topology-bench.sh` call `minio.sh` only for `delay`,
+`usage` and `pause`/`unpause`, which pull nothing.
+
 
 - **When it acts.** If the pinned image is already present it pulls
   nothing. Otherwise it pulls the copy by digest; only when that fails
@@ -129,6 +153,7 @@ A new script, `tests/lib/minio-image.sh`, run by each site before its
 | `tests/lib/minio-image.env`, `minio-image.sh`, `test_minio_image.sh` | new: the pin, the pull, the unit test | 5, about 120 (half header), about 150 lines |
 | `ci.yml`, `skyzfs-ci.yml` | run the unit test beside `test_apt_fallback.sh` | 1 line each |
 | the 11 sites above other than `minio.sh` | a step that runs the script; the image becomes `skyzfs-minio:pinned` | about +4 -1 each |
+| `skyzfs-store-delay.yml`, `skyzfs-m39-restore.yml`, `m39-node`, `topology-bench.yml`, `skyzfs-eff-rig.yml` | a step that runs the script before the one that starts MinIO | about +3 each |
 | `tests/bench/minio.sh` | call the script in `up`; `IMAGE=` | about +3 -1 |
 | `CLAUDE.md`, "Package mirrors" | a paragraph on the image's fallback | about 8 lines |
 
@@ -147,14 +172,19 @@ Two pull requests and a gate between them:
    points to the fork's source at that release enough? The second pull
    request waits for both answers and for the mirror workflow's
    anonymous pulls (e).
-3. **The second pull request, the rest.** It touches `tests/lib/` and the rigs' workflows, so it
-   starts every rig whose paths name them (hours of runners), which
-   shows the pull-request sites (and `skyzfs-store-delay.yml`) get the
-   image through the script. After it merges, one dispatch each shows
-   the others: `nightly.yml`, `bench-nightly.yml`, `topology-bench.yml`
-   (one short entry with a MinIO row), `skyzfs-m39-pilot.yml`,
-   `skyzfs-m39-restore.yml` and `skyzfs-eff-rig.yml` (`probe: true` if
-   it reaches MinIO; else a short window). Then the canary.
+3. **The second pull request, the rest.** It touches `tests/lib/` and
+   the rigs' workflows, so it starts every rig whose paths name them
+   (hours of runners), which shows the pull-request sites (and
+   `skyzfs-store-delay.yml`) get the image through the script. After it
+   merges, one dispatch each shows the others: `nightly.yml`,
+   `bench-nightly.yml`, `topology-bench.yml` (one short entry with a
+   MinIO row), `skyzfs-m39-pilot.yml`, `skyzfs-m39-restore.yml` and
+   `skyzfs-eff-rig.yml` (`probe: true` if it reaches MinIO; else a short
+   window). In each, the script's own step must stand before the step
+   that starts MinIO, with its line in the job's log, and the eff rig's
+   `minio.log` must show `minio.sh up` finding the image present. The
+   fallback's words in the summary are the canary's, which runs the
+   same script as a step of its own. Then the canary.
 
 ## 5. Tests
 
@@ -190,10 +220,10 @@ reproduces the 2026-12-16 text.
 
 ## 6. Not decided, and what I am unsure of
 
-- Whether `skopeo copy --preserve-digests` keeps the index byte for byte
-  with its attestation manifests, and whether skopeo is on the 26.04
-  images; the mirror workflow checks `sha256sum` of the raw index
-  against the pin before it says done.
+- Whether skopeo is on the image the mirror workflow runs on (the
+  workflow checks, and installs it or stops); `--preserve-digests` is
+  meant to keep the index byte for byte, and checks (c) and (d) show
+  whether it did.
 - The digest above is from Docker Hub's API, not a pull here; the first
   mirror run confirms it.
 - That ghcr.io and Docker Hub answer `manifest unknown` for a missing
