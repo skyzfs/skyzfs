@@ -162,11 +162,15 @@ pub type Objects = Arc<MeteredStore<S3Store>>;
 pub type Refs = Arc<ObjectRefStore<Objects>>;
 
 /// The engine's configuration for a volume of SkyZFS, writing under the
-/// lease's `epoch` (0: no lease, at `create`).
+/// lease's `epoch` (0: no lease, at `create`). No emap is ever taken
+/// (M4.5b, the encryption design's §1): an emap is an unauthenticated
+/// copy of the block map that nothing ties to the tree, so every open
+/// walks the tree and checks every node's hash.
 pub fn engine_config(epoch: u64) -> EngineConfig {
     EngineConfig {
         shard_bytes: SHARD_BYTES,
         epoch,
+        use_emap: false,
         ..EngineConfig::default()
     }
 }

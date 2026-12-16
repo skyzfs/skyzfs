@@ -391,6 +391,17 @@ struct Put {
     snapshot: [u8; 32],
 }
 
+/// The engine's configuration for every open of node B: no emap is
+/// ever taken (M4.5b, the encryption design's §1), so each open walks
+/// the tree and checks every node's hash. `put` still writes one at its
+/// snapshot (`Engine::snapshot_create`), which no SkyZFS open reads.
+fn engine_config() -> EngineConfig {
+    EngineConfig {
+        use_emap: false,
+        ..EngineConfig::default()
+    }
+}
+
 /// The stand-in's work, on any store: the volume `vol` from the image,
 /// the holes, a commit and the snapshot.
 async fn put_image<S: ObjectStore + Clone + 'static>(
@@ -403,7 +414,7 @@ async fn put_image<S: ObjectStore + Clone + 'static>(
 ) -> Result<Put, String> {
     let mut f = std::fs::File::open(image).map_err(|e| format!("{image}: {e}"))?;
     let size = f.metadata().map_err(|e| format!("{image}: {e}"))?.len();
-    let mut eng = Engine::create_volume(store, refs, vol, size, EngineConfig::default())
+    let mut eng = Engine::create_volume(store, refs, vol, size, engine_config())
         .await
         .map_err(|e| format!("create the volume: {e}"))?;
     let mut buf = vec![0u8; 1 << 20];
@@ -1023,7 +1034,7 @@ async fn move_head_on<S: ObjectStore + Clone + 'static>(
     // unguarded --row also makes an op, and its lost swap is an error.
     let guarded = expect.is_some();
     let ops = row_op(expect, row)?;
-    let mut eng = Engine::open(store, refs, vol, EngineConfig::default())
+    let mut eng = Engine::open(store, refs, vol, engine_config())
         .await
         .map_err(|e| format!("open the volume: {e}"))?;
     eng.write(at, &[0x5a; BLOCK])
@@ -1169,7 +1180,7 @@ async fn rollback_on<S: ObjectStore + Clone + 'static>(
     vol: VolumeId,
     snapshot: &str,
 ) -> Result<RolledBack, String> {
-    let mut eng = Engine::open(store, refs, vol, EngineConfig::default())
+    let mut eng = Engine::open(store, refs, vol, engine_config())
         .await
         .map_err(|e| format!("open the volume: {e}"))?;
     match eng.rollback(snapshot).await {
@@ -1290,7 +1301,7 @@ async fn get_ref<S: ObjectStore + Clone + 'static>(
     else {
         return Ok(Got::Absent);
     };
-    let eng = match Engine::open_ref(store, refs, vol, reference, EngineConfig::default()).await {
+    let eng = match Engine::open_ref(store, refs, vol, reference, engine_config()).await {
         Ok(e) => e,
         Err(e) if about_content(&e) => {
             return Ok(Got::Unreadable(format!("open {reference}: {e}")))
@@ -1325,8 +1336,7 @@ async fn get_commit<S: ObjectStore + Clone + 'static>(
         return Ok(Got::Absent);
     }
     let what = format!("commit {}", hex(&commit));
-    let eng = match Engine::open_at_commit(store, refs, vol, commit, EngineConfig::default()).await
-    {
+    let eng = match Engine::open_at_commit(store, refs, vol, commit, engine_config()).await {
         Ok(e) => e,
         Err(e) if about_content(&e) => return Ok(Got::Unreadable(format!("open {what}: {e}"))),
         Err(e) => return Err(format!("open {what}: {e}")),
@@ -3669,6 +3679,105 @@ mod tests {
 
     fn out_file(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("skyzfs-nodeb-{name}-{}.img", std::process::id()))
+    }
+
+    /// The emap of commit `from` put under the name of commit `onto`, as
+    /// a writer of the bucket can (the encryption design, §1: nothing
+    /// ties an emap's columns to the tree). `from`'s emap is written
+    /// first, by an engine opened at it.
+    async fn plant_emap(
+        store: &skynbd_store::MemoryStore,
+        refs: &Arc<ObjectRefStore<skynbd_store::MemoryStore>>,
+        vol: VolumeId,
+        from: [u8; 32],
+        onto: [u8; 32],
+    ) {
+        let at = Engine::open_at_commit(
+            store.clone(),
+            Arc::clone(refs),
+            vol,
+            from,
+            EngineConfig::default(),
+        )
+        .await
+        .expect("open");
+        at.write_emap().await.expect("the emap");
+        let raw = store
+            .get(&skynbd_engine::keys::emap(vol, &from), None)
+            .await
+            .expect("the emap");
+        let header = skynbd_format::decode_emap_header(&raw).expect("its header");
+        let body = skynbd_format::emap_header_end(&raw).expect("its header");
+        let shards = header
+            .shards
+            .iter()
+            .map(|&(off, len)| {
+                (len > 0).then(|| {
+                    let at = body + off as usize;
+                    skynbd_format::decode_emap_shard(&raw[at..at + len as usize]).expect("a shard")
+                })
+            })
+            .collect();
+        let planted = skynbd_format::encode_emap(onto, header.shard_bytes, header.objects, shards)
+            .expect("encoded");
+        store
+            .put(&skynbd_engine::keys::emap(vol, &onto), planted.into())
+            .await
+            .expect("planted");
+    }
+
+    /// The byte the first block of the image `get` wrote at `out` is
+    /// made of; None where it is not one byte throughout.
+    fn first_block(out: &std::path::Path) -> Option<u8> {
+        let image = std::fs::read(out).expect("image");
+        let _ = std::fs::remove_file(out);
+        let block = &image[..BLOCK];
+        block.iter().all(|&b| b == block[0]).then_some(block[0])
+    }
+
+    /// M4.5b: `get --commit` and `get` of a ref never take an emap (the
+    /// encryption design, §1): one planted under the commit asked for,
+    /// holding another commit's map, changes nothing they read. The
+    /// control: an open that takes emaps reads the planted map's bytes.
+    #[tokio::test]
+    async fn get_never_reads_through_an_emap() {
+        let (store, refs, vol, c) = three_commits("get-emap").await;
+        plant_emap(&store, &refs, vol, c[2], c[1]).await;
+        plant_emap(&store, &refs, vol, c[0], c[2]).await;
+        let taking = Engine::open_at_commit(
+            store.clone(),
+            Arc::clone(&refs),
+            vol,
+            c[1],
+            EngineConfig::default(),
+        )
+        .await
+        .expect("open");
+        let planted = taking.read(0, BLOCK as u64).await.expect("read");
+        assert!(
+            planted.iter().all(|&b| b == 3),
+            "the control: the planted map is taken"
+        );
+
+        let out = out_file("get-emap-commit");
+        let got = get_commit(
+            store.clone(),
+            Arc::clone(&refs),
+            vol,
+            c[1],
+            out.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
+        assert_eq!(got, Got::Read(c[1], 1 << 20));
+        assert_eq!(first_block(&out), Some(2), "commit 1's, not the emap's");
+
+        let out = out_file("get-emap-head");
+        let got = get_ref(store, refs, vol, "head", out.to_str().expect("path"))
+            .await
+            .expect("get");
+        assert_eq!(got, Got::Read(c[2], 1 << 20));
+        assert_eq!(first_block(&out), Some(3), "head's, not the emap's");
     }
 
     /// Plan §4, test 1: `--commit` of the middle commit reads the middle
