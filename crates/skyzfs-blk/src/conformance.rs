@@ -48,6 +48,16 @@
 //! the start of the device, at its end, and across each boundary the
 //! harness names ([`Harness::boundaries`]).
 //!
+//! Where the target holds cuts for an uploader (design §5.2) and the
+//! harness can read them ([`Harness::holds_cuts`]), every case also
+//! judges the cuts: at each successful flush the suite asks for the cut
+//! made at its barrier ([`Harness::held_cut`]) and holds it to the model
+//! ([`Model::cut_made`]), and after every later flush and every daemon
+//! loss it looks at each cut still held again
+//! ([`Harness::held_cut_again`]). A discarded block may be a hole in a
+//! cut; a block written after its discard must not be. A harness that
+//! holds no cuts is never asked, and nothing changes for it.
+//!
 //! A case whose rule the target or harness cannot exercise (one request
 //! at a time; no cut point inside the log; a capability the harness
 //! lacks) is reported as [`Status::NotExercised`], not as passed.
@@ -90,6 +100,9 @@
 //! | `write_zeroes_hides_the_base` | B | P |
 //! | `discard_leaves_old_zeros_or_base` | | B, P |
 //! | `discard_never_hits_later_writes` | | B, P |
+//! | `discard_and_writes_in_one_epoch` | | B |
+//! | `discard_across_flushes` | | B, P |
+//! | `discard_at_the_edges` | | B |
 //! | `flushed_operations_survive_power_cut` | P | B |
 //! | `flush_covers_what_was_acknowledged_before_it` | P | |
 //! | `flush_covers_an_earlier_instance` | P | |
@@ -465,6 +478,65 @@ pub trait Harness {
     fn boundaries(&mut self) -> Vec<u64> {
         Vec::new()
     }
+
+    /// Whether the target holds cuts that the harness can read
+    /// ([`Harness::held_cut`]): a store that keeps, at a flush's barrier,
+    /// a view of the volume for its uploader (design §5.2). Asked once,
+    /// when a case asks for a device: the model then keeps, for every
+    /// flush in flight, what its cut may need ([`Model::judge_cuts`]).
+    /// The default is false, and a harness that says false is never asked
+    /// for a cut. It is not a [`Capability`]: no case needs it, and every
+    /// case feeds the judge where it is true.
+    fn holds_cuts(&self) -> bool {
+        false
+    }
+
+    /// Flush `flush` completed successfully: the held cut the target made
+    /// at its barrier, if it made one and holds it still, read at each
+    /// of `blocks` (every block a mutation was submitted for) and at
+    /// every block of the cut's own map, one block each. `None` if the
+    /// flush made no cut, or the cut is gone already. The suite judges
+    /// what the cut holds against the model ([`Model::cut_made`]) and
+    /// looks at it again after every later flush and every daemon loss
+    /// ([`Harness::held_cut_again`]), until it is gone, the power is cut
+    /// or the log fails. A block the harness cannot read as the cut holds
+    /// it is left out, not guessed.
+    ///
+    /// Called only where [`Harness::holds_cuts`] is true. The default is
+    /// `None`.
+    fn held_cut(
+        &mut self,
+        target: &mut Self::Target,
+        flush: RequestId,
+        blocks: &[u64],
+    ) -> Result<Option<CutReading>, HarnessError> {
+        let _ = (target, flush, blocks);
+        Ok(None)
+    }
+
+    /// A later look at held cut `cut`, which [`Harness::held_cut`] read
+    /// before: read as there, or `None` once the target no longer holds
+    /// it (abandoned or let go). The default is `None`.
+    fn held_cut_again(
+        &mut self,
+        target: &mut Self::Target,
+        cut: u64,
+        blocks: &[u64],
+    ) -> Result<Option<CutReading>, HarnessError> {
+        let _ = (target, cut, blocks);
+        Ok(None)
+    }
+}
+
+/// A held cut as a harness read it ([`Harness::held_cut`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutReading {
+    /// The cut's number: the same at every look, and no other cut's
+    /// while the target holds it.
+    pub cut: u64,
+    /// Each block read, with what the cut holds there: one block of
+    /// bytes each.
+    pub blocks: Vec<(u64, Vec<u8>)>,
 }
 
 /// How hard to run the suite.
@@ -880,6 +952,49 @@ pub fn cases<H: Harness>() -> Vec<Case<H>> {
             run: discard_never_hits_later_writes::<H>,
         },
         Case {
+            name: "discard_and_writes_in_one_epoch",
+            rule: "R6, R8: in one epoch, discards, writes and write-zeroes of the same blocks in \
+                   each order (D, W D, D W, D W D, W D W, Z D, D Z), each acknowledged before \
+                   the next: a block written last reads its bytes and one discarded last as R6 \
+                   allows, after a flush and after a daemon loss; where the target holds cuts, \
+                   so does each cut",
+            needs: Needs::Nothing,
+            requires: &[],
+            weaker: &[
+                (Capability::Base, "it runs on an empty volume, where the base is zeros"),
+            ],
+            random: false,
+            run: discard_and_writes_in_one_epoch::<H>,
+        },
+        Case {
+            name: "discard_across_flushes",
+            rule: "R6, R7, R9: a discard across map words with nothing written in its epoch, \
+                   writes into half of it in the next, then more than 32 blocks rewritten, a \
+                   flush after each, daemon losses and a power cut: every block reads as R6 \
+                   allows, in the volume and, where the target holds cuts, in each cut",
+            needs: Needs::Nothing,
+            requires: &[],
+            weaker: &[
+                (Capability::Base, "it runs on an empty volume, where the base is zeros"),
+                (Capability::PowerCut, "the result is not checked after a power cut"),
+            ],
+            random: false,
+            run: discard_across_flushes::<H>,
+        },
+        Case {
+            name: "discard_at_the_edges",
+            rule: "R6: discards of the first blocks of the device, of its last, and of a range \
+                   ending on a map word's boundary, each with a write inside it, read as R6 \
+                   allows after a flush and after a daemon loss",
+            needs: Needs::Nothing,
+            requires: &[],
+            weaker: &[
+                (Capability::Base, "it runs on an empty volume, where the base is zeros"),
+            ],
+            random: false,
+            run: discard_at_the_edges::<H>,
+        },
+        Case {
             name: "flushed_operations_survive_power_cut",
             rule: "R7, R10: every operation acknowledged before a completed flush was \
                    submitted survives a power cut that keeps nothing unflushed",
@@ -1107,6 +1222,11 @@ struct Driver<'a, H: Harness> {
     timeout: Duration,
     /// What the harness can do.
     has: Capabilities,
+    /// Whether the harness holds cuts ([`Harness::holds_cuts`]).
+    cuts: bool,
+    /// The log was made to fail and the volume not opened again: no
+    /// cut is read.
+    failed: bool,
 }
 
 /// The suite was about to ask the harness for something it says it
@@ -1171,13 +1291,18 @@ impl<'a, H: Harness> Driver<'a, H> {
         if spec.read_only && !has.has(Capability::ReadOnly) {
             return overstepped(Capability::ReadOnly);
         }
+        let cuts = harness.holds_cuts();
         let target = harness.create(spec)?;
         let geometry = target.geometry();
+        let mut model = Model::with_base(geometry, spec.base);
+        if cuts {
+            model.judge_cuts();
+        }
         Ok(Self {
             harness,
             target: Some(target),
             geometry,
-            model: Model::with_base(geometry, spec.base),
+            model,
             inflight: BTreeMap::new(),
             next_id: 0,
             stamp: 0,
@@ -1185,6 +1310,8 @@ impl<'a, H: Harness> Driver<'a, H> {
             origin: 0,
             timeout: config.timeout,
             has,
+            cuts,
+            failed: false,
         })
     }
 
@@ -1232,7 +1359,10 @@ impl<'a, H: Harness> Driver<'a, H> {
     }
 
     fn account(&mut self, done: &[Completion]) -> Outcome {
+        let mut flushed = false;
+        let mut fresh = Vec::new();
         for completion in done {
+            fresh.extend(self.cut_made(completion)?);
             self.model.complete(completion)?;
             let Some(request) = self.inflight.remove(&completion.id) else {
                 continue;
@@ -1250,6 +1380,67 @@ impl<'a, H: Harness> Driver<'a, H> {
                     request.op.name(),
                     request.id
                 ));
+            }
+            flushed |= request.op == Op::Flush && completion.result.is_ok();
+        }
+        if flushed {
+            self.look_at_cuts(&fresh)?;
+        }
+        Ok(())
+    }
+
+    /// Where the harness holds cuts: the cut that flush `completion`
+    /// made, read and judged before the model takes the completion,
+    /// while the flush is still in flight in it. Its number, if any.
+    fn cut_made(&mut self, completion: &Completion) -> Result<Option<u64>, Failure> {
+        if !self.cuts || self.failed || completion.result.is_err() {
+            return Ok(None);
+        }
+        if !self
+            .inflight
+            .get(&completion.id)
+            .is_some_and(|r| r.op == Op::Flush)
+        {
+            return Ok(None);
+        }
+        let blocks = self.model.touched();
+        let Some(target) = self.target.as_mut() else {
+            return fail("no target: an earlier harness call failed");
+        };
+        let Some(reading) = self.harness.held_cut(target, completion.id, &blocks)? else {
+            return Ok(None);
+        };
+        self.model
+            .cut_made(completion.id, reading.cut, &reading.blocks)?;
+        Ok(Some(reading.cut))
+    }
+
+    /// Where the harness holds cuts: look again at every cut the model
+    /// judges but those in `fresh`, just read. A cut the harness reports
+    /// gone is not judged any more.
+    fn look_at_cuts(&mut self, fresh: &[u64]) -> Outcome {
+        if !self.cuts || self.failed {
+            return Ok(());
+        }
+        let blocks = self.model.touched();
+        for cut in self.model.held_cuts() {
+            if fresh.contains(&cut) {
+                continue;
+            }
+            let Some(target) = self.target.as_mut() else {
+                return fail("no target: an earlier harness call failed");
+            };
+            match self.harness.held_cut_again(target, cut, &blocks)? {
+                None => self.model.cut_gone(cut),
+                Some(reading) if reading.cut == cut => {
+                    self.model.cut_looked(cut, &reading.blocks)?;
+                }
+                Some(reading) => {
+                    return fail(format!(
+                        "harness: asked for held cut {cut}, it read cut {}",
+                        reading.cut
+                    ))
+                }
             }
         }
         Ok(())
@@ -1467,6 +1658,7 @@ impl<'a, H: Harness> Driver<'a, H> {
         };
         self.target = Some(self.harness.reopen_failed(target)?);
         self.model.reopened();
+        self.failed = false;
         self.inflight.clear();
         self.check_geometry()?;
         self.read_back()
@@ -1511,6 +1703,8 @@ impl<'a, H: Harness> Driver<'a, H> {
         self.account(&before)?;
         self.model.kill(self.harness.in_flight_at_a_loss());
         self.check_geometry()?;
+        // The cuts taken up by the new daemon, before anything reissued.
+        self.look_at_cuts(&[])?;
         let mut reissue: Vec<Request> = self.inflight.values().cloned().collect();
         if seed & 1 == 1 {
             reissue.reverse();
@@ -1535,6 +1729,7 @@ impl<'a, H: Harness> Driver<'a, H> {
         };
         self.harness.fail_log(target)?;
         self.model.log_failed();
+        self.failed = true;
         Ok(())
     }
 
@@ -1918,6 +2113,158 @@ fn discard_never_hits_later_writes<H: Harness>(h: &mut H, cfg: &Config) -> Outco
         d.expect_read(1, &data, "R6: a write after a discard, after a power cut")?;
     }
     Ok(())
+}
+
+/// The steps of each group of [`discard_and_writes_in_one_epoch`]: `D`
+/// a discard, `W` a write, `Z` a write-zeroes.
+const ONE_EPOCH: [&[u8]; 7] = [b"D", b"WD", b"DW", b"DWD", b"WDW", b"ZD", b"DZ"];
+
+/// Blocks in a group of [`discard_and_writes_in_one_epoch`].
+const GROUP: u64 = 2;
+
+fn discard_and_writes_in_one_epoch<H: Harness>(h: &mut H, cfg: &Config) -> Outcome {
+    let mut d = Driver::new(h, cfg, &on_base(h, Spec::CLONE))?;
+    let groups = ONE_EPOCH.len() as u64;
+    for round in 0..u64::from(cfg.rounds) {
+        // An epoch of its own that writes every group, so that each
+        // discard has content to keep or to drop, and a cut holds it.
+        d.write(0, groups * GROUP)?;
+        d.flush()?;
+        // What each group must read: its last write's bytes, or `None`
+        // where a discard was last.
+        let mut last: Vec<Option<Vec<u8>>> = Vec::new();
+        for (g, steps) in ONE_EPOCH.iter().enumerate() {
+            let at = g as u64 * GROUP;
+            let mut now = None;
+            for step in *steps {
+                match step {
+                    b'D' => {
+                        d.discard(at, GROUP)?;
+                        now = None;
+                    }
+                    b'W' => now = Some(d.write(at, GROUP)?),
+                    _ => {
+                        d.zeroes(at, GROUP)?;
+                        now = Some(vec![0; (GROUP * BLOCK_SIZE) as usize]);
+                    }
+                }
+            }
+            last.push(now);
+        }
+        d.flush()?;
+        for loss in [false, true] {
+            if loss {
+                d.kill(round)?;
+            }
+            for (g, expected) in last.iter().enumerate() {
+                let at = g as u64 * GROUP;
+                match expected {
+                    Some(bytes) => d.expect_read(at, bytes, "R6: written after a discard")?,
+                    // The model holds the block to R6.
+                    None => {
+                        d.read(at, GROUP)?;
+                    }
+                }
+            }
+        }
+        d.flush()?;
+    }
+    Ok(())
+}
+
+/// The discard of [`discard_across_flushes`]: from a block before a map
+/// word of 64 blocks, across that word, into the next.
+const ACROSS: (u64, u64) = (60, 80);
+
+fn discard_across_flushes<H: Harness>(h: &mut H, cfg: &Config) -> Outcome {
+    let spec = on_base(h, Spec::CLONE);
+    let mut d = Driver::new(h, cfg, &spec)?;
+    let (first, count) = ACROSS;
+    let end = first + count;
+    // Half of the discarded blocks, most of them inside the word the
+    // discard fills (64 to 127): two blocks before it, 32 inside, six
+    // after.
+    let half: [(u64, u64); 3] = [(first, 2), (64, 32), (128, 6)];
+    // Blocks written before the first discard and rewritten later, more
+    // than a store that holds cuts keeps copies of at a small bound.
+    let (others, rewritten) = (0, 40);
+    for round in 0..2u64 {
+        // Content under the discard and elsewhere, in an epoch of its
+        // own.
+        d.write(first - 4, count + 8)?;
+        d.write(others, rewritten)?;
+        d.flush()?;
+        // An epoch with the discard alone.
+        d.discard(first, count)?;
+        d.flush()?;
+        // The next epoch writes into half of it.
+        let mut written = Vec::new();
+        for (at, n) in half {
+            written.push((at, d.write(at, n)?));
+        }
+        d.flush()?;
+        if round == 0 {
+            // A daemon loss while the discard's cut is held, before
+            // anything else changes: the cut, taken up with its discard
+            // forgotten, holds what the blocks held before the writes.
+            d.kill(round)?;
+            d.read(first, count)?;
+        }
+        // More blocks rewritten than a small bound of copies keeps, over
+        // blocks written before the discard.
+        d.write(others, rewritten)?;
+        d.flush()?;
+        d.kill(round + 2)?;
+        for (at, bytes) in &written {
+            d.expect_read(
+                *at,
+                bytes,
+                "R6: written after a discard, after a daemon loss",
+            )?;
+        }
+        // The model holds the rest to R6.
+        d.read(first - 4, count + 8)?;
+        d.flush()?;
+        d.power_cut_if_able(round)?;
+        for (at, bytes) in &written {
+            d.expect_read(*at, bytes, "R6: written after a discard, after a power cut")?;
+        }
+        d.read(first - 4, end - first + 8)?;
+    }
+    d.verify()
+}
+
+fn discard_at_the_edges<H: Harness>(h: &mut H, cfg: &Config) -> Outcome {
+    let mut d = Driver::new(h, cfg, &on_base(h, Spec::CLONE))?;
+    let last = d.geometry.blocks() - 1;
+    // The first blocks, the last, and a range that ends where a map word
+    // of 64 blocks ends.
+    let ranges = [(0, 4), (last - 3, 4), (120, 8)];
+    for round in 0..u64::from(cfg.rounds.min(4)) {
+        for (at, n) in ranges {
+            d.write(at, n)?;
+        }
+        d.flush()?;
+        let mut written = Vec::new();
+        for (at, n) in ranges {
+            d.discard(at, n)?;
+        }
+        // A write inside each: at the very first block, at the very last,
+        // and just inside the word's end.
+        for at in [0, last, 126] {
+            written.push((at, d.write(at, 1)?));
+        }
+        d.flush()?;
+        d.kill(round)?;
+        for (at, bytes) in &written {
+            d.expect_read(*at, bytes, "R6: written after a discard, at an edge")?;
+        }
+        for (at, n) in ranges {
+            d.read(at, n)?;
+        }
+        d.flush()?;
+    }
+    d.verify()
 }
 
 fn flushed_operations_survive_power_cut<H: Harness>(h: &mut H, cfg: &Config) -> Outcome {
