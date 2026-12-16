@@ -5,16 +5,14 @@ pgsty/minio:RELEASE.2026-08-04T00-00-00Z` with `failed to authorize:
 failed to fetch oauth token` / `authentication required - incorrect
 username or password` (exit 125): Docker Hub's token service, not the
 changes under test, yet each job ended red or as its rig's own error.
-The counts differ by who counted. The brief said about 15 of #320 and
-10 of #313; the lead counted 15 on #320 and 19 on #313. The runs API
-(jobs that failed on 2026-12-16 UTC, by failed step) gives: #320, 26
-at `Start MinIO` over three heads (9 at e8ec7c81, 2 at 130e1f43, 15 at
-143ed136, the 15 counted at first); #313, 1 at `Start MinIO` and 2 at
-the buildkit pull (14c8253d, run 49890446094); `main` at d449a47f, 1,
-2 and 1 at binfmt. I could not reproduce 19 on #313: the cause is likely
-a different window or counting the jobs that failed for other reasons
-(#313 had 4 more, at its rigs' own steps), so read the figures as "at
-least". This plan makes a job take the image from a copy of our own, by
+Counted as the jobs that failed in attempt 1 of each run created on
+2026-12-16 UTC (`gh api repos/skyzfs/skyzfs/actions/runs/ID/attempts/1/jobs`;
+a rerun replaces the run's own job list, so that list undercounts),
+by failed step: #313 at fa63ca19, 17 at `Start MinIO` and 2 at the
+k3s action's buildkit pull, 19 in all; #313 at 14c8253d, 1 and 2;
+#320 at e8ec7c81, 130e1f43 and 143ed136, 9, 2 and 15 at `Start MinIO`;
+`main` at d449a47f, 2 at `Start MinIO`, 2 at buildkit, 1 at binfmt.
+This plan makes a job take the image from a copy of our own, by
 digest, and go to Docker Hub only when the copy fails, in the manner of
 `tests/lib/apt-fallback.sh`.
 
