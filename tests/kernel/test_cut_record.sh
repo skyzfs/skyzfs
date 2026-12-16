@@ -1275,5 +1275,33 @@ is "busy needs zinject at the entry" \
 is "the workflow installs zinject for busy alone" \
     "$(grep -c '^          \*" busy "\*)$' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml") $(grep -c 'apt-get install -y --no-install-recommends zfs-test ' "$KDIR/../../.github/workflows/skyzfs-cut-rig.yml")" "1 1"
 
+
+# The take-over's kill waits for a quiet pool (M4.2's start rule abandons
+# the held cuts after a kill between an applied uberblock and its flush).
+fn=$(sed -n '/^txg_state() {/,/}$/p' "$SCRIPT")
+T=$(mktemp -d)
+hdr='12 0 0 kstat
+txg      birth            state ndirty       nread        nwritten     reads    writes   otime        qtime        wtime        stime'
+printf '%s\n%s\n%s\n' "$hdr" '40 100 C 0 0 4096 0 1 1 1 1 1' '41 200 O 0 0 0 0 0 0 0 0 0' > "$T/idle"
+printf '%s\n%s\n%s\n' "$hdr" '40 100 S 8192 0 0 0 0 1 1 1 0' '41 200 O 0 0 0 0 0 0 0 0 0' > "$T/sync"
+printf '%s\n%s\n%s\n' "$hdr" '40 100 C 0 0 4096 0 1 1 1 1 1' '41 200 O 8192 0 0 0 0 0 0 0 0' > "$T/dirty"
+printf '%s\n%s\n%s\n' "$hdr" '40 100 Q 0 0 0 0 0 1 0 0 0' '41 200 O 0 0 0 0 0 0 0 0 0' > "$T/quiescing"
+is "txg_state: all committed, the open group clean" "$(eval "$fn"; txg_state "$T/idle")" "41 quiet"
+is "txg_state: a group syncing" "$(eval "$fn"; txg_state "$T/sync")" "41 busy"
+is "txg_state: the open group dirty" "$(eval "$fn"; txg_state "$T/dirty")" "41 busy"
+is "txg_state: a group quiescing" "$(eval "$fn"; txg_state "$T/quiescing")" "41 busy"
+fn=$(sed -n '/^pool_quiet() {$/,/^}$/p' "$SCRIPT")
+is "pool_quiet reads the pool's txgs twice a second apart, at most 60 times" \
+    "$(printf '%s\n' "$fn" | grep -c -e 'for k in \$(seq 1 60); do' -e 'sleep 1$' -e '\[ "\$a" = "\$b" \] && \[ "\${a##\* }" = quiet \] && return 0$')" 3
+is "pool_quiet says when it never was" "$(printf '%s\n' "$fn" | tail -2 | head -1 | sed 's/^ *//')" "return 1"
+rm -rf "$T"
+fn=$(sed -n '/^rec_takeover() {$/,/^}$/p' "$SCRIPT")
+is "takeover: writer stopped, waited, synced and quiet before the kill" \
+    "$(printf '%s\n' "$fn" | grep -e 'touch "\$WORK/writer.stop"' -e 'wait "\$w" ||' -e '^    z 60 zpool sync "\$POOL"$' \
+    -e '^    pool_quiet || rig_error' -e '^    kill_serve$' -e '^    serve_start 2$' | head -6 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "touch wait z pool_quiet kill_serve serve_start "
+is "takeover: no writer runs across the take-over" \
+    "$(printf '%s\n' "$fn" | awk '/^    kill_serve$/ { k = 1 } k && /writer/ { n++ } END { print n + 0 }' | head -1)" "0"
+
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))
