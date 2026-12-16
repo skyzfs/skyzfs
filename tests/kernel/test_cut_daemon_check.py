@@ -763,6 +763,20 @@ class HeldLines(HeldFixture):
                       "kill, 2 at start 2) with the start rule's own counter at 0", t)
         self.assertNotIn('the start rule (M4.2', t)
         self.assertNotIn('abandoned the held cuts', t)
+        # a rise with a cut still held (Codex on #320: the bound can drop
+        # the oldest held cut and pass its map on, state.rs::abandon): the
+        # delta and what is missing, not "no cut could be held across it"
+        part = START_STATUS + 'cuts_held 1\ncuts_abandoned 2\ndiscard_start_whole 0\n'
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, part),
+                               before=START_STATUS + 'cuts_held 2\ncuts_abandoned 1\n')
+        v, t = lines['held_across_start']
+        self.assertEqual((rc, v), ((0, True), 'ERROR'), t)
+        self.assertNotIn('precondition', t)
+        self.assertNotIn('no cut could be held', t)
+        self.assertIn('the recording is there to show copies surviving a start', t)
+        self.assertIn("cuts_abandoned rose from 1 before the kill to 2 at start 2 (1 abandoned at the take-over, "
+                      "the start rule's own counter at 0) and cuts_held is 1 there: a cut may have been held across "
+                      "it, and none was written with a block from an earlier instance's copy", t)
         # the same count before and after the kill (Codex on #320: 2 and 2,
         # discard_start_whole 0, cuts_held 1): the counters, and no cause
         same = START_STATUS + 'cuts_held 1\ncuts_abandoned 2\ndiscard_start_whole 0\n'

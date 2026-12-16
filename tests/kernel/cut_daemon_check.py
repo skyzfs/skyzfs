@@ -1554,8 +1554,10 @@ def start_rule_at_take_over(rdir):
     discard_start_whole is that start's own (0 or 1), but cuts_abandoned
     counts since the state began, across starts (status.rs). It says the
     take-over abandoned a cut only where it rose from the rig's look just
-    before the kill (status-take-over-before.txt); otherwise the words give
-    the counters and infer no cause (Codex on #320)."""
+    before the kill (status-take-over-before.txt), and that no cut could be
+    held across it only where none is held at start 2 (a rise with a cut
+    still held is a partial abandonment); otherwise the words give the
+    counters and infer no cause (Codex on #320)."""
     if not os.path.exists(os.path.join(rdir, 'status-start-2.txt')):
         return ''
     st = read_status(read_file(rdir, 'status-start-2.txt'))
@@ -1569,9 +1571,19 @@ def start_rule_at_take_over(rdir):
     if os.path.exists(os.path.join(rdir, 'status-take-over-before.txt')):
         was = read_status(read_file(rdir, 'status-take-over-before.txt')).get('cuts_abandoned', '')
         if was.isdigit() and ab.isdigit() and int(ab) > int(was):
-            return (f'precondition not reached: cuts were abandoned at the take-over (cuts_abandoned {was} before '
-                    f"the kill, {ab} at start 2) with the start rule's own counter at {fired or 'not said'} "
-                    '(discard_start_whole)' + tail)
+            held = st.get('cuts_held', '')
+            if held == '0':
+                return (f'precondition not reached: cuts were abandoned at the take-over (cuts_abandoned {was} '
+                        f"before the kill, {ab} at start 2) with the start rule's own counter at {fired or 'not said'} "
+                        '(discard_start_whole), and none is held at start 2' + tail)
+            # A rise with a cut still held is a partial abandonment: the
+            # bound can drop the oldest held cut and pass its map on
+            # (state.rs::abandon), so a cut may have been held across the
+            # take-over (Codex on #320).
+            return (f'{TAKE_OVER_NONE} ({counters}; cuts_abandoned rose from {was} before the kill to {ab} at start 2 '
+                    f"({int(ab) - int(was)} abandoned at the take-over, the start rule's own counter at "
+                    f'{fired or "not said"}) and cuts_held is {held or "not said"} there: a cut may have been held '
+                    "across it, and none was written with a block from an earlier instance's copy)")
         seen = f'cuts_abandoned {was or "not said"} before the kill'
     else:
         seen = 'no status before the kill to compare with'
