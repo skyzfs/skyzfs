@@ -85,10 +85,27 @@
 //!   off; a clone writes its pin before its superblock, and this delete
 //!   lets its pins go after its superblock).
 //! - A clone with refs other than its head or meta rows other than the
-//!   row of its last upload and base pin rows: snapshots of the clone published (whose
+//!   row of its last upload, base pin rows and reader pin rows:
+//!   snapshots of the clone published (whose
 //!   own clones would read through them), or rows this version does not
 //!   know. The conservative reading where the design is silent: the
 //!   delete takes away only what it knows a clone has.
+//! - A clone a reader still pins: a reader pin row
+//!   (`skyzfs/reader/<id>`, M4.4) not yet past its expiry and
+//!   `skyzfs_upload::gc::READER_MARGIN_MS` at the refs object's last
+//!   write (the store's clock), or one that cannot be read. A reader pin
+//!   past them is its reader's, killed mid-read (the reader reads no
+//!   more once it cannot renew): the delete sets it aside before the
+//!   lease, by a compare of the row as read and its delete, all such rows
+//!   in one transaction, so that a reader that renewed meanwhile keeps its
+//!   row and the delete is refused with nothing deleted (non-blocking 2
+//!   of the delta review of #313: with sweeps off by default, no sweep
+//!   removes such a row).
+//!
+//! Other instances' base pin rows are not refused: the clone is deleted
+//! for every instance. They are left, and said as stray with the age of
+//! the commit each names (the refs object's last write less the commit's
+//! listed time), or as gone (the design note's §6).
 //!
 //! The pins are found two ways, so that a pin and its row, written in
 //! one transaction and so always together, are both found where either
@@ -226,8 +243,21 @@ impl Deleted {
 
     /// The other instances' base pin rows left, in words, where there are
     /// any: "the base pin row of another instance, b, is left: stray".
+    ///
+    /// Each holder is said with the age of its row's commit where
+    /// [`Deleted::ages`] has it: "b (its commit 1200 ms old)", or "b (its
+    /// commit gone)".
     pub fn stray_said(&self) -> Option<String> {
-        match self.stray.as_slice() {
+        let named: Vec<String> = self
+            .stray
+            .iter()
+            .map(|holder| match self.ages.get(holder) {
+                None => holder.clone(),
+                Some(Some(age)) => format!("{holder} (its commit {age} ms old)"),
+                Some(None) => format!("{holder} (its commit gone)"),
+            })
+            .collect();
+        match named.as_slice() {
             [] => None,
             [one] => Some(format!(
                 "the base pin row of another instance, {one}, is left: stray"
@@ -243,6 +273,11 @@ impl Deleted {
     /// the snapshots a, b of SOURCE".
     pub fn said(&self, source: &str) -> String {
         let mut parts = Vec::new();
+        match self.readers.as_slice() {
+            [] => {}
+            [one] => parts.push(format!("its expired reader pin {one}")),
+            more => parts.push(format!("its expired reader pins {}", more.join(", "))),
+        }
         if let Some(epoch) = self.fenced {
             parts.push(format!("its lease, taken over at epoch {epoch}"));
         }
@@ -375,7 +410,9 @@ where
         .iter()
         .map(|(key, _)| key.as_str())
         .filter(|key| {
-            *key != skyzfs_upload::ROW_KEY && !key.starts_with(skyzfs_upload::gc::BASEPIN_PREFIX)
+            *key != skyzfs_upload::ROW_KEY
+                && !key.starts_with(skyzfs_upload::gc::BASEPIN_PREFIX)
+                && !key.starts_with(skyzfs_upload::gc::READER_PREFIX)
         })
         .collect();
     if !unknown.is_empty() {
@@ -386,13 +423,69 @@ where
     }
     let row = rows.iter().any(|(key, _)| key == skyzfs_upload::ROW_KEY);
     let base_pin = rows.iter().any(|(key, _)| *key == base_pin_key);
-    // Other instances' rows are left and said: stray (Q7).
-    let stray: Vec<String> = rows
+    // Other instances' rows are left and said: stray (Q7), by holder and
+    // the age of the commit each names (the design note's §6).
+    let stray: Vec<(String, Option<skynbd_types::CommitHash>)> = rows
         .iter()
         .filter(|(key, _)| *key != base_pin_key)
-        .filter_map(|(key, _)| key.strip_prefix(skyzfs_upload::gc::BASEPIN_PREFIX))
-        .map(str::to_owned)
+        .filter_map(|(key, value)| {
+            let holder = key.strip_prefix(skyzfs_upload::gc::BASEPIN_PREFIX)?;
+            Some((holder.to_owned(), skyzfs_upload::gc::decode_basepin(value)))
+        })
         .collect();
+    let readers: Vec<(&str, &Vec<u8>)> = rows
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix(skyzfs_upload::gc::READER_PREFIX)
+                .map(|id| (id, value))
+        })
+        .collect();
+    // The store's clock, against which a reader's expiry and a stray
+    // row's age are judged: the refs object's last write, as a sweep's
+    // reference.
+    let reference = if readers.is_empty() && stray.is_empty() {
+        None
+    } else {
+        Some(
+            skyzfs_upload::gc::refs_time(store, vol)
+                .await
+                .map_err(|e| failed("the time of its refs object", &e))?,
+        )
+    };
+    // A reader pin past its expiry and the margin is set aside (its
+    // reader reads no more: non-blocking 2 of the delta review of #313);
+    // any other is a reader still reading, and refuses.
+    let mut expired = Vec::new();
+    for (id, value) in &readers {
+        let key = skyzfs_upload::gc::reader_key(id);
+        let Some(pin) = skyzfs_upload::gc::ReaderRow::decode(value) else {
+            return Err(refused(format!("its reader pin row {key} cannot be read")));
+        };
+        let now = reference.unwrap_or(0);
+        if !pin.expired(now, skyzfs_upload::gc::READER_MARGIN_MS) {
+            return Err(refused(format!(
+                "a reader pins it: the reader pin {key} expires at {} ms of the store's clock, \
+                 {} ms after its refs object's last write, and is set aside only {} ms after \
+                 its expiry (run the delete again then)",
+                pin.expires_ms,
+                pin.expires_ms.saturating_sub(now),
+                skyzfs_upload::gc::READER_MARGIN_MS
+            )));
+        }
+        expired.push((key, (*value).clone(), (*id).to_owned()));
+    }
+    let mut ages = std::collections::BTreeMap::new();
+    for (holder, commit) in &stray {
+        let age = match (commit, reference) {
+            (Some(commit), Some(reference)) => commit_time(store, &[vol, source_id], commit)
+                .await
+                .map_err(|e| failed("the time of a stray base pin's commit", &e))?
+                .map(|put| reference.saturating_sub(put)),
+            _ => None,
+        };
+        ages.insert(holder.clone(), age);
+    }
+    let stray: Vec<String> = stray.into_iter().map(|(holder, _)| holder).collect();
     let head = refs
         .get(vol, "head")
         .await
@@ -445,8 +538,39 @@ where
 
     let mut deleted = Deleted {
         stray,
+        ages,
         ..Deleted::default()
     };
+    // The expired reader pins go first, each only where it is still as
+    // read (a compare of the row onto itself, then its delete), all in
+    // one transaction: a reader that renewed meanwhile keeps its row, and
+    // nothing is deleted.
+    if !expired.is_empty() {
+        let mut ops = Vec::new();
+        for (key, value, _) in &expired {
+            ops.push(RefOp::MetaCas {
+                key: key.clone(),
+                expected: Some(value.clone()),
+                value: value.clone(),
+            });
+            ops.push(RefOp::MetaDelete { key: key.clone() });
+        }
+        match refs.transact(vol, ops).await {
+            Ok(TxnOutcome::Committed) => {}
+            Ok(TxnOutcome::Conflict { .. }) => {
+                return Err(refused(
+                    "a reader renewed its pin while the delete set the expired ones aside"
+                        .to_owned(),
+                ))
+            }
+            Err(e) => {
+                return Err(NotDeleted::Failed(format!(
+                    "{named}: setting aside its expired reader pins: {e}. Nothing was deleted"
+                )))
+            }
+        }
+        deleted.readers = expired.into_iter().map(|(_, _, id)| id).collect();
+    }
     let cut = |deleted: &Deleted, what: &str, e: &dyn std::fmt::Display| {
         NotDeleted::Failed(format!(
             "{named}: deleting {what}: {e}. Deleted before: {}. The same command deletes the \
@@ -584,6 +708,24 @@ where
         })?;
     }
     Ok(deleted)
+}
+
+/// The listed time (the store's clock) of the commit `commit`, under the
+/// first of `vols` that has it; `None` where none has it, or it is listed
+/// with no time.
+async fn commit_time<S: ObjectStore>(
+    store: &S,
+    vols: &[VolumeId],
+    commit: &skynbd_types::CommitHash,
+) -> Result<Option<u64>, skynbd_store::StoreError> {
+    for vol in vols {
+        let key = keys::commit(*vol, commit);
+        let listed = store.list_with_mtime(&key).await?;
+        if let Some((_, time)) = listed.into_iter().find(|(k, _)| *k == key) {
+            return Ok(time);
+        }
+    }
+    Ok(None)
 }
 
 /// Why [`head_and_row`] did not delete the head.
