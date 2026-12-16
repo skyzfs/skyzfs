@@ -24,6 +24,9 @@
 //! skyzfs-nodeb put-manifest --endpoint URL --bucket B --volume NAME --snapshot T --file FILE
 //! skyzfs-nodeb map  --endpoint URL --bucket B --volume NAME --commit HEX
 //! skyzfs-nodeb decode-refs --file FILE
+//! skyzfs-nodeb objects --endpoint URL --bucket B --volume NAME
+//! skyzfs-nodeb fsck --endpoint URL --bucket B --volume NAME [--exact]
+//! skyzfs-nodeb rows --endpoint URL --bucket B --volume NAME --prefix P
 //! ```
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
@@ -179,6 +182,12 @@
 //!   meta row (its value's length and hash), in the body's order, then
 //!   `owner HOLDER EPOCH EXPIRES_UNIX_MS` or `owner none`. A body that
 //!   does not decode ends with 4.
+//! - `objects`, `fsck [--exact]` and `rows --prefix P` (M4.4 test
+//!   tooling, for the sweep's courses): the volume's keys with their
+//!   sizes and times, the refs' closures (and with `--exact` every key
+//!   against SkyZFS's roots), and the refs object's meta rows under P.
+//!   Their lines and exit codes are in `audit.rs`: `fsck` ends with 1
+//!   for any finding.
 //!
 //! With `--expect-row ROW` (`none` for no row), `move-head` and
 //! `set-row` act only while the row is ROW: `STATE:NUMBER:GROUP` holds
@@ -191,7 +200,8 @@
 //! prints `row moved`, and ends with 6. The caller reads again and acts
 //! on what it finds (the review of #119, G2).
 //!
-//! Exit 0: done. Exit 6: `--expect-row` did not hold, `snap/T`
+//! Exit 0: done. Exit 1: `fsck` found a key missing or extra, a ref
+//! that does not read, or a refusal (`audit.rs`). Exit 6: `--expect-row` did not hold, `snap/T`
 //! moved under `move-snap`, head moved under `rollback`, or
 //! `copy-ref`'s NAME2 is there. Exit 3: `get`, `move-snap`, `rollback`
 //! or `copy-ref` found no such ref, or `get --commit` or `map` no such
@@ -217,6 +227,7 @@ use skynbd_refs::{LeaseOutcome, ObjectRefStore, RefOp, RefStore, TxnOutcome};
 use skynbd_store::{ObjectStore, S3Store};
 use skynbd_types::VolumeId;
 
+mod audit;
 mod map;
 mod pin;
 
@@ -251,6 +262,10 @@ struct Args {
     commit: Option<[u8; 32]>,
     /// `--from HEX` of `log` (M4.T0a).
     from: Option<[u8; 32]>,
+    /// `--exact` of `fsck` (M4.4 test tooling): a flag, with no value.
+    exact: bool,
+    /// `--prefix P` of `rows` (M4.4 test tooling); may be empty.
+    prefix: Option<String>,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -258,6 +273,10 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     let mut it = argv.iter();
     a.cmd = it.next().cloned().ok_or("no command")?;
     while let Some(k) = it.next() {
+        if k == "--exact" {
+            a.exact = true;
+            continue;
+        }
         let v = it
             .next()
             .ok_or_else(|| format!("{k} needs a value"))?
@@ -281,6 +300,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--file" => a.file = v,
             "--commit" => a.commit = Some(commit_hash("--commit", &v)?),
             "--from" => a.from = Some(commit_hash("--from", &v)?),
+            "--prefix" => a.prefix = Some(v),
             _ => return Err(format!("unknown option {k}")),
         }
     }
@@ -292,6 +312,12 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     }
     if a.from.is_some() && a.cmd != "log" {
         return Err(format!("{} does not take --from", a.cmd));
+    }
+    if a.exact && a.cmd != "fsck" {
+        return Err(format!("{} does not take --exact", a.cmd));
+    }
+    if a.prefix.is_some() && a.cmd != "rows" {
+        return Err(format!("{} does not take --prefix", a.cmd));
     }
     if a.cmd == "decode-refs" {
         // A body read from a file: no store (M4.T0a).
@@ -330,7 +356,9 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "log" => &[],
         "copy-ref" => &[("--ref", &a.reference), ("--to", &a.to)],
         "pins" => &[("--ref", &a.reference)],
-        "clone-of" => &[],
+        "clone-of" | "objects" | "fsck" => &[],
+        "rows" if a.prefix.is_none() => return Err("rows needs --prefix".to_string()),
+        "rows" => &[],
         "put-manifest" => &[("--snapshot", &a.snapshot), ("--file", &a.file)],
         c => return Err(format!("unknown command {c}")),
     };
@@ -1935,7 +1963,7 @@ async fn main() -> ExitCode {
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest|decode-refs|map (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest|decode-refs|map|objects|fsck|rows (see the source's header)");
             return ExitCode::from(2);
         }
     };
@@ -1958,6 +1986,9 @@ async fn main() -> ExitCode {
         "put-manifest" => put_manifest(&a).await,
         "decode-refs" => decode_refs(&a),
         "map" => map::map(&a).await,
+        "objects" => audit::objects(&a).await,
+        "fsck" => audit::fsck(&a).await,
+        "rows" => audit::rows(&a).await,
         _ => get(&a).await,
     };
     match r {
