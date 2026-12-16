@@ -324,35 +324,41 @@ fn check(ok: bool, why: impl Into<String>) -> Result<(), String> {
 /// History is pruned to the roots: head and head's parent stay, with a
 /// snapshot's commit and a commit a row roots; the older commits go, and
 /// after the sweep the store holds exactly the roots' closures (test 7,
-/// in part; Q1). Catches: head's parent not rooted.
+/// in part; Q1). Head's parent stays also where head's commit is rooted
+/// another way first: a snapshot at head, or head in the uploader's known
+/// window (B1 of the review of #313). Catches: head's parent not rooted.
 async fn pruned_to_the_roots(plants: u32) -> Result<(), String> {
-    let mut w = World::new().await;
-    w.history().await;
-    let c = w.commits.clone();
-    w.set_ref("snap/a", c[1]).await;
-    w.meta("root/x", c[2].to_vec()).await;
-    let policy = Policy::default();
-    let report = w.sweep(&policy, &params(plants)).await;
-    check(
-        report.ended == Some(SweepEnd::Done),
-        format!("{:?}", report.ended),
-    )?;
-    for (i, keep) in [
-        (1, true),
-        (2, true),
-        (3, false),
-        (4, true),
-        (5, true),
-        (0, false),
+    // (snapshot's commit, head in process, commits kept)
+    for (snap, in_process, kept) in [
+        (1usize, false, [false, true, true, false, true, true]),
+        (5, false, [false, false, true, false, true, true]),
+        (1, true, [false, true, true, false, true, true]),
     ] {
+        let mut w = World::new().await;
+        w.history().await;
+        let c = w.commits.clone();
+        w.set_ref("snap/a", c[snap]).await;
+        w.meta("root/x", c[2].to_vec()).await;
+        let policy = Policy {
+            in_process: if in_process { vec![c[5]] } else { Vec::new() },
+        };
+        let case = format!("snap/a at {snap}, head in process {in_process}");
+        let report = w.sweep(&policy, &params(plants)).await;
         check(
-            w.has(&w.commit_key(&c[i])).await == keep,
-            format!("commit {i} kept: {}", !keep),
+            report.ended == Some(SweepEnd::Done),
+            format!("{case}: {:?}", report.ended),
         )?;
+        for (i, keep) in kept.iter().enumerate() {
+            check(
+                w.has(&w.commit_key(&c[i])).await == *keep,
+                format!("{case}: commit {i} kept: {}", !keep),
+            )?;
+        }
+        let exact = w.exact(&policy).await;
+        check(exact.exact(), format!("{case}: {exact:?}"))?;
+        w.reads(5).await?;
     }
-    let exact = w.exact(&policy).await;
-    check(exact.exact(), format!("{exact:?}"))?;
-    w.reads(5).await
+    Ok(())
 }
 
 /// A sweep killed at the Nth DELETE of each phase leaves every commit
