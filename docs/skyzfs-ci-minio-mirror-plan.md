@@ -1,7 +1,5 @@
 # A mirror for the MinIO image in CI: plan (M4.T0)
 
-Status: plan only. Nothing here is built.
-
 On 2026-12-16 about 15 jobs of #320 and 10 of #313 failed at the
 implicit pull of `docker run ... pgsty/minio:RELEASE.2026-08-04T00-00-00Z`
 with `failed to authorize: failed to fetch oauth token` / `authentication
@@ -23,13 +21,7 @@ Every site pulls by tag, implicitly, inside `docker run` (line of the
 | `.github/workflows/nightly.yml` | 139, 141 | schedule |
 | `.github/actions/bench-setup/action.yml` | 35, 37 | `bench-nightly.yml` |
 | `tests/bench/minio.sh` | 48 (`IMAGE=`), 54 | `topology-bench.yml`, `skyzfs-store-delay.yml`, `skyzfs-m39-pilot.yml`, `skyzfs-m39-restore.yml`, `.github/actions/m39-node` |
-| `.github/workflows/skyzfs-agent-rig.yml` | 237, 239 | pull requests |
-| `.github/workflows/skyzfs-cache-rig.yml` | 462, 464 | pull requests |
-| `.github/workflows/skyzfs-nodeb-rig.yml` | 101, 103 | pull requests |
-| `.github/workflows/skyzfs-powercut-rig.yml` | 124, 126 | pull requests |
-| `.github/workflows/skyzfs-cut-daemon.yml` | 182, 184 | pull requests |
-| `.github/workflows/skyzfs-publish-rig.yml` | 154, 156 | pull requests |
-| `.github/workflows/skyzfs-restore-rig.yml` | 239, 241 | pull requests |
+| `.github/workflows/skyzfs-` `agent-rig.yml`, `cache-rig.yml`, `nodeb-rig.yml`, `powercut-rig.yml`, `cut-daemon.yml`, `publish-rig.yml`, `restore-rig.yml` | 237, 239; 462, 464; 101, 103; 124, 126; 182, 184; 154, 156; 239, 241 | pull requests |
 
 `docker start minio` / `docker stop minio` in the rigs' `CUT_S3_UP`,
 `PC_S3_UP` and `minio.sh` pull nothing. `docs/manual-testing.md:33` is
@@ -61,20 +53,15 @@ touches this one.
 but an outage of Docker Hub's token service fails a pull by digest as it
 fails one by tag. It is half of the plan (section 2), not the remedy.
 
-Trade-offs, and what was not chosen:
-
-- ghcr.io is still GitHub's own service; an outage of GitHub's
-  registry together with Docker Hub fails both. A copy also protects
-  against the fork withdrawing the tag, as `minio/minio` left Docker Hub
-  in September 2026.
-- `mirror.gcr.io` (Google's cache of Docker Hub) needs no work from us,
-  but only holds what someone pulled through it recently; not a pin.
-- A `docker save` tarball in the Actions cache: no package to publish,
-  but the cache evicts after 7 days unused and the Rust caches compete
-  for its 10 GB.
-- The MinIO binary from the fork's releases, no container: the rigs use
-  `docker stop/start/cp/inspect` and `minio.sh` reaches the container's
-  network namespace for netem. Too large a change for an outage.
+Not chosen: `mirror.gcr.io` (Google's Docker Hub cache; holds only
+what was pulled through it lately), a `docker save` tarball in the
+Actions cache (evicted after 7 days unused, and the Rust caches compete
+for its 10 GB), the fork's MinIO binary with no container (the rigs use
+`docker stop/start/cp/inspect`, and `minio.sh` puts netem in the
+container's namespace). The cost of the choice: ghcr.io is GitHub's, so
+an outage of it together with Docker Hub fails both; in return the copy
+also outlives the fork withdrawing its tag, as `minio/minio` left Docker
+Hub in September 2026.
 
 ## 2. How the digest is verified
 
@@ -190,5 +177,3 @@ unit test reproduces the 2026-12-16 text.
 - Who may make the package public: an owner of the organization, once.
 - The digest above is from Docker Hub's API, not from a pull here (no
   Docker daemon in this container); the first mirror run confirms it.
-- Whether a fallback should also be counted somewhere (the summary only,
-  for now).
