@@ -1676,3 +1676,201 @@ fn another_instances_base_pin_row_is_said_with_its_age() {
         "{said}"
     );
 }
+
+/// The pin a reader takes as node B does (`pin_head` in
+/// `skyzfs-nodeb`): head and the cut row looked up, the pin taken
+/// comparing the row as `seen` (the lookup's, or `None` for a fresh
+/// lookup), then head read again, which must still name the commit held.
+/// On a thread of its own, as a reader on another machine. `None` where
+/// the row moved or head no longer names the commit (the pin let go).
+type Pin = skyzfs_upload::gc::ReaderPin<
+    super::tests::Mem,
+    std::sync::Arc<skynbd_refs::ObjectRefStore<super::tests::Mem>>,
+>;
+
+fn node_b_pins(
+    world: &World,
+    name: &str,
+    id: &str,
+    looked_up: Option<(skynbd_types::CommitHash, Option<Vec<u8>>)>,
+) -> Option<Pin> {
+    let store = world.store.clone();
+    let refs = world.refs();
+    let vol = clone_remote(name).id;
+    let id = id.to_owned();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let (commit, seen) = match looked_up {
+                Some(looked_up) => looked_up,
+                None => {
+                    let head = refs.get(vol, "head").await.expect("head")?;
+                    let seen = refs
+                        .meta_get(vol, skyzfs_upload::ROW_KEY)
+                        .await
+                        .expect("the row");
+                    (head.commit, seen)
+                }
+            };
+            let pin = match skyzfs_upload::gc::ReaderPin::take(
+                store,
+                refs.clone(),
+                vol,
+                id,
+                vec![commit],
+                (skyzfs_upload::ROW_KEY, seen),
+                std::time::Duration::from_secs(120),
+                skyzfs_upload::gc::GcPlants::default(),
+            )
+            .await
+            {
+                Ok(pin) => pin,
+                Err(skyzfs_upload::gc::PinError::Moved(_)) => return None,
+                Err(e) => panic!("the pin: {e}"),
+            };
+            let now = refs.get(vol, "head").await.expect("head");
+            if now.map(|h| h.commit) != Some(commit) {
+                pin.release().await.expect("let go");
+                return None;
+            }
+            Some(pin)
+        })
+    })
+    .join()
+    .expect("the reader")
+}
+
+/// Codex's P1 on #313: a reader that arrives after the delete has read
+/// the clone's reader rows (paused at its lease, the step before the
+/// head) and pins head with a fresh id, as node B does, keeps what it
+/// pinned: the delete is refused with nothing deleted past its lease,
+/// which it lets go, and the commit the pin holds is still there. As
+/// first built the delete's head transaction compared only head, and
+/// deleted the commit under the pin.
+#[test]
+fn a_reader_that_pins_after_the_deletes_scan_keeps_its_commit() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let vol = clone_remote("pg-clone").id;
+    let before = state(&world, "pg-clone");
+    let commit = before.head.expect("a head");
+    let held = std::sync::Mutex::new(None);
+    let done = block_on(delete(
+        world.store.as_ref(),
+        world.refs().as_ref(),
+        &clone_remote("pg-clone"),
+        "pg-data",
+        now_ms(),
+        &|reached| {
+            if reached == DeleteStep::Lease {
+                let pin = node_b_pins(&world, "pg-clone", "nodeb-late", None);
+                *held.lock().expect("the pin") = pin;
+            }
+        },
+    ));
+    let pin = held
+        .lock()
+        .expect("the pin")
+        .take()
+        .expect("the reader pinned head while the delete held its lease");
+    assert!(pin.valid(), "the pin is valid");
+    let refused = done.expect_err("refused: a reader pins the clone");
+    assert!(
+        matches!(&refused, NotDeleted::Refused(why) if why.contains("a reader pinned it")
+            && why.contains(&skyzfs_upload::gc::reader_key("nodeb-late"))
+            && why.contains("Nothing was deleted")),
+        "{refused:?}"
+    );
+    let after = state(&world, "pg-clone");
+    assert_eq!(after.head, Some(commit), "head kept");
+    assert!(
+        after.objects.contains(&keys::commit(vol, &commit)),
+        "the pinned commit kept"
+    );
+    assert_eq!(
+        after.lease,
+        fenced_from(before.lease.clone()),
+        "the delete's lease let go"
+    );
+    assert_eq!(
+        State {
+            rows: before.rows.clone(),
+            lease: before.lease.clone(),
+            ..after.clone()
+        },
+        before,
+        "nothing else changed"
+    );
+    assert!(
+        after
+            .rows
+            .iter()
+            .any(|(key, _)| *key == skyzfs_upload::gc::reader_key("nodeb-late")),
+        "the reader's row kept"
+    );
+
+    // Once the reader is done, the same command deletes the clone.
+    block_on(pin.release()).expect("let go");
+    let lease = state(&world, "pg-clone").lease;
+    let done = deleted(&world, "pg-clone", "pg-data").expect("deleted");
+    assert!(done.head && done.row, "{done:?}");
+    assert_deleted(&world, "pg-clone", lease);
+}
+
+/// After the head is gone, a reader finds the clone gone, never half
+/// deleted: one that looks up then sees no head, one that looked up
+/// before and pins after finds the cut row it compares gone with the
+/// head (its pin is not taken), and on a clone never served (no cut row,
+/// whose absence it compares) its pin lands but head no longer names its
+/// commit, so it lets it go. The delete goes on to its end at each.
+#[test]
+fn a_reader_after_the_head_is_gone_finds_the_clone_gone() {
+    for served_first in [true, false] {
+        let world = World::new();
+        world.clone("pg-clone", "t").expect("made");
+        if served_first {
+            served(&world, "pg-clone");
+        }
+        let vol = clone_remote("pg-clone").id;
+        let commit = world.head(vol).expect("a head");
+        let seen = block_on(world.refs().meta_get(vol, skyzfs_upload::ROW_KEY)).expect("the row");
+        assert_eq!(seen.is_some(), served_first);
+        let lease = state(&world, "pg-clone").lease;
+        let pins = std::sync::Mutex::new(Vec::new());
+        let done = block_on(delete(
+            world.store.as_ref(),
+            world.refs().as_ref(),
+            &clone_remote("pg-clone"),
+            "pg-data",
+            now_ms(),
+            &|reached| {
+                if reached != DeleteStep::Lease {
+                    let mut pins = pins.lock().expect("the pins");
+                    pins.push((
+                        reached,
+                        node_b_pins(&world, "pg-clone", "nodeb-new", None).is_some(),
+                    ));
+                    pins.push((
+                        reached,
+                        node_b_pins(
+                            &world,
+                            "pg-clone",
+                            "nodeb-old",
+                            Some((commit, seen.clone())),
+                        )
+                        .is_some(),
+                    ));
+                }
+            },
+        ))
+        .expect("deleted");
+        assert!(done.head, "{done:?}");
+        let pins = pins.into_inner().expect("the pins");
+        assert!(!pins.is_empty());
+        assert!(
+            pins.iter().all(|(_, pinned)| !pinned),
+            "no reader holds a pin past the head: {pins:?}"
+        );
+        assert_deleted(&world, "pg-clone", lease);
+    }
+}
