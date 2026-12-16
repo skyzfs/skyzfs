@@ -1534,6 +1534,41 @@ class TestReview310(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('upload errors beyond the PUTs refused 507', said)
 
+    def test_one_error_more_than_the_507s_is_the_rigs_error(self):
+        fx = store_fx(store={'cause': '507', 'n507': 2}, status={'upload_errors': 3})
+        for seg in [r for r in fx.lines if '/seg/' in r['key']][:2]:
+            seg['outcome'], seg['status'] = 'refused', '507'
+        code, _, summary = judge_store(fx)
+        self.assertEqual(code, 2)
+        self.assertIn('upload errors beyond the PUTs refused 507 (3 > 2)', summary)
+
+    def test_at_the_stop_a_half_written_last_line_is_left_out(self):
+        # The proxy still runs at the stop: its last line may be cut short (the review of #312).
+        fx = store_fx()
+        d = fx.write(3)
+        try:
+            with open(os.path.join(d, 'put-log.tsv')) as f:
+                every = f.readlines()
+            lines = [ln for ln in every if not ln.startswith('total')]
+            whole_total = ''.join(ln for ln in every if ln.startswith('total'))
+            with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
+                f.write(''.join(lines) + '999\t12')
+            stop_files(fx)(d)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(eff_check.main(['store', d]), 0)
+            # Once the proxy has ended the log is whole: the judge refuses such a line, even after the total
+            # (the same log, whole, is judged exit 0).
+            with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
+                f.write(''.join(lines) + whole_total)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(eff_check.main(['judge', d]), 0)
+            with open(os.path.join(d, 'put-log.tsv'), 'a') as f:
+                f.write('999\t12')
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(eff_check.main(['judge', d]), 2)
+        finally:
+            shutil.rmtree(d)
+
     def test_upload_errors_up_to_the_507s_are_the_store(self):
         fx = store_fx(store={'cause': '507', 'n507': 3}, status={'upload_errors': 2})
         for seg in [r for r in fx.lines if '/seg/' in r['key']][:3]:
@@ -1640,19 +1675,33 @@ class TestAttempts(unittest.TestCase):
         attempt_dir(self.root, 13, 'ubuntu-26.04', 'off', head=BOUND, rows=NM)
         attempt_dir(self.root, 14, 'ubuntu-26.04', 'off', exit_code=2)
         _, _, rows = attempts(self.root)
-        self.assertEqual(rows[('ubuntu-26.04', 'off')][3:], ['3', '1', '1/3', '1.006', '1'])
+        self.assertEqual(rows[('ubuntu-26.04', 'off')][3:], ['3', '1', '1/3', '1.006', '1', '-'])
 
     def test_a_rows_ratio_is_the_median_of_its_opened_windows(self):
         for run, r in ((11, '1.006'), (12, '1.300'), (13, '1.010')):
             attempt_dir(self.root, run, 'ubuntu-26.04', 'on', rows=opened(r))
         _, _, rows = attempts(self.root)
-        self.assertEqual(rows[('ubuntu-26.04', 'on')][3:], ['3', '3', '3/3', '1.010', '3'])
+        self.assertEqual(rows[('ubuntu-26.04', 'on')][3:], ['3', '3', '3/3', '1.010', '3', '-'])
 
     def test_a_row_with_no_window_is_not_measured(self):
-        attempt_dir(self.root, 11, 'ubuntu-26.04-arm', 'on', head=FULL, rows=NM)
-        attempt_dir(self.root, 12, 'ubuntu-26.04-arm', 'on', head=FULL, rows=NM)
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'off', head=FULL, rows=NM)
+        attempt_dir(self.root, 12, 'ubuntu-26.04', 'off', head=FULL, rows=NM)
         _, _, rows = attempts(self.root)
-        self.assertEqual(rows[('ubuntu-26.04-arm', 'on')][3:], ['2', '0', '0/2', 'NOT MEASURED', '0'])
+        self.assertEqual(rows[('ubuntu-26.04', 'off')][3:], ['2', '0', '0/2', 'NOT MEASURED', '0', '-'])
+
+    def test_arm_with_autotrim_on_is_observed_and_never_a_baseline(self):
+        # §5, the lead's ruling on #312: no number in the baseline column for it this round.
+        for run, r in ((11, '1.023'), (12, '1.016'), (13, '1.020')):
+            attempt_dir(self.root, run, 'ubuntu-26.04-arm', 'on', rows=opened(r))
+        _, _, rows = attempts(self.root)
+        self.assertEqual(rows[('ubuntu-26.04-arm', 'on')][3:],
+                         ['3', '3', '3/3', 'not a baseline row (§4 item 4)', '-',
+                          'observed, not a baseline: 3/3 windows, 1.020'])
+        shutil.rmtree(os.path.join(self.root, '11'))
+        attempt_dir(self.root, 11, 'ubuntu-26.04-arm', 'on', head=FULL, rows=NM)
+        _, _, rows = attempts(self.root)
+        self.assertEqual(rows[('ubuntu-26.04-arm', 'on')][6:],
+                         ['not a baseline row (§4 item 4)', '-', 'observed, not a baseline: 2/3 windows, 1.018'])
 
     def test_rows_are_kept_apart_by_image_and_autotrim(self):
         attempt_dir(self.root, 11, 'ubuntu-26.04', 'on', rows=opened('1.006'))
@@ -1663,6 +1712,7 @@ class TestAttempts(unittest.TestCase):
                          [('ubuntu-26.04', 'off'), ('ubuntu-26.04', 'on'), ('ubuntu-26.04-arm', 'on')])
         self.assertEqual(rows[('ubuntu-26.04-arm', 'on')][5], '0/1')
         self.assertEqual(rows[('ubuntu-26.04', 'off')][6], '1.020')
+        self.assertEqual(rows[('ubuntu-26.04', 'on')][6], '1.006')
 
     def test_a_verdict_is_exit_1_and_never_averaged_away(self):
         attempt_dir(self.root, 11, 'ubuntu-26.04', 'on', rows=opened('1.006'))
@@ -1674,6 +1724,27 @@ class TestAttempts(unittest.TestCase):
 
     def test_an_exit_0_it_cannot_read_is_the_rigs_error(self):
         attempt_dir(self.root, 11, 'ubuntu-26.04', 'on', head='something else', rows=NM)
+        code, _, _ = attempts(self.root)
+        self.assertEqual(code, 2)
+
+    def test_a_crash_is_exit_2_not_a_verdict(self):
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'on', rows=opened('n/a'))
+        code, _, _ = attempts(self.root)
+        self.assertEqual(code, 2)
+        code, _, _ = attempts(os.path.join(self.root, 'no-such-root'))
+        self.assertEqual(code, 2)
+
+    def test_a_missing_artifact_is_the_rigs_error_not_a_dropped_attempt(self):
+        for run in (11, 12):
+            attempt_dir(self.root, run, 'ubuntu-26.04', 'on', rows=opened('1.006'))
+        attempt_dir(self.root, 11, 'ubuntu-26.04', 'off', rows=opened('1.010'))
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = eff_check.main(['attempts', self.root])
+        self.assertEqual(code, 2)
+        self.assertIn('run 12 has no artifact for ubuntu-26.04 autotrim off', err.getvalue())
+        os.makedirs(os.path.join(self.root, '13'))                     # a run with no artifact at all
+        attempt_dir(self.root, 12, 'ubuntu-26.04', 'off', rows=opened('1.010'))
         code, _, _ = attempts(self.root)
         self.assertEqual(code, 2)
 

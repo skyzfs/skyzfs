@@ -65,9 +65,13 @@ pin FAIL or a control MISSED (a verdict); 2: the rig's own error.
 
 `attempts` prints `attempt IMAGE AUTOTRIM RUN OUTCOME RATIO_WINDOW
 TAIL_RATIO C1 LOST_CUT_BYTES` for each job and `row IMAGE AUTOTRIM
-COUNTED OPENED RATE MEDIAN N` for each row ('-' where a figure does not
-apply); exit 1 when an attempt is a verdict, 2 on an exit-0 summary it
-cannot read.
+COUNTED OPENED RATE BASELINE N OBSERVED` for each row ('-' where a
+figure does not apply). BASELINE is the median ratio_window of the
+row's opened windows; a row outside this round's baseline (arm with
+autotrim on, §4 item 4) has none, and OBSERVED gives its windows and
+median instead. Exit 1 when an attempt is a verdict; 2 when a run lacks
+a row's artifact (an attempt is never dropped), on an exit-0 summary it
+cannot read, or on any other failure.
 """
 import copy
 import json
@@ -1459,8 +1463,9 @@ def judge_hit(run):
 
 
 def load_store(dirn, at_stop=False):
-    """What a run stopped by a full store before cK leaves: as load_hit, and store.txt. at_stop: the PUT log
-    only up to store.txt's put_lines (the proxy still running)."""
+    """What a run stopped by a full store before cK leaves: as load_hit, and store.txt. at_stop: the proxy
+    still runs, so a half-written last line of the PUT log is left out; otherwise the log is whole and such a
+    line is the rig's error. store_cause reads the PUTs up to store.txt's put_lines, and the 507s in all."""
     s = read_store(dirn)
     path = os.path.join(dirn, 'put-log.tsv')
     try:
@@ -1518,6 +1523,9 @@ def judge_store(run):
 
 
 ATTEMPT_DIR = re.compile(r'^eff-rig-(.+)-autotrim-(on|off)$')
+# Rows that give no baseline number this round, whatever their windows show (docs/skyzfs-m4-t0c-plan.md §4
+# item 4 and §5). The lead lifts it for the next fixed-count round, in which all four rows count under one rule.
+NOT_BASELINE = {('ubuntu-26.04-arm', 'on')}
 
 
 def attempt_of(dirn):
@@ -1551,15 +1559,25 @@ def attempt_of(dirn):
 def attempts(root):
     """ROOT/RUN/eff-rig-IMAGE-autotrim-X/ -> (attempt lines, row lines, exit code). A row counts every attempt
     but a rig error; its rate is opened / counted, its ratio the median ratio_window of its opened windows."""
-    att = []
+    att, have = [], {}
     for run in sorted(os.listdir(root)):
         rd = os.path.join(root, run)
         if not os.path.isdir(rd):
             continue
+        have[run] = set()
         for name in sorted(os.listdir(rd)):
             m = ATTEMPT_DIR.match(name)
             if m and os.path.isdir(os.path.join(rd, name)):
+                have[run].add((m.group(1), m.group(2)))
                 att.append((m.group(1), m.group(2), run) + attempt_of(os.path.join(rd, name)))
+    # Every dispatch runs every row: a job that left no artifact is an attempt the table would drop.
+    every = set().union(*have.values()) if have else set()
+    if not every:
+        raise RigError(f'{root} holds no attempt')
+    for run, rows in sorted(have.items()):
+        for image, autotrim in sorted(every - rows):
+            raise RigError(f'run {run} has no artifact for {image} autotrim {autotrim}: a missing attempt is '
+                           'not dropped')
     by = {}
     for a in att:
         by.setdefault((a[0], a[1]), []).append(a)
@@ -1568,8 +1586,13 @@ def attempts(root):
         counted = [a for a in xs if a[3] != 'rig error']
         ratios = [float(a[4]) for a in counted if a[3] == 'opened']
         med = f'{statistics.median(ratios):.3f}' if ratios else 'NOT MEASURED'
-        rows.append(('row', image, autotrim, len(counted), len(ratios), f'{len(ratios)}/{len(counted)}', med,
-                     len(ratios)))
+        rate = f'{len(ratios)}/{len(counted)}'
+        if (image, autotrim) in NOT_BASELINE:
+            seen = f'observed, not a baseline: {rate} windows' + (f', {med}' if ratios else '')
+            rows.append(('row', image, autotrim, len(counted), len(ratios), rate, 'not a baseline row (§4 item 4)',
+                         '-', seen))
+        else:
+            rows.append(('row', image, autotrim, len(counted), len(ratios), rate, med, len(ratios), '-'))
     code = 1 if any(a[3] == 'verdict' for a in att) else 0
     return [('attempt',) + a for a in att], rows, code
 
@@ -1663,8 +1686,8 @@ def main(argv):
     if len(argv) == 2 and argv[0] == 'attempts':
         try:
             att, rows, code = attempts(argv[1])
-        except RigError as e:
-            print(f'eff_check: rig error: {e}', file=sys.stderr)
+        except Exception as e:      # a crash is the rig's error, never exit 1 (a verdict)
+            print(f'eff_check: rig error: {type(e).__name__}: {e}', file=sys.stderr)
             return 2
         for r in att + rows:
             print('\t'.join(str(x) for x in r))
