@@ -40,6 +40,8 @@ async fn the_conformance_cases_pass_through_every_view() {
         let store = meter.view(MemoryStore::new(), view);
         conformance::exercise_object_store(&store).await;
         conformance::exercise_conditional_store(&store).await;
+        // M4.4: the sizes of the store beneath, not the default's none.
+        conformance::exercise_list_sized(&store, true).await;
         partitioned(&meter.figures());
     }
 }

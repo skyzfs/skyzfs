@@ -132,7 +132,10 @@ fn only_the_versions_with_the_fields_are_read() {
     let mut v29 = bytes[..2016].to_vec();
     v29[..8].copy_from_slice(b"SKYZST29");
     assert_eq!(decode(&v29), Ok(held));
-    assert_eq!((bytes.len(), &bytes[..8]), (2048, &b"SKYZST30"[..]));
+    let mut v30 = bytes[..2048].to_vec();
+    v30[..8].copy_from_slice(b"SKYZST30");
+    assert_eq!(decode(&v30), Ok(held));
+    assert_eq!((bytes.len(), &bytes[..8]), (2328, &b"SKYZST31"[..]));
     assert_eq!(decode(&bytes), Ok(held));
     for magic in [b"SKYZSTA8", b"SKYZSTA9", b"SKYZST10", b"SKYZST23"] {
         let mut old = vec![0u8; 1472];
@@ -140,7 +143,7 @@ fn only_the_versions_with_the_fields_are_read() {
         assert_eq!(decode(&old), Ok(None), "{magic:?}");
     }
     let mut later = bytes.clone();
-    later[..8].copy_from_slice(b"SKYZST31");
+    later[..8].copy_from_slice(b"SKYZST32");
     let mut foreign = bytes.clone();
     foreign[..8].copy_from_slice(b"NOTMINE!");
     let mut short = bytes.clone();

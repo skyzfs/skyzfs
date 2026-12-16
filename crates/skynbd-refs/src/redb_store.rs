@@ -108,6 +108,22 @@ impl RedbRefStore {
                             break;
                         }
                     }
+                    RefOp::MetaNoneUnder { prefix } => {
+                        let mut range = meta
+                            .range((vol.0 .0, prefix.as_str())..=(vol.0 .0, "\u{10FFFF}"))
+                            .map_err(backend)?;
+                        let first = match range.next() {
+                            Some(entry) => Some(entry.map_err(backend)?.0.value().1.to_string()),
+                            None => None,
+                        };
+                        if first.is_some_and(|key| key.starts_with(prefix.as_str())) {
+                            conflict = Some(TxnOutcome::Conflict {
+                                op_index: i,
+                                actual: None,
+                            });
+                            break;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -156,6 +172,7 @@ impl RedbRefStore {
                             RefOp::MetaDelete { key } => {
                                 meta.remove((vol.0 .0, key.as_str())).map_err(backend)?;
                             }
+                            RefOp::MetaNoneUnder { .. } => {}
                         }
                     }
                     TxnOutcome::Committed

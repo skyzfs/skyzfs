@@ -103,6 +103,9 @@ impl<S: ObjectStore> ObjectStore for StepStore<S> {
     ) -> skynbd_store::Result<Vec<(String, Option<u64>)>> {
         self.inner.list_with_mtime(prefix).await
     }
+    async fn list_sized(&self, prefix: &str) -> skynbd_store::Result<Vec<skynbd_store::Listed>> {
+        self.inner.list_sized(prefix).await
+    }
     async fn get_versioned(&self, key: &str) -> skynbd_store::Result<(Bytes, String)> {
         self.inner.get_versioned(key).await
     }

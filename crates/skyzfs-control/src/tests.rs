@@ -1231,3 +1231,24 @@ fn the_socket_is_in_the_volumes_own_run_directory() {
     let gone = socket_path(&run, &top.path().join("gone")).expect_err("no volume");
     assert_eq!(gone.kind(), io::ErrorKind::NotFound);
 }
+
+/// `sweep` (M4.4) takes `force=yes|no` and nothing else, and its line is
+/// read back as it was. Mutants: another word read as yes, the key not
+/// required.
+#[test]
+fn a_sweep_says_whether_it_is_forced() {
+    for force in [true, false] {
+        let request = Request::Sweep(force);
+        assert_eq!(Request::parse(&request.line()), Ok(request));
+    }
+    assert_eq!(Request::parse("sweep force=yes"), Ok(Request::Sweep(true)));
+    for bad in [
+        "sweep",
+        "sweep force=",
+        "sweep force=1",
+        "sweep force=yes force=no",
+        "sweep force=yes running=yes",
+    ] {
+        assert!(Request::parse(bad).is_err(), "`{bad}` parsed");
+    }
+}

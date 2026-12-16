@@ -128,6 +128,18 @@ impl VolumeState {
                         actual: None,
                     });
                 }
+                RefOp::MetaNoneUnder { prefix }
+                    if self
+                        .meta
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|(key, _)| key.starts_with(prefix.as_str())) =>
+                {
+                    return Err(TxnOutcome::Conflict {
+                        op_index: i,
+                        actual: None,
+                    });
+                }
                 _ => {}
             }
         }
@@ -180,6 +192,7 @@ impl VolumeState {
                 RefOp::MetaDelete { key } => {
                     self.meta.remove(key);
                 }
+                RefOp::MetaNoneUnder { .. } => {}
             }
         }
         Ok(events)
@@ -511,6 +524,17 @@ impl<S: ObjectStore> RefStore for ObjectRefStore<S> {
 
     async fn meta_get(&self, vol: VolumeId, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.load(vol).await?.0.meta.get(key).cloned())
+    }
+
+    /// One GET of the refs object: one version.
+    async fn rows(&self, vol: VolumeId) -> Result<crate::Rows> {
+        let rows = self.volume_rows(vol).await?;
+        Ok(crate::Rows {
+            refs: rows.refs,
+            pins: rows.pins,
+            meta: rows.meta,
+            one_version: true,
+        })
     }
 
     async fn meta_list(&self, vol: VolumeId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {

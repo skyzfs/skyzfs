@@ -236,6 +236,40 @@ pub trait Remote {
     /// also comes before the transaction lands, recorded as bounded.
     async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError>;
 
+    /// Sweep the volume's objects (M4.4): roots from one version of the
+    /// refs object as `roots` reads them, with the uploader's own, and
+    /// each DELETE asked of `gate`. Only at rest: the driver calls it
+    /// with no cut under way. By default a remote does not sweep.
+    async fn sweep(
+        &mut self,
+        roots: &crate::gc::Roots,
+        params: &skynbd_engine::sweep::SweepParams,
+        gate: &dyn skynbd_engine::sweep::Gate,
+    ) -> Result<skynbd_engine::sweep::SweepReport, RemoteError> {
+        let _ = (roots, params, gate);
+        Err(RemoteError::Volume("this remote does not sweep".into()))
+    }
+
+    /// Write this instance's base pin row naming `base` in a transaction
+    /// of its own, where it does not name it already (M4.4, design note §5,
+    /// the upgrade window): a `cache` volume made before the build has no
+    /// row until its first commit. By default nothing: a remote that is
+    /// not a `cache` volume's pins no base.
+    async fn pin_base(&mut self, base: CommitHash) -> Result<(), RemoteError> {
+        let _ = base;
+        Ok(())
+    }
+
+    /// Delete this instance's base pin row where there is one and this
+    /// remote pins no base (M4.4, design note §5): a volume that is
+    /// `complete` (promoted by `serve --hydrate`, or left so by a rebase)
+    /// reads no base, and a row left from its days as `cache` would keep
+    /// the old base's closure for good. Another instance's row is not
+    /// touched (B2 of the review of #313). By default nothing.
+    async fn unpin_base(&mut self) -> Result<(), RemoteError> {
+        Ok(())
+    }
+
     /// Drop the writes not committed.
     fn discard(&mut self);
 
@@ -257,6 +291,12 @@ pub struct EngineRemote<S, R> {
     vol: VolumeId,
     cfg: EngineConfig,
     engine: Option<Engine<S, R>>,
+    /// The writer's instance, which keys its base pin row (M4.4:
+    /// [`crate::gc::basepin_key`], [`EngineRemote::with_instance`]).
+    instance: Option<String>,
+    /// Whether each commit writes the instance's base pin row (a `cache`
+    /// volume's, M4.4: [`EngineRemote::with_base_pin`]).
+    base_pin: bool,
 }
 
 impl<S: Clone, R: Clone> EngineRemote<S, R> {
@@ -272,6 +312,8 @@ impl<S: Clone, R: Clone> EngineRemote<S, R> {
             vol,
             cfg,
             engine: None,
+            instance: None,
+            base_pin: false,
         }
     }
 }
@@ -287,6 +329,33 @@ impl<S, R> EngineRemote<S, R> {
         self
     }
 
+    /// The remote of the writer `instance` (the lease's holder): the
+    /// base pin row it writes and lets go is its own,
+    /// [`crate::gc::basepin_key`]`(instance)`, and no other instance's
+    /// (M4.4, B2 of the review of #313). With no instance a remote lets
+    /// no row go.
+    pub fn with_instance(mut self, instance: &str) -> Self {
+        self.instance = Some(instance.to_owned());
+        self
+    }
+
+    /// The remote of a `cache` volume served by the writer `instance`
+    /// (M4.4, design note §5, Q2): each commit's transaction also puts
+    /// the instance's base pin row ([`crate::gc::basepin_key`]), naming
+    /// the commit it went onto, so that the row names head's parent until
+    /// the base advances and head after the next commit; a sweep anywhere
+    /// keeps that commit. Another instance's row is never written.
+    pub fn with_base_pin(self, instance: &str) -> Self {
+        let mut remote = self.with_instance(instance);
+        remote.base_pin = true;
+        remote
+    }
+
+    /// The key of this instance's base pin row, where it has one.
+    fn base_pin_key(&self) -> Option<String> {
+        self.instance.as_deref().map(crate::gc::basepin_key)
+    }
+
     /// The engine, where one is open.
     fn engine(&mut self) -> Result<&mut Engine<S, R>, RemoteError> {
         self.engine
@@ -296,6 +365,46 @@ impl<S, R> EngineRemote<S, R> {
 }
 
 impl<S, R: RefStore> EngineRemote<S, R> {
+    /// Remove the reader pin rows expired past `roots`' margin at the
+    /// sweep's `reference` (the store's clock), each only where it is
+    /// still as read (a compare of the row onto itself, then its delete,
+    /// in one transaction), so that a reader that renewed meanwhile keeps
+    /// its row (non-blocking 2 of the review of #313). The sweep ignores
+    /// such a row already, and its reader's deadline is past; a reader
+    /// killed mid-read no longer leaves its row for good, nor blocks
+    /// `delete --clone`. Best effort: a row that cannot be read or
+    /// removed now is left for the next sweep.
+    async fn drop_expired_readers(&self, roots: &crate::gc::Roots, reference: u64) {
+        if roots.plants.has(crate::gc::GcPlants::READER_NEVER_EXPIRES) {
+            return;
+        }
+        let Ok(rows) = self
+            .refs
+            .meta_list(self.vol, crate::gc::READER_PREFIX)
+            .await
+        else {
+            return;
+        };
+        for (key, value) in rows {
+            let Some(row) = crate::gc::ReaderRow::decode(&value) else {
+                continue;
+            };
+            if !row.expired(reference, roots.margin_ms) {
+                continue;
+            }
+            let ops = vec![
+                RefOp::MetaCas {
+                    key: key.clone(),
+                    expected: Some(value.clone()),
+                    value,
+                },
+                RefOp::MetaDelete { key },
+            ];
+            // A conflict: the row moved (renewed), and stays.
+            let _ = self.refs.transact(self.vol, ops).await;
+        }
+    }
+
     /// The holders of the pins on `ref_name` (`snap/<name>`) that hold
     /// `commit`: every pin but one whose row records another commit
     /// ([`Remote::retire`]).
@@ -389,16 +498,26 @@ where
         expected: Option<Vec<u8>>,
         token: Option<Token>,
     ) -> Result<Landed, RemoteError> {
+        let base_pin = self.base_pin.then(|| self.base_pin_key()).flatten();
         let engine = self.engine()?;
         engine.set_group(Some(cut.group));
+        // The base this commit goes onto: head as the engine sits on it.
+        let onto = engine.head_commit_hash();
         // The row names the commit it lands with: the engine knows the
         // commit's hash before the swap, and builds the ops from it (F1).
         let ops = move |commit: CommitHash| {
-            vec![RefOp::MetaCas {
+            let mut ops = vec![RefOp::MetaCas {
                 key: ROW_KEY.into(),
                 expected,
                 value: row::encode_with(&cut, &commit, token.as_ref()),
-            }]
+            }];
+            if let Some(key) = base_pin {
+                ops.push(RefOp::MetaPut {
+                    key,
+                    value: crate::gc::encode_basepin(&onto),
+                });
+            }
+            ops
         };
         let commit = engine.commit_naming(CommitKind::Flush, ops).await?;
         // The engine's head is the commit now: its parent is the head the
@@ -505,6 +624,76 @@ where
             }
         }
         Err(RemoteError::Conflict)
+    }
+
+    async fn sweep(
+        &mut self,
+        roots: &crate::gc::Roots,
+        params: &skynbd_engine::sweep::SweepParams,
+        gate: &dyn skynbd_engine::sweep::Gate,
+    ) -> Result<skynbd_engine::sweep::SweepReport, RemoteError> {
+        if self.engine.is_none() {
+            self.observe().await?;
+        }
+        // This daemon's own base pin row is not reported as another's.
+        let own;
+        let roots = match (&roots.instance, &self.instance) {
+            (None, Some(instance)) => {
+                own = crate::gc::Roots {
+                    instance: Some(instance.clone()),
+                    ..roots.clone()
+                };
+                &own
+            }
+            _ => roots,
+        };
+        let engine = self.engine()?;
+        let report = engine.sweep(roots, params, gate).await?;
+        if report.ended == Some(skynbd_engine::sweep::SweepEnd::Done) {
+            if let Some(reference) = report.reference_ms {
+                self.drop_expired_readers(roots, reference).await;
+            }
+        }
+        Ok(report)
+    }
+
+    async fn pin_base(&mut self, base: CommitHash) -> Result<(), RemoteError> {
+        let Some(key) = self.base_pin_key().filter(|_| self.base_pin) else {
+            return Ok(());
+        };
+        let current = self.refs.meta_get(self.vol, &key).await?;
+        if current.as_deref().and_then(crate::gc::decode_basepin) == Some(base) {
+            return Ok(());
+        }
+        let ops = vec![RefOp::MetaPut {
+            key,
+            value: crate::gc::encode_basepin(&base),
+        }];
+        match self.refs.transact(self.vol, ops).await? {
+            skynbd_refs::TxnOutcome::Committed => Ok(()),
+            skynbd_refs::TxnOutcome::Conflict { .. } => Err(RemoteError::Conflict),
+        }
+    }
+
+    async fn unpin_base(&mut self) -> Result<(), RemoteError> {
+        if self.base_pin {
+            return Ok(());
+        }
+        let Some(key) = self.base_pin_key() else {
+            return Ok(());
+        };
+        if self.refs.meta_get(self.vol, &key).await?.is_none() {
+            return Ok(());
+        }
+        // The row is keyed by this writer's instance, and only this
+        // instance writes it: the delete takes no other instance's row,
+        // which keeps the base that instance reads (B2 of the review of
+        // #313).
+        let ops = vec![RefOp::MetaDelete { key }];
+        match self.refs.transact(self.vol, ops).await? {
+            skynbd_refs::TxnOutcome::Committed => Ok(()),
+            skynbd_refs::TxnOutcome::Conflict { .. } => Err(RemoteError::Conflict),
+        }
     }
 
     fn discard(&mut self) {

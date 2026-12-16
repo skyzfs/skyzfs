@@ -852,14 +852,15 @@ fn dry_run(
                 ),
                 if ancestor.from_base == 0 {
                     "head descends from the old base: the other writer's commits stay head's \
-                     ancestors, reachable by hash and snapshot"
+                     ancestors; a sweep keeps those a snapshot or a pin names and collects \
+                     the rest"
                         .to_string()
                 } else {
                     format!(
                         "head does not descend from the old base: the other writer's commits \
                          stay head's ancestors, and this volume's {} commits after the fork \
-                         leave head's chain, reachable by hash and snapshot only, until \
-                         garbage collection",
+                         leave head's chain: a sweep keeps those a snapshot or a pin names \
+                         and collects the rest",
                         ancestor.from_base
                     )
                 },
@@ -868,8 +869,8 @@ fn dry_run(
                 format!("none within {CHAIN_LIMIT} commits of each"),
                 format!(
                     "no common ancestor of head and the old base {} found: this volume's \
-                     commits leave head's chain, reachable by hash and snapshot only, until \
-                     garbage collection",
+                     commits leave head's chain: a sweep keeps those a snapshot or a pin \
+                     names and collects the rest",
                     hex(&keep.old_base)
                 ),
             ),
