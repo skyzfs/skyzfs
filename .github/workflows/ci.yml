@@ -87,6 +87,7 @@ jobs:
       - run: bash tests/kernel/test_clone_record.sh
       - run: bash tests/kernel/test_cache_under_record.sh
       - run: bash tests/kernel/test_bound_record.sh
+      - run: bash tests/kernel/test_eff_record.sh
       # The cut rig's reference and check, and the recorded pools in
       # tests/fixtures/pools that the daemon's tests read: no kernel.
       - run: python3 tests/kernel/test_dsync_writer.py
@@ -110,6 +111,10 @@ jobs:
       - run: python3 tests/kernel/test_reguid_check.py
       - run: python3 tests/kernel/test_agent_bound_check.py
       - run: python3 tests/kernel/test_powercut_check.py
+      # The efficiency harness's proxy and judge (M4.T0b).
+      - run: python3 tests/kernel/test_put_count.py
+      - run: python3 tests/kernel/test_eff_check.py
+      - run: python3 tests/kernel/test_churn.py
       # The M3.8a probes' helpers and judge (tests/obs: no rig starts on them).
       - run: python3 tests/obs/test_m38a_probe.py
       - run: python3 tests/bench/test_skz_time.py
