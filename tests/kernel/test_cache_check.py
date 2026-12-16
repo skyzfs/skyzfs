@@ -920,5 +920,62 @@ class Report(unittest.TestCase):
         self.assertEqual(cc.COURSES['cswap'], 'swap:1')
 
 
+class StartFoundAbandoned(unittest.TestCase):
+    """swap:1 may also find (1, 0) when the cut held at the kill was abandoned at the copy bound (design §5.2,
+    "The copies have a bound, and at the bound the cut goes, not the writes", and D7): #313's cache rig on
+    ubuntu-26.04, run 49762921584 attempt 1, cswap: advanced 39, uploaded 38, found 0, cuts_abandoned 2, no
+    mismatch, no cut lost, no commit gone. A deliberate loosening, and only that far."""
+
+    CLEAN = {'cuts_abandoned': '2', 'upload_mismatches': '0', 'upload_cuts_lost': '0', 'upload_committed_gone': '0'}
+
+    def judge(self, point, adv, found, **end):
+        f = facts(point)
+        f['end'].update(upload_bases_advanced=adv, upload_found_committed=found, **end)
+        return {k: (v, d) for k, v, d in cc.judge_course(f)}['start_found']
+
+    def test_abandoned_with_no_loss_passes_and_says_its_path(self):
+        v, d = self.judge('swap:1', '4', '0', **self.CLEAN)
+        self.assertEqual(v, 'ok', d)
+        self.assertIn('the abandoned path', d)
+        self.assertIn('cuts_abandoned 2', d)
+        self.assertIn('design §5.2', d)
+
+    def test_none_abandoned_stays_failed(self):
+        for abandoned in ('0', None):
+            end = dict(self.CLEAN, cuts_abandoned=abandoned)
+            if abandoned is None:
+                del end['cuts_abandoned']
+            v, d = self.judge('swap:1', '4', '0', **end)
+            self.assertEqual(v, 'FAILED', (abandoned, d))
+
+    def test_a_loss_counter_above_0_or_unsaid_stays_failed(self):
+        for key in ('upload_mismatches', 'upload_cuts_lost', 'upload_committed_gone'):
+            v, d = self.judge('swap:1', '4', '0', **dict(self.CLEAN, **{key: '1'}))
+            self.assertEqual(v, 'FAILED', (key, d))
+            self.assertIn(f'{key} 1', d)
+            f = facts('swap:1')
+            f['end'].update(upload_bases_advanced='4', upload_found_committed='0', **self.CLEAN)
+            del f['end'][key]
+            self.assertEqual(verdicts(cc.judge_course(f))['start_found'], 'FAILED', key)
+
+    def test_one_one_still_passes_and_says_its_path(self):
+        for end in ({}, self.CLEAN):
+            v, d = self.judge('swap:1', '4', '1', **end)
+            self.assertEqual(v, 'ok', d)
+            self.assertIn('found the commit through the pending record', d)
+
+    def test_every_other_pair_at_swap_1_still_fails(self):
+        for adv, found in (('3', '0'), ('3', '1'), ('5', '0'), ('5', '1'), ('4', '2')):
+            v, d = self.judge('swap:1', adv, found, **self.CLEAN)
+            self.assertEqual(v, 'FAILED', (adv, found, d))
+
+    def test_other_points_are_unchanged(self):
+        self.assertEqual(cc.START_FOUND, {'put:1': {(0, 0)}, 'pending:1': {(0, 0)}, 'swap:1': {(1, 1)},
+                                          'advance:1': {(0, 1)}, 'kill': {(0, 0), (1, 1), (0, 1)}})
+        for point in ('put:1', 'pending:1', 'advance:1', 'kill'):
+            v, d = self.judge(point, '4', '0', **self.CLEAN)
+            self.assertEqual(v, 'FAILED', (point, d))
+
+
 if __name__ == '__main__':
     unittest.main()

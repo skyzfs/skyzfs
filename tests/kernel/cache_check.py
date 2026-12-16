@@ -43,7 +43,13 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   from its status at the end (upload_bases_advanced A, uploaded U,
   upload_found_committed F). put:1 and pending:1: A = U, F = 0 (the cut
   is uploaded again). swap:1: A = U + 1, F = 1 (the pending record
-  names the commit, and the start's check advances the base).
+  names the commit, and the start's check advances the base), or
+  A = U + 1, F = 0 only when serve 3 abandoned a cut (cuts_abandoned
+  above 0) and lost nothing (upload_mismatches, upload_cuts_lost and
+  upload_committed_gone each said and 0): the cut held at the kill was
+  abandoned at the copy bound, as design §5.2 allows ("The copies have a
+  bound, and at the bound the cut goes, not the writes", D7). The line
+  says which path the start took.
   advance:1: A = U, F = 1 (the advanced base was written: the start
   opens on it). ckill: one of those three, (A - U, F) in {(0, 0),
   (1, 1), (0, 1)}, as the rig's kill lands before a swap, between a swap
@@ -509,6 +515,26 @@ HOOK_LINES = {'put:1': re.compile(r'after segment PUT 1 landed'),
 # advance, or after the advance: one of the three (N6 of the review).
 START_FOUND = {'put:1': {(0, 0)}, 'pending:1': {(0, 0)}, 'swap:1': {(1, 1)}, 'advance:1': {(0, 1)},
                'kill': {(0, 0), (1, 1), (0, 1)}}
+# A deliberate loosening, at swap:1 alone: (1, 0) when serve 3 abandoned
+# the cut held at the kill at the copy bound and lost nothing. Design
+# §5.2: "The copies have a bound, and at the bound the cut goes, not the
+# writes" (D7): the cut being uploaded is abandoned, its map goes to the
+# next cut, and the start then advances the base without finding the
+# commit through the pending record. It depends on the load: #313's run
+# 49762921584 (attempt 1, cswap on ubuntu-26.04) found (1, 0) with
+# cuts_abandoned 2 and every loss counter 0; its rerun found (1, 1).
+ABANDONED_AT = {'swap:1': (1, 0)}
+NO_LOSS = ('upload_mismatches', 'upload_cuts_lost', 'upload_committed_gone')
+
+
+def abandoned_path(st):
+    """serve 3's status -> (whether the abandoned path holds, its words)."""
+    ab = num(st, 'cuts_abandoned')
+    loss = {k: num(st, k) for k in NO_LOSS}
+    ok = ab is not None and ab > 0 and all(v == 0 for v in loss.values())
+    words = f'cuts_abandoned {st.get("cuts_abandoned", "(not said)")}, ' + ', '.join(
+        f'{k} {st.get(k, "(not said)")}' for k in NO_LOSS)
+    return ok, words
 
 
 def judge_start_found(point, st):
@@ -519,10 +545,18 @@ def judge_start_found(point, st):
     if None in (adv, up, found):
         return 'start_found', 'FAILED', f'serve 3\'s status does not say: {seen}'
     want = START_FOUND[point]
-    ok = (adv - up, found) in want
+    pair = (adv - up, found)
+    ok = pair in want
+    path = ' (found the commit through the pending record)' if ok and pair == (1, 1) else ''
+    if not ok and ABANDONED_AT.get(point) == pair:
+        ok, words = abandoned_path(st)
+        path = (f' (the abandoned path: the cut held at the kill was abandoned at the copy bound, design §5.2 and '
+                f'D7; {words})' if ok else f' (not the abandoned path: {words})')
     return ('start_found', 'ok' if ok else 'FAILED',
-            f'{seen}: advanced less uploaded {adv - up}, found {found}'
+            f'{seen}: advanced less uploaded {adv - up}, found {found}' + path
             + ('' if ok else f'; at {point} the start must find one of {sorted(want)}'
+               + (f', or {ABANDONED_AT[point]} with a cut abandoned and nothing lost' if point in ABANDONED_AT
+                  else '')
                + (' (the advance was not written: the start recovered through the pending record)'
                   if point == 'advance:1' and (adv - up, found) == (1, 1) else '')))
 
