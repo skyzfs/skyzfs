@@ -1154,7 +1154,7 @@ pub struct Publishes {
     /// How the uploader sweeps the volume's objects (M4.4); `None` where
     /// it does not.
     pub sweeps: Option<skyzfs_upload::Sweeps>,
-    /// Whether each commit writes the volume's base pin row: a `cache`
+    /// Whether each commit writes the holder's base pin row: a `cache`
     /// volume's (M4.4, `EngineRemote::with_base_pin`).
     pub base_pin: bool,
 }
@@ -1171,8 +1171,9 @@ pub fn publish_ended_said(name: &str, progress: &Progress) -> String {
 /// [`maker`], the publishes and retires through `publish` (the
 /// objects and refs of the publish view, M4.1) and the engine through
 /// `cut`, each refs object acting as `holder` under the epoch; each
-/// commit writing the volume's base pin row where `base_pin` (a `cache`
-/// volume's, M4.4).
+/// commit writing the holder's base pin row where `base_pin` (a `cache`
+/// volume's, M4.4), and a `complete` volume letting only the holder's row
+/// go.
 pub fn maker_publishing<S, F>(
     cut: (S, F),
     publish: (S, F),
@@ -1191,10 +1192,11 @@ where
         let remote =
             EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
                 .publishing_through(publish_objects.clone(), Arc::new(publishing));
+        // The base pin row is the holder's own (B2 of the review of #313).
         if base_pin {
-            remote.with_base_pin()
+            remote.with_base_pin(&holder)
         } else {
-            remote
+            remote.with_instance(&holder)
         }
     }
 }

@@ -891,7 +891,10 @@ pub fn delete_clone(
             Exit::Done,
             &format!(
                 "nothing to delete: no head, row, superblock, clone base or pin of the clone \
-                 {remote}, of {source}, is left in object storage"
+                 {remote}, of {source}, is left in object storage{}",
+                deleted
+                    .stray_said()
+                    .map_or_else(String::new, |stray| format!("; {stray}"))
             ),
             "",
         ),

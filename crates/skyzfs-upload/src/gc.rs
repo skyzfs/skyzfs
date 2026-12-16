@@ -69,11 +69,13 @@ pub const READER_VERSION: u16 = 1;
 /// The most commits one reader's pin holds.
 pub const READER_COMMITS_MAX: usize = 8;
 
-/// The base pin row of the volume `vol`, in its own refs object: one per
-/// volume, named by the volume, so that a copy of the volume served
-/// elsewhere under the same name writes the same row.
-pub fn basepin_key(vol: VolumeId) -> String {
-    format!("{BASEPIN_PREFIX}{vol}")
+/// The base pin row of the writer `instance` (the lease's holder that
+/// serves this copy of the volume), in the volume's own refs object: one
+/// per instance, so that another writer of the volume (a second `cache`
+/// copy, or a `complete` one) never overwrites or deletes this one's
+/// row (B2 of the review of #313). Every instance's row is a root.
+pub fn basepin_key(instance: &str) -> String {
+    format!("{BASEPIN_PREFIX}{instance}")
 }
 
 /// A base pin's row (version 1, little endian): bytes 0..2 the version,
@@ -261,11 +263,12 @@ impl RootPolicy for Roots {
                     set.stray.push(format!("pin {rest}"));
                 }
             }
-            // 4. Base pins.
-            if key.starts_with(BASEPIN_PREFIX) {
+            // 4. Base pins, every instance's; one whose commit is gone
+            // keeps nothing and is stray.
+            if let Some(instance) = key.strip_prefix(BASEPIN_PREFIX) {
                 match decode_basepin(value) {
                     Some(c) if !self.plants.has(GcPlants::BASEPIN_NOT_ROOTED) => {
-                        set.commits.push(c);
+                        set.if_present.push((c, format!("base pin {instance}")));
                     }
                     Some(_) => {}
                     None => refuse(&mut set, format!("the base pin row {key} cannot be read")),

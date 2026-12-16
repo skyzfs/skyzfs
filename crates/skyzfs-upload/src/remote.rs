@@ -242,8 +242,8 @@ pub trait Remote {
         Err(RemoteError::Volume("this remote does not sweep".into()))
     }
 
-    /// Write the volume's base pin row naming `base` in a transaction of
-    /// its own, where it does not name it already (M4.4, design note §5,
+    /// Write this instance's base pin row naming `base` in a transaction
+    /// of its own, where it does not name it already (M4.4, design note §5,
     /// the upgrade window): a `cache` volume made before the build has no
     /// row until its first commit. By default nothing: a remote that is
     /// not a `cache` volume's pins no base.
@@ -252,11 +252,12 @@ pub trait Remote {
         Ok(())
     }
 
-    /// Delete the volume's base pin row where there is one and this
+    /// Delete this instance's base pin row where there is one and this
     /// remote pins no base (M4.4, design note §5): a volume that is
     /// `complete` (promoted by `serve --hydrate`, or left so by a rebase)
     /// reads no base, and a row left from its days as `cache` would keep
-    /// the old base's closure for good. By default nothing.
+    /// the old base's closure for good. Another instance's row is not
+    /// touched (B2 of the review of #313). By default nothing.
     async fn unpin_base(&mut self) -> Result<(), RemoteError> {
         Ok(())
     }
@@ -282,7 +283,10 @@ pub struct EngineRemote<S, R> {
     vol: VolumeId,
     cfg: EngineConfig,
     engine: Option<Engine<S, R>>,
-    /// Whether each commit writes the volume's base pin row (a `cache`
+    /// The writer's instance, which keys its base pin row (M4.4:
+    /// [`crate::gc::basepin_key`], [`EngineRemote::with_instance`]).
+    instance: Option<String>,
+    /// Whether each commit writes the instance's base pin row (a `cache`
     /// volume's, M4.4: [`EngineRemote::with_base_pin`]).
     base_pin: bool,
 }
@@ -300,6 +304,7 @@ impl<S: Clone, R: Clone> EngineRemote<S, R> {
             vol,
             cfg,
             engine: None,
+            instance: None,
             base_pin: false,
         }
     }
@@ -316,14 +321,31 @@ impl<S, R> EngineRemote<S, R> {
         self
     }
 
-    /// The remote of a `cache` volume (M4.4, design note §5, Q2): each
-    /// commit's transaction also puts the volume's base pin row
-    /// ([`crate::gc::basepin_key`]), naming the commit it went onto, so
-    /// that the row names head's parent until the base advances and
-    /// head after the next commit; a sweep anywhere keeps that commit.
-    pub fn with_base_pin(mut self) -> Self {
-        self.base_pin = true;
+    /// The remote of the writer `instance` (the lease's holder): the
+    /// base pin row it writes and lets go is its own,
+    /// [`crate::gc::basepin_key`]`(instance)`, and no other instance's
+    /// (M4.4, B2 of the review of #313). With no instance a remote lets
+    /// no row go.
+    pub fn with_instance(mut self, instance: &str) -> Self {
+        self.instance = Some(instance.to_owned());
         self
+    }
+
+    /// The remote of a `cache` volume served by the writer `instance`
+    /// (M4.4, design note §5, Q2): each commit's transaction also puts
+    /// the instance's base pin row ([`crate::gc::basepin_key`]), naming
+    /// the commit it went onto, so that the row names head's parent until
+    /// the base advances and head after the next commit; a sweep anywhere
+    /// keeps that commit. Another instance's row is never written.
+    pub fn with_base_pin(self, instance: &str) -> Self {
+        let mut remote = self.with_instance(instance);
+        remote.base_pin = true;
+        remote
+    }
+
+    /// The key of this instance's base pin row, where it has one.
+    fn base_pin_key(&self) -> Option<String> {
+        self.instance.as_deref().map(crate::gc::basepin_key)
     }
 
     /// The engine, where one is open.
@@ -428,7 +450,7 @@ where
         expected: Option<Vec<u8>>,
         token: Option<Token>,
     ) -> Result<Landed, RemoteError> {
-        let base_pin = self.base_pin.then(|| crate::gc::basepin_key(self.vol));
+        let base_pin = self.base_pin.then(|| self.base_pin_key()).flatten();
         let engine = self.engine()?;
         engine.set_group(Some(cut.group));
         // The base this commit goes onto: head as the engine sits on it.
@@ -570,10 +592,9 @@ where
     }
 
     async fn pin_base(&mut self, base: CommitHash) -> Result<(), RemoteError> {
-        if !self.base_pin {
+        let Some(key) = self.base_pin_key().filter(|_| self.base_pin) else {
             return Ok(());
-        }
-        let key = crate::gc::basepin_key(self.vol);
+        };
         let current = self.refs.meta_get(self.vol, &key).await?;
         if current.as_deref().and_then(crate::gc::decode_basepin) == Some(base) {
             return Ok(());
@@ -592,12 +613,16 @@ where
         if self.base_pin {
             return Ok(());
         }
-        let key = crate::gc::basepin_key(self.vol);
+        let Some(key) = self.base_pin_key() else {
+            return Ok(());
+        };
         if self.refs.meta_get(self.vol, &key).await?.is_none() {
             return Ok(());
         }
-        // The row is keyed by this volume, and only the volume's lease
-        // holder writes it: a delete by key takes nothing another wrote.
+        // The row is keyed by this writer's instance, and only this
+        // instance writes it: the delete takes no other instance's row,
+        // which keeps the base that instance reads (B2 of the review of
+        // #313).
         let ops = vec![RefOp::MetaDelete { key }];
         match self.refs.transact(self.vol, ops).await? {
             skynbd_refs::TxnOutcome::Committed => Ok(()),

@@ -150,6 +150,11 @@ pub struct RootSet {
     /// Commits whose closures are live and whose parents' are too, where
     /// the parent is still in the store (head, §3 root 1).
     pub with_parent: Vec<CommitHash>,
+    /// Commits whose closures are live where the commit object is still
+    /// in the store, each with the words that name it; one whose object
+    /// is gone keeps nothing and is reported in the report's `stray` (a
+    /// base pin row another instance left on a clone that was deleted).
+    pub if_present: Vec<(CommitHash, String)>,
     /// Keys kept as they are (the manifests of live snapshots and of
     /// pending publishes).
     pub keys: Vec<String>,
@@ -715,6 +720,23 @@ async fn mark<S: ObjectStore, R: RefStore>(
         m.commit(c).await?;
         walked += 1;
     }
+    let mut stray = roots.stray;
+    for (c, what) in &roots.if_present {
+        let missed = m.missing.len();
+        match m.commit(c).await {
+            // fsck's probe records a missing commit object rather than
+            // fail: here it is stray, not missing.
+            Ok(None) if m.missing.len() == missed + 1 && names_commit(&m.missing[missed], c) => {
+                m.missing.pop();
+                stray.push(format!("{what}: its commit is gone"));
+            }
+            Ok(_) => walked += 1,
+            Err(EngineError::Store(StoreError::NotFound(k))) if names_commit(&k, c) => {
+                stray.push(format!("{what}: its commit is gone"));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     for c in &roots.with_parent {
         walked += 1;
         // The parent is taken from the mark's record, not from what this
@@ -773,9 +795,17 @@ async fn mark<S: ObjectStore, R: RefStore>(
         young,
         gets: m.gets,
         live_bytes,
-        stray: roots.stray,
+        stray,
         missing: m.missing,
     })
+}
+
+/// Whether the key `key` a lookup missed is the commit object of `hash`
+/// (under any volume of the clone base chain), not an object it reaches.
+fn names_commit(key: &str, hash: &CommitHash) -> bool {
+    let own = keys::commit(VolumeId(ulid::Ulid::nil()), hash);
+    let tail = own.rsplit_once('/').map_or(own.as_str(), |(_, t)| t);
+    key.contains("/commit/") && key.rsplit_once('/').is_some_and(|(_, t)| t == tail)
 }
 
 fn parse_hash(hex: &str) -> Option<CommitHash> {

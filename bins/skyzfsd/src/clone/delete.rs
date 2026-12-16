@@ -7,8 +7,10 @@
 //! clone base, its commits and segments, its lease row where it was
 //! served, and the pin `clone:<name>` on a snapshot of its source with
 //! that pin's row ([`super::pin_holder`], `skyzfs_upload::publish::pin_row_key`).
-//! The delete takes away the head with the row and the clone's base pin
-//! row where it is a `cache` volume's (`skyzfs/basepin/`, M4.4), the
+//! The delete takes away the head with the row and the clone's own base
+//! pin row where it is a `cache` volume's (`skyzfs/basepin/<holder>`,
+//! M4.4: the row of the instance that last held the clone's lease; other
+//! instances' rows are left and said as stray, B2 of the review of #313), the
 //! superblock, the clone base, every other object under the clone's
 //! prefix but its refs object, top-down (`snap/` and
 //! `skyzfs/manifest/`, `commit/`, `node/`, `seg/`, then the rest: M4.4,
@@ -83,7 +85,7 @@
 //!   off; a clone writes its pin before its superblock, and this delete
 //!   lets its pins go after its superblock).
 //! - A clone with refs other than its head or meta rows other than the
-//!   row of its last upload and its own base pin row: snapshots of the clone published (whose
+//!   row of its last upload and base pin rows: snapshots of the clone published (whose
 //!   own clones would read through them), or rows this version does not
 //!   know. The conservative reading where the design is silent: the
 //!   delete takes away only what it knows a clone has.
@@ -194,12 +196,35 @@ pub struct Deleted {
     /// The snapshots of the source whose pin `clone:<name>` was let go,
     /// with its row, in the order of their names.
     pub pins: Vec<String>,
+    /// The instances whose base pin rows are left on the clone: not the
+    /// delete's own (the instance that last held the clone's lease), and
+    /// so not taken (B2 of the review of #313); stray, said (Q7).
+    pub stray: Vec<String>,
 }
 
 impl Deleted {
-    /// Nothing was there to take away.
+    /// Nothing was there to take away (other instances' base pin rows
+    /// left aside: the delete does not take them).
     pub fn nothing(&self) -> bool {
-        *self == Deleted::default()
+        Deleted {
+            stray: Vec::new(),
+            ..self.clone()
+        } == Deleted::default()
+    }
+
+    /// The other instances' base pin rows left, in words, where there are
+    /// any: "the base pin row of another instance, b, is left: stray".
+    pub fn stray_said(&self) -> Option<String> {
+        match self.stray.as_slice() {
+            [] => None,
+            [one] => Some(format!(
+                "the base pin row of another instance, {one}, is left: stray"
+            )),
+            more => Some(format!(
+                "the base pin rows of other instances, {}, are left: stray",
+                more.join(", ")
+            )),
+        }
     }
 
     /// What was taken away, in words: "its head, ..., and its pins on
@@ -237,10 +262,14 @@ impl Deleted {
                 more.join(", ")
             )),
         }
-        match parts.as_slice() {
+        let said = match parts.as_slice() {
             [] => "nothing".to_owned(),
             [one] => one.clone(),
             [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        match self.stray_said() {
+            Some(stray) => format!("{said}; {stray}"),
+            None => said,
         }
     }
 }
@@ -322,11 +351,20 @@ where
         .meta_list(vol, "")
         .await
         .map_err(|e| failed("its rows", &e))?;
-    let base_pin_key = skyzfs_upload::gc::basepin_key(vol);
+    // The clone's own base pin row is the instance's that last held its
+    // lease (B2 of the review of #313): a lease the delete holds already
+    // (a delete cut off) names no instance, and every row is another's.
+    let own = lease
+        .as_ref()
+        .filter(|lease| lease.holder != HOLDER)
+        .map(|lease| skyzfs_upload::gc::basepin_key(&lease.holder));
+    let base_pin_key = own.unwrap_or_default();
     let unknown: Vec<&str> = rows
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| *key != skyzfs_upload::ROW_KEY && *key != base_pin_key)
+        .filter(|key| {
+            *key != skyzfs_upload::ROW_KEY && !key.starts_with(skyzfs_upload::gc::BASEPIN_PREFIX)
+        })
         .collect();
     if !unknown.is_empty() {
         return Err(refused(format!(
@@ -336,6 +374,13 @@ where
     }
     let row = rows.iter().any(|(key, _)| key == skyzfs_upload::ROW_KEY);
     let base_pin = rows.iter().any(|(key, _)| *key == base_pin_key);
+    // Other instances' rows are left and said: stray (Q7).
+    let stray: Vec<String> = rows
+        .iter()
+        .filter(|(key, _)| *key != base_pin_key)
+        .filter_map(|(key, _)| key.strip_prefix(skyzfs_upload::gc::BASEPIN_PREFIX))
+        .map(str::to_owned)
+        .collect();
     let head = refs
         .get(vol, "head")
         .await
@@ -386,7 +431,10 @@ where
         None => {}
     }
 
-    let mut deleted = Deleted::default();
+    let mut deleted = Deleted {
+        stray,
+        ..Deleted::default()
+    };
     let cut = |deleted: &Deleted, what: &str, e: &dyn std::fmt::Display| {
         NotDeleted::Failed(format!(
             "{named}: deleting {what}: {e}. Deleted before: {}. The same command deletes the \
@@ -431,12 +479,20 @@ where
         }
     };
     if head.is_some() || row || base_pin {
-        let (row_gone, pin_gone) = head_and_row(refs, vol, head, (row, base_pin), held, &named)
-            .await
-            .map_err(|e| match e {
-                HeadNotDeleted::Moved(why) => NotDeleted::InUse(why),
-                HeadNotDeleted::Failed(e) => cut(&deleted, "its head", &e),
-            })?;
+        let (row_gone, pin_gone) = head_and_row(
+            refs,
+            vol,
+            head,
+            (row, base_pin),
+            &base_pin_key,
+            held,
+            &named,
+        )
+        .await
+        .map_err(|e| match e {
+            HeadNotDeleted::Moved(why) => NotDeleted::InUse(why),
+            HeadNotDeleted::Failed(e) => cut(&deleted, "its head", &e),
+        })?;
         deleted.head = head.is_some();
         deleted.row = row_gone;
         deleted.base_pin = pin_gone;
@@ -527,8 +583,8 @@ enum HeadNotDeleted {
 }
 
 /// Delete the head `head` of `vol` (`named` in words) and, where
-/// `rows.0`, the row of its last upload, and where `rows.1` its base pin
-/// row, in one transaction: fenced by the lease
+/// `rows.0`, the row of its last upload, and where `rows.1` its own base
+/// pin row (`pin_key`), in one transaction: fenced by the lease
 /// where the delete holds it (`held`, its epoch), so that it lands only
 /// while no daemon has taken the lease from the delete. A conflict is
 /// read again: where the head is gone already (the transaction landed,
@@ -540,10 +596,10 @@ async fn head_and_row<R: RefStore>(
     vol: VolumeId,
     head: Option<skynbd_refs::RefValue>,
     rows: (bool, bool),
+    pin_key: &str,
     held: Option<u64>,
     named: &str,
 ) -> Result<(bool, bool), HeadNotDeleted> {
-    let pin_key = skyzfs_upload::gc::basepin_key(vol);
     let (mut head, (mut row, mut pin)) = (head, rows);
     let mut gone = (false, false);
     for _ in 0..2 {
@@ -562,7 +618,7 @@ async fn head_and_row<R: RefStore>(
         }
         if pin {
             ops.push(RefOp::MetaDelete {
-                key: pin_key.clone(),
+                key: pin_key.to_owned(),
             });
         }
         if ops.is_empty() {
