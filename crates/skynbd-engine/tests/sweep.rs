@@ -138,16 +138,30 @@ impl ObjectStore for Clocked {
 type Store = FaultStore<Clocked>;
 type Refs = Arc<ObjectRefStore<Store>>;
 
+/// The margin past a reader row's expiry before the test's policy ignores
+/// it, ms of the store's clock.
+const READER_MARGIN_MS: u64 = 15_000;
+
+/// A reader row `reader/<n>`: the commit it holds, then its expiry in ms
+/// of the store's clock (little endian).
+fn reader_row(commit: &CommitHash, expires_ms: u64) -> Vec<u8> {
+    let mut row = commit.to_vec();
+    row.extend_from_slice(&expires_ms.to_le_bytes());
+    row
+}
+
 /// The test's root policy: every ref, head with its parent; meta rows
-/// `root/<n>` (a commit), `keep/<n>` (a key); rowless pins of clones as
-/// clone pins, and any other rowless pin refuses.
+/// `root/<n>` (a commit), `keep/<n>` (a key), `reader/<n>` (a commit
+/// until its expiry and [`READER_MARGIN_MS`] are past at the reference);
+/// rowless pins of clones as clone pins, and any other rowless pin
+/// refuses.
 #[derive(Default)]
 struct Policy {
     in_process: Vec<CommitHash>,
 }
 
 impl RootPolicy for Policy {
-    fn roots(&self, _vol: VolumeId, rows: &Rows, _reference_ms: u64) -> RootSet {
+    fn roots(&self, _vol: VolumeId, rows: &Rows, reference_ms: u64) -> RootSet {
         let mut set = RootSet::default();
         let names: Vec<&str> = rows.refs.iter().map(|(n, _)| n.as_str()).collect();
         for (name, value) in &rows.refs {
@@ -165,6 +179,16 @@ impl RootPolicy for Policy {
             }
             if key.starts_with("keep/") {
                 set.keys.push(String::from_utf8_lossy(value).into_owned());
+            }
+            if key.starts_with("reader/") {
+                let mut c = [0u8; 32];
+                c.copy_from_slice(&value[..32]);
+                let mut expiry = [0u8; 8];
+                expiry.copy_from_slice(&value[32..40]);
+                let expires_ms = u64::from_le_bytes(expiry);
+                if expires_ms.saturating_add(READER_MARGIN_MS) >= reference_ms {
+                    set.commits.push(c);
+                }
             }
         }
         for (r, holder) in &rows.pins {
@@ -1144,4 +1168,223 @@ async fn a_volume_deleted_top_down() {
         .unwrap();
     let left = w.store.list(&w.prefix()).await.unwrap();
     assert_eq!(left, vec![refs_key(w.vol)]);
+}
+
+/// A refs store that, right after the sweep has read its rows, lets a
+/// reader renew its row and then lets the store's clock run on and the
+/// refs object be written again (a heartbeat): what can land between the
+/// rows' GET and anything the sweep reads after it.
+struct RenewedAfterRows {
+    refs: Refs,
+    clocked: Clocked,
+    renewal: Mutex<Option<(String, Vec<u8>)>>,
+    /// How far the store's clock runs on before the heartbeat, ms.
+    later_ms: u64,
+}
+
+#[async_trait::async_trait]
+impl RefStore for RenewedAfterRows {
+    async fn get(
+        &self,
+        v: VolumeId,
+        n: &str,
+    ) -> skynbd_refs::Result<Option<skynbd_refs::RefValue>> {
+        self.refs.get(v, n).await
+    }
+    async fn compare_and_swap(
+        &self,
+        v: VolumeId,
+        n: &str,
+        e: Option<skynbd_refs::RefValue>,
+        c: Option<CommitHash>,
+    ) -> skynbd_refs::Result<skynbd_refs::CasOutcome> {
+        self.refs.compare_and_swap(v, n, e, c).await
+    }
+    async fn list(&self, v: VolumeId) -> skynbd_refs::Result<Vec<(String, skynbd_refs::RefValue)>> {
+        self.refs.list(v).await
+    }
+    fn watch(&self) -> tokio::sync::broadcast::Receiver<skynbd_refs::RefEvent> {
+        self.refs.watch()
+    }
+    async fn transact(
+        &self,
+        v: VolumeId,
+        o: Vec<RefOp>,
+    ) -> skynbd_refs::Result<skynbd_refs::TxnOutcome> {
+        self.refs.transact(v, o).await
+    }
+    async fn transact_as(
+        &self,
+        v: VolumeId,
+        o: Vec<RefOp>,
+        h: &str,
+        e: u64,
+    ) -> skynbd_refs::Result<skynbd_refs::TxnOutcome> {
+        self.refs.transact_as(v, o, h, e).await
+    }
+    async fn pins(&self, v: VolumeId, n: &str) -> skynbd_refs::Result<Vec<String>> {
+        self.refs.pins(v, n).await
+    }
+    async fn meta_get(&self, v: VolumeId, k: &str) -> skynbd_refs::Result<Option<Vec<u8>>> {
+        self.refs.meta_get(v, k).await
+    }
+    async fn meta_list(&self, v: VolumeId, p: &str) -> skynbd_refs::Result<Vec<(String, Vec<u8>)>> {
+        self.refs.meta_list(v, p).await
+    }
+    async fn rows(&self, v: VolumeId) -> skynbd_refs::Result<Rows> {
+        let rows = self.refs.rows(v).await?;
+        let renewal = self.renewal.lock().expect("lock").take();
+        if let Some((key, value)) = renewal {
+            self.refs
+                .transact(v, vec![RefOp::MetaPut { key, value }])
+                .await?;
+            self.clocked.now.fetch_add(self.later_ms, Ordering::SeqCst);
+            self.refs
+                .transact(
+                    v,
+                    vec![RefOp::MetaPut {
+                        key: "heartbeat".into(),
+                        value: vec![1],
+                    }],
+                )
+                .await?;
+        }
+        Ok(rows)
+    }
+    async fn lease_acquire(
+        &self,
+        v: VolumeId,
+        h: &str,
+        t: u64,
+    ) -> skynbd_refs::Result<skynbd_refs::LeaseOutcome> {
+        self.refs.lease_acquire(v, h, t).await
+    }
+    async fn lease_renew(
+        &self,
+        v: VolumeId,
+        h: &str,
+        e: u64,
+        t: u64,
+    ) -> skynbd_refs::Result<skynbd_refs::RenewOutcome> {
+        self.refs.lease_renew(v, h, e, t).await
+    }
+    async fn lease_release(&self, v: VolumeId, h: &str) -> skynbd_refs::Result<()> {
+        self.refs.lease_release(v, h).await
+    }
+    async fn lease_get(&self, v: VolumeId) -> skynbd_refs::Result<Option<skynbd_refs::Lease>> {
+        self.refs.lease_get(v).await
+    }
+}
+
+/// A reader whose row is valid throughout keeps its commit, also where
+/// it renews between the sweep's read of the rows and the sweep's read of
+/// the refs object's time, and a later write moves that time past the
+/// old row's expiry and the margin: the expiry is judged at a time no
+/// later than the rows' own version (finding 1 of Codex's review of
+/// #313: the reference taken after the rows made the old row look
+/// expired, and the sweep deleted the commit the renewed row holds).
+#[tokio::test]
+async fn a_reader_that_renews_while_the_sweep_reads_keeps_its_commit() {
+    let mut w = World::new().await;
+    w.history().await;
+    let c = w.commits.clone();
+    let now = w
+        .clocked
+        .mtime(&refs_key(w.vol))
+        .expect("the refs object's time");
+    // Valid at the rows' version: its expiry is past the refs object's
+    // last write by far less than the margin.
+    w.meta("reader/n", reader_row(&c[1], now + 10)).await;
+    let refs = RenewedAfterRows {
+        refs: w.refs.clone(),
+        clocked: w.clocked.clone(),
+        renewal: Mutex::new(Some((
+            "reader/n".into(),
+            reader_row(&c[1], now + 10 + 4 * READER_MARGIN_MS),
+        ))),
+        later_ms: 2 * READER_MARGIN_MS,
+    };
+    let report = sweep_volume(
+        &w.store,
+        &refs,
+        w.vol,
+        &Policy::default(),
+        &params(0),
+        &Open,
+    )
+    .await
+    .expect("sweep");
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert!(
+        w.has(&w.commit_key(&c[1])).await,
+        "the commit a valid reader holds was deleted"
+    );
+    let exact = w.exact(&Policy::default()).await;
+    assert!(exact.exact(), "{exact:?}");
+}
+
+/// The parent of head is no root only where its commit object itself is
+/// gone; a node below a parent that is there, missing, gives the sweep up
+/// with nothing deleted (finding 2 of Codex's review of #313: any
+/// NotFound under the parent was taken as the parent gone, and the sweep
+/// deleted what it could not mark through the missing node).
+#[tokio::test]
+async fn a_node_missing_below_heads_parent_gives_the_sweep_up() {
+    let mut w = World::new().await;
+    w.history().await;
+    let c = w.commits.clone();
+    let index = |bytes: Bytes| Commit::decode(&bytes).expect("a commit").shard_index;
+    let parent = index(
+        w.clocked
+            .inner
+            .get(&w.commit_key(&c[4]), None)
+            .await
+            .expect("head's parent"),
+    );
+    let head = index(
+        w.clocked
+            .inner
+            .get(&w.commit_key(&c[5]), None)
+            .await
+            .expect("head"),
+    );
+    assert_ne!(parent, head, "head and its parent share their shard index");
+    w.clocked
+        .inner
+        .delete(&keys::node(w.vol, &parent))
+        .await
+        .expect("the parent's shard index deleted");
+    w.meta("touch", vec![1]).await;
+    let before = w.store.list(&w.prefix()).await.expect("list");
+    let report = w.sweep(&Policy::default(), &params(0)).await;
+    assert!(
+        matches!(report.ended, Some(SweepEnd::GaveUp { .. })),
+        "{:?}",
+        report.ended
+    );
+    assert_eq!(report.deleted(), 0, "{report:?}");
+    assert_eq!(w.store.list(&w.prefix()).await.expect("list"), before);
+}
+
+/// A head whose parent was pruned before (a snapshot kept the commit, a
+/// sweep took its parent, then head was set to it) leaves `fsck --exact`
+/// exact: the parent gone is no root and not missing, as for a base pin
+/// whose commit is gone (finding 3 of Codex's review of #313: the probe
+/// recorded the parent as missing).
+#[tokio::test]
+async fn a_heads_parent_pruned_before_is_not_missing() {
+    let mut w = World::new().await;
+    w.history().await;
+    let c = w.commits.clone();
+    w.set_ref("snap/a", c[2]).await;
+    let report = w.sweep(&Policy::default(), &params(0)).await;
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert!(!w.has(&w.commit_key(&c[1])).await, "commit 1 pruned");
+    w.set_ref("head", c[2]).await;
+    w.meta("touch", vec![1]).await;
+    let report = w.sweep(&Policy::default(), &params(0)).await;
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert!(w.has(&w.commit_key(&c[2])).await, "head kept");
+    let exact = w.exact(&Policy::default()).await;
+    assert!(exact.exact(), "{exact:?}");
 }
