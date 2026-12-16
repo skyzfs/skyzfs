@@ -112,7 +112,9 @@
 //!   row exist (`RefOp::MetaNoneUnder`), so a reader that pinned head
 //!   meanwhile, under an id the delete has not seen, keeps its commit:
 //!   the delete is refused with nothing deleted past its lease, which it
-//!   lets go (Codex's P1 on #313). A reader that comes once the head is
+//!   lets go (Codex's P1 on #313). A conflict on that condition is so
+//!   refused also where the reader let its pin go before the delete read
+//!   the rows again (Codex's P2 on #313). A reader that comes once the head is
 //!   gone finds the clone gone, never half deleted.
 //!
 //! Other instances' base pin rows are not refused: the clone is deleted
@@ -819,7 +821,10 @@ enum HeadNotDeleted {
 /// version a store retries on): the delete set the expired ones aside
 /// and refused on any other, so a row there now is a reader's that
 /// pinned head after the rows were read (Codex's P1 on #313), and the
-/// head is kept ([`HeadNotDeleted::Read`]). Once the head is gone a
+/// head is kept ([`HeadNotDeleted::Read`]). Such a conflict is told by
+/// its op index (the condition's), not by a listing after it: a reader
+/// that pinned and let go before the listing is a reader still (Codex's
+/// P2 on #313), and a conflict on the head itself is a daemon's. Once the head is gone a
 /// reader finds the clone gone: one that looks up sees no head, and one
 /// that looked up before compares a cut row gone with the head, or, on
 /// a clone with no cut row, finds head no longer naming its commit once
@@ -837,6 +842,10 @@ async fn head_and_row<R: RefStore>(
     let mut gone = (false, false);
     for _ in 0..2 {
         let mut ops = Vec::new();
+        // The index of the condition on the reader pin rows, where the
+        // head is still to be deleted (it is the first op then; with the
+        // head gone there is none, and no conflict is a reader's).
+        let readers_op = head.is_some().then_some(ops.len());
         if head.is_some() {
             ops.push(RefOp::MetaNoneUnder {
                 prefix: skyzfs_upload::gc::READER_PREFIX.into(),
@@ -866,9 +875,9 @@ async fn head_and_row<R: RefStore>(
             Some(epoch) => refs.transact_as(vol, ops, HOLDER, epoch).await,
             None => refs.transact(vol, ops).await,
         };
-        match landed {
+        let reader = match landed {
             Ok(TxnOutcome::Committed) => return Ok((gone.0 || row, gone.1 || pin)),
-            Ok(TxnOutcome::Conflict { .. }) => {}
+            Ok(TxnOutcome::Conflict { op_index, .. }) => Some(op_index) == readers_op,
             Err(skynbd_refs::RefError::LeaseLost { holder, epoch, .. }) => {
                 return Err(HeadNotDeleted::Moved(format!(
                     "{named}: its lease was taken while it was being deleted: it names \
@@ -876,27 +885,34 @@ async fn head_and_row<R: RefStore>(
                 )))
             }
             Err(e) => return Err(HeadNotDeleted::Failed(e)),
-        }
+        };
         let now = refs
             .get(vol, "head")
             .await
             .map_err(HeadNotDeleted::Failed)?;
-        if now.is_some() && now == head {
-            // The head as read: the conflict is a reader pin row's, or a
-            // row's of the last upload or of the base pin, which only a
-            // daemon that moves head writes.
+        if reader && now.is_some() && now == head {
+            // The head as read, and the conflict met on the condition on
+            // the reader pin rows: a reader pinned head after the rows
+            // were read. It may have let its pin go since (Codex's P2 on
+            // #313), so the listing only names those still there; a
+            // conflict on the head itself is a daemon's, even where its
+            // head came back to the one read.
             let readers = refs
                 .meta_list(vol, skyzfs_upload::gc::READER_PREFIX)
                 .await
                 .map_err(HeadNotDeleted::Failed)?;
-            if !readers.is_empty() {
-                let keys: Vec<&str> = readers.iter().map(|(key, _)| key.as_str()).collect();
-                return Err(HeadNotDeleted::Read(format!(
+            let keys: Vec<&str> = readers.iter().map(|(key, _)| key.as_str()).collect();
+            return Err(HeadNotDeleted::Read(if keys.is_empty() {
+                "a reader pinned it while it was being deleted, and has let its pin go since: \
+                 run the delete again"
+                    .to_owned()
+            } else {
+                format!(
                     "a reader pinned it while it was being deleted ({}): run the delete again \
                      once the reader is done",
                     keys.join(", ")
-                )));
-            }
+                )
+            }));
         }
         if now.is_some() {
             return Err(HeadNotDeleted::Moved(format!(
