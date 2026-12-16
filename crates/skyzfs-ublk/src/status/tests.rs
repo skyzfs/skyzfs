@@ -188,7 +188,22 @@ fn sample_upload() -> UploadShown {
         last_error: Text::new("object storage: gone"),
         publish: Some(sample_publish()),
         bytes: Some(sample_put_bytes()),
+        sweeps: Some(sample_sweeps()),
     }
+}
+
+/// The sweeps (M4.4), with every field set apart: field `i` is 300 + i,
+/// the last sweep due by growth and given up.
+fn sample_sweeps() -> SweepsShown {
+    let mut sweeps = SweepsShown {
+        last_why: SweepWhyShown::Growth,
+        last_ended: SweepEndShown::GivenUp,
+        ..SweepsShown::default()
+    };
+    for (i, key) in SWEEP_KEYS.iter().enumerate() {
+        sweeps.set(key, 300 + i as u64);
+    }
+    sweeps
 }
 
 /// The bytes PUT (M4.1), with every field set apart.
@@ -237,8 +252,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 2048);
-    assert_eq!(&bytes[..8], b"SKYZST30");
+    assert_eq!(bytes.len(), 2328);
+    assert_eq!(&bytes[..8], b"SKYZST31");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -388,6 +403,16 @@ fn the_file_has_the_documented_layout() {
     fields.extend((0..5).map(|i| (1976 + 8 * i, 219 + i as u64)));
     // The thirtieth version's (M4.2): the discards.
     fields.extend([(2016, 225), (2024, 230), (2032, 231), (2040, 1)]);
+    // The sweeps (version 31): field i is 300 + i, the two coded ones
+    // their codes (growth 4, given up 3).
+    fields.extend((0..35u64).map(|i| {
+        let value = match i {
+            13 => 4,
+            14 => 3,
+            _ => 300 + i,
+        };
+        (2048 + 8 * i as usize, value)
+    }));
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
     }
@@ -584,7 +609,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 23] = [
+    let versions: [(&[u8; 8], usize); 24] = [
+        (b"SKYZST31", 2328),
         (b"SKYZST30", 2048),
         (b"SKYZST29", 2016),
         (b"SKYZST28", 1816),
@@ -850,10 +876,75 @@ fn without_m39_prep(status: &mut Status) {
     }
 }
 
+/// What a file of the thirtieth version does not say: the sweeps
+/// (M4.4), which read as none, so that `status` prints none of their
+/// keys.
+fn without_sweeps(status: &mut Status) {
+    if let Some(upload) = &mut status.shown.upload {
+        upload.sweeps = None;
+    }
+}
+
+/// A file of the thirtieth version (2048 bytes, `SKYZST30`): this
+/// version's fields up to the discards, at the same places.
+fn thirtieth_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..2048].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST30");
+    bytes
+}
+
+/// A file of the thirtieth version is read with no sweeps, and `status`
+/// prints none of their keys; the metrics read them as 0.
+#[test]
+fn a_file_of_the_thirtieth_version_is_read_with_no_sweeps() {
+    let read = decode(&thirtieth_file()).expect("read");
+    let mut expected = sample();
+    expected.version = 30;
+    without_sweeps(&mut expected);
+    assert_eq!(read, expected);
+    let lines = report(None, Some(&read), Noted::Nothing, &read.boot, 251);
+    assert!(
+        lines.iter().all(|(key, _)| !key.starts_with("sweep")),
+        "{lines:?}"
+    );
+    let keys = keys(&read);
+    assert_eq!(
+        keys.iter()
+            .find(|(k, _)| *k == "sweeps")
+            .map(|(_, v)| v.clone()),
+        Some(Value::Number(0))
+    );
+}
+
+/// The sweeps (M4.4, version 31) are written and read back, and `status`
+/// prints each of their keys, the coded ones in words.
+#[test]
+fn the_sweeps_are_written_read_and_printed() {
+    let status = sample();
+    let read = decode(&encode(&status)).expect("read");
+    assert_eq!(read, status);
+    let lines = report(None, Some(&read), Noted::Nothing, &read.boot, 251);
+    let said = |key: &str| {
+        lines
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("{key} not printed"))
+    };
+    for (i, key) in SWEEP_KEYS.iter().enumerate() {
+        match *key {
+            "sweep_last_why" => assert_eq!(said(key), "growth"),
+            "sweep_last_ended" => assert_eq!(said(key), "given-up"),
+            _ => assert_eq!(said(key), (300 + i).to_string(), "{key}"),
+        }
+    }
+}
+
 /// What a file of the twenty-ninth version does not say: the discards
 /// (M4.2), which read as none, so that `status` prints none of their
 /// keys.
 fn without_discards(status: &mut Status) {
+    without_sweeps(status);
     status.shown.discards = None;
     if let Some(upload) = &mut status.shown.upload {
         upload.figures.discard_saved_blocks = None;
@@ -926,11 +1017,11 @@ fn a_file_of_the_twenty_ninth_version_is_read_with_no_discards() {
     assert!(lines.iter().all(|(_, v)| v != &0xfeed_u64.to_string()));
 
     let bytes = encode(&sample());
-    assert_eq!((bytes.len(), &bytes[..8]), (2048, &b"SKYZST30"[..]));
+    assert_eq!((bytes.len(), &bytes[..8]), (2328, &b"SKYZST31"[..]));
     let thirtieth = decode(&bytes).expect("a status");
     assert_eq!(thirtieth, sample());
     let lines = lines_of(&thirtieth);
-    assert_eq!(value(&lines, "status_version"), Some("30"));
+    assert_eq!(value(&lines, "status_version"), Some("31"));
     for (key, said) in DISCARD_KEYS {
         assert_eq!(value(&lines, key), Some(said), "{key}");
     }
@@ -1335,7 +1426,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
     );
 
     let current = decode(&encode(&sample())).expect("a status");
-    assert_eq!(current.version, 30);
+    assert_eq!(current.version, 31);
     let lines = lines_of(&current);
     let keys: Vec<&str> = lines
         .iter()
@@ -3064,6 +3155,41 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "publish_retired",
             "publish_retire_gone",
             "publish_retire_other",
+            "sweep_sweeping",
+            "sweeps",
+            "sweeps_done",
+            "sweeps_given_up",
+            "sweeps_refused",
+            "sweeps_failed",
+            "sweeps_given_up_in_a_row",
+            "sweep_deleted",
+            "sweep_deleted_bytes",
+            "sweep_longest_ms",
+            "sweep_retired_since",
+            "sweep_asked",
+            "sweep_last_began_unix_ms",
+            "sweep_last_why",
+            "sweep_last_ended",
+            "sweep_last_reference_ms",
+            "sweep_last_mark_ms",
+            "sweep_last_took_ms",
+            "sweep_last_roots",
+            "sweep_last_young",
+            "sweep_last_gets",
+            "sweep_last_deleted_manifest",
+            "sweep_last_deleted_commit",
+            "sweep_last_deleted_node",
+            "sweep_last_deleted_seg",
+            "sweep_last_deleted_bytes_manifest",
+            "sweep_last_deleted_bytes_commit",
+            "sweep_last_deleted_bytes_node",
+            "sweep_last_deleted_bytes_seg",
+            "sweep_last_given_up",
+            "sweep_last_live_slice_bytes",
+            "sweep_last_dead_slice_bytes",
+            "sweep_last_segment_bytes",
+            "sweep_last_unsized_segments",
+            "sweep_last_stray",
             "control",
             "control_answered",
             "control_peer",
@@ -3522,7 +3648,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut thirtieth = encode(&sample()).to_vec();
+    let mut current = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -3547,6 +3673,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("28", b"SKYZST28"),
         ("29", b"SKYZST29"),
         ("30", b"SKYZST30"),
+        ("31", b"SKYZST31"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3571,7 +3698,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "27" => twenty_seventh_file(),
             "28" => twenty_eighth_file(),
             "29" => twenty_ninth_file(),
-            _ => std::mem::take(&mut thirtieth),
+            "30" => thirtieth_file(),
+            _ => std::mem::take(&mut current),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -3586,7 +3714,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 30);
+    assert_eq!(VERSION, 31);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

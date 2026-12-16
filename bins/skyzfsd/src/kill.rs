@@ -757,11 +757,13 @@ impl Counted {
 /// publish view's objects and refs), its objects in a [`KillStore`] that
 /// shares the count of PUTs of the engine's: `manifest:N` counts the
 /// manifests the publishes PUT, `put:N` the segments the engine PUTs.
+#[allow(clippy::too_many_arguments)]
 pub fn maker_publishing<S, F>(
     cut: (S, F),
     publish: (S, F),
     holder: String,
     vol: VolumeId,
+    base_pin: bool,
     kill: Option<KillAt>,
     die: Die,
     carry: Option<Arc<Carry>>,
@@ -778,6 +780,7 @@ where
         (publish_objects, publish_refs),
         holder,
         vol,
+        base_pin,
     );
     move |epoch| KillRemote::new(make(epoch), kill, Arc::clone(&die)).carrying(carry.clone())
 }
@@ -876,6 +879,10 @@ impl<S: ObjectStore> ObjectStore for KillStore<S> {
 
     async fn list_with_mtime(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>> {
         self.inner.list_with_mtime(prefix).await
+    }
+
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<skynbd_store::Listed>> {
+        self.inner.list_sized(prefix).await
     }
 
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String)> {
@@ -1013,6 +1020,23 @@ impl<R: Remote> Remote for KillRemote<R> {
             }
         }
         Ok(retired)
+    }
+
+    async fn sweep(
+        &mut self,
+        roots: &skyzfs_upload::gc::Roots,
+        params: &skynbd_engine::sweep::SweepParams,
+        gate: &dyn skynbd_engine::sweep::Gate,
+    ) -> std::result::Result<skynbd_engine::sweep::SweepReport, RemoteError> {
+        self.inner.sweep(roots, params, gate).await
+    }
+
+    async fn pin_base(&mut self, base: CommitHash) -> std::result::Result<(), RemoteError> {
+        self.inner.pin_base(base).await
+    }
+
+    async fn unpin_base(&mut self) -> std::result::Result<(), RemoteError> {
+        self.inner.unpin_base().await
     }
 
     fn discard(&mut self) {
@@ -1173,3 +1197,26 @@ impl<L: Local> Local for BaseLocal<L> {
 
 #[cfg(test)]
 mod tests;
+
+/// `serve --kill-at-sweep PREFIX:N` (M4.4): told of each DELETE of a
+/// sweep that was answered, the daemon is killed, with one line on
+/// standard error, right after the Nth of `phase` since the serve began.
+pub fn at_sweep(
+    phase: skynbd_engine::sweep::Phase,
+    n: u64,
+) -> Arc<dyn Fn(skynbd_engine::sweep::Phase, u64) + Send + Sync> {
+    let count = Arc::new(AtomicU64::new(0));
+    let die = sigkill();
+    Arc::new(move |answered, _| {
+        if answered != phase {
+            return;
+        }
+        let k = count.fetch_add(1, Ordering::SeqCst) + 1;
+        if k == n {
+            die(&format!(
+                "after DELETE {k} of the phase {} of a sweep was answered",
+                phase.name()
+            ));
+        }
+    })
+}

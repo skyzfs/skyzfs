@@ -855,6 +855,31 @@ impl Publishing {
         }
     }
 
+    /// What a publish may yet name, for the sweep (M4.4, the design
+    /// note's root 6): every commit of the known window (a publish goes
+    /// onto the first known cut that carries it, up to [`KNOWN_CUTS`]
+    /// behind head), the commit of every publish `Ready` or `Recheck`,
+    /// and the snapshot id of every pending publish, whose manifests are
+    /// PUT before its transaction.
+    pub fn in_process_roots(&self, plants: crate::gc::GcPlants) -> crate::gc::InProcess {
+        use crate::gc::GcPlants;
+        let mut roots = crate::gc::InProcess::default();
+        if !plants.has(GcPlants::KNOWN_NOT_ROOTED) {
+            roots.commits.extend(self.known.iter().map(|k| k.commit));
+        }
+        for pending in &self.pending {
+            if let Stage::Ready(known) | Stage::Recheck(known) = pending.stage {
+                if !plants.has(GcPlants::READY_NOT_ROOTED) {
+                    roots.commits.push(known.commit);
+                }
+            }
+            if !plants.has(GcPlants::PENDING_MANIFESTS_NOT_ROOTED) {
+                roots.snaps.push(pending.snap);
+            }
+        }
+        roots
+    }
+
     /// The publish that has work for the driver: to be looked up, made,
     /// or looked up again, and whose own wait after a step that failed
     /// has passed ([`Publishing::wait_after`]). The oldest asked first, so

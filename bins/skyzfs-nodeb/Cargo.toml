@@ -18,15 +18,20 @@ skynbd-refs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 ulid = { workspace = true }
 blake3 = { workspace = true }
+# A reader's pin of `get` and `map` (M4.4): the uploader's `ReaderPin`
+# and the rows it compares. Node B's own codec of the cut row stays its
+# own (below).
+skyzfs-upload = { workspace = true }
 
 [dev-dependencies]
 # The cut row's codec is written twice: here, for the rigs, and in the
 # uploader. A test reads each one's rows with the other (the review of
 # #134, G3), so that the two cannot drift.
 skyzfs-local = { workspace = true }
-skyzfs-upload = { workspace = true }
 # A store that moves head while node B commits (the review of #137, L1).
 async-trait = { workspace = true }
 bytes = { workspace = true }
+# A pinned read on tokio's paused clock (M4.4, the renewal).
+tokio = { workspace = true, features = ["test-util"] }
 # The diff that `map`'s rule B is held against (M4.T0a).
 skynbd-stream = { path = "../../crates/skynbd-stream" }

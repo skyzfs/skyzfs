@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2048
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2328
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,7 +18,16 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's thirtieth version (M4.2, discard tracking;
+//! This is the file's thirty-first version (M4.4, garbage collection;
+//! `docs/skyzfs-m4-gc-design.md` §7, what the soak records per sweep).
+//! It appends thirty-five fields of 8 bytes from 2048 to 2328: the
+//! uploader's sweeps since this daemon started serving, and the last
+//! sweep's figures (`sweep_*`, `sweeps*`). Nothing else is moved. The
+//! thirtieth (`SKYZST30`, 2048 bytes) and every version back to the
+//! eighth are still read, with the sweeps as absent, and `status`
+//! prints their lines only for a file of this version.
+//!
+//! The thirtieth version (M4.2, discard tracking;
 //! `docs/skyzfs-m4-discard-plan.md`, "Status and how the harness sees
 //! it"). It puts the uploader's blocks of discards whose read was saved
 //! (`upload_discard_saved_blocks`) in the twenty-ninth's reserved slot
@@ -363,6 +372,41 @@
 //! | 2024 | 8 | `discard_ops`: the discards the store applied since this daemon started serving (ranges, a `cache` volume's included) |
 //! | 2032 | 8 | `discard_blocks`: the blocks those discards noted as discarded in the open map (whole blocks; a block noted again counted again; before a later write clears it). 0 on a `cache` volume, which notes none (M4.2). The bits are in memory only: a restart forgets them |
 //! | 2040 | 8 | `discard_start_whole`: the times this daemon's start found the newest cut it took up following a rewind of the pool (its group below the rings' top, or the top's group in another state) and made the next cut whole, as a rewind seen while serving does; 0 or 1. It counts also a start after a clean stop with export where a group since the newest cut was synced with no flush the daemon saw (an export under `zfs_nocacheflush=1`), and after a kill or a take-over between an applied uberblock and its flush: those cannot be told from a start after `-F`, and the held cut under upload is abandoned. A rewind seen while serving is not counted here |
+//! | 2048 | 8 | `sweep_sweeping`: 1 where this daemon's uploader sweeps the volume's objects (M4.4), 0 where it does not (every key below then 0) |
+//! | 2056 | 8 | `sweeps`: the sweeps begun since this daemon started serving |
+//! | 2064 | 8 | `sweeps_done`: among them, those that ended with every DELETE made |
+//! | 2072 | 8 | `sweeps_given_up`: those given up: at the stop's limit, a DELETE that timed out or failed, the lease's margin, or a mark that could not be finished |
+//! | 2080 | 8 | `sweeps_refused`: those refused before any DELETE: a row this build cannot read, a pin nothing explains, rows not read as one version |
+//! | 2088 | 8 | `sweeps_failed`: those that failed to begin: the engine held writes, or object storage could not be reached |
+//! | 2096 | 8 | `sweeps_given_up_in_a_row`: the sweeps given up in a row, now; three reopen Q4 of the design note |
+//! | 2104 | 8 | `sweep_deleted`: the keys deleted by every sweep |
+//! | 2112 | 8 | `sweep_deleted_bytes`: their bytes, as the listing gave them (0 for a key listed with no size) |
+//! | 2120 | 8 | `sweep_longest_ms`: the longest a sweep held the uploads, in milliseconds |
+//! | 2128 | 8 | `sweep_retired_since`: the retires that landed since the last sweep began |
+//! | 2136 | 8 | `sweep_asked`: 1 where a sweep is asked through the channel and has not run yet |
+//! | 2144 | 8 | `sweep_last_began_unix_ms`: when the last sweep began, Unix milliseconds of this node's wall clock; 0 before the first |
+//! | 2152 | 8 | `sweep_last_why`: why the last sweep was due: 0 `none`, 1 `forced`, 2 `asked`, 3 `first` (ten minutes after the lease was first held), 4 `growth`, 5 `retire` (a day after a retire) |
+//! | 2160 | 8 | `sweep_last_ended`: how the last sweep ended: 0 `none`, 1 `done`, 2 `refused`, 3 `given-up`, 4 `failed` |
+//! | 2168 | 8 | `sweep_last_reference_ms`: the last sweep's reference: the `refs` object's time on the store's clock, Unix milliseconds; what is PUT after it is not judged by it |
+//! | 2176 | 8 | `sweep_last_mark_ms`: the last sweep's mark, in milliseconds |
+//! | 2184 | 8 | `sweep_last_took_ms`: the whole last sweep, in milliseconds |
+//! | 2192 | 8 | `sweep_last_roots`: the root commits it walked, young ones and parents included |
+//! | 2200 | 8 | `sweep_last_young`: among them, the young commits |
+//! | 2208 | 8 | `sweep_last_gets`: the GETs its mark made |
+//! | 2216 | 8 | `sweep_last_deleted_manifest`: the keys of the phase `manifest` the last sweep deleted |
+//! | 2224 | 8 | `sweep_last_deleted_commit`: the keys of the phase `commit` the last sweep deleted |
+//! | 2232 | 8 | `sweep_last_deleted_node`: the keys of the phase `node` the last sweep deleted |
+//! | 2240 | 8 | `sweep_last_deleted_seg`: the keys of the phase `seg` the last sweep deleted |
+//! | 2248 | 8 | `sweep_last_deleted_bytes_manifest`: their bytes |
+//! | 2256 | 8 | `sweep_last_deleted_bytes_commit`: their bytes |
+//! | 2264 | 8 | `sweep_last_deleted_bytes_node`: their bytes |
+//! | 2272 | 8 | `sweep_last_deleted_bytes_seg`: their bytes |
+//! | 2280 | 8 | `sweep_last_given_up`: the DELETEs of the last sweep given up or failed |
+//! | 2288 | 8 | `sweep_last_live_slice_bytes`: the bytes of the live segments' slices the roots reach (Σ Lₛ, the design note's §6) |
+//! | 2296 | 8 | `sweep_last_dead_slice_bytes`: the dead slices' bytes in the live segments (D = Σ (Tₛ − Lₛ)) |
+//! | 2304 | 8 | `sweep_last_segment_bytes`: the segments' bytes left after the last sweep, as listed (Σ Tₛ) |
+//! | 2312 | 8 | `sweep_last_unsized_segments`: the live segments listed with no size, not in D |
+//! | 2320 | 8 | `sweep_last_stray`: the stray pins the last sweep reported (Q7) |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -427,10 +471,59 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST30";
+const MAGIC: &[u8; 8] = b"SKYZST31";
 /// The version this crate writes.
-pub const VERSION: u32 = 30;
-const LEN: usize = 2048;
+pub const VERSION: u32 = 31;
+const LEN: usize = 2328;
+
+/// Where the sweeps' fields begin (version 31): [`SWEEP_FIELDS`] of 8
+/// bytes, in the order of [`SWEEP_KEYS`].
+const SWEEPS_AT: usize = 2048;
+/// The sweeps' fields.
+pub const SWEEP_FIELDS: usize = 35;
+/// The thirtieth version, still read: up to the discards, at the same
+/// places.
+const THIRTIETH_MAGIC: &[u8; 8] = b"SKYZST30";
+const THIRTIETH_LEN: usize = 2048;
+
+/// The sweeps' keys, in the file's order (version 31).
+pub const SWEEP_KEYS: [&str; SWEEP_FIELDS] = [
+    "sweep_sweeping",
+    "sweeps",
+    "sweeps_done",
+    "sweeps_given_up",
+    "sweeps_refused",
+    "sweeps_failed",
+    "sweeps_given_up_in_a_row",
+    "sweep_deleted",
+    "sweep_deleted_bytes",
+    "sweep_longest_ms",
+    "sweep_retired_since",
+    "sweep_asked",
+    "sweep_last_began_unix_ms",
+    "sweep_last_why",
+    "sweep_last_ended",
+    "sweep_last_reference_ms",
+    "sweep_last_mark_ms",
+    "sweep_last_took_ms",
+    "sweep_last_roots",
+    "sweep_last_young",
+    "sweep_last_gets",
+    "sweep_last_deleted_manifest",
+    "sweep_last_deleted_commit",
+    "sweep_last_deleted_node",
+    "sweep_last_deleted_seg",
+    "sweep_last_deleted_bytes_manifest",
+    "sweep_last_deleted_bytes_commit",
+    "sweep_last_deleted_bytes_node",
+    "sweep_last_deleted_bytes_seg",
+    "sweep_last_given_up",
+    "sweep_last_live_slice_bytes",
+    "sweep_last_dead_slice_bytes",
+    "sweep_last_segment_bytes",
+    "sweep_last_unsized_segments",
+    "sweep_last_stray",
+];
 
 /// The uploader's blocks of discards whose read was saved (version 30),
 /// in the twenty-ninth version's reserved slot.
@@ -1181,6 +1274,120 @@ pub struct UploadShown {
     /// The bytes PUT (M4.1). `None` in a file of a version before the
     /// twenty-ninth.
     pub bytes: Option<PutBytesShown>,
+    /// The sweeps (M4.4). `None` in a file of a version before the
+    /// thirty-first.
+    pub sweeps: Option<SweepsShown>,
+}
+
+/// The uploader's sweeps of the volume's objects (M4.4, version 31):
+/// the fields of [`SWEEP_KEYS`], in their order, the two coded ones
+/// apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepsShown {
+    /// Every field but `sweep_last_why` and `sweep_last_ended`, in the
+    /// order of [`SWEEP_KEYS`] (those two read 0 here).
+    pub fields: [u64; SWEEP_FIELDS],
+    /// Why the last sweep was due.
+    pub last_why: SweepWhyShown,
+    /// How it ended.
+    pub last_ended: SweepEndShown,
+}
+
+impl Default for SweepsShown {
+    fn default() -> Self {
+        Self {
+            fields: [0; SWEEP_FIELDS],
+            last_why: SweepWhyShown::default(),
+            last_ended: SweepEndShown::default(),
+        }
+    }
+}
+
+/// The place of `sweep_last_why` among the sweeps' fields.
+const SWEEP_WHY: usize = 13;
+/// The place of `sweep_last_ended`.
+const SWEEP_ENDED: usize = 14;
+
+impl SweepsShown {
+    /// The field `key` of [`SWEEP_KEYS`]; 0 for a key that is not one.
+    pub fn get(&self, key: &str) -> u64 {
+        SWEEP_KEYS
+            .iter()
+            .position(|k| *k == key)
+            .map_or(0, |i| self.file_fields()[i])
+    }
+
+    /// Set the field `key` of [`SWEEP_KEYS`] (not a coded one).
+    pub fn set(&mut self, key: &str, value: u64) {
+        if let Some(i) = SWEEP_KEYS.iter().position(|k| *k == key) {
+            if i != SWEEP_WHY && i != SWEEP_ENDED {
+                self.fields[i] = value;
+            }
+        }
+    }
+
+    fn file_fields(&self) -> [u64; SWEEP_FIELDS] {
+        let mut fields = self.fields;
+        fields[SWEEP_WHY] = self.last_why.code();
+        fields[SWEEP_ENDED] = self.last_ended.code();
+        fields
+    }
+
+    fn of(fields: [u64; SWEEP_FIELDS]) -> Self {
+        let mut plain = fields;
+        plain[SWEEP_WHY] = 0;
+        plain[SWEEP_ENDED] = 0;
+        Self {
+            fields: plain,
+            last_why: SweepWhyShown::of(fields[SWEEP_WHY]),
+            last_ended: SweepEndShown::of(fields[SWEEP_ENDED]),
+        }
+    }
+
+    /// The value of `key` as `status` prints it and the metrics expose it.
+    fn value(&self, i: usize) -> Value {
+        match i {
+            SWEEP_WHY => Value::Coded(self.last_why.code(), self.last_why.said()),
+            SWEEP_ENDED => Value::Coded(self.last_ended.code(), self.last_ended.said()),
+            _ => Value::Number(self.fields[i]),
+        }
+    }
+}
+
+coded! {
+    /// Why the last sweep was due (M4.4).
+    SweepWhyShown {
+        /// No sweep yet.
+        #[default]
+        None = 0, "none";
+        /// Forced through the channel.
+        Forced = 1, "forced";
+        /// Asked through the channel, past the floor.
+        Asked = 2, "asked";
+        /// The first, ten minutes after the lease was first held.
+        First = 3, "first";
+        /// The bytes PUT since the last.
+        Growth = 4, "growth";
+        /// A day after a retire no sweep had followed.
+        Retire = 5, "retire";
+    }
+}
+
+coded! {
+    /// How the last sweep ended (M4.4).
+    SweepEndShown {
+        /// No sweep yet.
+        #[default]
+        None = 0, "none";
+        /// Every DELETE made.
+        Done = 1, "done";
+        /// Refused before any DELETE.
+        Refused = 2, "refused";
+        /// Given up.
+        GivenUp = 3, "given-up";
+        /// Failed to begin.
+        Failed = 4, "failed";
+    }
 }
 
 /// The kinds the bytes PUT are split by, as the status names them.
@@ -1923,6 +2130,11 @@ fn encode(status: &Status) -> [u8; LEN] {
         let at = DISCARDS_AT + 8 * i;
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
+    let sweeps = upload.sweeps.unwrap_or_default().file_fields();
+    for (i, field) in sweeps.iter().enumerate() {
+        let at = SWEEPS_AT + 8 * i;
+        bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
+    }
     bytes
 }
 
@@ -2054,6 +2266,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        31
+    } else if is(THIRTIETH_LEN, THIRTIETH_MAGIC) {
         30
     } else if is(TWENTY_NINTH_LEN, TWENTY_NINTH_MAGIC) {
         29
@@ -2227,6 +2441,8 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             }),
             bytes: (version >= 29)
                 .then(|| put_bytes_of(&std::array::from_fn(|i| field(PUT_BYTES_AT + 8 * i)))),
+            sweeps: (version >= 31)
+                .then(|| SweepsShown::of(std::array::from_fn(|i| field(SWEEPS_AT + 8 * i)))),
         });
         let channel = (version >= 18).then(|| ChannelShown {
             state: ChannelStateShown::of(field(1376)),
@@ -3169,6 +3385,17 @@ pub fn report(
                     lines.push(("publish_retire_other", r.other.to_string()));
                 }
             }
+            // From a file of the thirty-first version on (M4.4).
+            if let Some(sweeps) = upload.sweeps {
+                for (i, key) in SWEEP_KEYS.iter().enumerate() {
+                    let said = match sweeps.value(i) {
+                        Value::Coded(_, word) => word.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    lines.push((key, said));
+                }
+            }
         }
         // The channel, from a file that has it: every key, whether or not
         // the daemon has one.
@@ -3437,6 +3664,41 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("publish_retired", Kind::Counter),
     ("publish_retire_gone", Kind::Counter),
     ("publish_retire_other", Kind::Counter),
+    ("sweep_sweeping", Kind::Gauge),
+    ("sweeps", Kind::Counter),
+    ("sweeps_done", Kind::Counter),
+    ("sweeps_given_up", Kind::Counter),
+    ("sweeps_refused", Kind::Counter),
+    ("sweeps_failed", Kind::Counter),
+    ("sweeps_given_up_in_a_row", Kind::Gauge),
+    ("sweep_deleted", Kind::Counter),
+    ("sweep_deleted_bytes", Kind::Counter),
+    ("sweep_longest_ms", Kind::Gauge),
+    ("sweep_retired_since", Kind::Gauge),
+    ("sweep_asked", Kind::Gauge),
+    ("sweep_last_began_unix_ms", Kind::Gauge),
+    ("sweep_last_why", Kind::Enumeration),
+    ("sweep_last_ended", Kind::Enumeration),
+    ("sweep_last_reference_ms", Kind::Gauge),
+    ("sweep_last_mark_ms", Kind::Gauge),
+    ("sweep_last_took_ms", Kind::Gauge),
+    ("sweep_last_roots", Kind::Gauge),
+    ("sweep_last_young", Kind::Gauge),
+    ("sweep_last_gets", Kind::Gauge),
+    ("sweep_last_deleted_manifest", Kind::Gauge),
+    ("sweep_last_deleted_commit", Kind::Gauge),
+    ("sweep_last_deleted_node", Kind::Gauge),
+    ("sweep_last_deleted_seg", Kind::Gauge),
+    ("sweep_last_deleted_bytes_manifest", Kind::Gauge),
+    ("sweep_last_deleted_bytes_commit", Kind::Gauge),
+    ("sweep_last_deleted_bytes_node", Kind::Gauge),
+    ("sweep_last_deleted_bytes_seg", Kind::Gauge),
+    ("sweep_last_given_up", Kind::Gauge),
+    ("sweep_last_live_slice_bytes", Kind::Gauge),
+    ("sweep_last_dead_slice_bytes", Kind::Gauge),
+    ("sweep_last_segment_bytes", Kind::Gauge),
+    ("sweep_last_unsized_segments", Kind::Gauge),
+    ("sweep_last_stray", Kind::Gauge),
     ("control", Kind::Enumeration),
     ("control_answered", Kind::Counter),
     ("control_peer", Kind::Counter),
@@ -3822,6 +4084,10 @@ pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
         ("publish_retire_other", r.other),
     ] {
         n(&mut keys, key, value);
+    }
+    let sweeps = upload.sweeps.unwrap_or_default();
+    for (i, key) in SWEEP_KEYS.iter().enumerate() {
+        keys.push((key, sweeps.value(i)));
     }
     let channel = shown.channel.unwrap_or_default();
     keys.push((

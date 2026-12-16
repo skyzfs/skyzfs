@@ -7,11 +7,17 @@
 //! clone base, its commits and segments, its lease row where it was
 //! served, and the pin `clone:<name>` on a snapshot of its source with
 //! that pin's row ([`super::pin_holder`], `skyzfs_upload::publish::pin_row_key`).
-//! The delete takes away the head with the row, the superblock, the
-//! clone base and every pin `clone:<name>` on the source with its row,
-//! in that order ([`delete`]). Its commits and segments are left in the
-//! bucket: nothing in this version removes them (left to retention, M3
-//! notes L4). The lease row is kept, so that the epochs of the name only
+//! The delete takes away the head with the row and the clone's own base
+//! pin row where it is a `cache` volume's (`skyzfs/basepin/<holder>`,
+//! M4.4: the row of the instance that last held the clone's lease; other
+//! instances' rows are left and said as stray, B2 of the review of #313), the
+//! superblock, the clone base, every other object under the clone's
+//! prefix but its refs object, top-down (`snap/` and
+//! `skyzfs/manifest/`, `commit/`, `node/`, `seg/`, then the rest: M4.4,
+//! the design note's Q6), and every pin `clone:<name>` on the source
+//! with its row, in that order ([`delete`]): the source's pin goes last,
+//! so that the source keeps what the clone reads until nothing of the
+//! clone is left. The lease row is kept, so that the epochs of the name only
 //! grow (the lead's ruling on #233's question 1). Kept as it was, it
 //! would not fence the daemon that served the deleted clone: a lease
 //! released or run out is renewed by its holder at its epoch
@@ -79,10 +85,42 @@
 //!   off; a clone writes its pin before its superblock, and this delete
 //!   lets its pins go after its superblock).
 //! - A clone with refs other than its head or meta rows other than the
-//!   row of its last upload: snapshots of the clone published (whose
+//!   row of its last upload, base pin rows and reader pin rows:
+//!   snapshots of the clone published (whose
 //!   own clones would read through them), or rows this version does not
 //!   know. The conservative reading where the design is silent: the
 //!   delete takes away only what it knows a clone has.
+//! - A clone a reader still pins: a reader pin row
+//!   (`skyzfs/reader/<id>`, M4.4) not yet past its expiry and
+//!   `skyzfs_upload::gc::READER_MARGIN_MS` at the refs object's last
+//!   write (the store's clock), or one that cannot be read. Where a pin
+//!   is not past them at that write, the delete first puts every reader
+//!   row back onto itself (a compare of each as read) and judges again
+//!   at the write that makes, so that on a quiet clone, whose last write
+//!   may be the dead reader's, a retry sees the store's clock move
+//!   (finding 4 of Codex's review of #313); a renewal meanwhile
+//!   conflicts and refuses. A reader pin
+//!   past them is its reader's, killed mid-read (the reader reads no
+//!   more once it cannot renew): the delete sets it aside before the
+//!   lease, by a compare of the row as read and its delete, all such rows
+//!   in one transaction, so that a reader that renewed meanwhile keeps its
+//!   row and the delete is refused with nothing deleted (non-blocking 2
+//!   of the delta review of #313: with sweeps off by default, no sweep
+//!   removes such a row).
+//! - A clone a reader pinned after the delete read its rows: the
+//!   transaction that deletes the head also requires that no reader pin
+//!   row exist (`RefOp::MetaNoneUnder`), so a reader that pinned head
+//!   meanwhile, under an id the delete has not seen, keeps its commit:
+//!   the delete is refused with nothing deleted past its lease, which it
+//!   lets go (Codex's P1 on #313). A conflict on that condition is so
+//!   refused also where the reader let its pin go before the delete read
+//!   the rows again (Codex's P2 on #313). A reader that comes once the head is
+//!   gone finds the clone gone, never half deleted.
+//!
+//! Other instances' base pin rows are not refused: the clone is deleted
+//! for every instance. They are left, and said as stray with the age of
+//! the commit each names (the refs object's last write less the commit's
+//! listed time), or as gone (the design note's §6).
 //!
 //! The pins are found two ways, so that a pin and its row, written in
 //! one transaction and so always together, are both found where either
@@ -132,17 +170,20 @@ pub enum DeleteStep {
     Superblock,
     /// The clone base is gone.
     CloneBase,
+    /// Every other object under the clone's prefix is gone, top-down.
+    Objects,
     /// The pins on the source and their rows are gone.
     Pins,
 }
 
 impl DeleteStep {
     /// Every step, in the order the delete takes them.
-    pub const ALL: [DeleteStep; 5] = [
+    pub const ALL: [DeleteStep; 6] = [
         DeleteStep::Lease,
         DeleteStep::Head,
         DeleteStep::Superblock,
         DeleteStep::CloneBase,
+        DeleteStep::Objects,
         DeleteStep::Pins,
     ];
 
@@ -153,6 +194,7 @@ impl DeleteStep {
             DeleteStep::Head => "head",
             DeleteStep::CloneBase => "clone-base",
             DeleteStep::Superblock => "superblock",
+            DeleteStep::Objects => "objects",
             DeleteStep::Pins => "pins",
         }
     }
@@ -174,25 +216,83 @@ pub struct Deleted {
     pub head: bool,
     /// The row of the last upload.
     pub row: bool,
+    /// The base pin row of a `cache` clone (M4.4).
+    pub base_pin: bool,
     /// The clone base.
     pub clone_base: bool,
     /// The superblock.
     pub superblock: bool,
+    /// The other objects under the clone's prefix, deleted top-down: its
+    /// commits, nodes and segments (M4.4, Q6).
+    pub objects: u64,
     /// The snapshots of the source whose pin `clone:<name>` was let go,
     /// with its row, in the order of their names.
     pub pins: Vec<String>,
+    /// The instances whose base pin rows are left on the clone: not the
+    /// delete's own (the instance that last held the clone's lease), and
+    /// so not taken (B2 of the review of #313); stray, said (Q7).
+    pub stray: Vec<String>,
+    /// For each of `stray`, the age of the commit its row names, ms: the
+    /// refs object's `LastModified` less the commit's listed time, both
+    /// of the store's clock; `None` where the commit is gone or listed
+    /// with no time (the design note's §6: "reported by name and age").
+    /// A name not here is said with no age.
+    pub ages: std::collections::BTreeMap<String, Option<u64>>,
+    /// The reader pins (`skyzfs/reader/<id>`, by id) set aside: past
+    /// their expiry and [`skyzfs_upload::gc::READER_MARGIN_MS`] on the
+    /// store's clock, so their readers read no more (non-blocking 2 of
+    /// the delta review of #313).
+    pub readers: Vec<String>,
 }
 
 impl Deleted {
-    /// Nothing was there to take away.
+    /// Nothing was there to take away (other instances' base pin rows
+    /// left aside: the delete does not take them).
     pub fn nothing(&self) -> bool {
-        *self == Deleted::default()
+        Deleted {
+            stray: Vec::new(),
+            ages: Default::default(),
+            ..self.clone()
+        } == Deleted::default()
+    }
+
+    /// The other instances' base pin rows left, in words, where there are
+    /// any: "the base pin row of another instance, b, is left: stray".
+    ///
+    /// Each holder is said with the age of its row's commit where
+    /// [`Deleted::ages`] has it: "b (its commit 1200 ms old)", or "b (its
+    /// commit gone)".
+    pub fn stray_said(&self) -> Option<String> {
+        let named: Vec<String> = self
+            .stray
+            .iter()
+            .map(|holder| match self.ages.get(holder) {
+                None => holder.clone(),
+                Some(Some(age)) => format!("{holder} (its commit {age} ms old)"),
+                Some(None) => format!("{holder} (its commit gone)"),
+            })
+            .collect();
+        match named.as_slice() {
+            [] => None,
+            [one] => Some(format!(
+                "the base pin row of another instance, {one}, is left: stray"
+            )),
+            more => Some(format!(
+                "the base pin rows of other instances, {}, are left: stray",
+                more.join(", ")
+            )),
+        }
     }
 
     /// What was taken away, in words: "its head, ..., and its pins on
     /// the snapshots a, b of SOURCE".
     pub fn said(&self, source: &str) -> String {
         let mut parts = Vec::new();
+        match self.readers.as_slice() {
+            [] => {}
+            [one] => parts.push(format!("its expired reader pin {one}")),
+            more => parts.push(format!("its expired reader pins {}", more.join(", "))),
+        }
         if let Some(epoch) = self.fenced {
             parts.push(format!("its lease, taken over at epoch {epoch}"));
         }
@@ -202,11 +302,19 @@ impl Deleted {
         if self.row {
             parts.push("the row of its last upload".to_owned());
         }
+        if self.base_pin {
+            parts.push("its base pin".to_owned());
+        }
         if self.superblock {
             parts.push("its superblock".to_owned());
         }
         if self.clone_base {
             parts.push("its clone base".to_owned());
+        }
+        match self.objects {
+            0 => {}
+            1 => parts.push("1 more object".to_owned()),
+            n => parts.push(format!("{n} more objects")),
         }
         match self.pins.as_slice() {
             [] => {}
@@ -216,10 +324,14 @@ impl Deleted {
                 more.join(", ")
             )),
         }
-        match parts.as_slice() {
+        let said = match parts.as_slice() {
             [] => "nothing".to_owned(),
             [one] => one.clone(),
             [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        match self.stray_said() {
+            Some(stray) => format!("{said}; {stray}"),
+            None => said,
         }
     }
 }
@@ -301,10 +413,22 @@ where
         .meta_list(vol, "")
         .await
         .map_err(|e| failed("its rows", &e))?;
+    // The clone's own base pin row is the instance's that last held its
+    // lease (B2 of the review of #313): a lease the delete holds already
+    // (a delete cut off) names no instance, and every row is another's.
+    let own = lease
+        .as_ref()
+        .filter(|lease| lease.holder != HOLDER)
+        .map(|lease| skyzfs_upload::gc::basepin_key(&lease.holder));
+    let base_pin_key = own.unwrap_or_default();
     let unknown: Vec<&str> = rows
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| *key != skyzfs_upload::ROW_KEY)
+        .filter(|key| {
+            *key != skyzfs_upload::ROW_KEY
+                && !key.starts_with(skyzfs_upload::gc::BASEPIN_PREFIX)
+                && !key.starts_with(skyzfs_upload::gc::READER_PREFIX)
+        })
         .collect();
     if !unknown.is_empty() {
         return Err(refused(format!(
@@ -312,7 +436,110 @@ where
             unknown.join(", ")
         )));
     }
-    let row = rows.len() != unknown.len();
+    let row = rows.iter().any(|(key, _)| key == skyzfs_upload::ROW_KEY);
+    let base_pin = rows.iter().any(|(key, _)| *key == base_pin_key);
+    // Other instances' rows are left and said: stray (Q7), by holder and
+    // the age of the commit each names (the design note's §6).
+    let stray: Vec<(String, Option<skynbd_types::CommitHash>)> = rows
+        .iter()
+        .filter(|(key, _)| *key != base_pin_key)
+        .filter_map(|(key, value)| {
+            let holder = key.strip_prefix(skyzfs_upload::gc::BASEPIN_PREFIX)?;
+            Some((holder.to_owned(), skyzfs_upload::gc::decode_basepin(value)))
+        })
+        .collect();
+    let readers: Vec<(&str, &Vec<u8>)> = rows
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix(skyzfs_upload::gc::READER_PREFIX)
+                .map(|id| (id, value))
+        })
+        .collect();
+    // The store's clock, against which a reader's expiry and a stray
+    // row's age are judged: the refs object's last write, as a sweep's
+    // reference.
+    let mut reference = if readers.is_empty() && stray.is_empty() {
+        None
+    } else {
+        Some(
+            skyzfs_upload::gc::refs_time(store, vol)
+                .await
+                .map_err(|e| failed("the time of its refs object", &e))?,
+        )
+    };
+    let mut pins = Vec::with_capacity(readers.len());
+    for (id, value) in &readers {
+        let key = skyzfs_upload::gc::reader_key(id);
+        let Some(pin) = skyzfs_upload::gc::ReaderRow::decode(value) else {
+            return Err(refused(format!("its reader pin row {key} cannot be read")));
+        };
+        pins.push((key, pin, *id, *value));
+    }
+    // On a quiet clone the refs object's last write may be the dead
+    // reader's own, and nothing else moves it: a pin not past at that
+    // time would refuse every retry for ever (finding 4 of Codex's review
+    // of #313). A fresh time of the store's clock is taken by putting
+    // every reader row back onto itself, each compared with the row as
+    // read, and the pins are judged again at the write that makes: a
+    // renewal meanwhile conflicts and refuses, with nothing deleted.
+    let now = reference.unwrap_or(0);
+    if pins
+        .iter()
+        .any(|(_, pin, _, _)| !pin.expired(now, skyzfs_upload::gc::READER_MARGIN_MS))
+    {
+        let ops = pins
+            .iter()
+            .map(|(key, _, _, value)| RefOp::MetaCas {
+                key: key.clone(),
+                expected: Some((*value).clone()),
+                value: (*value).clone(),
+            })
+            .collect();
+        match refs.transact(vol, ops).await {
+            Ok(TxnOutcome::Committed) => {}
+            Ok(TxnOutcome::Conflict { .. }) => {
+                return Err(refused(
+                    "a reader renewed its pin while the delete read the store's clock".to_owned(),
+                ))
+            }
+            Err(e) => return Err(failed("the store's clock, by its reader pin rows", &e)),
+        }
+        reference = Some(
+            skyzfs_upload::gc::refs_time(store, vol)
+                .await
+                .map_err(|e| failed("the time of its refs object", &e))?,
+        );
+    }
+    // A reader pin past its expiry and the margin is set aside (its
+    // reader reads no more: non-blocking 2 of the delta review of #313);
+    // any other is a reader still reading, and refuses.
+    let mut expired = Vec::new();
+    for (key, pin, id, value) in pins {
+        let now = reference.unwrap_or(0);
+        if !pin.expired(now, skyzfs_upload::gc::READER_MARGIN_MS) {
+            return Err(refused(format!(
+                "a reader pins it: the reader pin {key} expires at {} ms of the store's clock, \
+                 {} ms after its refs object's last write, and is set aside only {} ms after \
+                 its expiry (run the delete again then)",
+                pin.expires_ms,
+                pin.expires_ms.saturating_sub(now),
+                skyzfs_upload::gc::READER_MARGIN_MS
+            )));
+        }
+        expired.push((key, (*value).clone(), (*id).to_owned()));
+    }
+    let mut ages = std::collections::BTreeMap::new();
+    for (holder, commit) in &stray {
+        let age = match (commit, reference) {
+            (Some(commit), Some(reference)) => commit_time(store, &[vol, source_id], commit)
+                .await
+                .map_err(|e| failed("the time of a stray base pin's commit", &e))?
+                .map(|put| reference.saturating_sub(put)),
+            _ => None,
+        };
+        ages.insert(holder.clone(), age);
+    }
+    let stray: Vec<String> = stray.into_iter().map(|(holder, _)| holder).collect();
     let head = refs
         .get(vol, "head")
         .await
@@ -363,7 +590,41 @@ where
         None => {}
     }
 
-    let mut deleted = Deleted::default();
+    let mut deleted = Deleted {
+        stray,
+        ages,
+        ..Deleted::default()
+    };
+    // The expired reader pins go first, each only where it is still as
+    // read (a compare of the row onto itself, then its delete), all in
+    // one transaction: a reader that renewed meanwhile keeps its row, and
+    // nothing is deleted.
+    if !expired.is_empty() {
+        let mut ops = Vec::new();
+        for (key, value, _) in &expired {
+            ops.push(RefOp::MetaCas {
+                key: key.clone(),
+                expected: Some(value.clone()),
+                value: value.clone(),
+            });
+            ops.push(RefOp::MetaDelete { key: key.clone() });
+        }
+        match refs.transact(vol, ops).await {
+            Ok(TxnOutcome::Committed) => {}
+            Ok(TxnOutcome::Conflict { .. }) => {
+                return Err(refused(
+                    "a reader renewed its pin while the delete set the expired ones aside"
+                        .to_owned(),
+                ))
+            }
+            Err(e) => {
+                return Err(NotDeleted::Failed(format!(
+                    "{named}: setting aside its expired reader pins: {e}. Nothing was deleted"
+                )))
+            }
+        }
+        deleted.readers = expired.into_iter().map(|(_, _, id)| id).collect();
+    }
     let cut = |deleted: &Deleted, what: &str, e: &dyn std::fmt::Display| {
         NotDeleted::Failed(format!(
             "{named}: deleting {what}: {e}. Deleted before: {}. The same command deletes the \
@@ -380,7 +641,8 @@ where
     // nothing under it gets no lease row.
     let let_go =
         matches!(&lease, Some(lease) if lease.holder == HOLDER && lease.expires_at_ms == 0);
-    let anything = head.is_some() || row || superblock || base.is_some() || !pins.is_empty();
+    let anything =
+        head.is_some() || row || base_pin || superblock || base.is_some() || !pins.is_empty();
     let held = if !anything && (lease.is_none() || let_go) {
         None
     } else {
@@ -406,15 +668,37 @@ where
             Some(taken.epoch)
         }
     };
-    if head.is_some() || row {
-        head_and_row(refs, vol, head, row, held, &named)
-            .await
-            .map_err(|e| match e {
-                HeadNotDeleted::Moved(why) => NotDeleted::InUse(why),
-                HeadNotDeleted::Failed(e) => cut(&deleted, "its head", &e),
-            })?;
+    if head.is_some() || row || base_pin {
+        let gone = head_and_row(
+            refs,
+            vol,
+            head,
+            (row, base_pin),
+            &base_pin_key,
+            held,
+            &named,
+        )
+        .await;
+        let (row_gone, pin_gone) = match gone {
+            Ok(gone) => gone,
+            Err(HeadNotDeleted::Moved(why)) => return Err(NotDeleted::InUse(why)),
+            Err(HeadNotDeleted::Failed(e)) => return Err(cut(&deleted, "its head", &e)),
+            // A reader pinned head after the rows were read: nothing was
+            // deleted past the lease, which is let go (a serve may take
+            // it again at once).
+            Err(HeadNotDeleted::Read(why)) => {
+                return Err(match refs.lease_release(vol, HOLDER).await {
+                    Ok(()) => refused(why),
+                    Err(e) => NotDeleted::Failed(format!(
+                        "{named}: {why}, and letting its lease go failed: {e}. Nothing was \
+                         deleted; the same command lets it go"
+                    )),
+                })
+            }
+        };
         deleted.head = head.is_some();
-        deleted.row = row;
+        deleted.row = row_gone;
+        deleted.base_pin = pin_gone;
         reached(DeleteStep::Head);
     }
     // The superblock before the clone base: a name left with a clone base
@@ -436,6 +720,24 @@ where
             .map_err(|e| cut(&deleted, "its clone base", &e))?;
         deleted.clone_base = true;
         reached(DeleteStep::CloneBase);
+    }
+    // What is left under the clone's prefix, top-down (Q6): a delete cut
+    // off here leaves only objects a commit left in the store still
+    // reaches whole, and its pins on the source, which keep what the
+    // clone reads; the same command takes up the rest.
+    if held.is_some() {
+        let gone = skynbd_engine::sweep::delete_volume_top_down(
+            store,
+            vol,
+            &skynbd_engine::sweep::SweepParams::default(),
+            &skynbd_engine::sweep::Open,
+        )
+        .await
+        .map_err(|e| cut(&deleted, "its objects", &e))?;
+        deleted.objects = gone;
+        if gone > 0 {
+            reached(DeleteStep::Objects);
+        }
     }
     if !pins.is_empty() {
         let holder = pin_holder(&remote.name);
@@ -475,33 +777,80 @@ where
     Ok(deleted)
 }
 
+/// The listed time (the store's clock) of the commit `commit`, under the
+/// first of `vols` that has it; `None` where none has it, or it is listed
+/// with no time.
+async fn commit_time<S: ObjectStore>(
+    store: &S,
+    vols: &[VolumeId],
+    commit: &skynbd_types::CommitHash,
+) -> Result<Option<u64>, skynbd_store::StoreError> {
+    for vol in vols {
+        let key = keys::commit(*vol, commit);
+        let listed = store.list_with_mtime(&key).await?;
+        if let Some((_, time)) = listed.into_iter().find(|(k, _)| *k == key) {
+            return Ok(time);
+        }
+    }
+    Ok(None)
+}
+
 /// Why [`head_and_row`] did not delete the head.
 enum HeadNotDeleted {
     /// The head moved, or the lease was taken: nothing was deleted.
     Moved(String),
+    /// A reader pin row was there, taken after the delete read the rows:
+    /// nothing was deleted.
+    Read(String),
     /// Object storage failed or did not answer.
     Failed(skynbd_refs::RefError),
 }
 
-/// Delete the head `head` of `vol` (`named` in words) and, where `row`,
-/// the row of its last upload, in one transaction: fenced by the lease
+/// Delete the head `head` of `vol` (`named` in words) and, where
+/// `rows.0`, the row of its last upload, and where `rows.1` its own base
+/// pin row (`pin_key`), in one transaction: fenced by the lease
 /// where the delete holds it (`held`, its epoch), so that it lands only
 /// while no daemon has taken the lease from the delete. A conflict is
 /// read again: where the head is gone already (the transaction landed,
 /// and a retry of it met its own result), what is left of the row is
 /// deleted and the step counts as landed; where it moved, a daemon
 /// uploads to the clone (D5 of #233's review).
+///
+/// While the head is still to be deleted, the transaction also requires
+/// that no reader pin row exist (`MetaNoneUnder`, checked again on each
+/// version a store retries on): the delete set the expired ones aside
+/// and refused on any other, so a row there now is a reader's that
+/// pinned head after the rows were read (Codex's P1 on #313), and the
+/// head is kept ([`HeadNotDeleted::Read`]). Such a conflict is told by
+/// its op index (the condition's), not by a listing after it: a reader
+/// that pinned and let go before the listing is a reader still (Codex's
+/// P2 on #313), and a conflict on the head itself is a daemon's. Once the head is gone a
+/// reader finds the clone gone: one that looks up sees no head, and one
+/// that looked up before compares a cut row gone with the head, or, on
+/// a clone with no cut row, finds head no longer naming its commit once
+/// its pin lands, and lets the pin go.
 async fn head_and_row<R: RefStore>(
     refs: &R,
     vol: VolumeId,
     head: Option<skynbd_refs::RefValue>,
-    row: bool,
+    rows: (bool, bool),
+    pin_key: &str,
     held: Option<u64>,
     named: &str,
-) -> Result<(), HeadNotDeleted> {
-    let (mut head, mut row) = (head, row);
+) -> Result<(bool, bool), HeadNotDeleted> {
+    let (mut head, (mut row, mut pin)) = (head, rows);
+    let mut gone = (false, false);
     for _ in 0..2 {
         let mut ops = Vec::new();
+        // The index of the condition on the reader pin rows, where the
+        // head is still to be deleted (it is the first op then; with the
+        // head gone there is none, and no conflict is a reader's).
+        let readers_op = head.is_some().then_some(ops.len());
+        if head.is_some() {
+            ops.push(RefOp::MetaNoneUnder {
+                prefix: skyzfs_upload::gc::READER_PREFIX.into(),
+            });
+        }
         if let Some(head) = &head {
             ops.push(RefOp::CasRef {
                 name: "head".into(),
@@ -514,16 +863,21 @@ async fn head_and_row<R: RefStore>(
                 key: skyzfs_upload::ROW_KEY.into(),
             });
         }
+        if pin {
+            ops.push(RefOp::MetaDelete {
+                key: pin_key.to_owned(),
+            });
+        }
         if ops.is_empty() {
-            return Ok(());
+            return Ok(gone);
         }
         let landed = match held {
             Some(epoch) => refs.transact_as(vol, ops, HOLDER, epoch).await,
             None => refs.transact(vol, ops).await,
         };
-        match landed {
-            Ok(TxnOutcome::Committed) => return Ok(()),
-            Ok(TxnOutcome::Conflict { .. }) => {}
+        let reader = match landed {
+            Ok(TxnOutcome::Committed) => return Ok((gone.0 || row, gone.1 || pin)),
+            Ok(TxnOutcome::Conflict { op_index, .. }) => Some(op_index) == readers_op,
             Err(skynbd_refs::RefError::LeaseLost { holder, epoch, .. }) => {
                 return Err(HeadNotDeleted::Moved(format!(
                     "{named}: its lease was taken while it was being deleted: it names \
@@ -531,11 +885,35 @@ async fn head_and_row<R: RefStore>(
                 )))
             }
             Err(e) => return Err(HeadNotDeleted::Failed(e)),
-        }
+        };
         let now = refs
             .get(vol, "head")
             .await
             .map_err(HeadNotDeleted::Failed)?;
+        if reader && now.is_some() && now == head {
+            // The head as read, and the conflict met on the condition on
+            // the reader pin rows: a reader pinned head after the rows
+            // were read. It may have let its pin go since (Codex's P2 on
+            // #313), so the listing only names those still there; a
+            // conflict on the head itself is a daemon's, even where its
+            // head came back to the one read.
+            let readers = refs
+                .meta_list(vol, skyzfs_upload::gc::READER_PREFIX)
+                .await
+                .map_err(HeadNotDeleted::Failed)?;
+            let keys: Vec<&str> = readers.iter().map(|(key, _)| key.as_str()).collect();
+            return Err(HeadNotDeleted::Read(if keys.is_empty() {
+                "a reader pinned it while it was being deleted, and has let its pin go since: \
+                 run the delete again"
+                    .to_owned()
+            } else {
+                format!(
+                    "a reader pinned it while it was being deleted ({}): run the delete again \
+                     once the reader is done",
+                    keys.join(", ")
+                )
+            }));
+        }
         if now.is_some() {
             return Err(HeadNotDeleted::Moved(format!(
                 "{named}: its head moved while it was being deleted: a daemon uploads to it. \
@@ -543,12 +921,15 @@ async fn head_and_row<R: RefStore>(
             )));
         }
         head = None;
-        row = refs
-            .meta_list(vol, skyzfs_upload::ROW_KEY)
+        let rows = refs
+            .meta_list(vol, "")
             .await
-            .map_err(HeadNotDeleted::Failed)?
-            .iter()
-            .any(|(key, _)| key == skyzfs_upload::ROW_KEY);
+            .map_err(HeadNotDeleted::Failed)?;
+        let now_row = rows.iter().any(|(key, _)| key == skyzfs_upload::ROW_KEY);
+        let now_pin = rows.iter().any(|(key, _)| *key == pin_key);
+        // What was there and is gone now went with the head's delete.
+        gone = (gone.0 || (row && !now_row), gone.1 || (pin && !now_pin));
+        (row, pin) = (now_row, now_pin);
     }
     Err(HeadNotDeleted::Moved(format!(
         "{named}: its row changed while it was being deleted: a daemon uploads to it. \

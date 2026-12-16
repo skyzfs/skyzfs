@@ -40,7 +40,7 @@ use skynbd_refs::RefStore;
 use skynbd_types::VolumeId;
 use skyzfs_upload::publish::{Request as Ask, EXPIRY_DEFAULT};
 use skyzfs_upload::queued::Desk;
-use skyzfs_upload::{Answer, Control};
+use skyzfs_upload::{Answer, Control, SweepAsked};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
@@ -272,6 +272,27 @@ fn answer<R: RefStore>(
         Request::Read(range) => read(waiter, desk, volume, *range)?,
         Request::Volume => Reply::Volume(*volume),
         Request::Scrub(running) => scrub(waiter, desk, *running)?,
+        Request::Sweep(force) => {
+            let (tx, rx) = oneshot::channel();
+            send(
+                inbox,
+                Control::Sweep {
+                    force: *force,
+                    reply: tx,
+                },
+            )?;
+            match wait(waiter, rx, &SWEEP_AGAIN)? {
+                SweepAsked::Accepted => Reply::Accepted,
+                SweepAsked::NotSweeping => Reply::Refused(
+                    Code::NoUpload,
+                    "this daemon's uploader does not sweep (served without --sweep)".into(),
+                ),
+                SweepAsked::Stopped => Reply::Refused(
+                    Code::Stopped,
+                    "the uploader steps no more: it sweeps nothing".into(),
+                ),
+            }
+        }
     })
 }
 
@@ -388,6 +409,11 @@ const PUBLISH_AGAIN: Advice = Advice {
 /// next turn, so it may still be made; after `ended`, this daemon
 /// answers `ended` from then on, so asking it again tells nothing (L4 of
 /// the next look at #175).
+const SWEEP_AGAIN: Advice = Advice {
+    no_answer: "the sweep may still be made due: ask again",
+    ended: "the uploader has ended: it sweeps nothing more",
+};
+
 const RETIRE_AGAIN: Advice = Advice {
     no_answer: "the retire may still be made: ask again, which answers gone once it is",
     ended: "the retire may have landed: look tells (absent once it has)",
