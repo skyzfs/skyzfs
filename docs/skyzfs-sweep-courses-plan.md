@@ -41,10 +41,11 @@ M4.4's garbage collection (#313, merged into `main` as 5ea0df8a) is off by defau
 
 | Pin (design note §) | Course and act | Pinned by | Judge control / daemon plant | Rust test that already pins it |
 |---|---|---|---|---|
+| S0 (first course) What a restart's first forced sweep leaves (§4's verdict rests on it) | `srestart`: load, stop; serve again with `--sweep` and force a sweep **before any write**; stop; `fsck --exact` at rest | Recorded either way, as an `obs_` line, not a verdict: whether a cut was committed before the sweep (E1's PUTs, E5), and E3's extra keys. **Exact**: §4's final account judges `fsck --exact` as is. **Extras**: they must lie inside the closure of commits that the restarted daemon's in-process window held (departure 10, `skyzfs-m4-notes.md:203`), and §4's judge then allows exactly those | `ctl_extra` (one planted key added to E2 must stay an extra) | none known |
 | S1 An unreferenced object is deleted (§3 "Collected", §6) | `splain`: load, publish t1 and t2, retire t1, wait 20 s (more than the 15 s age margin, `sweep.rs:77`), forced sweep. `skillput`: `ukillput`'s act (`--kill-at-upload put:5`, `cut-record.sh:1835`), then a forced sweep in the second instance | E2 after the sweep: t1's `snap/<SnapId>` and `skyzfs/manifest/<SnapId>` are gone and t2's are there. Every `seg/` key that instance 1 PUT after its last commit (E1) is DELETEd. E5's per-phase counts equal E1's counts | `ctl_keep_all` (the listing from before the sweep given as the one after) / plant `sweep-manifests-by-name` (`MANIFESTS_BY_NAME`): t1's manifests kept, caught | `a_sweep_at_rest_leaves_exactly_the_roots` (`skyzfs-upload/tests/gc.rs:377`) |
 | S2 Nothing a root reaches is deleted (§3 roots 1, 8) | `splain`, every course | E4 on head and every `snap/*`. E3 reports 0 missing. No E1 DELETE names a key in the closure of a ref that was live at the sweep's rows | `ctl_missing` (one key of head's closure removed from E2, and its DELETE added to E1) / plant `sweep-parent-not-rooted` (`PARENT_NOT_ROOTED`) | `pruned_to_the_roots` (`skynbd-engine/tests/sweep.rs:354`) |
 | S3 A pinned commit is kept (§3 root 2) | `spin`: `skyzfsd clone` of `snap/t`; `snap/t` then moved with `move-snap` to t2's commit, which is a root (§5's assumption holds); forced sweep twice; node B reads the clone's head | E4 of the clone. No E1 DELETE names a key in the pinned commit's closure | `ctl_pin_swept` / plant `sweep-pins-not-rooted` (`PINS_NOT_ROOTED`) | `the_tests_notice_each_defect_of_the_roots` (`gc.rs:249`, `PINS_NOT_ROOTED`) |
-| S4 What a reader holds is kept, and collected after it lets go (§5) | `sreader`: node B `get --ref snap/t2`. Once its `skyzfs/reader/` row is listed (B3), SIGSTOP it; retire t2 and run two forced sweeps; SIGCONT it within 60 s (a third of `pin.rs:42`) | E4 of node B's own output against t2's digests. After the reader lets go, the next forced sweep DELETEs t2's commit (E1) | `ctl_reader_swept` / plant: **(unsure)** which bit makes a reader row unrooted: `READER_NEVER_EXPIRES` keeps more, so a new bit may be needed | `a_paused_read_of_a_snapshot_reads_every_block_across_a_retire_and_two_sweeps` (`skyzfs-nodeb/src/pin.rs:467`); `a_reader_that_renews_while_the_sweep_reads_keeps_its_commit` (`skynbd-engine/tests/sweep.rs:1287`) |
+| S4 What a reader holds is kept, and collected after it lets go (§5) | `sreader`: node B `get --ref snap/t2`. Once its `skyzfs/reader/` row is listed (B3), SIGSTOP it; retire t2 and run two forced sweeps; SIGCONT it within 60 s (a third of `pin.rs:42`) | E4 of node B's own output against t2's digests. After the reader lets go, the next forced sweep DELETEs t2's commit (E1) | `ctl_reader_swept` (an E1 DELETE of a key in the closure of a commit that a reader row held at the sweep's reference) / plant `sweep-readers-not-rooted` (new, §3): t2's commit is deleted under the stopped reader, caught by E4 and by `ctl_reader_swept`'s rule on the real E1 | `a_paused_read_of_a_snapshot_reads_every_block_across_a_retire_and_two_sweeps` (`skyzfs-nodeb/src/pin.rs:467`); `a_reader_that_renews_while_the_sweep_reads_keeps_its_commit` (`skynbd-engine/tests/sweep.rs:1287`) |
 | S5 A dead reader's pin expires (§5 "Expiry") | `sreaderdead`: as S4, but SIGKILL node B, wait 140 s, forced sweep | E1 DELETEs t2's commit. E2's `refs` has no `skyzfs/reader/` row after a sweep that ended done | `ctl_row_left` / plant `sweep-reader-never-expires` (`READER_NEVER_EXPIRES`): the commit is kept, caught | `a_sweep_removes_reader_rows_expired_past_the_margin` (`gc.rs:1125`) |
 | S6 A kill in the middle of a sweep leaves nothing that is referenced missing (§4 "An interrupted sweep", B2) | `skillmanifest`, `skillcommit`, `skillnode`, `skillseg`: garbage made as in `splain`, then `--kill-at-sweep PHASE:1`. The next instance serves with `--sweep`; the rig runs E3 and E4 at once, then a forced sweep, then `fsck --exact` | E3 reports 0 missing and every commit left is whole (the `--exact` walk) **before** the next sweep. E4 is whole. E1 shows the order: no DELETE of phase k+1 is sent before the last DELETE of phase k is answered (`ns_begin` against `ns_end`). The second sweep ends done | `ctl_order` (E1 with one segment DELETE moved before a commit DELETE) / plant `sweep-bottom-up` (`BOTTOM_UP`): a commit left without its segment, caught by the `--exact` walk and not by plain `fsck`. A phase with fewer than N DELETEs never fires the kill; that is the rig's own error (exit 2), a premise that failed | `killed_in_each_phase` (`sweep.rs:392`) |
 | S7 No DELETE once the lease is lost or unsure (§4 "The lease margin") | `slost`: `ulost`'s act (`--lease-ttl-s 3`, `cut-record.sh:1792`, `:2641`), with the proxy holding DELETEs (B4). SIGSTOP the daemon in the middle of a sweep, `nodeb lease --holder other-node`, SIGCONT | E1: no DELETE that the old holder **sent** after the other holder's lease began. `sweep_last_ended` is `given-up` or `refused`. The other holder's state is whole (E4) | `ctl_late_delete` / plants `sweep-lost-ignored` and `sweep-unsure-ignored` (`LOST_IGNORED`, `UNSURE_IGNORED`) | `the_lease_gate` (`gc.rs:1229`) |
@@ -58,33 +59,46 @@ A course that cannot set up its premise (no garbage in a phase, no reader row wi
 
 ## 3. What has to be built, the order, and how each piece is proven
 
-**To build (coding unless the lead decides otherwise, §5).**
-- **B1, daemon plants**: test-hooks `serve --plant sweep-*` mapped onto the `GcPlants` and `Plants` bits named in §2, and accepted only with `--sweep`. This follows the pattern of the existing eviction plants (`cli.rs:2192`).
-- **B2, node B**: `objects` (a `list_sized` under the volume's prefix: key, size, time), `fsck` (`maintenance::fsck`), and `fsck --exact` (`fsck_exact` with `gc::Roots` and no in-process roots). Each prints lines and exits 0 when clean, 1 for a finding and 2 for its own error.
-- **B3, node B**: `rows --prefix P`, the meta rows of `refs` under P, read with one GET.
-- **B4, testing**: `put_count.py --hold-delete FILE`, which holds each DELETE while FILE exists. The proxy relays any method today (`put_count.py:330-345`); **(unsure)** whether DELETE with no body has been through it before.
+**Dependency D1, coding's, built after this plan merges (the lead's ruling).** Courses S1 to S12 wait for it; S0 needs only B2.
+- **B1, daemon plants**, test-hooks only, each accepted only with `--sweep` (the pattern of `cli.rs:2192`). Each sets one bit that already exists, carried by `Sweeps.plants` (`uploader.rs:384`), `Roots.plants` (`gc.rs:243`) or `SweepParams.plants` (`sweep.rs:267`), except one new bit:
+
+| `--plant` | Bit | What it breaks |
+|---|---|---|
+| `sweep-manifests-by-name` | `MANIFESTS_BY_NAME` (`gc.rs:201`) | manifests kept by ref name: a retired snapshot's stay (S1) |
+| `sweep-parent-not-rooted` | `PARENT_NOT_ROOTED` (`sweep.rs:240`) | head's parent is no root (S2) |
+| `sweep-pins-not-rooted` | `PINS_NOT_ROOTED` (`gc.rs:193`, used at `:279`) | a clone pin row's commit is no root (S3) |
+| `sweep-readers-not-rooted` | **new** `READERS_NOT_ROOTED` | the reader check skipped: a reader row's commits are not added to the roots (`gc.rs:303-315`), expired or not (S4) |
+| `sweep-reader-never-expires` | `READER_NEVER_EXPIRES` (`gc.rs:205`) | an expired reader row keeps its commit and is never dropped (S5) |
+| `sweep-bottom-up` | `BOTTOM_UP` (`sweep.rs:216`) | DELETEs `seg/` first: a kill leaves commits that are not whole (S6) |
+| `sweep-lost-ignored`, `sweep-unsure-ignored` | `LOST_IGNORED`, `UNSURE_IGNORED` (`gc.rs:215`, `:217`) | DELETEs sent with the lease lost, or a renewal failed (S7) |
+| `sweep-basepin-not-rooted` | `BASEPIN_NOT_ROOTED` (`gc.rs:203`, used at `:297`) | a `cache` base kept by another instance's row is swept (S8) |
+| `sweep-known-not-rooted`, `sweep-ready-not-rooted` | `KNOWN_NOT_ROOTED`, `READY_NOT_ROOTED` (`gc.rs:195`, `:197`; `publish.rs:864-876`) | a waiting publish's commit is no root (S9) |
+| `sweep-per-round` | `SWEEP_PER_ROUND` (`gc.rs:221`) | a sweep after every retire round (S10) |
+
+- **B2, node B**: `objects` prints `obj<TAB>key<TAB>size<TAB>mtime_ms` for each key under the volume's prefix (`list_sized`); exit 0, or 2 for its own error. `fsck` (`maintenance::fsck`) prints `missing<TAB>key` for each object a ref's closure lacks, then `fsck<TAB>clean` or `fsck<TAB>missing<TAB>N`. `fsck --exact` (`fsck_exact`, `gc::Roots`, no in-process roots) also prints `extra<TAB>key` and `refused<TAB>why`. Both exit 0 when clean, 1 for any finding and 2 for their own error.
+- **B3, node B**: `rows --prefix P` prints the meta rows of `refs` under P as `decode-refs` does (`meta<TAB>key<TAB>len<TAB>blake3`, `main.rs:1900-1905`), from one GET; exit 0, or 2.
+- **B4, testing's**: `put_count.py --hold-delete FILE`, which holds each DELETE while FILE exists. The proxy relays any method today (`put_count.py:330-345`); **(unsure)** whether DELETE with no body has been through it before.
 
 **Order of work, one small pull request each.**
-1. B2 and B3, with their unit tests. No rig change.
-2. B1, with a cli test per name.
-3. Testing: `sweep_check.py` and `test_sweep_check.py`, all judge controls on fixtures, no kernel; B4 and its test in `test_put_count.py`.
-4. Testing: `skyzfs-sweep-rig.yml` and courses S1, S2, S10, S11 (`splain`, `skillput`, `scadence`, `snosweep`). It runs on Ubuntu 26.04 and 26.04-arm, on a pull request that touches its files, `crates/skynbd-engine/src/sweep.rs`, `crates/skyzfs-upload/**`, `bins/skyzfsd/**` or `bins/skyzfs-nodeb/**`.
-5. The kill courses, S6 and S7.
-6. The readers, S3, S4 and S5.
-7. S8, S9 and S12.
+1. This plan merges. Coding then builds D1: B2 and B3, then B1, each with its unit tests and a cli test per plant name.
+2. Testing: `sweep_check.py` and `test_sweep_check.py`, all judge controls on fixtures, no kernel; B4 and its test in `test_put_count.py`.
+3. Testing: `skyzfs-sweep-rig.yml` with **S0 first** (`srestart`, its result reported to the lead either way), then S1, S2, S10, S11 (`splain`, `skillput`, `scadence`, `snosweep`). It runs on Ubuntu 26.04 and 26.04-arm, on a pull request that touches its files, `crates/skynbd-engine/src/sweep.rs`, `crates/skyzfs-upload/**`, `bins/skyzfsd/**` or `bins/skyzfs-nodeb/**`.
+4. The kill courses, S6 and S7.
+5. The readers, S3, S4 and S5.
+6. S8, S9 and S12.
 
 **Dispatch to prove each one.** Run `gh workflow run skyzfs-sweep-rig.yml --ref <branch> -f images='["ubuntu-26.04","ubuntu-26.04-arm"]' -f courses='<names>'`. Each pull request has **two** proofs on one runner: a run where every pin passes, and a run with `plants='<name>'` where the table's `ctl_*` and plant lines read `caught` as `EXPECTED` says, in both directions. The input `daemon_ref` builds the daemon from another commit. A daemon from before 5ea0df8a refuses `--sweep` with exit 2, and that is the rig's own error, not a control.
 
 ## 4. The accelerated soak (criterion 2) on these courses
 
-The soak (M4.T1, `skyzfs-m4-notes.md:57`) is the sweep rig's courses run in a loop inside one hosted job of about 5 hours. It needs nothing beyond §3.
+The soak (M4.T1, `skyzfs-m4-notes.md:57`) is the sweep rig's courses run in a loop inside one hosted job of about 5 hours. It needs nothing beyond §3 and S0's result.
 - **The load.** The agent publishes and retires at its shortest tick on a volume that the rig serves with `--sweep`. The agent passes none itself, but the rig starts the serve (`SERVE_ARGS` from `AGENT_SERVE`, `cut-record.sh:2637`). Beside it runs a bounded `cache` volume that reaches its bound, so S8's base pin runs for real (the cache rig never sweeps; the soak does).
 - **The kills.** Every N cuts, one of `--kill-at-upload put:N`, `swap:N` and `--kill-at-sweep PHASE:N`, in rotation. Each is followed by S6's check at once (E3 shows 0 missing, E4 of head). The design note asks for 10 minutes of uptime or a forced sweep before the store is judged (§7, `skyzfs-m4-gc-design.md:138`), so each restart is followed by a forced sweep.
 - **A store outage window**, as in `unostore` (`CUT_S3_DOWN`, `CUT_S3_UP`, `cut-record.sh:1813-1833`).
 - **Node B's pinned read** (S4), now and then.
 - **At each sweep**, the status's `sweep*` keys go to `sweeps.tsv`, and S11's sizes and *D*/*L* are recorded (design note §7, the list of what the soak records per sweep).
-- **The verdict** at the end. The rig stops the agent, retires all but `--keep`, forces a sweep and stops the daemon. It then serves again and forces a sweep **before any write**, so that no in-process root is left (departure 10, `skyzfs-m4-notes.md:203`). It stops the daemon and judges at rest:
-  - `fsck --exact` exact;
+- **The verdict** at the end. The rig stops the agent, retires all but `--keep`, forces a sweep and stops the daemon. It then serves again and forces a sweep **before any write**, stops the daemon and judges at rest:
+  - `fsck --exact` exact, or extras only as S0's result allows;
   - Σ seg sizes = *L* + *D*;
   - Q5's default: *D* ≤ *L*, and the slope of *D*/*L* over the second half ≤ 0;
   - zero stray pins;
@@ -92,14 +106,12 @@ The soak (M4.T1, `skyzfs-m4-notes.md:57`) is the sweep rig's courses run in a lo
 
   The count of snapshots is stated as counted, below 10,080.
 
-## 5. Not decided, and unsure
+## 5. Not done, not decided, and unsure
 
-- **Who builds B1 to B3.** B1 is daemon code (coding's). B2 and B3 extend `skyzfs-nodeb`, which coding changed in #313; the lead decides.
-- **The final account after a restart** (§4): does a serve with no write, forced to sweep at once, commit a cut first? If it does, that cut is head and is rooted, so the account holds either way; if that is wrong, the judge must allow the closure of the last 64 cuts (departure 10). **(unsure)**
-- **A plant for reader rows not rooted (S4):** which existing bit does it, if any. **(unsure)**
+- **A named gap this round, not pinned: the other-writer `cache` cases.** `Descent::None` and `rebase --keep-local` K2 after another writer's sweep (design note §8 test 3) need a second writer, and on one runner the only one is `move-head`, which no sweep may cross. They stay in process only (`base_after_another_sweep`, `gc.rs:547`).
+- **What a restart's first forced sweep leaves** is not assumed: S0 measures it first (§2).
 - **E3 is not independent**: `fsck_exact` uses the sweep's own mark. The independent evidence is E1 and E4. Whether the lead accepts that split is open.
 - **The S3 client's retries can resend a DELETE** (design note §12). E1 may show a key twice, and the judge allows repeats of a key only after its first answer.
 - **SIGSTOP timing** in S4 and S7 rests on the pin's 120 s and the lease's 3 s. A slow arm runner may miss the window, and the course then exits 2, not 1.
-- **`Descent::None` and `rebase --keep-local` K2 after another writer's sweep** (design note §8 test 3) need a second writer. On one runner the only one is `move-head`, which no sweep may cross. **Not planned**; it stays in process (`base_after_another_sweep`, `gc.rs:547`).
 - **The efficiency rig**: a forced sweep after its read-back, to measure *D* on that volume, is the lead's to decide. It must not come earlier (§1).
 - **A lease lost across two machines** cannot run on hosted runners. S7 simulates it on one runner with SIGSTOP.
