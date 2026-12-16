@@ -585,8 +585,10 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     content). A `cache` volume notes no discard. A cut that follows a
     rewind (the first of its fall, or a group not above the cut before)
     abandons every held cut, marks the open epoch whole and clears every
-    `D`; a start does it once where the restored newest cut follows a
-    rewind and the top is not the mark's state. Status is version 30
+    `D` before its own freeze, so that cut is whole; a start does it once
+    where the restored newest cut follows a rewind by the rings, also
+    after a kill between an applied uberblock and its flush (a whole cut
+    the price). Status is version 30
     (`SKYZST30`, 2048 bytes; the agent's `hold.rs` reads 24 to 30):
     `upload_discard_saved_blocks` in the slot at 1936 (no longer
     reserved), and `upload_discard_holes`, `discard_ops`,
@@ -595,8 +597,8 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     held cut's `D`-only blocks too. The test-hooks build adds `serve
     --plant discard-keeps-on-write|give-no-mask|d-not-cleared-at-let-go|
     d-by-c-summary|rewind-keeps-d|rewind-not-whole|no-rewind-start-check`
-    and `serve --kill-at-freeze mark` (SIGKILL after a cut that follows a
-    rewind is frozen and before the open epoch is marked whole), each
+    and `serve --kill-at-freeze mark` (SIGKILL where a rewind's trigger
+    fires, before its whole mark and its cut's freeze are stored), each
     refusing the serve (exit 1) on a `cache` volume and on one that
     holds no cuts; a default build refuses them (exit 2).
     `skyzfs-agent run` prints one line at its first round when the
