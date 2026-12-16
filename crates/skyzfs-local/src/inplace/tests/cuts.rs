@@ -2947,9 +2947,6 @@ fn a_slot_known_not_to_verify_is_followed_by_the_rest_of_its_bytes() {
     );
 }
 
-/// What a death at store `death` of group 8's flush leaves, after the
-/// next instance has had the flush again: whether the run died, the
-/// count, and the held cuts' numbers and groups.
 /// What [`lost_in_a_cut`] saw: whether the store died, the count and
 /// the cuts held at the end, and, where it died, what the next start
 /// restored (the count and the newest cut's group) and whether that
@@ -2962,6 +2959,8 @@ struct LostInACut {
     fired: u64,
 }
 
+/// What a death at store `death` of group 8's flush leaves, after the
+/// next instance has had the flush again.
 fn lost_in_a_cut(death: u64) -> LostInACut {
     state::tests::quiet_deaths();
     let disk = created(33, 0);

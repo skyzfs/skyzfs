@@ -1,0 +1,1197 @@
+#!/usr/bin/env python3
+"""Tests of eff_check.py, the efficiency harness's judge (plan §3, §5 to §8; step 5), on small fixtures.
+
+A fixture is a run directory built here as the recording leaves it: the
+proxy's log, the refs bodies decoded, the commits' parents, the log, the
+maps and each commit's facts. Every pin has a planted fault that must
+FAIL it; every control must be CAUGHT on the base fixture; the fixtures
+of B1 and B2 (the refs races) are each a test.
+"""
+import contextlib
+import io
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import eff_check  # noqa: E402
+import replay_check  # noqa: E402
+
+P = 'skynbd/v1/VOL/'
+REFS = P + 'refs'
+SEG_LEN = 65536
+
+
+def hx(i):
+    return f'{i:02x}' * 32
+
+
+class Fx:
+    """A run, built request by request."""
+
+    def __init__(self):
+        self.lines = []           # dicts, in seq order
+        self.bodies = {}          # seq -> decoded state lines, or None (undecodable)
+        self.incomplete = set()
+        self.commits = {}         # hex -> parent hex or None
+        self.state = None         # the last ok refs state
+        self.etag = None
+        self.expiry = 1000
+        self.order = []           # commits swapped, in order
+        self.segs = {}            # commit -> [(id, len)]
+        self.pending = []         # segments PUT for the next commit
+        self.lost_phase = False
+        self.total_delta = 0
+        self.listing_override = None
+        self.map_override = {}
+        self.facts_override = {}
+        self.parent_override = {}
+        self.aged_group = 99      # the pool's last group at the aging's end: below c0's (100)
+        self.backlog = None       # the commits of the catch-up, oldest first (None: c0 alone)
+        self.backlog_file = True
+        # The window's opening: head's group past the aging's last (catchup.txt).
+        self.catchup = {'state': 'opened', 'head_group': 100, 'aged_group': 99, 'seconds': 70, 'limit': 1800,
+                        'put_lines': 0, 'proxy_notes': 0}
+
+    # ---- requests
+    def req(self, method, key, offered, received=None, outcome='ok', status=None, if_match='-', etag='-'):
+        seq = len(self.lines) + 1
+        received = offered if received is None else received
+        status = status or {'ok': '200', 'refused': '412', 'aborted': '-'}[outcome]
+        self.lines.append({'seq': seq, 'method': method, 'key': key, 'offered': offered, 'received': received,
+                           'wire': received + 100, 'status': status, 'outcome': outcome, 'if_match': if_match,
+                           'etag': etag})
+        return seq
+
+    def refs_put(self, state, outcome='ok', if_match=None, incomplete=False):
+        if if_match is None:
+            if_match = self.etag if self.etag else '*none*'
+        seq = len(self.lines) + 1
+        etag = f'"e{seq}"' if outcome == 'ok' else '-'
+        self.req('PUT', REFS, 300, received=150 if incomplete else 300, outcome=outcome,
+                 status=None if outcome != 'refused' else '412', if_match=if_match, etag=etag)
+        self.bodies[seq] = None if state is None else state_lines(state)
+        if incomplete:
+            self.incomplete.add(seq)
+        if outcome == 'ok':
+            self.state, self.etag = state, etag
+        return seq
+
+    def new_state(self, head=None, owner=True, row=None, base=None):
+        base = base or self.state or {'head': None, 'gen': 0, 'row': None, 'expiry': 0, 'snap': None}
+        s = dict(base)
+        if head is not None:
+            s['head'], s['gen'] = head, base['gen'] + 1
+            s['row'] = row or head
+        if owner:
+            self.expiry += 1
+            s['expiry'] = self.expiry
+        return s
+
+    def segment(self, i, n=SEG_LEN, outcome='ok', received=None):
+        sid = f'S{i:04d}'
+        self.req('PUT', f'{P}seg/{sid}', n, received=received, outcome=outcome,
+                 status='503' if outcome == 'refused' else None)
+        if outcome == 'ok':
+            self.pending.append((sid, n))
+        return sid
+
+    def commit_object(self, h, parent):
+        self.req('PUT', f'{P}node/{h[:8]}', 4096)
+        self.req('PUT', f'{P}commit/{h}', 500)
+        self.commits[h] = parent
+
+    def commit(self, i, segs=2, renew_between=False):
+        h = hx(i)
+        parent = self.state['head'] if self.state else None
+        for k in range(segs):
+            self.segment(i * 10 + k)
+        self.commit_object(h, parent)
+        self.segs[h] = list(self.pending)
+        self.pending = []
+        if renew_between:
+            self.renew()
+        self.swap(h)
+        return h
+
+    def swap(self, h, outcome='ok', if_match=None):
+        st = self.new_state(head=h)
+        seq = self.refs_put(st, outcome=outcome, if_match=if_match)
+        if outcome == 'ok':
+            self.order.append(h)
+        return seq
+
+    def renew(self, outcome='ok', if_match=None, base=None):
+        return self.refs_put(self.new_state(base=base), outcome=outcome, if_match=if_match)
+
+    def get(self, key):
+        self.req('GET', key, 0)
+
+    # ---- the files
+    def write(self, k):
+        d = tempfile.mkdtemp(prefix='eff-fx-')
+        os.makedirs(os.path.join(d, 'refs-bodies'))
+        os.makedirs(os.path.join(d, 'refs-decoded'))
+        os.makedirs(os.path.join(d, 'map'))
+        os.makedirs(os.path.join(d, 'facts'))
+        cols = eff_check.PUT_COLS
+        puts = [r for r in self.lines if r['method'] == 'PUT']
+        with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
+            for i, r in enumerate(self.lines):
+                r = dict(r, ns_begin=i * 10, ns_end=i * 10 + 5)
+                f.write('\t'.join(str(r[c]) for c in cols) + '\n')
+            f.write('total\t%d\t%d\t%d\t%d\n' % (len(puts), sum(r['offered'] for r in puts) + self.total_delta,
+                                                 sum(r['received'] for r in puts), sum(r['wire'] for r in puts)))
+        with open(os.path.join(d, 'refs-key.txt'), 'w') as f:
+            f.write(REFS + '\n')
+        for seq, ls in self.bodies.items():
+            open(os.path.join(d, 'refs-bodies', f'{seq}.bin'), 'wb').close()
+            if seq in self.incomplete:
+                open(os.path.join(d, 'refs-bodies', f'{seq}.incomplete'), 'wb').close()
+            with open(os.path.join(d, 'refs-decoded', f'{seq}.rc'), 'w') as f:
+                f.write('4\n' if ls is None else '0\n')
+            with open(os.path.join(d, 'refs-decoded', f'{seq}.tsv'), 'w') as f:
+                f.write('' if ls is None else '\n'.join(ls) + '\n')
+        with open(os.path.join(d, 'commits.tsv'), 'w') as f:
+            for h, p in self.commits.items():
+                p = self.parent_override.get(h, p)
+                f.write(f"commit\t{h}\t{p or 'none'}\t7\t1\n")
+        chain = self.order
+        with open(os.path.join(d, 'log.tsv'), 'w') as f:
+            for idx in range(len(chain) - 1, -1, -1):
+                p = chain[idx - 1] if idx else None
+                f.write(f"commit\t{chain[idx]}\t{p or 'none'}\t{idx + 100}\t1\n")
+        c0 = chain[0]
+        with open(os.path.join(d, 'c0.txt'), 'w') as f:
+            f.write(c0 + '\n')
+        with open(os.path.join(d, 'k.txt'), 'w') as f:
+            f.write(f'{k}\n')
+        off = 8 << 20
+        for idx, h in enumerate(chain):
+            segs = self.segs.get(h, [])
+            data = sum(n for _, n in segs) - 4096          # a dead slice in each commit
+            runs = [(off + idx * (1 << 20), max(data, 0), 'data')] if data > 0 else []
+            lines = [f'extent\t{o}\t{n}\t{kd}' for o, n, kd in runs]
+            lines.append(f"parent\t{chain[idx - 1] if idx else 'none'}")
+            lines += [f'segment\t{s}\t{n}' for s, n in segs]
+            lines += [f'segments\t{len(segs)}\t{sum(n for _, n in segs)}', f'map_data_bytes\t{max(data, 0)}']
+            text = self.map_override.get(h, '\n'.join(lines) + '\n')
+            rc = 4 if text is None else 0
+            with open(os.path.join(d, 'map', f'{h}.tsv'), 'w') as f:
+                f.write(text or '')
+            with open(os.path.join(d, 'map', f'{h}.rc'), 'w') as f:
+                f.write(f'{rc}\n')
+            mapb = sum(n for _, n, _ in runs)
+            facts = {'commit': h, 'size': 4 << 30, 'data_vdev': 0, 'log_vdev': 1, 'l': mapb // 2,
+                     'alloc': 3 << 30, 'map': mapb, 'map_data': mapb, 'label': 0, 'ganged': 0, 'bps': 100,
+                     'dvas': 120, 'dvas_nonzil': 110, 'log_vdev_dvas': 4, 'leaks_data': 0, 'leaks_log': 0,
+                     'zdb_rc': 0, 'zdb_verdict': '', 'from_bucket': True, 'verified': idx in (1, k),
+                     'vdev_clause': True, 'vdev_clause_bad': None, 'ctl_logvdev_caught': True,
+                     'verify': {'copies': 110, 'bad': 0, 'first_bad': None}, 'ctl_offset': {'copies': 110, 'bad': 97}}
+            facts.update(self.facts_override.get(h, {}))
+            with open(os.path.join(d, 'facts', f'{h}.json'), 'w') as f:
+                import json
+                json.dump(facts, f)
+        last = {}
+        for r in self.lines:
+            if r['method'] == 'PUT' and r['outcome'] == 'ok':
+                last[r['key']] = r['received']
+        with open(os.path.join(d, 'listing.tsv'), 'w') as f:
+            for key, size in (self.listing_override or sorted(last.items())):
+                f.write(f'{key}\t{size}\n')
+        with open(os.path.join(d, 'status-open.txt'), 'w') as f:
+            f.write('cuts 10\ncuts_replaced 1\ncuts_abandoned 0\nuploaded 9\n')
+        with open(os.path.join(d, 'status-close.txt'), 'w') as f:
+            f.write(f'cuts {10 + k + 2}\ncuts_replaced 3\ncuts_abandoned 0\nuploaded {9 + k}\n')
+        if self.lost_phase:
+            open(os.path.join(d, 'lost-phase.txt'), 'w').close()
+        with open(os.path.join(d, 'info.tsv'), 'w') as f:
+            f.write('param_vol_gib\t4\t\n')
+        if self.catchup is not None:
+            with open(os.path.join(d, 'catchup.txt'), 'w') as f:
+                f.write(''.join(f'{a}\t{b}\n' for a, b in self.catchup.items()))
+        if self.backlog_file:
+            with open(os.path.join(d, 'backlog.txt'), 'w') as f:
+                f.write(f'aged_group\t{self.aged_group}\n')
+                for h in (self.backlog if self.backlog is not None else [chain[0]]):
+                    f.write(f'backlog\t{h}\n')
+        return d
+
+
+def state_lines(s):
+    out = []
+    if s['head']:
+        out.append(f"ref\thead\t{s['head']}\t{s['gen']}")
+    if s.get('snap'):
+        out.append(f"ref\tsnap/t\t{s['snap']}\t1")
+    if s['row']:
+        out.append(f"meta\tskyzfs/cut\t66\trow-{s['row'][:8]}")
+    out.append(f"owner\tnode-a:m\t1\t{s['expiry']}")
+    return out
+
+
+def lost_phase(fx, i, retry_late=False):
+    """After cK: the proxy aborts one segment PUT at half and refuses another; both are retried ok.
+    retry_late: the aborted one's retry comes after its cut's swap (a plant)."""
+    fx.lost_phase = True
+    parent = fx.state['head']
+    h = hx(i)
+    a = fx.segment(i * 10, outcome='aborted', received=SEG_LEN // 2)
+    if not retry_late:
+        fx.req('PUT', f'{P}seg/{a}', SEG_LEN)
+    fx.pending.append((a, SEG_LEN))
+    r = fx.segment(i * 10 + 1, outcome='refused')
+    fx.req('PUT', f'{P}seg/{r}', SEG_LEN)
+    fx.pending.append((r, SEG_LEN))
+    fx.commit_object(h, parent)
+    fx.segs[h] = list(fx.pending)
+    fx.pending = []
+    fx.swap(h)
+    if retry_late:
+        fx.req('PUT', f'{P}seg/{a}', SEG_LEN)
+
+
+def base(k=3, between=None, lost=True, retry_late=False):
+    """c0, then K commits with a renewal after each swap, then the lost phase. between: f(fx, i) before
+    commit i."""
+    fx = Fx()
+    fx.commit(1)                              # c0, the first swap (If-None-Match: *)
+    fx.renew()
+    for i in range(2, k + 2):
+        if between:
+            between(fx, i)
+        fx.commit(i)
+        fx.renew()
+        fx.get(REFS)
+    if lost:
+        lost_phase(fx, k + 2, retry_late=retry_late)
+    return fx
+
+
+def run_fx(fx, k=3):
+    d = fx.write(k)
+    try:
+        run = eff_check.load(d)
+        rows, cuts, code = eff_check.judge(run)
+        return {r[0]: r for r in rows}, cuts, code, run
+    finally:
+        shutil.rmtree(d)
+
+
+def verdicts(rows):
+    return {n: r[1] for n, r in rows.items()}
+
+
+PINS = ('u_segments_match', 'u_listing_match', 'u_total_match', 'map_rules_agree', 'map_within_segments',
+        'l_within_map', 'u_one_swap_per_commit', 'l_offsets_verified', 'refs_chain', 'window_same_cuts',
+        'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup', 'catchup_bound_hit')
+CONTROLS = ('ctl_miscount', 'ctl_oldmap', 'ctl_whole', 'ctl_shift', 'ctl_renewal_in_cut', 'ctl_offset',
+            'ctl_logvdev')
+
+
+class TestBase(unittest.TestCase):
+    def test_the_base_fixture_passes_every_pin_and_catches_every_control(self):
+        rows, cuts, code, run = run_fx(base())
+        v = verdicts(rows)
+        for p in PINS:
+            self.assertEqual(v[p], 'PASS', rows[p])
+        for c in CONTROLS:
+            self.assertEqual(v[c], 'CAUGHT', rows[c])
+        self.assertEqual(v['ctl_first_refs_swap'], 'NOT APPLICABLE')
+        self.assertEqual(v['ctl_seq_base'], 'NOT APPLICABLE')
+        self.assertEqual(code, 0)
+        self.assertEqual(v['ratio_window'], 'INFO')
+        self.assertEqual(v['ratio_seed'], 'NOT MEASURED')
+        self.assertEqual(len(cuts), 3)
+
+    def test_the_backlog_is_reported_beside_the_window(self):
+        fx = base()
+        rows, _, code, _ = run_fx(fx)
+        # c0, the catch-up commit: 2 segments, a node, its commit object, its swap.
+        per = 2 * SEG_LEN + 4096 + 500 + 300
+        self.assertEqual((rows['backlog_u'][1], int(rows['backlog_u'][2])), ('INFO', per))
+        self.assertEqual(int(rows['backlog_commits'][2]), 1)
+        self.assertEqual(int(rows['backlog_orphan'][2]), 0)
+        self.assertEqual(int(rows['u_total'][2]), 3 * per)          # not in the window's U
+        self.assertEqual(code, 0)
+
+    def test_the_backlogs_orphans_are_its_own(self):
+        def orphan_in_c0(fx):
+            fx.req('PUT', f'{P}seg/SB00', 9000)          # a replaced cut's segment, named by no commit
+        fx = Fx()
+        orphan_in_c0(fx)
+        fx.commit(1)
+        fx.renew()
+        for i in range(2, 5):
+            fx.commit(i)
+            fx.renew()
+        lost_phase(fx, 5)
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(int(rows['backlog_orphan'][2]), 9000)
+        self.assertEqual(int(rows['u_orphan'][2]), 0)
+        self.assertEqual(code, 0)
+
+    def test_the_backlogs_lost_puts_are_its_own(self):
+        def aborted_in_c0(fx):
+            fx.req('PUT', f'{P}seg/SB01', 7000, received=3000, outcome='aborted')
+        fx = Fx()
+        aborted_in_c0(fx)
+        fx.commit(1)
+        fx.renew()
+        for i in range(2, 5):
+            fx.commit(i)
+            fx.renew()
+        lost_phase(fx, 5)
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(int(rows['backlog_lost'][2]), 7000)           # offered bytes, not received
+        self.assertEqual(int(rows['backlog_orphan'][2]), 0)
+        self.assertEqual(int(rows['u_lost'][2]), 0)
+        self.assertEqual(code, 0)
+
+    def test_no_backlog_file_is_the_rigs_error(self):
+        fx = base()
+        fx.backlog_file = False
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
+
+    def test_u_orphan_and_ratio_no_lost_are_exact(self):
+        # The review of #303: the orphan class switched off passed.
+        def orphan_between(fx, i):
+            if i == 3:
+                fx.req('PUT', f'{P}seg/SORPH', 7000)     # ok, and no commit names it
+        rows, _, code, _ = run_fx(base(between=orphan_between))
+        self.assertEqual(int(rows['u_orphan'][2]), 7000)
+        u, lost, lv = int(rows['u_total'][2]), int(rows['u_lost'][2]), int(rows['l_total'][2])
+        self.assertEqual(rows['ratio_no_lost'][2], f'{(u - lost - 7000) / lv:.3f}')
+        self.assertEqual(rows['ratio_window'][2], f'{u / lv:.3f}')
+        self.assertEqual(code, 0)
+
+    def test_u_counts_offered_bytes_of_an_aborted_put(self):
+        # The review of #303: U summed in received bytes passed (Q-1's unit is offered).
+        def aborted_between(fx, i):
+            if i == 3:
+                fx.req('PUT', f'{P}seg/SABRT', 8000, received=4000, outcome='aborted')
+        a, _, _, _ = run_fx(base())
+        b, _, code, _ = run_fx(base(between=aborted_between))
+        self.assertEqual(int(b['u_total'][2]) - int(a['u_total'][2]), 8000)
+        self.assertEqual(int(b['u_lost'][2]) - int(a['u_lost'][2]), 8000)
+        self.assertEqual(int(b['u_received_total'][2]) - int(a['u_received_total'][2]), 4000)
+        self.assertEqual(code, 0)
+
+    def test_u_is_the_cuts_puts_and_the_renewals_are_beside_it(self):
+        rows, cuts, _, _ = run_fx(base())
+        # Each window commit: 2 segments, a node, a commit object, its swap.
+        per = 2 * SEG_LEN + 4096 + 500 + 300
+        self.assertEqual(int(rows['u_total'][2]), 3 * per)
+        self.assertEqual(int(rows['u_segment'][2]), 3 * 2 * SEG_LEN)
+        self.assertEqual(int(rows['u_refs'][2]), 3 * 300)
+        self.assertEqual(int(rows['not_a_cut_lease'][2]), 3 * 300)   # the renewal before c1..c3's swaps
+        self.assertEqual(int(rows['u_lost'][2]), 0)
+        self.assertEqual(int(rows['u_dead_in_commit'][2]), 3 * 4096)
+        l_total = int(rows['l_total'][2])
+        self.assertAlmostEqual(float(rows['ratio_window'][2]), 3 * per / l_total, places=3)
+        self.assertEqual(int(rows['window_cuts'][2]), 5)
+
+    def test_the_window_is_the_k_commits_above_c0(self):
+        rows, cuts, _, run = run_fx(base(k=4), k=3)
+        self.assertEqual([c[0] for c in cuts], [hx(2), hx(3), hx(4)])
+        self.assertEqual(verdicts(rows)['window_same_cuts'], 'PASS')
+
+    def test_too_few_commits_is_the_rigs_error(self):
+        fx = base()
+        d = fx.write(9)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
+
+
+class TestRefsRaces(unittest.TestCase):
+    """B1's and B2's fixtures (plan §8)."""
+
+    def test_a_renewal_between_the_commit_put_and_its_swap(self):
+        fx = Fx()
+        fx.commit(1)
+        fx.renew()
+        fx.commit(2, renew_between=True)
+        fx.commit(3)
+        fx.renew()
+        fx.commit(4, renew_between=True)
+        fx.renew()
+        lost_phase(fx, 5)
+        rows, _, code, _ = run_fx(fx)
+        v = verdicts(rows)
+        self.assertEqual(v['u_one_swap_per_commit'], 'PASS', rows['u_one_swap_per_commit'])
+        self.assertEqual(v['ctl_first_refs_swap'], 'CAUGHT', rows['ctl_first_refs_swap'])
+        self.assertEqual(code, 0)
+
+    def test_a_refused_swap_then_its_retry(self):
+        # The swap of 3 is built on the state before a renewal that won:
+        # refused, and the uploader tries again on the new state.
+        fx = Fx()
+        fx.commit(1)
+        fx.renew()
+        for i in (2, 3, 4):
+            if i == 3:
+                for k in range(2):
+                    fx.segment(i * 10 + k)
+                h = hx(i)
+                fx.commit_object(h, fx.state['head'])
+                fx.segs[h] = list(fx.pending)
+                fx.pending = []
+                before = fx.etag
+                fx.renew()                                   # the keeper wins
+                fx.refs_put(fx.new_state(head=h), outcome='refused', if_match=before)
+                fx.swap(h)                                   # the retry, on the renewal's body
+            else:
+                fx.commit(i)
+            fx.renew()
+        lost_phase(fx, 5)
+        rows, cuts, code, _ = run_fx(fx)
+        v = verdicts(rows)
+        self.assertEqual(v['u_one_swap_per_commit'], 'PASS', rows['u_one_swap_per_commit'])
+        self.assertEqual(code, 0)
+        self.assertEqual(int(rows['u_lost'][2]), 300)        # the refused swap, in U as lost
+        self.assertEqual(v['ctl_seq_base'], 'NOT APPLICABLE')
+
+    def reverse_race(self):
+        """The swap of 3 wins; a renewal built on the state before it is refused."""
+        fx = Fx()
+        fx.commit(1)
+        fx.renew()
+        for i in (2, 3, 4):
+            if i == 3:
+                before, base_state = fx.etag, fx.state
+                fx.commit(i)
+                fx.refs_put(fx.new_state(base=base_state), outcome='refused', if_match=before)
+            else:
+                fx.commit(i)
+            fx.renew()
+        lost_phase(fx, 5)
+        return fx
+
+    def test_the_reverse_race_a_renewal_refused_after_the_swap_won(self):
+        rows, _, code, run = run_fx(self.reverse_race())
+        v = verdicts(rows)
+        self.assertEqual(v['u_one_swap_per_commit'], 'PASS', rows['u_one_swap_per_commit'])
+        self.assertEqual(v['ctl_seq_base'], 'CAUGHT', rows['ctl_seq_base'])
+        self.assertEqual(int(rows['u_lost'][2]), 0)          # the refused renewal is the lease's, not in U
+        self.assertEqual(int(rows['not_a_cut_lease'][2]), 4 * 300)
+        self.assertEqual(code, 0)
+
+    def test_plant_the_old_rule_classifies_the_reverse_race_as_a_swap_backwards(self):
+        fx = self.reverse_race()
+        d = fx.write(3)
+        try:
+            run = eff_check.load(d)
+            cls = eff_check.classify(run, base_rule='seq')
+            refused = [r for r in eff_check.refs_puts(run) if r['outcome'] == 'refused']
+            c = cls[refused[0]['seq']]
+            self.assertEqual((c['kind'], c['base_head'], c['new_head']), ('swap', hx(3), hx(2)))
+        finally:
+            shutil.rmtree(d)
+
+    def test_an_if_match_that_names_no_ok_put_is_the_rigs_error(self):
+        fx = base()
+        fx.renew(if_match='"nowhere"')
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+            self.assertEqual(eff_check.main(['judge', d]), 2)
+        finally:
+            shutil.rmtree(d)
+
+    def test_two_ok_refs_puts_swapped_in_seq_fail_refs_chain_alone(self):
+        fx = base()
+        # The swap of c2 and the renewal right after it change places.
+        refs = [r for r in fx.lines if r['key'] == REFS and r['method'] == 'PUT']
+        sw = next(r for r in refs if fx.bodies[r['seq']][0].startswith(f'ref\thead\t{hx(2)}'))
+        rn = next(r for r in refs if r['seq'] == sw['seq'] + 1)
+        a, b = sw['seq'], rn['seq']
+        fx.bodies[a], fx.bodies[b] = fx.bodies[b], fx.bodies[a]
+        sw['seq'], rn['seq'] = b, a
+        fx.lines.sort(key=lambda r: r['seq'])
+        rows, _, code, _ = run_fx(fx)
+        v = verdicts(rows)
+        self.assertEqual(v['refs_chain'], 'FAIL')
+        self.assertEqual(code, 1)
+        for p in PINS:
+            if p != 'refs_chain':
+                self.assertEqual(v[p], 'PASS', rows[p])
+
+    def test_an_aborted_refs_put_is_unclassifiable_and_in_u_as_lost(self):
+        def aborted(fx, i):
+            if i == 3:
+                fx.refs_put(fx.new_state(), outcome='aborted', incomplete=True)
+        rows, _, code, _ = run_fx(base(between=aborted))
+        v = verdicts(rows)
+        self.assertEqual(rows['refs_unclassifiable'][2], '1 300')
+        self.assertEqual(int(rows['u_lost'][2]), 300)
+        self.assertEqual(v['u_one_swap_per_commit'], 'PASS')
+        self.assertEqual(code, 0)
+
+    def orphan(self):
+        """A's commit PUT ok, its swap refused (a renewal won), then B on the same parent."""
+        fx = Fx()
+        fx.commit(1)
+        fx.renew()
+        fx.commit(2)
+        fx.renew()
+        a = hx(0x0a)
+        fx.segment(30)
+        fx.commit_object(a, fx.state['head'])
+        before = fx.etag
+        fx.renew()
+        fx.refs_put(fx.new_state(head=a), outcome='refused', if_match=before)
+        fx.commit(3)                                     # B: names A's segment and its own
+        fx.renew()
+        fx.commit(4)
+        fx.renew()
+        lost_phase(fx, 5)
+        return fx, a
+
+    def test_an_orphan_commit_before_a_failed_swap_and_its_retry(self):
+        fx, a = self.orphan()
+        rows, _, code, _ = run_fx(fx)
+        v = verdicts(rows)
+        self.assertEqual(v['window_same_cuts'], 'PASS', rows['window_same_cuts'])
+        self.assertEqual(v['u_one_swap_per_commit'], 'PASS', rows['u_one_swap_per_commit'])
+        self.assertEqual(int(rows['orphan_commits'][2]), 1)
+        self.assertEqual(int(rows['u_lost'][2]), 500 + 300)  # A's commit object and its refused swap
+        self.assertEqual(code, 0)
+
+    def test_plant_the_orphans_parent_looked_up_in_log(self):
+        fx, a = self.orphan()
+        d = fx.write(3)
+        try:
+            run = eff_check.load(d)
+            window = eff_check.window_of(run)
+            run['window_set'] = set(window)
+            cls = eff_check.classify(run)
+            run['cls'] = cls
+            swaps = eff_check.swaps_of(run, cls)
+            per, _ = eff_check.attribute(run, cls, swaps, window)
+            charged = [r for h in window for r in per[h]]
+            ok, _ = eff_check.pin_one_swap(run, cls, swaps, window, charged)
+            self.assertTrue(ok)
+            from_log = {c[0]: c[1] for c in run['log']}
+            ok, detail = eff_check.pin_one_swap(run, cls, swaps, window, charged, parents=from_log)
+            self.assertFalse(ok)
+            self.assertIn(a[:16], detail)
+        finally:
+            shutil.rmtree(d)
+
+    def test_a_publish_is_the_rigs_error_here(self):
+        def publish(fx, i):
+            if i == 3:
+                st = fx.new_state(owner=False)
+                st['snap'] = hx(2)
+                fx.refs_put(st)
+        fx = base(between=publish)
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
+
+    def test_diff_class(self):
+        b = {'refs': {'head': ('h1', 1)}, 'pins': frozenset(), 'meta': {'skyzfs/cut': (1, 'a')},
+             'owner': ('x', '1', '5')}
+
+        def w(**k):
+            s = {'refs': dict(b['refs']), 'pins': b['pins'], 'meta': dict(b['meta']), 'owner': b['owner']}
+            s.update(k)
+            return s
+        self.assertEqual(eff_check.diff_class(b, w(refs={'head': ('h2', 2)}, meta={'skyzfs/cut': (1, 'b')}))[0],
+                         'swap')
+        self.assertEqual(eff_check.diff_class(b, w(owner=('x', '1', '6')))[0], 'lease')
+        self.assertEqual(eff_check.diff_class(b, w(refs={'head': ('h1', 1), 'snap/t': ('h1', 1)}))[0], 'publish')
+        self.assertEqual(eff_check.diff_class(b, w(meta={'skyzfs/cut': (1, 'a'), 'skyzfs/pin/t': (1, 'c')}))[0],
+                         'publish')
+        self.assertEqual(eff_check.diff_class(b, w())[0], 'unclassified')            # no change
+        self.assertEqual(eff_check.diff_class(b, w(refs={'head': ('h2', 2), 'snap/t': ('h1', 1)}))[0],
+                         'unclassified')                                              # head with a publish
+        self.assertEqual(eff_check.diff_class(b, w(meta={'skyzfs/cut': (1, 'z')}))[0], 'unclassified')
+        self.assertEqual(eff_check.diff_class(b, w(refs={'head': ('h1', 1), 'other': ('h', 1)}))[0],
+                         'unclassified')
+
+
+def hit_fx(**over):
+    """A run whose window never opened: the catch-up bound hit at 1800 s, head's group 460 not past 462."""
+    fx = base(lost=False)
+    notes = over.get('notes', [])
+    fx.catchup = {'state': 'bound_hit', 'head_group': 460, 'aged_group': 462, 'seconds': 1801, 'limit': 1800,
+                  'put_lines': len(fx.lines), 'proxy_notes': len(notes)}   # the notes written by the bound
+    fx.catchup.update(over.pop('catchup', {}))
+    fx.hit_status = {'cuts': 1654, 'uploaded': 6, 'cuts_replaced': 1582, 'cuts_abandoned': 64,
+                     'upload_cuts_lost': 64, 'upload_errors': 0, 'upload_state': 'reading'}
+    fx.hit_status.update(over.pop('status', {}))
+    fx.hit_notes = over.pop('notes', [])
+    return fx
+
+
+def judge_hit(fx):
+    """-> (exit code of main, rows by name, summary text)."""
+    d = fx.write(3)
+    try:
+        with open(os.path.join(d, 'status-close.txt'), 'w') as f:
+            f.write(''.join(f'{a} {b}\n' for a, b in fx.hit_status.items() if b is not None))
+        with open(os.path.join(d, 'put-count.log'), 'w') as f:
+            f.write(''.join(f'{n}\t{t}\n' for n, t in fx.hit_notes))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = eff_check.main(['judge', d])
+        rows = {}
+        if os.path.exists(os.path.join(d, 'results.tsv')):
+            for ln in read_rows(os.path.join(d, 'results.tsv')):
+                rows[ln[0]] = ln
+        with open(os.path.join(d, 'summary.md')) as f:
+            return code, rows, f.read()
+    finally:
+        shutil.rmtree(d)
+
+
+def read_rows(path):
+    with open(path) as f:
+        return [ln.rstrip('\n').split('\t') for ln in f if ln.strip()]
+
+
+def bound_now(fx, partial=True):
+    """`eff_check.py bound DIR` at the moment of the bound: no total line yet, maybe a half-written line."""
+    d = fx.write(3)
+    try:
+        with open(os.path.join(d, 'put-log.tsv')) as f:
+            lines = [ln for ln in f if not ln.startswith('total')]
+        with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
+            f.write(''.join(lines) + ('99999\t1\t2\tPUT\tskynbd/v1/V/seg/S' if partial else ''))
+        with open(os.path.join(d, 'status-close.txt'), 'w') as f:
+            f.write(''.join(f'{a} {b}\n' for a, b in fx.hit_status.items() if b is not None))
+        with open(os.path.join(d, 'put-count.log'), 'w') as f:
+            f.write(''.join(f'{n}\t{t}\n' for n, t in fx.hit_notes))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = eff_check.main(['bound', d])
+        summary = ''
+        if os.path.exists(os.path.join(d, 'summary.md')):
+            with open(os.path.join(d, 'summary.md')) as f:
+                summary = f.read()
+        return code, out.getvalue(), summary
+    finally:
+        shutil.rmtree(d)
+
+
+class TestCatchupBound(unittest.TestCase):
+    """The lead's ruling on #303: the catch-up bound hit is NOT MEASURED, exit 0, when it is the only cause."""
+
+    def test_the_bound_hit_with_all_else_clean_is_not_measured_and_exit_0(self):
+        code, rows, summary = judge_hit(hit_fx())
+        self.assertEqual(code, 0)
+        self.assertEqual(rows['catchup_bound_hit'][1], 'HIT')
+        self.assertEqual(rows['ratio_window'][1], 'NOT MEASURED')
+        self.assertIn('uploader did not catch up within 30 min', rows['ratio_window'][3])
+        for word in ('head group 460', 'G 462', 'segment PUTs', 'uploaded 6', 'cuts_replaced 1582',
+                     'cuts_abandoned 64', 'upload_errors 0', 'proxy faults 0'):
+            self.assertIn(word, rows['ratio_window'][3])
+        self.assertEqual((rows['u_total_match'][1], rows['refs_chain'][1]), ('PASS', 'PASS'))
+        self.assertIn('NOT MEASURED (uploader did not catch up within 30 min)', summary)
+        self.assertNotIn('| FAIL |', summary)
+
+    def test_the_bound_hit_with_u_total_disagreeing_is_exit_1(self):
+        # exit 0 at the bound needs every readable pin to pass: the proxy's total is one of them.
+        fx = hit_fx()
+        fx.total_delta = 1
+        code, rows, summary = judge_hit(fx)
+        self.assertEqual(rows['u_total_match'][1], 'FAIL')
+        self.assertEqual(rows['refs_chain'][1], 'PASS')
+        self.assertEqual(code, 1)
+
+    def test_the_bound_hit_with_the_refs_chain_broken_is_exit_1(self):
+        # ... and so is the refs chain: an ok refs PUT whose If-Match is not its predecessor's ETag.
+        fx = hit_fx()
+        oks = [r for r in fx.lines if r['key'] == REFS and r['method'] == 'PUT' and r['outcome'] == 'ok']
+        oks[3]['if_match'] = '"0123456789abcdef0123456789abcdef"'
+        code, rows, summary = judge_hit(fx)
+        self.assertEqual(rows['refs_chain'][1], 'FAIL')
+        self.assertEqual(rows['u_total_match'][1], 'PASS')
+        self.assertEqual(code, 1)
+
+    def test_the_bound_hit_with_an_upload_error_is_the_rigs_error(self):
+        code, _, summary = judge_hit(hit_fx(status={'upload_errors': 2}))
+        self.assertEqual(code, 2)
+        self.assertIn('upload_errors 2', summary)
+        self.assertIn('catch-up bound hit, with upload errors', summary)
+
+    def test_at_the_bound_upload_errors_end_the_run_at_once_naming_the_bound_and_the_error(self):
+        # Run 49671923224 (arm, autotrim on): upload_errors 7 under backoff, and the run ended 10 min
+        # later as "the generator ended with 124", hiding the bound and the errors.
+        err = 'object storage: store: backend error: put: service error'
+        fx = hit_fx(catchup={'head_group': 30, 'aged_group': 451},
+                    status={'upload_errors': 7, 'upload_state': 'backoff', 'upload_last_error': err})
+        seg = next(r for r in fx.lines if '/seg/' in r['key'])
+        seg['outcome'], seg['status'] = 'refused', '507'
+        code, said, summary = bound_now(fx)
+        self.assertEqual(code, 2)
+        for text in (said, summary):
+            self.assertIn('catch-up bound hit, with upload errors', text)
+            for word in ('upload_errors 7', 'head group 30 vs G 451', 'upload_state backoff', err,
+                         'refused PUTs by status: 507 x1'):
+                self.assertIn(word, text)
+            self.assertNotIn('generator', text)
+        self.assertIn('| catchup_bound_hit | HIT |', summary)
+
+    def test_at_the_bound_a_proxy_fault_ends_the_run_at_once(self):
+        code, said, _ = bound_now(hit_fx(notes=[(5, 'seq 40: aborted in the answer: the upstream closed')]))
+        self.assertEqual(code, 2)
+        self.assertIn('catch-up bound hit, with proxy faults', said)
+
+    def test_at_the_bound_a_missing_counter_ends_the_run_at_once(self):
+        code, said, _ = bound_now(hit_fx(status={'upload_errors': None}))
+        self.assertEqual(code, 2)
+        self.assertIn('catch-up bound hit, with counters missing: upload_errors', said)
+
+    def test_at_the_bound_a_clean_cause_goes_on(self):
+        code, said, summary = bound_now(hit_fx())
+        self.assertEqual(code, 0)
+        self.assertIn('catch-up bound hit:', said)
+        self.assertEqual(summary, '')            # the judge writes it once the daemon has stopped
+
+    def test_the_bound_hit_with_a_proxy_fault_is_the_rigs_error(self):
+        code, _, summary = judge_hit(hit_fx(notes=[(5, 'seq 40: aborted in the answer: the upstream closed')]))
+        self.assertEqual(code, 2)
+        self.assertIn('proxy', summary)
+
+    def test_puts_after_the_bound_are_not_counted_at_it(self):
+        # The proxy goes on while the load and the daemon stop: the counts at the bound are the PUT log's
+        # lines up to put_lines, not what came after.
+        fx = hit_fx()
+        n = len([r for r in fx.lines if r['method'] == 'PUT' and '/seg/' in r['key']])
+        fx.req('PUT', f'{P}seg/SAFTER', 8000, outcome='refused', status='507')
+        code, rows, _ = judge_hit(fx)
+        self.assertEqual(code, 0)
+        self.assertIn('refused PUTs by status: none', rows['ratio_window'][3])
+        self.assertIn(f'{n} segment PUTs', rows['ratio_window'][3])
+        self.assertEqual(int(rows['segment_puts_at_bound'][2]), n)
+
+    def test_a_proxy_note_after_the_bound_is_not_a_cause(self):
+        fx = hit_fx(notes=[(5, 'seq 400: aborted in the request: the proxy stopping')])
+        fx.catchup['proxy_notes'] = 0                    # none had been written at the bound
+        code, rows, _ = judge_hit(fx)
+        self.assertEqual(code, 0)
+
+    def test_the_bound_hit_with_a_missing_counter_is_the_rigs_error(self):
+        code, _, summary = judge_hit(hit_fx(status={'cuts_abandoned': None}))
+        self.assertEqual(code, 2)
+        self.assertIn('cuts_abandoned', summary)
+
+    def test_plant_a_bound_claimed_before_its_limit_fails_the_pin(self):
+        code, rows, _ = judge_hit(hit_fx(catchup={'seconds': 600}))
+        self.assertEqual((rows['catchup_bound_hit'][1], code), ('FAIL', 1))
+
+    def test_plant_a_bound_claimed_with_head_past_g_fails_the_pin(self):
+        code, rows, _ = judge_hit(hit_fx(catchup={'head_group': 463}))
+        self.assertEqual((rows['catchup_bound_hit'][1], code), ('FAIL', 1))
+
+    def test_a_window_that_opened_has_the_line_pass_and_its_ratio_judged(self):
+        rows, _, code, _ = run_fx(base())
+        self.assertEqual(rows['catchup_bound_hit'][1], 'PASS')
+        self.assertEqual(rows['ratio_window'][1], 'INFO')
+        self.assertNotEqual(rows['ratio_window'][2], '')
+        self.assertEqual(code, 0)
+
+    def test_plant_an_opening_claimed_with_head_not_past_g_fails_the_pin(self):
+        fx = base()
+        fx.catchup['head_group'] = 99
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual((rows['catchup_bound_hit'][1], code), ('FAIL', 1))
+
+    def test_no_catchup_file_is_the_rigs_error(self):
+        fx = base()
+        fx.catchup = None
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
+
+
+class TestSeed(unittest.TestCase):
+    def test_the_seed_is_u_over_l_of_its_commit(self):
+        fx = base()
+        fx.renew()
+        seed = fx.commit(9, segs=4)
+        d = fx.write(3)
+        try:
+            import json
+            with open(os.path.join(d, 'seed.txt'), 'w') as f:
+                f.write(f'seed {seed}\n')
+            with open(os.path.join(d, 'facts', f'{seed}.json'), 'w') as f:
+                json.dump({'l': 1000}, f)
+            rows, _, code = eff_check.judge(eff_check.load(d))
+            r = {x[0]: x for x in rows}
+            self.assertEqual(r['ratio_seed'][1], 'INFO')
+            self.assertAlmostEqual(float(r['ratio_seed'][2]), (4 * SEG_LEN + 4096 + 500 + 300) / 1000, places=3)
+            with open(os.path.join(d, 'seed.txt'), 'w') as f:
+                f.write('none the serve did not say a new state\n')
+            r = {x[0]: x for x in eff_check.judge(eff_check.load(d))[0]}
+            self.assertEqual(r['ratio_seed'][1:], ('NOT MEASURED', '', 'the serve did not say a new state'))
+            self.assertEqual(eff_check.main(['window', d]), 0)
+        finally:
+            shutil.rmtree(d)
+
+
+class TestPlantedPins(unittest.TestCase):
+    """A planted fault per pin: each must FAIL it."""
+
+    def fails(self, fx, pin, k=3):
+        rows, _, code, _ = run_fx(fx, k)
+        self.assertEqual(rows[pin][1], 'FAIL', rows[pin])
+        self.assertEqual(code, 1)
+        return rows
+
+    def test_u_segments_match(self):
+        fx = base()
+        seg = next(r for r in fx.lines if 'seg/S0020' in r['key'])
+        seg['received'] -= 1
+        self.fails(fx, 'u_segments_match')
+
+    def test_u_listing_match(self):
+        fx = base()
+        fx.write(3)
+        last = {}
+        for r in fx.lines:
+            if r['method'] == 'PUT' and r['outcome'] == 'ok':
+                last[r['key']] = r['received']
+        lst = sorted(last.items())
+        lst[0] = (lst[0][0], lst[0][1] + 8)
+        fx.listing_override = lst
+        self.fails(fx, 'u_listing_match')
+        fx.listing_override = sorted(last.items()) + [(f'{P}seg/NOPUT', 10)]
+        self.fails(fx, 'u_listing_match')
+
+    def test_u_total_match(self):
+        fx = base()
+        fx.total_delta = 1
+        self.fails(fx, 'u_total_match')
+
+    def test_map_rules_agree(self):
+        fx = base()
+        fx.map_override[hx(3)] = None
+        self.fails(fx, 'map_rules_agree')
+
+    def test_map_within_segments(self):
+        fx = base()
+        fx.map_override[hx(3)] = (f'extent\t0\t{3 * SEG_LEN}\tdata\nparent\t{hx(2)}\nsegment\tS0030\t{SEG_LEN}\n'
+                                  f'segment\tS0031\t{SEG_LEN}\nsegments\t2\t{2 * SEG_LEN}\n'
+                                  f'map_data_bytes\t{3 * SEG_LEN}\n')
+        self.fails(fx, 'map_within_segments')
+
+    def test_l_within_map(self):
+        fx = base()
+        fx.facts_override[hx(2)] = {'l': 10 << 30}
+        self.fails(fx, 'l_within_map')
+
+    def test_u_one_swap_per_commit(self):
+        def nothing(fx, i):
+            if i == 3:
+                fx.refs_put(dict(fx.state))          # a refs PUT that changes nothing: unclassified
+        self.fails(base(between=nothing), 'u_one_swap_per_commit')
+
+    def test_l_offsets_verified_by_the_checksum(self):
+        fx = base()
+        fx.facts_override[hx(2)] = {'verify': {'copies': 110, 'bad': 3, 'first_bad': None}}
+        self.fails(fx, 'l_offsets_verified')
+
+    def test_l_offsets_verified_by_the_vdev(self):
+        fx = base()
+        fx.facts_override[hx(3)] = {'vdev_clause': False, 'vdev_clause_bad': 1}
+        self.fails(fx, 'l_offsets_verified')
+
+    def test_l_offsets_verified_by_the_counts(self):
+        fx = base()
+        fx.facts_override[hx(2)] = {'verify': {'copies': 100, 'bad': 0, 'first_bad': None}}
+        self.fails(fx, 'l_offsets_verified')
+
+    def test_window_same_cuts(self):
+        fx = base()
+        # c3's commit object PUT after its swap.
+        line = next(r for r in fx.lines if r['key'] == f'{P}commit/{hx(3)}')
+        line['outcome'], line['status'] = 'refused', '500'
+        fx.req('PUT', f'{P}commit/{hx(3)}', 500)
+        self.fails(fx, 'window_same_cuts')
+
+    def test_l_from_bucket(self):
+        fx = base()
+        fx.facts_override[hx(4)] = {'from_bucket': False}
+        self.fails(fx, 'l_from_bucket')
+
+    def test_zdb_leak_check(self):
+        fx = base()
+        fx.facts_override[hx(2)] = {'zdb_verdict': 'zdb reports 2 leaks on the data vdev'}
+        self.fails(fx, 'zdb_leak_check')
+
+    def test_u_lost_attributed(self):
+        fx = base()
+        retry = [r for r in fx.lines if r['key'] == f'{P}seg/S0050' and r['outcome'] == 'ok']
+        retry[0]['outcome'], retry[0]['status'] = 'refused', '500'
+        self.fails(fx, 'u_lost_attributed')
+
+    def test_window_after_catchup(self):
+        # c0 not past the aging's last group: the window would hold the backlog.
+        fx = base()
+        fx.aged_group = 100
+        self.fails(fx, 'window_after_catchup')
+
+    def test_u_lost_attributed_the_abort_is_at_half_the_body(self):
+        # The review of #303: an abort after 1 byte passed.
+        fx = base()
+        ab = next(r for r in fx.lines if r['key'] == f'{P}seg/S0050' and r['outcome'] == 'aborted')
+        ab['received'] = 1
+        self.fails(fx, 'u_lost_attributed')
+
+    def test_u_lost_attributed_the_retry_is_before_its_cuts_swap(self):
+        # The review of #303: a retry after the cut was published passed.
+        self.fails(base(retry_late=True), 'u_lost_attributed')
+
+    def test_no_lost_phase_is_the_rigs_error(self):
+        fx = base(lost=False)
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
+
+    def test_a_segment_put_after_its_commit_is_the_rigs_error(self):
+        fx = base()
+        fx.req('PUT', f'{P}seg/S0030', SEG_LEN)
+        fx.renew()
+        d = fx.write(3)
+        try:
+            with self.assertRaises(eff_check.RigError):
+                eff_check.judge(eff_check.load(d))
+        finally:
+            shutil.rmtree(d)
+
+    def test_a_ratio_limit_turns_ratio_window_into_a_verdict(self):
+        keep = eff_check.RATIO_LIMIT
+        try:
+            eff_check.RATIO_LIMIT = 1.5
+            rows, _, code, _ = run_fx(base())
+            self.assertEqual(rows['ratio_window'][1], 'FAIL')     # the fixture's L is half its map
+            self.assertEqual(rows['ratio_no_lost'][1], 'INFO')
+            self.assertEqual(code, 1)
+            eff_check.RATIO_LIMIT = 1000
+            rows, _, code, _ = run_fx(base())
+            self.assertEqual((rows['ratio_window'][1], code), ('PASS', 0))
+        finally:
+            eff_check.RATIO_LIMIT = keep
+
+
+# ---------------------------------------------------------------- facts
+ZDBC = """
+MOS Configuration:
+        version: 5000
+        name: 'skzeff'
+        vdev_children: 2
+        vdev_tree:
+            type: 'root'
+            id: 0
+            guid: 1
+            children[0]:
+                type: 'disk'
+                id: 0
+                guid: 2
+                path: '/dev/ublkb0'
+                is_log: 0
+                create_txg: 4
+            children[1]:
+                type: 'file'
+                id: 1
+                guid: 3
+                path: '/x/log.img'
+                is_log: 1
+                create_txg: 4
+        features_for_read:
+"""
+
+
+def bp_line(vdev, off, data, kind='L0 ZFS plain file', zil=False):
+    a, b, c, d = replay_check.fletcher4(data)
+    psize = len(data)
+    t = 'ZIL intent log' if zil else kind.split(' ', 1)[1]
+    lvl = kind.split(' ', 1)[0]
+    return (f'objset 0 object 1 level 0 blkid 0 [{lvl} {t}] fletcher4 lz4 unencrypted LE contiguous unique '
+            f'single size={psize:x}L/{psize:x}P birth=5L/5P fill=1 '
+            f'DVA[0]=<{vdev}:{off:x}:{psize:x}> cksum={a:x}:{b:x}:{c:x}:{d:x}')
+
+
+class TestFacts(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='eff-facts-')
+        for s in ('get', 'map', 'zdb', 'zdbc'):
+            os.makedirs(os.path.join(self.d, s))
+        self.h = hx(7)
+        self.img = os.path.join(self.d, 'img')
+        self.size = 16 << 20
+        blocks = []
+        with open(self.img, 'wb') as f:
+            f.truncate(self.size)
+            for i, off in enumerate((0, 0x20000, 0x80000)):
+                data = struct.pack('<I', i + 1) * 1024
+                f.seek(off + replay_check.DVA_OFFSET)
+                f.write(data)
+                blocks.append((0, off, data))
+        self.lines = [bp_line(v, o, d) for v, o, d in blocks]
+        self.lines.append(bp_line(1, 0x1000, b'z' * 4096, zil=True))          # on the log vdev
+        self.write()
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def write(self, rc=0, extra='', zdbc=ZDBC, get_hex=None, count=None):
+        h = self.h
+        with open(os.path.join(self.d, 'get', f'{h}.txt'), 'w') as f:
+            f.write(f'read\tcommit\t{get_hex or h}\t{self.size}\n')
+        with open(os.path.join(self.d, 'get', f'{h}.rc'), 'w') as f:
+            f.write('0\n')
+        D = replay_check.DVA_OFFSET
+        runs = [(D, 0x1000, 'data'), (D + 0x20000, 0x40000, 'data'), (self.size - 4096, 4096, 'zero')]
+        ls = [f'extent\t{o}\t{n}\t{k}' for o, n, k in runs]
+        ls += ['parent\tnone', 'segment\tS1\t300000', 'segments\t1\t300000', f'map_data_bytes\t{0x41000}']
+        with open(os.path.join(self.d, 'map', f'{h}.tsv'), 'w') as f:
+            f.write('\n'.join(ls) + '\n')
+        with open(os.path.join(self.d, 'zdbc', f'{h}.txt'), 'w') as f:
+            f.write(zdbc)
+        n = len(self.lines) if count is None else count
+        with open(os.path.join(self.d, 'zdb', f'{h}.txt'), 'w') as f:
+            f.write('\n'.join(self.lines) + f'\n{extra}\n\tbp count:   {n}\n\tganged count:   0\n')
+        with open(os.path.join(self.d, 'zdb', f'{h}.rc'), 'w') as f:
+            f.write(f'{rc}\n')
+
+    def facts(self, verify=True):
+        return eff_check.commit_facts(self.d, self.h, self.img, verify)
+
+    def test_l_is_the_map_within_the_data_vdevs_blocks(self):
+        f = self.facts()
+        self.assertEqual((f['data_vdev'], f['log_vdev']), (0, 1))
+        # Blocks of 4 KiB at 0, 0x20000, 0x80000 (+4 MiB); the map's runs
+        # cover the first and the second, and not the third.
+        self.assertEqual(f['alloc'], 3 * 4096)
+        self.assertEqual(f['l'], 2 * 4096)
+        self.assertEqual(f['map'], 0x1000 + 0x40000 + 4096)
+        self.assertEqual(f['label'], 4096)                  # the zero run in the back labels
+        self.assertTrue(f['vdev_clause'])
+        self.assertEqual(f['log_vdev_dvas'], 1)
+        self.assertEqual(f['dvas_nonzil'], 3)
+        self.assertTrue(f['from_bucket'])
+
+    def test_overlapping_dvas_are_counted_once(self):
+        # The review of #303: the merge before the sweep (plan §6.3) untested.
+        data = struct.pack('<I', 2) * 1024                   # the block at 0x20000, a second time
+        self.lines.append(bp_line(0, 0x20000, data))
+        self.write()
+        f = self.facts(verify=False)
+        self.assertEqual(f['alloc'], 3 * 4096)
+        self.assertEqual(f['l'], 2 * 4096)
+
+    def test_the_checksums_pass_only_at_the_right_offset(self):
+        f = self.facts()
+        self.assertEqual((f['verify']['copies'], f['verify']['bad']), (3, 0))
+        self.assertEqual(f['ctl_offset']['bad'], 3)
+        self.assertTrue(f['ctl_logvdev_caught'])
+
+    def test_plant_the_filter_off_counts_the_log_vdev(self):
+        f = self.facts()
+        with open(os.path.join(self.d, 'zdb', f'{self.h}.txt')) as fh:
+            b = replay_check.zdb_blocks(fh.read())
+        off = eff_check.counted_dvas(b['bps'], 0, filt=False)
+        self.assertTrue(any(v == 1 for v, _, _, _ in off))
+        self.assertTrue(f['vdev_clause'])
+
+    def test_a_listing_with_no_log_vdev_dvas_is_relabelled_for_ctl_logvdev(self):
+        self.lines = self.lines[:-1]
+        self.write()
+        f = self.facts()
+        self.assertEqual(f['log_vdev_dvas'], 0)
+        self.assertTrue(f['ctl_logvdev_caught'])
+
+    def test_a_leak_on_the_log_vdev_alone_is_info(self):
+        self.write(rc=3, extra='leaked space: vdev 1, offset 0x2000, size 4096')
+        f = self.facts()
+        self.assertEqual((f['zdb_verdict'], f['leaks_log']), ('', 1))
+
+    def test_a_leak_on_the_data_vdev_is_a_verdict(self):
+        self.write(rc=3, extra='leaked space: vdev 0, offset 0x2000, size 4096')
+        self.assertIn('leaks on the data vdev', self.facts()['zdb_verdict'])
+
+    def test_a_ganged_block_is_the_rigs_error(self):
+        self.lines[0] = self.lines[0].replace(' contiguous ', ' gang contiguous ')
+        self.write()
+        with self.assertRaises(eff_check.RigError):
+            self.facts()
+
+    def test_an_incomplete_list_is_the_rigs_error(self):
+        self.write(count=99)
+        with self.assertRaises(eff_check.RigError):
+            self.facts()
+
+    def test_a_zdb_timeout_is_the_rigs_error(self):
+        self.write(rc=124)
+        with self.assertRaises(eff_check.RigError):
+            self.facts()
+
+    def test_two_data_vdevs_is_the_rigs_error(self):
+        self.write(zdbc=ZDBC.replace('is_log: 1', 'is_log: 0'))
+        with self.assertRaises(eff_check.RigError):
+            self.facts()
+
+    def test_an_image_of_another_commit_is_not_from_the_bucket(self):
+        self.write(get_hex=hx(8))
+        self.assertFalse(self.facts()['from_bucket'])
+
+    def test_a_block_with_another_checksum_is_the_rigs_error_when_verifying(self):
+        self.lines[1] = self.lines[1].replace('fletcher4', 'sha256')
+        self.write()
+        with self.assertRaises(eff_check.RigError):
+            self.facts()
+        self.assertEqual(self.facts(verify=False)['l'], 2 * 4096)
+
+    def test_main_writes_the_facts(self):
+        self.assertEqual(eff_check.main(['commit', self.d, self.h, self.img, '--verify']), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.d, 'facts', f'{self.h}.json')))
+
+
+class TestPieces(unittest.TestCase):
+    def test_overlap_and_merge(self):
+        self.assertEqual(eff_check.merge([(5, 10), (0, 3), (2, 6)]), [(0, 10)])
+        self.assertEqual(eff_check.overlap([(0, 10), (20, 30)], [(5, 25)]), 10)
+        self.assertEqual(eff_check.overlap([], [(0, 1)]), 0)
+
+    def test_kinds(self):
+        k = eff_check.kind_of
+        self.assertEqual(k(P + 'seg/X', P, REFS), 'segment')
+        self.assertEqual(k(P + 'node/X', P, REFS), 'node')
+        self.assertEqual(k(P + 'commit/X', P, REFS), 'commit')
+        self.assertEqual(k(REFS, P, REFS), 'refs')
+        for o in ('sb/0', 'emap/x', 'skyzfs/manifest/1'):
+            self.assertEqual(k(P + o, P, REFS), 'other')
+
+    def test_listing_xml(self):
+        page = (b'<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                b'<Contents><Key>a/b</Key><Size>12</Size></Contents><Contents><Key>c</Key><Size>0</Size>'
+                b'</Contents></ListBucketResult>')
+        self.assertEqual(eff_check.listing_from_xml([page]), [('a/b', 12), ('c', 0)])
+
+
+if __name__ == '__main__':
+    unittest.main()
