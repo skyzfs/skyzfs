@@ -391,6 +391,9 @@ struct Mark<'a, S> {
     live: HashSet<String>,
     nodes: HashSet<NodeHash>,
     commits: HashSet<CommitHash>,
+    /// Each decoded commit's parent, kept so that a `with_parent` root
+    /// already walked as another root still roots its parent.
+    parents: HashMap<CommitHash, CommitHash>,
     slices: BTreeMap<SegmentId, Vec<(u64, u64)>>,
     gets: u64,
     memory: bool,
@@ -409,6 +412,7 @@ impl<'a, S: ObjectStore> Mark<'a, S> {
             live: HashSet::new(),
             nodes: HashSet::new(),
             commits: HashSet::new(),
+            parents: HashMap::new(),
             slices: BTreeMap::new(),
             gets: 0,
             memory,
@@ -438,6 +442,9 @@ impl<'a, S: ObjectStore> Mark<'a, S> {
         };
         named_by(&bytes, hash, "commit")?;
         let commit = Commit::decode(&bytes)?;
+        if let Some(parent) = commit.parent {
+            self.parents.insert(*hash, parent);
+        }
         self.live.insert(key);
         self.nodes_from(&[commit.shard_index], true).await?;
         Ok(Some(commit))
@@ -710,10 +717,12 @@ async fn mark<S: ObjectStore, R: RefStore>(
     }
     for c in &roots.with_parent {
         walked += 1;
-        let Some(commit) = m.commit(c).await? else {
-            continue;
-        };
-        let Some(parent) = commit.parent else {
+        // The parent is taken from the mark's record, not from what this
+        // call decoded: a commit already walked as another root (a
+        // snapshot at head, head in the known window) is not decoded
+        // again, and its parent is a root all the same.
+        m.commit(c).await?;
+        let Some(parent) = m.parents.get(c).copied() else {
             continue;
         };
         if params.plants.has(Plants::PARENT_NOT_ROOTED) {
