@@ -107,6 +107,13 @@
 //!   row and the delete is refused with nothing deleted (non-blocking 2
 //!   of the delta review of #313: with sweeps off by default, no sweep
 //!   removes such a row).
+//! - A clone a reader pinned after the delete read its rows: the
+//!   transaction that deletes the head also requires that no reader pin
+//!   row exist (`RefOp::MetaNoneUnder`), so a reader that pinned head
+//!   meanwhile, under an id the delete has not seen, keeps its commit:
+//!   the delete is refused with nothing deleted past its lease, which it
+//!   lets go (Codex's P1 on #313). A reader that comes once the head is
+//!   gone finds the clone gone, never half deleted.
 //!
 //! Other instances' base pin rows are not refused: the clone is deleted
 //! for every instance. They are left, and said as stray with the age of
@@ -660,7 +667,7 @@ where
         }
     };
     if head.is_some() || row || base_pin {
-        let (row_gone, pin_gone) = head_and_row(
+        let gone = head_and_row(
             refs,
             vol,
             head,
@@ -669,11 +676,24 @@ where
             held,
             &named,
         )
-        .await
-        .map_err(|e| match e {
-            HeadNotDeleted::Moved(why) => NotDeleted::InUse(why),
-            HeadNotDeleted::Failed(e) => cut(&deleted, "its head", &e),
-        })?;
+        .await;
+        let (row_gone, pin_gone) = match gone {
+            Ok(gone) => gone,
+            Err(HeadNotDeleted::Moved(why)) => return Err(NotDeleted::InUse(why)),
+            Err(HeadNotDeleted::Failed(e)) => return Err(cut(&deleted, "its head", &e)),
+            // A reader pinned head after the rows were read: nothing was
+            // deleted past the lease, which is let go (a serve may take
+            // it again at once).
+            Err(HeadNotDeleted::Read(why)) => {
+                return Err(match refs.lease_release(vol, HOLDER).await {
+                    Ok(()) => refused(why),
+                    Err(e) => NotDeleted::Failed(format!(
+                        "{named}: {why}, and letting its lease go failed: {e}. Nothing was \
+                         deleted; the same command lets it go"
+                    )),
+                })
+            }
+        };
         deleted.head = head.is_some();
         deleted.row = row_gone;
         deleted.base_pin = pin_gone;
@@ -777,6 +797,9 @@ async fn commit_time<S: ObjectStore>(
 enum HeadNotDeleted {
     /// The head moved, or the lease was taken: nothing was deleted.
     Moved(String),
+    /// A reader pin row was there, taken after the delete read the rows:
+    /// nothing was deleted.
+    Read(String),
     /// Object storage failed or did not answer.
     Failed(skynbd_refs::RefError),
 }
@@ -790,6 +813,17 @@ enum HeadNotDeleted {
 /// and a retry of it met its own result), what is left of the row is
 /// deleted and the step counts as landed; where it moved, a daemon
 /// uploads to the clone (D5 of #233's review).
+///
+/// While the head is still to be deleted, the transaction also requires
+/// that no reader pin row exist (`MetaNoneUnder`, checked again on each
+/// version a store retries on): the delete set the expired ones aside
+/// and refused on any other, so a row there now is a reader's that
+/// pinned head after the rows were read (Codex's P1 on #313), and the
+/// head is kept ([`HeadNotDeleted::Read`]). Once the head is gone a
+/// reader finds the clone gone: one that looks up sees no head, and one
+/// that looked up before compares a cut row gone with the head, or, on
+/// a clone with no cut row, finds head no longer naming its commit once
+/// its pin lands, and lets the pin go.
 async fn head_and_row<R: RefStore>(
     refs: &R,
     vol: VolumeId,
@@ -803,6 +837,11 @@ async fn head_and_row<R: RefStore>(
     let mut gone = (false, false);
     for _ in 0..2 {
         let mut ops = Vec::new();
+        if head.is_some() {
+            ops.push(RefOp::MetaNoneUnder {
+                prefix: skyzfs_upload::gc::READER_PREFIX.into(),
+            });
+        }
         if let Some(head) = &head {
             ops.push(RefOp::CasRef {
                 name: "head".into(),
@@ -842,6 +881,23 @@ async fn head_and_row<R: RefStore>(
             .get(vol, "head")
             .await
             .map_err(HeadNotDeleted::Failed)?;
+        if now.is_some() && now == head {
+            // The head as read: the conflict is a reader pin row's, or a
+            // row's of the last upload or of the base pin, which only a
+            // daemon that moves head writes.
+            let readers = refs
+                .meta_list(vol, skyzfs_upload::gc::READER_PREFIX)
+                .await
+                .map_err(HeadNotDeleted::Failed)?;
+            if !readers.is_empty() {
+                let keys: Vec<&str> = readers.iter().map(|(key, _)| key.as_str()).collect();
+                return Err(HeadNotDeleted::Read(format!(
+                    "a reader pinned it while it was being deleted ({}): run the delete again \
+                     once the reader is done",
+                    keys.join(", ")
+                )));
+            }
+        }
         if now.is_some() {
             return Err(HeadNotDeleted::Moved(format!(
                 "{named}: its head moved while it was being deleted: a daemon uploads to it. \

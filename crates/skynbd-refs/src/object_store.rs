@@ -128,6 +128,18 @@ impl VolumeState {
                         actual: None,
                     });
                 }
+                RefOp::MetaNoneUnder { prefix }
+                    if self
+                        .meta
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|(key, _)| key.starts_with(prefix.as_str())) =>
+                {
+                    return Err(TxnOutcome::Conflict {
+                        op_index: i,
+                        actual: None,
+                    });
+                }
                 _ => {}
             }
         }
@@ -180,6 +192,7 @@ impl VolumeState {
                 RefOp::MetaDelete { key } => {
                     self.meta.remove(key);
                 }
+                RefOp::MetaNoneUnder { .. } => {}
             }
         }
         Ok(events)

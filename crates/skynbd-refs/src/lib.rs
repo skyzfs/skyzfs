@@ -399,6 +399,16 @@ pub enum RefOp {
     MetaDelete {
         key: String,
     },
+    /// A condition and no change: the whole transaction aborts with
+    /// `Conflict` (`op_index` this op, `actual` always `None`) where any
+    /// meta row whose key begins with `prefix` exists. Checked against
+    /// the state the transaction applies to, so a store that retries on
+    /// a newer version checks it again there (M4.4: `delete --clone`
+    /// removes head only while no reader pin row exists, so that a
+    /// reader that pinned head after the delete read the rows is seen).
+    MetaNoneUnder {
+        prefix: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -582,6 +592,16 @@ impl MemoryRefStore {
                         actual: None,
                     });
                 }
+                RefOp::MetaNoneUnder { prefix }
+                    if meta.range((vol, prefix.clone())..).next().is_some_and(
+                        |((v, key), _)| *v == vol && key.starts_with(prefix.as_str()),
+                    ) =>
+                {
+                    return Ok(TxnOutcome::Conflict {
+                        op_index: i,
+                        actual: None,
+                    });
+                }
                 _ => {}
             }
         }
@@ -629,6 +649,7 @@ impl MemoryRefStore {
                 RefOp::MetaDelete { key } => {
                     meta.remove(&(vol, key));
                 }
+                RefOp::MetaNoneUnder { .. } => {}
             }
         }
         drop((refs, pins, meta));
@@ -1064,6 +1085,92 @@ pub mod conformance {
             v1,
             vec![RefOp::MetaDelete {
                 key: "origin".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        // MetaNoneUnder (M4.4): a condition on the absence of every row
+        // under a prefix, of this volume only, that aborts the whole
+        // transaction and changes nothing itself.
+        let none_under = |prefix: &str| RefOp::MetaNoneUnder {
+            prefix: prefix.into(),
+        };
+        s.transact(
+            v2,
+            vec![RefOp::MetaPut {
+                key: "reader/x".into(),
+                value: b"other volume".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+        let out = s
+            .transact(
+                v1,
+                vec![
+                    none_under("reader/"),
+                    RefOp::MetaPut {
+                        key: "kept".into(),
+                        value: b"1".to_vec(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, TxnOutcome::Committed, "no row under the prefix here");
+        s.transact(
+            v1,
+            vec![
+                RefOp::MetaPut {
+                    key: "reade".into(),
+                    value: b"before".to_vec(),
+                },
+                RefOp::MetaPut {
+                    key: "reader/y".into(),
+                    value: b"1".to_vec(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let out = s
+            .transact(
+                v1,
+                vec![
+                    RefOp::MetaDelete { key: "kept".into() },
+                    none_under("reader/"),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            TxnOutcome::Conflict {
+                op_index: 1,
+                actual: None
+            },
+            "a row under the prefix aborts it"
+        );
+        assert_eq!(
+            s.meta_get(v1, "kept").await.unwrap().as_deref(),
+            Some(&b"1"[..]),
+            "an aborted MetaNoneUnder txn applies nothing"
+        );
+        let out = s
+            .transact(v1, vec![none_under("reader/z"), none_under("readers")])
+            .await
+            .unwrap();
+        assert_eq!(out, TxnOutcome::Committed, "only keys that begin with it");
+        for key in ["kept", "reade", "reader/y"] {
+            s.transact(v1, vec![RefOp::MetaDelete { key: key.into() }])
+                .await
+                .unwrap();
+        }
+        s.transact(
+            v2,
+            vec![RefOp::MetaDelete {
+                key: "reader/x".into(),
             }],
         )
         .await

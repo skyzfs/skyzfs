@@ -52,6 +52,7 @@ fn any_immediate(ops: &[RefOp]) -> bool {
         RefOp::CasRef { name, .. } => !deferred(name),
         RefOp::Pin { .. } | RefOp::Unpin { .. } => true,
         RefOp::MetaPut { .. } | RefOp::MetaCas { .. } | RefOp::MetaDelete { .. } => true,
+        RefOp::MetaNoneUnder { .. } => false,
     })
 }
 
