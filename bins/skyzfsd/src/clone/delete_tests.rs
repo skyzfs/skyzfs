@@ -1542,6 +1542,38 @@ fn an_expired_reader_pin_is_set_aside_and_a_live_one_refuses() {
     assert_deleted(&world, "pg-clone", lease);
 }
 
+/// A reader pin not yet past its expiry and the margin when the delete is
+/// first refused is set aside by a later delete once they are past, also
+/// on a quiet clone where nothing else writes the refs object: the
+/// delete takes a fresh time of the store's clock rather than the refs
+/// object's last write, which the dead reader made (finding 4 of Codex's
+/// review of #313: every retry read the same last write and refused for
+/// ever). The fresh time is taken by putting the row back onto itself,
+/// so a renewal meanwhile still refuses.
+#[test]
+fn a_reader_pin_refused_at_first_is_set_aside_once_past_on_a_quiet_clone() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let key = skyzfs_upload::gc::reader_key("nodeb-1");
+    // Its last write is the reader's, 300 ms short of the margin.
+    let expires_ms = now_ms().saturating_sub(skyzfs_upload::gc::READER_MARGIN_MS) + 300;
+    reader_on(&world, "pg-clone", "nodeb-1", expires_ms);
+    let before = state(&world, "pg-clone");
+    let refused = deleted(&world, "pg-clone", "pg-data").expect_err("refused");
+    assert!(
+        matches!(&refused, NotDeleted::Refused(why) if why.contains(&key)
+            && why.contains("Nothing was deleted")),
+        "{refused:?}"
+    );
+    assert_eq!(state(&world, "pg-clone"), before, "nothing deleted");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let lease = state(&world, "pg-clone").lease;
+    let done = deleted(&world, "pg-clone", "pg-data").expect("deleted once past");
+    assert_eq!(done.readers, ["nodeb-1"], "{done:?}");
+    assert_deleted(&world, "pg-clone", lease);
+}
+
 /// §6: another instance's base pin row left on a deleted clone is said by
 /// its holder and the age of its commit (the refs object's last write
 /// less the commit's listed time), or as gone where its commit is not
