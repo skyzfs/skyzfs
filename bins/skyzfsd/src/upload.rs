@@ -1188,8 +1188,9 @@ where
     move |epoch| {
         let acting = ActingRefStore::new(refs.clone(), holder.clone(), epoch);
         let publishing = ActingRefStore::new(publish_refs.clone(), holder.clone(), epoch);
-        let remote = EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
-            .publishing_through(publish_objects.clone(), Arc::new(publishing));
+        let remote =
+            EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
+                .publishing_through(publish_objects.clone(), Arc::new(publishing));
         if base_pin {
             remote.with_base_pin()
         } else {
@@ -1265,7 +1266,7 @@ impl<V: Volume, F: FnMut() -> Result<(), String>> Volume for Leased<'_, V, F> {
 pub fn sweeps_shown(f: Option<&skyzfs_upload::SweepFigures>) -> SweepsShown {
     use skynbd_engine::sweep::{Phase, SweepEnd};
     let mut out = SweepsShown::default();
-    let Some(f) = f.filter(|_| false) else {
+    let Some(f) = f else {
         return out;
     };
     let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
@@ -1282,7 +1283,10 @@ pub fn sweeps_shown(f: Option<&skyzfs_upload::SweepFigures>) -> SweepsShown {
         ("sweep_longest_ms", ms(f.longest)),
         ("sweep_retired_since", f.retired_since),
         ("sweep_asked", u64::from(f.asked)),
-        ("sweep_last_began_unix_ms", f.last_began_unix_ms.unwrap_or(0)),
+        (
+            "sweep_last_began_unix_ms",
+            f.last_began_unix_ms.unwrap_or(0),
+        ),
     ] {
         out.set(key, value);
     }
@@ -1337,8 +1341,10 @@ pub fn sweeps_shown(f: Option<&skyzfs_upload::SweepFigures>) -> SweepsShown {
 /// daemon's while the lease is held, or unsure (as last held), and
 /// another's when it is lost.
 pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
-    let mut out = UploadShown::default();
-    out.sweeps = Some(sweeps_shown(shown.sweeps.as_ref()));
+    let mut out = UploadShown {
+        sweeps: Some(sweeps_shown(shown.sweeps.as_ref())),
+        ..UploadShown::default()
+    };
     match &shown.lease {
         LeaseState::None(_) => out.lease = LeaseShown::None,
         LeaseState::Held {

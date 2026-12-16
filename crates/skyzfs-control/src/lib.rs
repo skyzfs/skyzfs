@@ -912,10 +912,7 @@ impl Request {
                 &pairs(rest, &["running"])?,
                 "running",
             )?)),
-            "sweep" => Ok(Request::Sweep(yes_no(
-                &pairs(rest, &["force"])?,
-                "force",
-            )?)),
+            "sweep" => Ok(Request::Sweep(yes_no(&pairs(rest, &["force"])?, "force")?)),
             other => Err(format!("`{other}` is not a request")),
         }
     }
@@ -946,7 +943,7 @@ impl Request {
             Request::Read(r) => format!("read off={} len={}", r.offset, r.len),
             Request::Volume => "volume".into(),
             Request::Scrub(running) => format!("scrub running={}", yes_or_no(*running)),
-            Request::Sweep(force) => format!("sweep force={}", yes_or_no(*force && false)),
+            Request::Sweep(force) => format!("sweep force={}", yes_or_no(*force)),
         }
     }
 }

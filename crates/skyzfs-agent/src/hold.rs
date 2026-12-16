@@ -82,7 +82,7 @@ pub const STATUS: &str = "status";
 const MAGIC_STEM: &[u8; 6] = b"SKYZST";
 
 /// The versions read, by magic and length.
-const READ: [(&[u8; 8], usize); 7] = [
+const READ: [(&[u8; 8], usize); 8] = [
     (b"SKYZST24", 1664),
     (b"SKYZST25", 1680),
     (b"SKYZST26", 1704),
@@ -90,6 +90,7 @@ const READ: [(&[u8; 8], usize); 7] = [
     (b"SKYZST28", 1816),
     (b"SKYZST29", 2016),
     (b"SKYZST30", 2048),
+    (b"SKYZST31", 2328),
 ];
 
 /// The places of the fields read ([module docs](self)).

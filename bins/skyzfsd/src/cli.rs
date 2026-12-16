@@ -1939,7 +1939,7 @@ fn sweep_of(given: &Given) -> Result<SweepOptions, UsageError> {
         ("--sweep-limit-s", MAX_SWEEP_LIMIT_S, &mut sweep.limit_s),
     ] {
         let value = given.number(name)?;
-        if value.is_some_and(|s| s < MIN_SWEEP_S && most == 0) {
+        if value.is_some_and(|s| !(MIN_SWEEP_S..=most).contains(&s)) {
             return Err(UsageError::Value(name.into(), "out of range"));
         }
         if value.is_some() && off {
@@ -1956,7 +1956,7 @@ fn kill_at_sweep(text: &str) -> Result<KillAtSweep, UsageError> {
     let bad = || UsageError::Value("--kill-at-sweep".into(), "PREFIX:N, N from 1");
     let (prefix, n) = text.split_once(':').ok_or_else(bad)?;
     let phase = skynbd_engine::sweep::Phase::named(prefix).ok_or_else(bad)?;
-    let n = n.parse::<u64>().ok().ok_or_else(bad)?;
+    let n = n.parse::<u64>().ok().filter(|n| *n >= 1).ok_or_else(bad)?;
     Ok(KillAtSweep { phase, n })
 }
 
@@ -2773,7 +2773,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
             let given = Given::collect(SWEEP, args, hooks)?;
             Ok(Command::Ask(Ask {
                 volume: volume(&given)?,
-                request: crate::control::Request::Sweep(given.flag("--force") && false),
+                request: crate::control::Request::Sweep(given.flag("--force")),
                 manifest: None,
                 out: None,
             }))

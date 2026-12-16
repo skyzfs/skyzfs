@@ -757,6 +757,7 @@ impl Counted {
 /// publish view's objects and refs), its objects in a [`KillStore`] that
 /// shares the count of PUTs of the engine's: `manifest:N` counts the
 /// manifests the publishes PUT, `put:N` the segments the engine PUTs.
+#[allow(clippy::too_many_arguments)]
 pub fn maker_publishing<S, F>(
     cut: (S, F),
     publish: (S, F),

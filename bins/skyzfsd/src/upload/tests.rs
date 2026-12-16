@@ -2369,7 +2369,11 @@ fn the_sweeps_are_shown_each_under_its_key() {
             last_why: Some(why),
             ..figures.clone()
         };
-        assert_eq!(crate::upload::sweeps_shown(Some(&f)).last_why, want, "{why}");
+        assert_eq!(
+            crate::upload::sweeps_shown(Some(&f)).last_why,
+            want,
+            "{why}"
+        );
     }
     for (ended, want) in [
         (SweepEnd::Refused("pin".into()), SweepEndShown::Refused),

@@ -1425,7 +1425,10 @@ mod uploader {
         );
         drop(handler);
         let seen = thread.join().expect("the uploader");
-        assert_eq!(seen, ["sweep true", "sweep false", "sweep false", "sweep true"]);
+        assert_eq!(
+            seen,
+            ["sweep true", "sweep false", "sweep false", "sweep true"]
+        );
     }
 
     /// Mutant: a wait with no limit (the test would not end), or the

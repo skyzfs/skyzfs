@@ -277,7 +277,7 @@ fn answer<R: RefStore>(
             send(
                 inbox,
                 Control::Sweep {
-                    force: *force && false,
+                    force: *force,
                     reply: tx,
                 },
             )?;

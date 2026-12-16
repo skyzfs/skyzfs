@@ -2397,7 +2397,8 @@ fn delete_clone_takes_a_place_a_source_and_a_directory() {
         }
         assert!(plain(&format!("{line} --kill-at {}", step.name())).is_err());
     }
-    assert!(HOOKS_USAGE.contains("delete ... [--kill-at lease|head|superblock|clone-base|objects|pins]"));
+    assert!(HOOKS_USAGE
+        .contains("delete ... [--kill-at lease|head|superblock|clone-base|objects|pins]"));
     assert!(matches!(
         hooked(&format!("{line} --kill-at pin")),
         Err(UsageError::Value(..))
@@ -2494,11 +2495,19 @@ fn serve_takes_the_sweeps_options_in_range() {
     ] {
         for s in [1, most] {
             assert!(
-                matches!(plain(&format!("serve --dir /v/a {name} {s}")), Ok(Command::Serve(_))),
+                matches!(
+                    plain(&format!("serve --dir /v/a {name} {s}")),
+                    Ok(Command::Serve(_))
+                ),
                 "{name} {s}"
             );
         }
-        for s in ["0".to_string(), (most + 1).to_string(), "x".into(), "-1".into()] {
+        for s in [
+            "0".to_string(),
+            (most + 1).to_string(),
+            "x".into(),
+            "-1".into(),
+        ] {
             assert!(
                 matches!(
                     plain(&format!("serve --dir /v/a {name} {s}")),
@@ -2541,7 +2550,9 @@ fn the_kill_points_of_a_sweep_are_parsed() {
             "{spec:?}"
         );
     }
-    for bad in ["seg:0", "seg", "seg:", ":1", "segs:1", "Seg:1", "put:1", "seg:1:2"] {
+    for bad in [
+        "seg:0", "seg", "seg:", ":1", "segs:1", "Seg:1", "put:1", "seg:1:2",
+    ] {
         assert_eq!(
             kill(bad),
             Err(UsageError::Value(

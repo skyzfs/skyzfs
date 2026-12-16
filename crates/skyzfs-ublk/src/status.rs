@@ -2441,7 +2441,7 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             }),
             bytes: (version >= 29)
                 .then(|| put_bytes_of(&std::array::from_fn(|i| field(PUT_BYTES_AT + 8 * i)))),
-            sweeps: (version >= 32)
+            sweeps: (version >= 31)
                 .then(|| SweepsShown::of(std::array::from_fn(|i| field(SWEEPS_AT + 8 * i)))),
         });
         let channel = (version >= 18).then(|| ChannelShown {

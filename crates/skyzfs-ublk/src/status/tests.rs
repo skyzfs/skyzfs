@@ -909,7 +909,9 @@ fn a_file_of_the_thirtieth_version_is_read_with_no_sweeps() {
     );
     let keys = keys(&read);
     assert_eq!(
-        keys.iter().find(|(k, _)| *k == "sweeps").map(|(_, v)| v.clone()),
+        keys.iter()
+            .find(|(k, _)| *k == "sweeps")
+            .map(|(_, v)| v.clone()),
         Some(Value::Number(0))
     );
 }

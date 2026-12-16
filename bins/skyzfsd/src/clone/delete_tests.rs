@@ -222,7 +222,10 @@ fn a_served_clone_is_deleted_and_its_name_cloned_again() {
     let objects = more(&world, "pg-clone");
     let kinds = state(&world, "pg-clone").objects;
     for kind in ["/seg/", "/commit/", "/node/"] {
-        assert!(kinds.iter().any(|key| key.contains(kind)), "{kind}: {kinds:?}");
+        assert!(
+            kinds.iter().any(|key| key.contains(kind)),
+            "{kind}: {kinds:?}"
+        );
     }
 
     let done = deleted(&world, "pg-clone", "pg-data").expect("deleted");
