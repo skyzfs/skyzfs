@@ -100,6 +100,7 @@
 //! | `read off=O len=L` | `data len=L`, then L bytes |
 //! | `volume` | `volume id=V size=Z block=B uploads=U base=X` |
 //! | `scrub running=R` | `scrub running=R` |
+//! | `sweep force=F` | `accepted` |
 //!
 //! Any request can be answered `refused CODE TEXT`: CODE is one word
 //! ([`Code`]) and TEXT says why in words, for a person.
@@ -403,6 +404,14 @@ pub enum Request {
     /// `scrub running=yes|no` (version 4's tolerance, M3.8): whether a
     /// scrub of the pool runs.
     Scrub(bool),
+    /// `sweep force=yes|no` (M4.4, version 4's tolerance): make a sweep
+    /// of the volume's objects due, at once where forced, else once ten
+    /// minutes have passed since the last began. Answered `accepted` at
+    /// once; the sweep runs at the uploader's first turn at rest, and
+    /// the status says when it began (`sweep_last_began_unix_ms`).
+    /// Refused `no-upload` where the uploader does not sweep, and
+    /// `stopped` once it steps no more.
+    Sweep(bool),
 }
 
 /// What `read` names: a range of the volume, in bytes. A parsed request
@@ -903,6 +912,7 @@ impl Request {
                 &pairs(rest, &["running"])?,
                 "running",
             )?)),
+            "sweep" => Ok(Request::Sweep(yes_no(&pairs(rest, &["force"])?, "force")?)),
             other => Err(format!("`{other}` is not a request")),
         }
     }
@@ -933,6 +943,7 @@ impl Request {
             Request::Read(r) => format!("read off={} len={}", r.offset, r.len),
             Request::Volume => "volume".into(),
             Request::Scrub(running) => format!("scrub running={}", yes_or_no(*running)),
+            Request::Sweep(force) => format!("sweep force={}", yes_or_no(*force)),
         }
     }
 }

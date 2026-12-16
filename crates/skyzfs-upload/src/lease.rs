@@ -33,8 +33,12 @@
 //!   by the epoch, and the next renewal decides.
 //! - **A commit refused by the fence** ([`Keeper::fenced`]) is lost too.
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use skynbd_refs::{LeaseOutcome, RefStore, RenewOutcome};
 use skynbd_types::VolumeId;
+use tokio::time::Instant;
 
 /// Where the lease stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,12 +46,19 @@ pub enum LeaseState {
     /// No lease is held yet, and why: not tried, or the store could not
     /// be reached. Nothing is uploaded.
     None(String),
-    /// Held at `epoch`, until `expires_at_ms` by the store's clock unless
-    /// renewed.
+    /// Held at `epoch`, with `expires_at_ms` the expiry the last take or
+    /// renewal wrote into the row. That expiry is this node's wall clock
+    /// at the write plus the lease's time (`skynbd_refs::system_clock`),
+    /// not a time of the store's clock: another holder takes the lease
+    /// once *its own* wall clock passes it. No one clock says how much of
+    /// the lease is left, so what relies on it (the sweep's DELETEs,
+    /// M4.4) measures it on a monotonic clock from the send of the last
+    /// take or renewal that succeeded ([`LeaseWatch`]).
     Held {
         /// The fence's epoch.
         epoch: u64,
-        /// The row's expiry, in Unix milliseconds.
+        /// The row's expiry, in Unix milliseconds of the writer's wall
+        /// clock.
         expires_at_ms: u64,
     },
     /// The last renewal failed on the store, and why. The lease was last
@@ -80,6 +91,74 @@ impl LeaseState {
     }
 }
 
+/// What the lease's keeper last knew, shared with whoever must not act
+/// once the lease may have gone (the sweep's gate, M4.4): the send of
+/// the last take or renewal that succeeded, on the monotonic clock, while
+/// the lease is held. Unsure, lost or not held, it knows no time left.
+#[derive(Debug, Clone, Default)]
+pub struct LeaseWatch(Arc<Mutex<Watched>>);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Watched {
+    /// The send of the last take or renewal that succeeded, while the
+    /// lease is held or unsure.
+    sent: Option<Instant>,
+    ttl_ms: u64,
+    expires_at_ms: u64,
+    /// Held, not unsure.
+    held: bool,
+}
+
+impl LeaseWatch {
+    fn set(&self, watched: Watched) {
+        if let Ok(mut w) = self.0.lock() {
+            *w = watched;
+        }
+    }
+
+    fn get(&self) -> Watched {
+        self.0.lock().map(|w| *w).unwrap_or_default()
+    }
+
+    /// The lease left at `now`, as if it began at the send of the last
+    /// take or renewal that succeeded; `None` where it is not held (not
+    /// taken, unsure after a renewal that failed, lost, or let go).
+    pub fn left(&self, now: Instant) -> Option<Duration> {
+        let w = self.get();
+        if !w.held {
+            return None;
+        }
+        Self::from_send(&w, now)
+    }
+
+    fn from_send(w: &Watched, now: Instant) -> Option<Duration> {
+        let sent = w.sent?;
+        Some(Duration::from_millis(w.ttl_ms).saturating_sub(now.saturating_duration_since(sent)))
+    }
+
+    /// [`LeaseWatch::left`], unsure or not: for the plant that sends
+    /// DELETEs while a renewal has failed.
+    #[doc(hidden)]
+    pub fn left_even_unsure(&self, now: Instant) -> Option<Duration> {
+        Self::from_send(&self.get(), now)
+    }
+
+    /// Whether the lease is lost or let go, for good or for now: no
+    /// take or renewal that succeeded is known.
+    pub fn gone(&self) -> bool {
+        self.get().sent.is_none()
+    }
+
+    /// The expiry the row was last written with, while held or unsure:
+    /// the writer's wall clock (for the plant that measures the lease
+    /// left on it).
+    #[doc(hidden)]
+    pub fn expires_at_ms(&self) -> Option<u64> {
+        let w = self.get();
+        w.sent.map(|_| w.expires_at_ms)
+    }
+}
+
 /// The volume's lease for one holder.
 pub struct Keeper<R> {
     refs: R,
@@ -87,6 +166,7 @@ pub struct Keeper<R> {
     holder: String,
     ttl_ms: u64,
     state: LeaseState,
+    watch: LeaseWatch,
 }
 
 impl<R: RefStore> Keeper<R> {
@@ -99,7 +179,32 @@ impl<R: RefStore> Keeper<R> {
             holder: holder.into(),
             ttl_ms,
             state: LeaseState::None("not tried yet".into()),
+            watch: LeaseWatch::default(),
         }
+    }
+
+    /// What the keeper knows of the time left, shared ([`LeaseWatch`]).
+    pub fn watch(&self) -> LeaseWatch {
+        self.watch.clone()
+    }
+
+    /// Tell the watch where the lease stands, after a take or renewal
+    /// sent at `sent`.
+    fn watched(&self, sent: Option<Instant>) {
+        let watched = match (&self.state, sent) {
+            (LeaseState::Held { expires_at_ms, .. }, Some(sent)) => Watched {
+                sent: Some(sent),
+                ttl_ms: self.ttl_ms,
+                expires_at_ms: *expires_at_ms,
+                held: true,
+            },
+            (LeaseState::Unsure { .. }, Some(_)) => Watched {
+                held: false,
+                ..self.watch.get()
+            },
+            _ => Watched::default(),
+        };
+        self.watch.set(watched);
     }
 
     /// The holder.
@@ -120,6 +225,7 @@ impl<R: RefStore> Keeper<R> {
     /// Take the lease, or renew it, by the module's rules. Nothing is done
     /// once it is lost.
     pub async fn keep(&mut self) -> &LeaseState {
+        let sent = Instant::now();
         self.state = match &self.state {
             LeaseState::Lost { .. } => return &self.state,
             LeaseState::None(_) => self.take().await,
@@ -128,6 +234,7 @@ impl<R: RefStore> Keeper<R> {
                 self.renew(epoch).await
             }
         };
+        self.watched(Some(sent));
         &self.state
     }
 
@@ -135,6 +242,7 @@ impl<R: RefStore> Keeper<R> {
     /// `epoch`.
     pub fn fenced(&mut self, holder: String, epoch: u64) {
         self.state = LeaseState::Lost { holder, epoch };
+        self.watched(None);
     }
 
     /// Let the lease go, where it is held (at a clean stop, M2.4c-2), so
@@ -149,6 +257,7 @@ impl<R: RefStore> Keeper<R> {
             .await
             .map_err(|e| e.to_string())?;
         self.state = LeaseState::None("released".into());
+        self.watched(None);
         Ok(())
     }
 

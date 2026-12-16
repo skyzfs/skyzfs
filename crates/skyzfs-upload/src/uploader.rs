@@ -121,6 +121,19 @@
 //! that lands, or finds no `snap/T`, ends what the uploader kept of the
 //! name's publish ([`Publishing::retired`]).
 //!
+//! **A sweep** (M4.4, `docs/skyzfs-m4-gc-design.md` §4), where the
+//! uploader is given sweeps ([`Uploader::with_sweeps`]), is a step of its
+//! own, taken in a turn before the publishes' and the cut's when the
+//! cadence says one is due ([`crate::gc::Cadence`]: by growth of the
+//! bytes PUT, at most a day after a retire no sweep has followed, the
+//! first ten minutes after the lease is first held, or asked through
+//! the channel, [`Control::Sweep`]; never sooner than ten minutes after
+//! the last began unless forced), the driver is at rest
+//! ([`Driver::at_rest`]) and the lease left is more than the margin. It
+//! runs with the lease kept beside it, as a step does; each DELETE is
+//! asked of the lease's gate ([`crate::gc::LeaseGate`]). Its figures are
+//! the status's ([`SweepFigures`]).
+//!
 //! [`Uploader::run`] turns it until it is told to stop, and takes it by
 //! value: a turn dropped at the stop can leave the driver half way
 //! through a step (`Driver::step` is not made to be dropped at an
@@ -273,6 +286,8 @@ pub struct Shown {
     pub figures: Figures,
     /// The publishes (M2.5-2).
     pub publishes: PublishesShown,
+    /// The sweeps (M4.4); `None` where the uploader does not sweep.
+    pub sweeps: Option<SweepFigures>,
 }
 
 /// The publishes, as the status shows them (M2.5-2).
@@ -328,6 +343,105 @@ pub enum Control {
         /// Where the answer goes.
         reply: oneshot::Sender<Result<Retired, RetireRefused>>,
     },
+    /// Make a sweep due (M4.4): at once where `force`, else once ten
+    /// minutes have passed since the last began. Answered at once; the
+    /// sweep runs at the first turn the driver is at rest.
+    Sweep {
+        /// Whether the floor since the last sweep is passed over.
+        force: bool,
+        /// Where the answer goes.
+        reply: oneshot::Sender<SweepAsked>,
+    },
+}
+
+/// The answer to a sweep asked through the channel ([`Control::Sweep`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepAsked {
+    /// Due now (forced), or once the floor since the last sweep has
+    /// passed; it runs at the first turn the driver is at rest.
+    Accepted,
+    /// This uploader does not sweep ([`Uploader::with_sweeps`] not given).
+    NotSweeping,
+    /// The uploader steps no more.
+    Stopped,
+}
+
+/// How the uploader sweeps (M4.4).
+pub struct Sweeps {
+    /// When a sweep is due.
+    pub cadence: crate::gc::Cadence,
+    /// How a sweep runs.
+    pub params: skynbd_engine::sweep::SweepParams,
+    /// The lease margin: no sweep is begun, and no DELETE sent, with this
+    /// much of the lease left or less.
+    pub margin: Duration,
+    /// Told of each DELETE answered (the test-hooks build's
+    /// `--kill-at-sweep`).
+    pub answered: Option<Arc<dyn Fn(skynbd_engine::sweep::Phase, u64) + Send + Sync>>,
+    /// The wall clock, Unix ms: only a plant reads it.
+    pub wall: Arc<dyn Fn() -> u64 + Send + Sync>,
+    #[doc(hidden)]
+    pub plants: crate::gc::GcPlants,
+}
+
+impl Sweeps {
+    /// Sweeps by `cadence`, with the default parameters and a margin of
+    /// half the lease's time of `ttl_ms`.
+    pub fn new(cadence: crate::gc::CadenceConfig, ttl_ms: u64) -> Self {
+        Self {
+            cadence: crate::gc::Cadence::new(cadence),
+            params: skynbd_engine::sweep::SweepParams::default(),
+            margin: Duration::from_millis(ttl_ms / 2),
+            answered: None,
+            wall: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            }),
+            plants: crate::gc::GcPlants::default(),
+        }
+    }
+}
+
+/// The sweeps' figures since the uploader began, for the status (M4.4,
+/// design note §7: what the soak records per sweep).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepFigures {
+    /// The sweeps begun.
+    pub sweeps: u64,
+    /// Those that ended with every DELETE made.
+    pub done: u64,
+    /// Those given up, in the mark or in a phase.
+    pub given_up: u64,
+    /// Those refused before any DELETE (a pin nothing explains).
+    pub refused: u64,
+    /// Those that failed: the engine refused (writes not committed) or
+    /// object storage could not be reached to begin.
+    pub failed: u64,
+    /// Sweeps given up in a row, now: three say that stopping the world
+    /// is too slow for this volume (Q4).
+    pub given_up_in_a_row: u64,
+    /// The keys deleted, every sweep.
+    pub deleted: u64,
+    /// Their bytes, as listed.
+    pub deleted_bytes: u64,
+    /// The longest a sweep held the uploads up.
+    pub longest: Duration,
+    /// When the last sweep began, on the monotonic clock.
+    pub last_began: Option<Instant>,
+    /// When it began, Unix milliseconds of the node's wall clock.
+    pub last_began_unix_ms: Option<u64>,
+    /// Whether the last sweep failed to begin (no report).
+    pub last_failed: bool,
+    /// Why the last sweep was due.
+    pub last_why: Option<&'static str>,
+    /// The last sweep's report.
+    pub last: Option<skynbd_engine::sweep::SweepReport>,
+    /// The retires that landed since the last sweep began.
+    pub retired_since: u64,
+    /// A sweep asked through the channel and not yet run.
+    pub asked: bool,
 }
 
 /// Why the uploader retired nothing ([`Control::Retire`]).
@@ -480,6 +594,10 @@ pub struct Uploader<L, R, F, M> {
     /// ([`Uploader::skip_start_check`]).
     #[cfg(feature = "test-hooks")]
     start_check: bool,
+    /// How it sweeps, where it does (M4.4).
+    sweeps: Option<Sweeps>,
+    /// The sweeps' figures.
+    swept: SweepFigures,
 }
 
 impl<L, R, F, M> Uploader<L, R, F, M>
@@ -518,7 +636,21 @@ where
             meter: None,
             #[cfg(feature = "test-hooks")]
             start_check: true,
+            sweeps: None,
+            swept: SweepFigures::default(),
         }
+    }
+
+    /// The uploader, sweeping the volume's objects by `sweeps` (M4.4,
+    /// [module docs](self)).
+    pub fn with_sweeps(mut self, sweeps: Sweeps) -> Self {
+        self.sweeps = Some(sweeps);
+        self
+    }
+
+    /// The sweeps' figures.
+    pub fn sweep_figures(&self) -> &SweepFigures {
+        &self.swept
     }
 
     /// The uploader, its driver charging each cut's attempt on `meter`
@@ -581,6 +713,10 @@ where
                 .map(|d| d.figures().clone())
                 .unwrap_or_default(),
             publishes,
+            sweeps: self.sweeps.as_ref().map(|s| SweepFigures {
+                asked: s.cadence.asked(),
+                ..self.swept.clone()
+            }),
         }
     }
 
@@ -637,6 +773,18 @@ where
                     reply,
                 });
                 true
+            }
+            Control::Sweep { force, reply } => {
+                let answer = if self.publishing().stopped() {
+                    SweepAsked::Stopped
+                } else if let Some(sweeps) = self.sweeps.as_mut() {
+                    sweeps.cadence.ask(force);
+                    SweepAsked::Accepted
+                } else {
+                    SweepAsked::NotSweeping
+                };
+                let _ = reply.send(answer);
+                answer == SweepAsked::Accepted
             }
         }
     }
@@ -717,6 +865,9 @@ where
             }
             LeaseState::Held { epoch, .. } | LeaseState::Unsure { epoch, .. } => *epoch,
         };
+        if let Some(sweeps) = self.sweeps.as_mut() {
+            sweeps.cadence.held(now);
+        }
         if self.driver.is_none() {
             if let Some(local) = self.local.take() {
                 let remote = (self.make)(epoch);
@@ -768,6 +919,15 @@ where
             .await;
             return match retired {
                 Ok(retired) => {
+                    if retired == Retired::Retired {
+                        self.swept.retired_since += 1;
+                        if let Some(sweeps) = self.sweeps.as_mut() {
+                            sweeps.cadence.retired(Instant::now());
+                            if sweeps.plants.has(crate::gc::GcPlants::SWEEP_PER_ROUND) {
+                                sweeps.cadence.ask(true);
+                            }
+                        }
+                    }
                     let _ = ask.reply.send(Ok(retired));
                     Duration::ZERO
                 }
@@ -780,6 +940,75 @@ where
                     Duration::ZERO
                 }
             };
+        }
+        // A sweep, where one is due, the driver at rest, and the lease
+        // more than its margin from its end (M4.4).
+        if let Some(sweeps) = self.sweeps.as_mut() {
+            let put = self
+                .meter
+                .as_ref()
+                .map(|m| m.figures().cut_bytes())
+                .unwrap_or(0);
+            if let Some(why) = sweeps.cadence.due(now, put) {
+                let watch = self.lease.watch();
+                let gate = crate::gc::LeaseGate {
+                    watch: &watch,
+                    margin: sweeps.margin,
+                    wall: sweeps.wall.as_ref(),
+                    answered: sweeps.answered.as_deref(),
+                    plants: sweeps.plants,
+                };
+                if gate.lease_allows() && driver.at_rest().await {
+                    sweeps.cadence.began(now, put);
+                    self.swept.sweeps += 1;
+                    self.swept.last_began = Some(now);
+                    self.swept.last_began_unix_ms = Some((sweeps.wall)());
+                    self.swept.last_why = Some(why);
+                    self.swept.retired_since = 0;
+                    let margin_ms = sweeps.margin.as_millis() as u64;
+                    let (result, ended) = Self::keeping(
+                        driver.sweep(&sweeps.params, &gate, margin_ms, sweeps.plants),
+                        &mut self.lease,
+                        &mut self.lease_backoff,
+                        &mut self.lease_at,
+                    )
+                    .await;
+                    let took = ended.saturating_duration_since(now);
+                    self.swept.longest = self.swept.longest.max(took);
+                    match result {
+                        Ok(Some(report)) => {
+                            use skynbd_engine::sweep::SweepEnd;
+                            match &report.ended {
+                                Some(SweepEnd::Done) => {
+                                    self.swept.done += 1;
+                                    self.swept.given_up_in_a_row = 0;
+                                }
+                                Some(SweepEnd::Refused(_)) => self.swept.refused += 1,
+                                Some(SweepEnd::GaveUp { .. }) | None => {
+                                    self.swept.given_up += 1;
+                                    self.swept.given_up_in_a_row += 1;
+                                }
+                            }
+                            self.swept.deleted += report.deleted();
+                            self.swept.deleted_bytes += report.deleted_bytes();
+                            let known = report.reference_ms.map(|_| report.segment_bytes);
+                            sweeps.cadence.ended(known);
+                            self.swept.last = Some(report);
+                            self.swept.last_failed = false;
+                        }
+                        Ok(None) => {}
+                        Err(RemoteError::Fenced { holder, epoch }) => {
+                            return self.fenced(holder, epoch);
+                        }
+                        Err(_) => {
+                            self.swept.failed += 1;
+                            self.swept.last = None;
+                            self.swept.last_failed = true;
+                        }
+                    }
+                    return Duration::ZERO;
+                }
+            }
         }
         // A publish and the cut share the time while both are due:
         // several publishes whose steps fail slowly, each with its own

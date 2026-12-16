@@ -1187,6 +1187,36 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
         .map_err(|e| format!("the uploader's runtime: {e}"))
 }
 
+/// How the uploader of `serve` sweeps the volume's objects (M4.4): by
+/// the cadence's defaults and `serve`'s options, with a lease margin of
+/// half the lease's time; `None` without `--sweep` (sweeps are off by
+/// default: D1 of the review of #313). A test-hooks build puts
+/// `--kill-at-sweep` on each DELETE answered.
+fn sweeps_of(serve: &Serve) -> Option<skyzfs_upload::Sweeps> {
+    if !serve.sweep.on {
+        return None;
+    }
+    let ttl_s = serve
+        .lease_ttl_s
+        .unwrap_or(crate::upload::DEFAULT_LEASE_TTL_S);
+    let mut cadence = skyzfs_upload::CadenceConfig::default();
+    if let Some(first) = serve.sweep.first_s {
+        cadence.first = Duration::from_secs(first);
+    }
+    if let Some(floor) = serve.sweep.floor_s {
+        cadence.floor = Duration::from_secs(floor);
+    }
+    let mut sweeps = skyzfs_upload::Sweeps::new(cadence, ttl_s.saturating_mul(1000));
+    if let Some(limit) = serve.sweep.limit_s {
+        sweeps.params.limit = Duration::from_secs(limit);
+    }
+    #[cfg(feature = "test-hooks")]
+    if let Some(at) = serve.hooks.kill_at_sweep {
+        sweeps.answered = Some(crate::kill::at_sweep(at.phase, at.n));
+    }
+    Some(sweeps)
+}
+
 /// The volume's file; `None` where it cannot be read (the store's open
 /// then says why).
 fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
@@ -2207,6 +2237,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
                 told,
                 // `begin` gives the meter of its views.
                 meter: None,
+                sweeps: sweeps_of(serve),
+                base_pin: volume_file.policy == Policy::Cache,
             };
             // The channel looks snapshots up in the volume's place.
             let remote = begun.remote().clone();
@@ -3226,6 +3258,17 @@ mod tests {
             Ok(crate::cli::Command::Serve(serve)) => serve,
             other => panic!("{line}: {other:?}"),
         }
+    }
+
+    /// Sweeps are off unless `--sweep` (D1 of the review of #313): with
+    /// none the uploader is handed no sweeps, and the channel's `sweep`
+    /// is refused; with it the cadence's figures are `serve`'s options.
+    #[test]
+    fn the_uploader_sweeps_only_with_the_option() {
+        let keep = tempfile::tempdir().expect("a directory");
+        assert!(sweeps_of(&serving(keep.path(), "")).is_none());
+        let on = sweeps_of(&serving(keep.path(), "--sweep --sweep-limit-s 7")).expect("sweeps");
+        assert_eq!(on.params.limit, Duration::from_secs(7));
     }
 
     /// The place is the file `remote` in the volume's directory (M2.4c):

@@ -47,6 +47,20 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// One key of a listing with what the store says of it
+/// ([`ObjectStore::list_sized`], M4.4): its last-modified time in Unix
+/// milliseconds and its size in bytes, each `None` where the store does
+/// not say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// The key.
+    pub key: String,
+    /// The last-modified time, Unix ms (S3: `LastModified`).
+    pub mtime: Option<u64>,
+    /// The object's size in bytes (S3: `Size`).
+    pub size: Option<u64>,
+}
+
 /// Concurrency guard for [`ObjectStore::put_if`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Precondition {
@@ -81,6 +95,24 @@ pub trait ObjectStore: Send + Sync {
             .await?
             .into_iter()
             .map(|k| (k, None))
+            .collect())
+    }
+
+    /// [`Self::list_with_mtime`] plus each object's size, where the
+    /// backend says it (S3's ListObjectsV2 does): the garbage collector's
+    /// dead-slice account needs a segment's size, and a GET or HEAD per
+    /// segment would cost a request each (M4.4, design note §6). The
+    /// default says no size.
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>> {
+        Ok(self
+            .list_with_mtime(prefix)
+            .await?
+            .into_iter()
+            .map(|(key, mtime)| Listed {
+                key,
+                mtime,
+                size: None,
+            })
             .collect())
     }
 
@@ -125,6 +157,9 @@ impl<T: ObjectStore + ?Sized> ObjectStore for Arc<T> {
     }
     async fn list_with_mtime(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>> {
         (**self).list_with_mtime(prefix).await
+    }
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>> {
+        (**self).list_sized(prefix).await
     }
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String)> {
         (**self).get_versioned(key).await
@@ -233,6 +268,21 @@ impl ObjectStore for MemoryStore {
             .collect())
     }
 
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, (data, _, m))| Listed {
+                key: k.clone(),
+                mtime: Some(*m),
+                size: Some(data.len() as u64),
+            })
+            .collect())
+    }
+
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String)> {
         let map = self.inner.read().await;
         let (data, version, _) = map
@@ -315,6 +365,39 @@ pub mod conformance {
         );
 
         store.delete(k).await.expect("cleanup");
+    }
+
+    /// Conformance for [`ObjectStore::list_sized`] (M4.4): the same keys
+    /// as [`ObjectStore::list`], in its order, each with its size where
+    /// the store says one, and a size said is the object's length. A
+    /// store that says sizes (`sizes`) must say one for every key.
+    pub async fn exercise_list_sized(store: &dyn ObjectStore, sizes: bool) {
+        let p = "conformance-sized/";
+        for k in store.list(p).await.unwrap() {
+            store.delete(&k).await.unwrap();
+        }
+        store
+            .put(&format!("{p}b"), Bytes::from_static(b"twelve bytes"))
+            .await
+            .unwrap();
+        store.put(&format!("{p}a"), Bytes::new()).await.unwrap();
+        store
+            .put(&format!("{p}c/d"), Bytes::from(vec![7u8; 4097]))
+            .await
+            .unwrap();
+        let listed = store.list_sized(p).await.unwrap();
+        let keys: Vec<String> = listed.iter().map(|l| l.key.clone()).collect();
+        assert_eq!(keys, store.list(p).await.unwrap(), "the keys of list");
+        for l in &listed {
+            let len = store.get(&l.key, None).await.unwrap().len() as u64;
+            match l.size {
+                Some(size) => assert_eq!(size, len, "the size of {}", l.key),
+                None => assert!(!sizes, "{} listed with no size", l.key),
+            }
+        }
+        for k in keys {
+            store.delete(&k).await.unwrap();
+        }
     }
 
     /// The contract for a ranged GET that reaches the end of the object
@@ -439,6 +522,11 @@ mod tests {
     #[tokio::test]
     async fn memory_store_passes_conformance() {
         conformance::exercise_object_store(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn memory_store_lists_sizes() {
+        conformance::exercise_list_sized(&MemoryStore::new(), true).await;
     }
 
     #[tokio::test]

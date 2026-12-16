@@ -3437,9 +3437,13 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
         fenced: None,
         head: true,
         row: false,
+        base_pin: false,
         clone_base: true,
         superblock: true,
+        objects: 12,
         pins: vec!["t".into(), "u".into()],
+        stray: Vec::new(),
+        ..Deleted::default()
     };
     for (dir, answer, exit, out, err) in [
         (
@@ -3453,8 +3457,8 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
             Some(gone.clone()),
             Ok(Deleted::default()),
             Exit::Done,
-            "nothing to delete: no head, superblock, clone base or pin of the clone volume \
-             pg-clone (",
+            "nothing to delete: no head, row, superblock, clone base or pin of the clone \
+             volume pg-clone (",
             "",
         ),
         (
@@ -3494,17 +3498,39 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
             fenced: Some(3),
             head: true,
             row: true,
+            base_pin: true,
             clone_base: true,
             superblock: true,
+            objects: 12,
             pins: vec!["t".into(), "u".into()],
+            stray: vec!["node-b".into()],
+            ..Deleted::default()
         })
     });
     assert!(
         output.out.ends_with(
-            ", of pg-data: its lease, taken over at epoch 3, its head, the row of its last upload, its superblock, its clone base \
-             and its pins on the snapshots t, u of pg-data. Its commits and segments are left \
-             in the bucket\n"
+            ", of pg-data: its lease, taken over at epoch 3, its head, the row of its last \
+             upload, its base pin, its superblock, its clone base, 12 more objects and its pins \
+             on the snapshots t, u of pg-data; the base pin row of another instance, node-b, is \
+             left: stray\n"
         ),
+        "{}",
+        output.out
+    );
+    // Only other instances' base pin rows left (B2 of the review of
+    // #313): nothing deleted, and the rows said as stray.
+    let output = delete_clone(&deleting(None), |_, _| {
+        Ok(Deleted {
+            stray: vec!["a".into(), "b".into()],
+            ..Deleted::default()
+        })
+    });
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert!(
+        output.out.starts_with("nothing to delete")
+            && output
+                .out
+                .ends_with("; the base pin rows of other instances, a, b, are left: stray\n"),
         "{}",
         output.out
     );

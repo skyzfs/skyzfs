@@ -45,6 +45,7 @@ pub mod index;
 pub mod keys;
 pub mod maintenance;
 pub mod prepared;
+pub mod sweep;
 pub use maintenance::{
     commit_extents, fsck, fsck_with, has_history, rebuild_refs, recover_head, recover_head_with,
     FsckReport, GcReport, RebuildReport,
@@ -1531,6 +1532,36 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             swept_objects: swept,
             segments,
         })
+    }
+
+    /// The sweep of a SkyZFS volume (M4.4, [`sweep`] module docs):
+    /// roots from one version of the refs object as `policy` reads them,
+    /// the age rule on the store's clock, the DELETEs top-down under one
+    /// limit, each asked of `gate`. Refused while this engine holds
+    /// anything not committed: writes in its overlay, or segments sealed
+    /// or PUT that no commit names yet (they are in no root).
+    pub async fn sweep(
+        &mut self,
+        policy: &dyn sweep::RootPolicy,
+        params: &sweep::SweepParams,
+        gate: &dyn sweep::Gate,
+    ) -> Result<sweep::SweepReport> {
+        let dirty = !self.overlay.is_empty()
+            || !self.stored_segments.is_empty()
+            || !self.pending_segments.is_empty();
+        if dirty && !params.plants.has(sweep::Plants::DIRTY_SWEPT) {
+            return Err(EngineError::DirtyGc);
+        }
+        Ok(sweep::sweep(
+            &self.store,
+            &self.refs,
+            &self.resolver,
+            self.vol_id,
+            policy,
+            params,
+            gate,
+        )
+        .await)
     }
 
     // ----------------------------------------------------------------- io

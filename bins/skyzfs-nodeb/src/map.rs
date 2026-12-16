@@ -1,7 +1,8 @@
 //! `map --commit HEX` (M4.T0a; `docs/skyzfs-m4-t0-plan.md` §5): the
 //! ranges of the volume whose content commit N changed against its
 //! parent N-1, read from the public tree (`commit_extents`), for the
-//! efficiency harness's Map(N). Read-only. A clone (a volume with a
+//! efficiency harness's Map(N). Read-only but for a reader's pin, held
+//! while N is head (`map_with`, `pin.rs`). A clone (a volume with a
 //! base) is out of scope and refused.
 //!
 //! Two rules, which must give the same runs for the uploader's commits
@@ -37,7 +38,8 @@
 //! on stdout. A commit that changed content-addressed (`Cas`) extents,
 //! which the uploader never writes, is outside rule A and inside rule B,
 //! so it ends with 4 as a disagreement (the review of #301).
-//! Exit 2 for a clone and for a store that does not answer.
+//! Exit 2 for a clone, for a store that does not answer, and for a pin
+//! that could not be taken or kept.
 //! Fields are separated by tabs, as every other command's.
 
 use std::collections::HashSet;
@@ -46,6 +48,7 @@ use skynbd_format::{Codec, Commit, Superblock};
 use skynbd_store::ObjectStore;
 use skynbd_types::{DataRef, Extent, SegmentId, Target, VolumeId};
 
+use super::pin::{self, NoPause, Pause, Reading, Refs, Stage};
 use super::{about_content, hex, open, volume_id, Args};
 
 /// What a run of the map holds at N.
@@ -290,6 +293,40 @@ pub(crate) async fn map_on<S: ObjectStore>(
     }))
 }
 
+/// `map` under a reader's pin (`pin.rs`): while `commit` is head, the
+/// pin holds it and its parent, both read; otherwise no pin is taken,
+/// and a line on stderr says so. The pin is checked before the read and
+/// after it: a read that outlived its pin is the rig's own error.
+pub(crate) async fn map_with<S: ObjectStore + Clone + 'static, P: Pause>(
+    store: &S,
+    refs: &Refs<S>,
+    vol: VolumeId,
+    commit: [u8; 32],
+    rd: &Reading,
+    pause: &mut P,
+) -> Result<MapGot, String> {
+    // The parent, from the commit's own bytes checked against its name:
+    // a fact of the commit, and what the pin must hold with it. Where
+    // the commit cannot be read, `map_on` says so, with no pin.
+    let mut held = match read_commit(store, vol, &commit).await? {
+        Read::Commit(c) => pin::pin_head(store, refs, vol, commit, c.parent, rd, pause).await?,
+        Read::Absent | Read::Unreadable(_) => pin::Held::none(),
+    };
+    if !held.pinned() {
+        eprintln!("{}", pin::unpinned_note(&commit));
+    }
+    pause.at(Stage::Pinned).await;
+    let got = match held.check().await {
+        Ok(()) => match map_on(store, vol, commit).await {
+            Ok(got) => held.check().await.map(|()| got),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    held.release().await;
+    got
+}
+
 /// A commit object as `map` reads it.
 enum Read {
     Absent,
@@ -395,8 +432,16 @@ pub(crate) async fn map(a: &Args) -> Result<u8, String> {
     let Some(commit) = a.commit else {
         return Err("map needs --commit".to_string());
     };
-    let (store, _) = open(a).await?;
-    let got = map_on(&store, volume_id(&a.volume), commit).await?;
+    let (store, refs) = open(a).await?;
+    let got = map_with(
+        &store,
+        &refs,
+        volume_id(&a.volume),
+        commit,
+        &Reading::default(),
+        &mut NoPause,
+    )
+    .await?;
     let (lines, err, code) = map_said(&commit, &got);
     for l in lines {
         println!("{l}");
