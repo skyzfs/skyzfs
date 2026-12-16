@@ -206,7 +206,10 @@ impl ObjectStore for S3Store {
             if r.start == r.end {
                 return Ok(Bytes::new());
             }
-            // HTTP byte ranges are inclusive.
+            // HTTP byte ranges are inclusive. A range whose end is past
+            // the object's is answered with the bytes to its end: the
+            // one contract of every store
+            // (`conformance::exercise_ranges_past_the_end`, M4.5b).
             req = req.range(format!("bytes={}-{}", r.start, r.end - 1));
         }
         match req.send().await {

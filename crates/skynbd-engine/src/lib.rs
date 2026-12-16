@@ -118,6 +118,9 @@ pub enum EngineError {
     /// the volume that another creation wrote: nothing was written.
     #[error("the volume exists: {0}")]
     VolumeExists(String),
+    /// The operating system gave no random bytes ([`new_segment_id`]).
+    #[error("no random bytes: {0}")]
+    NoRandomness(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -516,17 +519,38 @@ pub(crate) async fn load_base_chain<S: ObjectStore>(
     Ok(chain)
 }
 
+/// A new segment's id: the time now and 80 random bits drawn from the
+/// operating system at each call (getrandom(2) on Linux).
+///
+/// Not `Ulid::new`, whose random part comes from rand's thread generator:
+/// its state is in the process's memory, so a fork or a virtual machine's
+/// snapshot restored draws the same ids again, and the encryption design
+/// (§3.3) keys each segment by its id, so an id must never name two
+/// segments. Fails only where the system gives no random bytes.
+pub fn new_segment_id() -> Result<SegmentId> {
+    let mut random = [0u8; 10];
+    getrandom::fill(&mut random)
+        .map_err(|e| EngineError::NoRandomness(format!("a segment id: {e}")))?;
+    let random = random
+        .iter()
+        .fold(0u128, |acc, b| (acc << 8) | u128::from(*b));
+    Ok(SegmentId(ulid::Ulid::from_parts(now_ms(), random)))
+}
+
+/// The segment that writes go into until it seals. Its id is drawn at its
+/// first write ([`new_segment_id`]), which can fail, so the engine holds
+/// none while nothing is written into one.
 struct OpenSegment {
     id: SegmentId,
     buf: BytesMut,
 }
 
 impl OpenSegment {
-    fn new() -> Self {
-        Self {
-            id: SegmentId(ulid::Ulid::new()),
+    fn new() -> Result<Self> {
+        Ok(Self {
+            id: new_segment_id()?,
             buf: BytesMut::new(),
-        }
+        })
     }
 }
 
@@ -572,7 +596,8 @@ pub struct Engine<S, R> {
     committed: index::CommittedIndex,
     /// Un-committed writes since the last commit.
     overlay: ExtentMap<Placed>,
-    open_seg: OpenSegment,
+    /// `None` until a write after the last seal, commit or discard.
+    open_seg: Option<OpenSegment>,
     /// Bytes of sealed segments not yet PUT, served for reads and PUT by
     /// [`Engine::put_sealed`] or the commit.
     pending_segments: HashMap<SegmentId, Bytes>,
@@ -668,7 +693,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             shard_bytes,
             committed,
             overlay: ExtentMap::new(),
-            open_seg: OpenSegment::new(),
+            open_seg: None,
             pending_segments: HashMap::new(),
             sealed_order: vec![],
             stored_segments: vec![],
@@ -874,7 +899,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             shard_bytes: sb.shard_bytes,
             committed,
             overlay: ExtentMap::new(),
-            open_seg: OpenSegment::new(),
+            open_seg: None,
             pending_segments: HashMap::new(),
             sealed_order: vec![],
             stored_segments: vec![],
@@ -920,7 +945,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             shard_bytes: sb.shard_bytes,
             committed,
             overlay: ExtentMap::new(),
-            open_seg: OpenSegment::new(),
+            open_seg: None,
             pending_segments: HashMap::new(),
             sealed_order: vec![],
             stored_segments: vec![],
@@ -968,7 +993,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             shard_bytes: sb.shard_bytes,
             committed,
             overlay: ExtentMap::new(),
-            open_seg: OpenSegment::new(),
+            open_seg: None,
             pending_segments: HashMap::new(),
             sealed_order: vec![],
             stored_segments: vec![],
@@ -1017,7 +1042,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             shard_bytes: sb.shard_bytes,
             committed,
             overlay: ExtentMap::new(),
-            open_seg: OpenSegment::new(),
+            open_seg: None,
             pending_segments: HashMap::new(),
             sealed_order: vec![],
             stored_segments: vec![],
@@ -1077,7 +1102,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// segment's and those of the sealed segments not yet PUT
     /// ([`Engine::put_sealed`]).
     pub fn held_segment_bytes(&self) -> u64 {
-        self.open_seg.buf.len() as u64
+        self.open_seg.as_ref().map_or(0, |s| s.buf.len() as u64)
             + self
                 .pending_segments
                 .values()
@@ -1285,7 +1310,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.sealed_order.clear();
         self.stored_segments.clear();
         self.next_group = None;
-        self.open_seg = OpenSegment::new();
+        self.open_seg = None;
         Ok(snap.commit)
     }
 
@@ -1358,7 +1383,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.sealed_order.clear();
         self.stored_segments.clear();
         self.next_group = None;
-        self.open_seg = OpenSegment::new();
+        self.open_seg = None;
     }
 
     /// True when no un-committed writes exist.
@@ -1560,23 +1585,31 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     }
 
     /// NBD WRITE (design §7.1): ack after overlay insert; durability at
-    /// the next flush (D1).
+    /// the next flush (D1). The first write into a new open segment
+    /// draws its id ([`new_segment_id`]), and fails with
+    /// [`EngineError::NoRandomness`], having changed nothing, where the
+    /// system gives no random bytes.
     pub fn write(&mut self, off: u64, data: &[u8]) -> Result<()> {
         self.check_io(off, data.len() as u64)?;
-        let seg_off = self.open_seg.buf.len() as u64;
-        self.open_seg.buf.extend_from_slice(data);
+        let seg = match &mut self.open_seg {
+            Some(seg) => seg,
+            None => self.open_seg.insert(OpenSegment::new()?),
+        };
+        let seg_off = seg.buf.len() as u64;
+        seg.buf.extend_from_slice(data);
+        let (segment, sealing) = (seg.id, seg.buf.len() as u64 >= self.cfg.segment_max_bytes);
         self.overlay.insert(
             off,
             data.len() as u64,
             Placed {
                 lba0: off,
                 target: Target::Data(DataRef::Seg {
-                    segment: self.open_seg.id,
+                    segment,
                     offset: seg_off,
                 }),
             },
         );
-        if self.open_seg.buf.len() as u64 >= self.cfg.segment_max_bytes {
+        if sealing {
             self.seal_open_segment();
         }
         Ok(())
@@ -1701,8 +1734,9 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         let (obj, offset) = match target {
             Target::Zero => return, // out pre-zeroed
             Target::Data(DataRef::Seg { segment, offset }) => {
-                let src = if segment == self.open_seg.id {
-                    Some(&self.open_seg.buf[..])
+                let open = self.open_seg.as_ref().filter(|s| s.id == segment);
+                let src = if let Some(open) = open {
+                    Some(&open.buf[..])
                 } else {
                     self.pending_segments.get(&segment).map(|b| &b[..])
                 };
@@ -1768,10 +1802,12 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     // ------------------------------------------------------------- commit
 
     fn seal_open_segment(&mut self) {
-        if self.open_seg.buf.is_empty() {
+        let Some(seg) = self.open_seg.take() else {
+            return;
+        };
+        if seg.buf.is_empty() {
             return;
         }
-        let seg = std::mem::replace(&mut self.open_seg, OpenSegment::new());
         self.pending_segments.insert(seg.id, seg.buf.freeze());
         self.sealed_order.push(seg.id);
     }

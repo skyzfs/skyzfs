@@ -205,7 +205,22 @@ impl ObjectStore for MemoryStore {
         Ok(())
     }
 
+    /// A range is answered as S3 answers it
+    /// ([`conformance::exercise_ranges_past_the_end`]): clamped to the
+    /// object's end, a bad range where a non-empty one starts at or past
+    /// it, and empty where it is empty.
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes> {
+        if let Some(r) = &range {
+            if r.start > r.end {
+                return Err(StoreError::BadRange {
+                    range: r.clone(),
+                    len: 0,
+                });
+            }
+            if r.start == r.end {
+                return Ok(Bytes::new());
+            }
+        }
         let map = self.inner.read().await;
         let (data, _, _) = map
             .get(key)
@@ -214,10 +229,10 @@ impl ObjectStore for MemoryStore {
             None => Ok(data.clone()),
             Some(r) => {
                 let len = data.len() as u64;
-                if r.start > r.end || r.end > len {
+                if r.start >= len {
                     return Err(StoreError::BadRange { range: r, len });
                 }
-                Ok(data.slice(r.start as usize..r.end as usize))
+                Ok(data.slice(r.start as usize..r.end.min(len) as usize))
             }
         }
     }
@@ -385,6 +400,62 @@ pub mod conformance {
         }
     }
 
+    /// The contract for a ranged GET that reaches the end of the object
+    /// (M4.5b; the encryption design's §3.4 and its test 4), on `key`,
+    /// which holds the 11 bytes `hello world`:
+    ///
+    /// - a range whose start is inside the object and whose end is past
+    ///   it returns the bytes from its start to the object's end (S3's
+    ///   answer to an HTTP range past the end, RFC 9110 §14.1.2);
+    /// - a non-empty range whose start is at or past the end is
+    ///   [`StoreError::BadRange`] (S3's 416), whose `len` may be 0 for
+    ///   "not known";
+    /// - an empty range is empty, wherever it starts: a store may answer
+    ///   it without asking for the object;
+    /// - a range whose start is above its end is [`StoreError::BadRange`].
+    ///
+    /// A reader that does not know an object's length (the frames of an
+    /// encrypted segment, whose last frame is short) asks past the end
+    /// and checks what came back.
+    pub async fn exercise_ranges_past_the_end(store: &dyn ObjectStore, key: &str) {
+        assert_eq!(
+            store.get(key, Some(6..12)).await.expect("end one past"),
+            Bytes::from_static(b"world"),
+            "a range that ends past the object returns the bytes to its end"
+        );
+        assert_eq!(
+            store
+                .get(key, Some(0..1 << 20))
+                .await
+                .expect("end far past"),
+            Bytes::from_static(b"hello world"),
+        );
+        assert_eq!(
+            store.get(key, Some(10..1 << 40)).await.expect("last byte"),
+            Bytes::from_static(b"d"),
+        );
+        for start in [11, 12, 1 << 20] {
+            let got = store.get(key, Some(start..start + 4)).await;
+            assert!(
+                matches!(got, Err(StoreError::BadRange { .. })),
+                "a range that starts at {start}, at or past the end of 11 bytes: {got:?}"
+            );
+        }
+        for at in [11, 12] {
+            assert_eq!(
+                store.get(key, Some(at..at)).await.expect("empty range"),
+                Bytes::new(),
+                "an empty range at {at} is empty"
+            );
+        }
+        #[allow(clippy::reversed_empty_ranges)]
+        let inverted = store.get(key, Some(5..3)).await;
+        assert!(
+            matches!(inverted, Err(StoreError::BadRange { .. })),
+            "a start above the end: {inverted:?}"
+        );
+    }
+
     pub async fn exercise_object_store(store: &dyn ObjectStore) {
         let p = "conformance/";
         // Re-runnable against persistent backends: clear leftovers first.
@@ -413,6 +484,8 @@ pub mod conformance {
             Bytes::from_static(b"world")
         );
         assert_eq!(store.get(&key, Some(3..3)).await.unwrap(), Bytes::new());
+
+        exercise_ranges_past_the_end(store, &key).await;
 
         // missing key
         assert!(matches!(
@@ -477,6 +550,8 @@ mod tests {
         assert_eq!(s.object_count().await, 1);
     }
 
+    /// A range past the end is clamped to the end, and one that starts
+    /// at or past the end is a bad range, as S3 answers them (M4.5b).
     #[tokio::test]
     async fn range_get_and_bounds() {
         let s = MemoryStore::new();
@@ -485,10 +560,22 @@ mod tests {
             s.get("k", Some(2..5)).await.unwrap(),
             Bytes::from_static(b"234")
         );
+        assert_eq!(
+            s.get("k", Some(5..11)).await.unwrap(),
+            Bytes::from_static(b"56789")
+        );
         assert!(matches!(
-            s.get("k", Some(5..11)).await,
-            Err(StoreError::BadRange { .. })
+            s.get("k", Some(10..11)).await,
+            Err(StoreError::BadRange { len: 10, .. })
         ));
+    }
+
+    /// The same cases through the fault wrapper, which every crash test
+    /// reads through (the encryption design's test 4).
+    #[tokio::test]
+    async fn fault_store_passes_conformance() {
+        conformance::exercise_object_store(&FaultStore::new(MemoryStore::new())).await;
+        conformance::exercise_conditional_store(&FaultStore::new(MemoryStore::new())).await;
     }
 
     #[tokio::test]
