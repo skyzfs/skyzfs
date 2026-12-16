@@ -99,6 +99,24 @@ is "the opening waits for head's group past the aging's" \
 # The catch-up bound (the lead's ruling on #303): recorded and judged as
 # NOT MEASURED, not ended as the rig's error.
 is "the catch-up bound is recorded as bound_hit" "$(grep -c '^    catchup_txt bound_hit$' "$SCRIPT")" 1
+# The catch-up wait is bounded by the clock (the review of 9648319a): a
+# head read past G by a poll that began after the limit is the bound, not
+# an opening recorded past the limit (which pin_catchup FAILs). Here the
+# limit is 4 s, each poll takes 2 s and the second poll sees head past G.
+loop=$(sed -n '/^t_wait=\$SECONDS$/,/^done$/p; /^catchup_txt() {/,/^}/p' "$SCRIPT")
+# shellcheck disable=SC2034,SC2329 # read by the loop that eval runs
+ct_of() (
+    AGED_GROUP=10 CATCHUP_LIMIT_S=4 WORK=$T/ct OUT=$T/ct C0="" n=0
+    mkdir -p "$OUT" && : > "$OUT/put-log.tsv"
+    log_now() { sleep 2; n=$((n + 1)); printf 'x\tc%s\tp\t%s\n' "$n" $((n > 1 ? 11 : 9)) > "$WORK/log-now.tsv"; }
+    eval "$loop"
+    catchup_txt "$([ -n "$C0" ] && echo opened || echo bound_hit)"
+    sed -n 's/^state\t//p; s/^seconds\t//p' "$OUT/catchup.txt" | paste -sd ' '
+)
+read -r ct_state ct_s <<< "$(ct_of)"
+if [ "$ct_state" = bound_hit ]; then ct=$([ "$ct_s" -ge 4 ] && echo ok || echo "bound at $ct_s s")
+else ct=$([ "$ct_s" -lt 4 ] && echo ok || echo "$ct_state at $ct_s s, past the limit"); fi
+is "the catch-up wait: an opening within the limit, a bound at or past it" "$ct" ok
 is "the bound runs the judge" "$(sed -n '/^    catchup_txt bound_hit$/,/^fi$/p' "$SCRIPT" | grep -c 'eff_check.py" judge')" 1
 is "the bound's cause is read before the load stops" \
     "$(sed -n '/^    catchup_txt bound_hit$/,/^    stop_load$/p' "$SCRIPT" | grep -c 'eff_check.py" bound "\$OUT"')" 1

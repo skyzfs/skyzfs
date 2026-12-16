@@ -388,7 +388,12 @@ sleep 60
 C0=""
 CATCHUP_LIMIT_S=1800
 t_wait=$SECONDS
-for _ in $(seq 1 $((CATCHUP_LIMIT_S / 2))); do
+# Bounded by the clock and not by a count of polls (each poll is a node B
+# log besides the sleep): t_poll is when the poll that read head began, so
+# an opening is always within the limit and a bound always at or past it.
+while :; do
+    t_poll=$((SECONDS - t_wait))
+    [ "$t_poll" -lt "$CATCHUP_LIMIT_S" ] || break
     log_now
     hg=$(head -n 1 "$WORK/log-now.tsv" | cut -f4)
     if [[ $hg =~ ^[0-9]+$ ]] && [ "$hg" -gt "$AGED_GROUP" ]; then
@@ -399,7 +404,7 @@ for _ in $(seq 1 $((CATCHUP_LIMIT_S / 2))); do
 done
 catchup_txt() { # STATE: catchup.txt, with the PUT log's and the proxy's notes' lines now
     printf 'state\t%s\nhead_group\t%s\naged_group\t%s\nseconds\t%s\nlimit\t%s\nput_lines\t%s\nproxy_notes\t%s\n' \
-        "$1" "${hg:-0}" "$AGED_GROUP" $((SECONDS - t_wait)) "$CATCHUP_LIMIT_S" \
+        "$1" "${hg:-0}" "$AGED_GROUP" "$t_poll" "$CATCHUP_LIMIT_S" \
         "$(wc -l < "$OUT/put-log.tsv")" "$(cat "$OUT/put-count.log" 2>/dev/null | wc -l)" > "$OUT/catchup.txt"
 }
 if [ -z "$C0" ]; then

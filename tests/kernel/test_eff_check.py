@@ -334,6 +334,23 @@ class TestBase(unittest.TestCase):
         self.assertEqual(int(rows['u_orphan'][2]), 0)
         self.assertEqual(code, 0)
 
+    def test_the_backlogs_lost_puts_are_its_own(self):
+        def aborted_in_c0(fx):
+            fx.req('PUT', f'{P}seg/SB01', 7000, received=3000, outcome='aborted')
+        fx = Fx()
+        aborted_in_c0(fx)
+        fx.commit(1)
+        fx.renew()
+        for i in range(2, 5):
+            fx.commit(i)
+            fx.renew()
+        lost_phase(fx, 5)
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(int(rows['backlog_lost'][2]), 7000)           # offered bytes, not received
+        self.assertEqual(int(rows['backlog_orphan'][2]), 0)
+        self.assertEqual(int(rows['u_lost'][2]), 0)
+        self.assertEqual(code, 0)
+
     def test_no_backlog_file_is_the_rigs_error(self):
         fx = base()
         fx.backlog_file = False
@@ -688,6 +705,25 @@ class TestCatchupBound(unittest.TestCase):
         self.assertIn('NOT MEASURED (uploader did not catch up within 30 min)', summary)
         self.assertNotIn('| FAIL |', summary)
 
+    def test_the_bound_hit_with_u_total_disagreeing_is_exit_1(self):
+        # exit 0 at the bound needs every readable pin to pass: the proxy's total is one of them.
+        fx = hit_fx()
+        fx.total_delta = 1
+        code, rows, summary = judge_hit(fx)
+        self.assertEqual(rows['u_total_match'][1], 'FAIL')
+        self.assertEqual(rows['refs_chain'][1], 'PASS')
+        self.assertEqual(code, 1)
+
+    def test_the_bound_hit_with_the_refs_chain_broken_is_exit_1(self):
+        # ... and so is the refs chain: an ok refs PUT whose If-Match is not its predecessor's ETag.
+        fx = hit_fx()
+        oks = [r for r in fx.lines if r['key'] == REFS and r['method'] == 'PUT' and r['outcome'] == 'ok']
+        oks[3]['if_match'] = '"0123456789abcdef0123456789abcdef"'
+        code, rows, summary = judge_hit(fx)
+        self.assertEqual(rows['refs_chain'][1], 'FAIL')
+        self.assertEqual(rows['u_total_match'][1], 'PASS')
+        self.assertEqual(code, 1)
+
     def test_the_bound_hit_with_an_upload_error_is_the_rigs_error(self):
         code, _, summary = judge_hit(hit_fx(status={'upload_errors': 2}))
         self.assertEqual(code, 2)
@@ -732,6 +768,18 @@ class TestCatchupBound(unittest.TestCase):
         code, _, summary = judge_hit(hit_fx(notes=[(5, 'seq 40: aborted in the answer: the upstream closed')]))
         self.assertEqual(code, 2)
         self.assertIn('proxy', summary)
+
+    def test_puts_after_the_bound_are_not_counted_at_it(self):
+        # The proxy goes on while the load and the daemon stop: the counts at the bound are the PUT log's
+        # lines up to put_lines, not what came after.
+        fx = hit_fx()
+        n = len([r for r in fx.lines if r['method'] == 'PUT' and '/seg/' in r['key']])
+        fx.req('PUT', f'{P}seg/SAFTER', 8000, outcome='refused', status='507')
+        code, rows, _ = judge_hit(fx)
+        self.assertEqual(code, 0)
+        self.assertIn('refused PUTs by status: none', rows['ratio_window'][3])
+        self.assertIn(f'{n} segment PUTs', rows['ratio_window'][3])
+        self.assertEqual(int(rows['segment_puts_at_bound'][2]), n)
 
     def test_a_proxy_note_after_the_bound_is_not_a_cause(self):
         fx = hit_fx(notes=[(5, 'seq 400: aborted in the request: the proxy stopping')])
