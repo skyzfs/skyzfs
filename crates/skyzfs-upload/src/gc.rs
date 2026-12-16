@@ -629,7 +629,11 @@ impl skynbd_engine::sweep::Gate for LeaseGate<'_> {
 pub struct CadenceConfig {
     /// A sweep is due once the bytes PUT since the last began reach this
     /// fraction of the store's bytes at the last sweep's end, in
-    /// quarters by default: numerator.
+    /// quarters by default: numerator. The store's bytes are its segment
+    /// bytes only, as the last sweep listed them
+    /// ([`Cadence::ended`]): its nodes, commits and manifests are not
+    /// counted, so the threshold is somewhat lower than a quarter of
+    /// everything the volume holds.
     pub growth_num: u64,
     /// Its denominator.
     pub growth_den: u64,
