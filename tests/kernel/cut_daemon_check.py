@@ -164,7 +164,13 @@ it is placed when that one runs it). Then:
   `taken_up` for the cut state and the intent map, and `cuts` no lower
   than the cuts counted before it; `cuts_held` at least 1 at a start
   that takes the state up where the newest cut counted before it was
-  not released before it (the holder's log); the intent map's regions
+  not released before it (the holder's log), except (M4.2) at a start
+  that counted itself in `discard_start_whole` (1) and abandoned the held
+  cut (`cuts_abandoned` at least 1), which holds 0: a start finds a group
+  synced and never cut (a kill or take-over between an applied uberblock
+  and its flush, or a clean exit after an export under
+  `zfs_nocacheflush=1`) and makes the next cut whole; a volume that lost
+  its held cut with no start-whole counted still fails; the intent map's regions
   named at the start, as information;
 - the controls `mark-dropped` (no mark kept at a take-over) and
   `mark-kept` (the mark kept on a created device), caught in takeover,
@@ -1278,8 +1284,21 @@ def instance_lines(put, rdir, instances, dcuts, records, begun=None):
             gone = [n for t, n in released if since < t < inst['ns']]
             held = st.get('cuts_held', '')
             if counted and max(counted) > max(gone, default=0) and not (held.isdigit() and int(held) >= 1):
-                bad.append(f'cuts_held {held!r} at a start that took the state up, wanted at least 1: cut '
-                           f'{max(counted)} was counted before it and not released')
+                # M4.2: a start whose newest cut is below the rings' top (a
+                # group synced and never cut: a kill or take-over between an
+                # applied uberblock and its flush, or a clean exit after an
+                # export under zfs_nocacheflush=1) abandons the held cuts and
+                # makes the next cut whole, and counts itself in
+                # `discard_start_whole`. Only such a start may hold none,
+                # and it must have abandoned the cut: a volume that lost its
+                # held cut with no start-whole counted still fails here.
+                fired = st.get('discard_start_whole', '') == '1'
+                ab = st.get('cuts_abandoned', '')
+                if not (fired and ab.isdigit() and int(ab) >= 1 and held == '0'):
+                    bad.append(f'cuts_held {held!r} at a start that took the state up, wanted at least 1 or, with '
+                               f"discard_start_whole 1 and cuts_abandoned at least 1, 0: cut {max(counted)} was "
+                               f"counted before it and not released (discard_start_whole "
+                               f"{st.get('discard_start_whole')!r}, cuts_abandoned {ab!r})")
         how = 'the first' if k == 0 else ('took the device over' if bounds[k - 1]['taken_over'] else 'created the device')
         if k and begun[k]:
             how += ', acknowledging a failure'
