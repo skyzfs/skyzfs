@@ -2950,7 +2950,19 @@ fn a_slot_known_not_to_verify_is_followed_by_the_rest_of_its_bytes() {
 /// What a death at store `death` of group 8's flush leaves, after the
 /// next instance has had the flush again: whether the run died, the
 /// count, and the held cuts' numbers and groups.
-fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>, u64) {
+/// What [`lost_in_a_cut`] saw: whether the store died, the count and
+/// the cuts held at the end, and, where it died, what the next start
+/// restored (the count and the newest cut's group) and whether that
+/// start fired a rewind's whole cut.
+struct LostInACut {
+    died: bool,
+    count: u64,
+    held: Vec<(u64, u64)>,
+    restored: Option<(u64, u64)>,
+    fired: u64,
+}
+
+fn lost_in_a_cut(death: u64) -> LostInACut {
     state::tests::quiet_deaths();
     let disk = created(33, 0);
     let region = region();
@@ -2980,11 +2992,14 @@ fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>, u64) {
         Err(payload) => std::panic::resume_unwind(payload),
     };
     let mut fired = 0;
+    let mut restored = None;
     if died {
         drop(store);
         disk.kill();
         store = start_on(&disk, 0, &region, ON_CALLER);
         fired = store.discard_figures().start_whole;
+        let cuts = store.cuts();
+        restored = Some((cuts.count, cuts.newest.map_or(0, |c| c.group)));
         // The flush's completion never went out: the kernel issues it again.
         assert!(run(&mut store, 211, Op::Flush).result.is_ok());
     }
@@ -2994,7 +3009,13 @@ fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>, u64) {
         .iter()
         .map(|c| (c.number, c.state.txg))
         .collect();
-    (died, store.cuts().count, held, fired)
+    LostInACut {
+        died,
+        count: store.cuts().count,
+        held,
+        restored,
+        fired,
+    }
 }
 
 /// A death at any store of a cut's flush, through the store: the
@@ -3002,15 +3023,29 @@ fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>, u64) {
 /// the start keeps a mark the newest cut took, or leaves the newest
 /// cut's state unmade, or where the next instance is not given the
 /// count (the review of #98, S2). Since M4.2 a death before the
-/// freeze stores cut 2 as the newest cut leaves cut 1 below the rings'
-/// top, and the start acts as a rewind's trigger does: cut 1 is
-/// abandoned and cut 2 alone is held. It fires there only.
+/// freeze's `put_newest` stores cut 2 as the newest cut leaves cut 1
+/// below the rings' top, and the start acts as a rewind's trigger does:
+/// cut 1 is abandoned and cut 2 alone is held. It fires there and only
+/// there: at every death before `put_newest`'s store (the start then
+/// restores cut 1, group 7, as the newest), and at no death from that
+/// store on (cut 2, group 8, the rings' top, restored). Fails where the
+/// start fires at a death at or after `put_newest`, or not at one
+/// before it.
 #[test]
 fn a_death_at_any_store_of_a_cuts_flush_cuts_the_group_once() {
     let mut death = 0;
-    let mut fires = 0;
+    // The deaths whose start fired, and the restored (count, newest
+    // group) of each death.
+    let mut fired_at = Vec::new();
+    let mut restored_at = Vec::new();
     loop {
-        let (died, count, held, fired) = lost_in_a_cut(death);
+        let LostInACut {
+            died,
+            count,
+            held,
+            restored,
+            fired,
+        } = lost_in_a_cut(death);
         let want = if fired == 1 {
             vec![(2, 8)]
         } else {
@@ -3021,16 +3056,51 @@ fn a_death_at_any_store_of_a_cuts_flush_cuts_the_group_once() {
             (2, want, true),
             "death at store {death}: count {count}, held {held:?}, fired {fired}"
         );
-        fires += fired;
         if !died {
             break;
         }
+        let Some((restored_count, newest)) = restored else {
+            panic!("death at store {death}: no start");
+        };
+        // Before `put_newest` the newest cut is cut 1 (group 7), from it
+        // cut 2 (group 8); nothing else is restored.
+        assert!(
+            (restored_count, newest) == (1, 7) || (restored_count, newest) == (2, 8),
+            "death at store {death}: restored count {restored_count}, newest group {newest}"
+        );
+        // The start fires exactly where the newest cut restored is
+        // below the rings' top, group 8: before `put_newest`.
+        assert_eq!(
+            fired,
+            u64::from(newest == 7),
+            "death at store {death}: restored count {restored_count}, newest group {newest}"
+        );
+        if fired == 1 {
+            fired_at.push(death);
+        }
+        restored_at.push((restored_count, newest));
         death += 1;
     }
     assert!(death > 20, "{death} stores");
+    // The deaths that fire are the first ones, up to a boundary `k`,
+    // and none after it.
+    let k = fired_at.len();
     assert!(
-        fires > 0 && fires < death,
-        "{fires} of {death} starts fired"
+        k > 0 && k < restored_at.len(),
+        "{k} of {death} starts fired"
+    );
+    assert_eq!(
+        fired_at,
+        (0..k as u64).collect::<Vec<_>>(),
+        "the starts that fired are not the first {k} deaths"
+    );
+    // The boundary is `put_newest`, the one store that makes cut 2
+    // (group 8) the newest: the last death that fires restored cut 1,
+    // the first that does not restored cut 2.
+    assert_eq!(
+        (restored_at[k - 1].1, restored_at[k].1),
+        (7, 8),
+        "death {k}: the boundary is not the freeze's put_newest: {restored_at:?}"
     );
 }
 
