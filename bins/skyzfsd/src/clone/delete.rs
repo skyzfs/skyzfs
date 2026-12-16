@@ -93,7 +93,13 @@
 //! - A clone a reader still pins: a reader pin row
 //!   (`skyzfs/reader/<id>`, M4.4) not yet past its expiry and
 //!   `skyzfs_upload::gc::READER_MARGIN_MS` at the refs object's last
-//!   write (the store's clock), or one that cannot be read. A reader pin
+//!   write (the store's clock), or one that cannot be read. Where a pin
+//!   is not past them at that write, the delete first puts every reader
+//!   row back onto itself (a compare of each as read) and judges again
+//!   at the write that makes, so that on a quiet clone, whose last write
+//!   may be the dead reader's, a retry sees the store's clock move
+//!   (finding 4 of Codex's review of #313); a renewal meanwhile
+//!   conflicts and refuses. A reader pin
 //!   past them is its reader's, killed mid-read (the reader reads no
 //!   more once it cannot renew): the delete sets it aside before the
 //!   lease, by a compare of the row as read and its delete, all such rows
@@ -443,7 +449,7 @@ where
     // The store's clock, against which a reader's expiry and a stray
     // row's age are judged: the refs object's last write, as a sweep's
     // reference.
-    let reference = if readers.is_empty() && stray.is_empty() {
+    let mut reference = if readers.is_empty() && stray.is_empty() {
         None
     } else {
         Some(
@@ -452,15 +458,54 @@ where
                 .map_err(|e| failed("the time of its refs object", &e))?,
         )
     };
-    // A reader pin past its expiry and the margin is set aside (its
-    // reader reads no more: non-blocking 2 of the delta review of #313);
-    // any other is a reader still reading, and refuses.
-    let mut expired = Vec::new();
+    let mut pins = Vec::with_capacity(readers.len());
     for (id, value) in &readers {
         let key = skyzfs_upload::gc::reader_key(id);
         let Some(pin) = skyzfs_upload::gc::ReaderRow::decode(value) else {
             return Err(refused(format!("its reader pin row {key} cannot be read")));
         };
+        pins.push((key, pin, *id, *value));
+    }
+    // On a quiet clone the refs object's last write may be the dead
+    // reader's own, and nothing else moves it: a pin not past at that
+    // time would refuse every retry for ever (finding 4 of Codex's review
+    // of #313). A fresh time of the store's clock is taken by putting
+    // every reader row back onto itself, each compared with the row as
+    // read, and the pins are judged again at the write that makes: a
+    // renewal meanwhile conflicts and refuses, with nothing deleted.
+    let now = reference.unwrap_or(0);
+    if pins
+        .iter()
+        .any(|(_, pin, _, _)| !pin.expired(now, skyzfs_upload::gc::READER_MARGIN_MS))
+    {
+        let ops = pins
+            .iter()
+            .map(|(key, _, _, value)| RefOp::MetaCas {
+                key: key.clone(),
+                expected: Some((*value).clone()),
+                value: (*value).clone(),
+            })
+            .collect();
+        match refs.transact(vol, ops).await {
+            Ok(TxnOutcome::Committed) => {}
+            Ok(TxnOutcome::Conflict { .. }) => {
+                return Err(refused(
+                    "a reader renewed its pin while the delete read the store's clock".to_owned(),
+                ))
+            }
+            Err(e) => return Err(failed("the store's clock, by its reader pin rows", &e)),
+        }
+        reference = Some(
+            skyzfs_upload::gc::refs_time(store, vol)
+                .await
+                .map_err(|e| failed("the time of its refs object", &e))?,
+        );
+    }
+    // A reader pin past its expiry and the margin is set aside (its
+    // reader reads no more: non-blocking 2 of the delta review of #313);
+    // any other is a reader still reading, and refuses.
+    let mut expired = Vec::new();
+    for (key, pin, id, value) in pins {
         let now = reference.unwrap_or(0);
         if !pin.expired(now, skyzfs_upload::gc::READER_MARGIN_MS) {
             return Err(refused(format!(

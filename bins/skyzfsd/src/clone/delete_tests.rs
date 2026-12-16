@@ -672,6 +672,9 @@ enum Meddling {
     /// Every transaction goes through, and the delete's release of the
     /// lease fails, with nothing released.
     FailRelease,
+    /// The reader `nodeb-1` renews its pin row (an expiry ten minutes
+    /// later) first.
+    RenewReader,
 }
 
 /// The refs, with the delete's first transaction on `vol` (or on any
@@ -756,6 +759,25 @@ impl<R: RefStore> Meddle<R> {
                 })
             }
             Meddling::FailRelease => run().await,
+            Meddling::RenewReader => {
+                let key = skyzfs_upload::gc::reader_key("nodeb-1");
+                let row = self.inner.meta_get(vol, &key).await?.expect("the row");
+                let mut pin = skyzfs_upload::gc::ReaderRow::decode(&row).expect("a reader row");
+                pin.expires_ms = now_ms() + 600_000;
+                let renewed = self
+                    .inner
+                    .transact(
+                        vol,
+                        vec![RefOp::MetaCas {
+                            key,
+                            expected: Some(row),
+                            value: pin.encode(),
+                        }],
+                    )
+                    .await?;
+                assert_eq!(renewed, TxnOutcome::Committed);
+                run().await
+            }
             Meddling::MoveHead => {
                 let head = self.inner.get(vol, "head").await?;
                 let moved = self
@@ -1572,6 +1594,43 @@ fn a_reader_pin_refused_at_first_is_set_aside_once_past_on_a_quiet_clone() {
     let done = deleted(&world, "pg-clone", "pg-data").expect("deleted once past");
     assert_eq!(done.readers, ["nodeb-1"], "{done:?}");
     assert_deleted(&world, "pg-clone", lease);
+}
+
+/// The fresh time of the store's clock that a delete takes by putting a
+/// reader's row back onto itself compares the row as read: a reader that
+/// renews meanwhile keeps its row, and the delete is refused with nothing
+/// deleted (finding 4 of Codex's review of #313).
+#[test]
+fn a_reader_that_renews_while_the_delete_reads_the_clock_keeps_its_pin() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let key = skyzfs_upload::gc::reader_key("nodeb-1");
+    let expires_ms = now_ms().saturating_sub(skyzfs_upload::gc::READER_MARGIN_MS) + 300;
+    reader_on(&world, "pg-clone", "nodeb-1", expires_ms);
+    let before = state(&world, "pg-clone");
+    let refused = meddled(&world, "pg-clone", Meddling::RenewReader, false).expect_err("refused");
+    assert!(
+        matches!(&refused, NotDeleted::Refused(why) if why.contains("renewed")
+            && why.contains("Nothing was deleted")),
+        "{refused:?}"
+    );
+    let after = state(&world, "pg-clone");
+    let row = after
+        .rows
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| skyzfs_upload::gc::ReaderRow::decode(v).expect("a reader row"))
+        .expect("the renewed row kept");
+    assert!(row.expires_ms > expires_ms + 500_000, "{row:?}");
+    assert_eq!(
+        State {
+            rows: before.rows.clone(),
+            ..after
+        },
+        before,
+        "nothing else changed"
+    );
 }
 
 /// §6: another instance's base pin row left on a deleted clone is said by
