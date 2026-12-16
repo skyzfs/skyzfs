@@ -989,6 +989,105 @@ class StartFoundAbandoned(unittest.TestCase):
             v, d = self.judge(point, '4', '0', **self.CLEAN)
             self.assertEqual(v, 'FAILED', (point, d))
 
+    def test_the_loosened_points_are_swap_1_and_advance_1_alone(self):
+        self.assertEqual(cc.ABANDONED_AT, {'swap:1': (1, 0), 'advance:1': (0, 0)})
+        # (0, 0), advance:1's pair on the path, is not swap:1's.
+        v, d = self.judge('swap:1', '3', '0', **self.CLEAN)
+        self.assertEqual(v, 'FAILED', d)
+
+
+class StartFoundAbandonedAtAdvance(unittest.TestCase):
+    """advance:1 may also find (0, 0) when serve 3's start fired M4.2's start rule (the same rule as swap:1's (1, 0)
+    above): the held cuts were abandoned, so nothing was left to find committed, and the advance was written
+    before the kill, so the base advanced as often as serve 3 uploaded. #313's cache rig on its arm image, run
+    49850167459 (head bf29dda4), cadv: advanced 38, uploaded 38, found 0, discard_start_whole 1, cuts_abandoned 2
+    (cuts_held 2 at serve 3's start), no mismatch, no cut lost, no commit gone. A deliberate loosening, and only
+    that far."""
+
+    CLEAN = StartFoundAbandoned.CLEAN
+
+    def judge(self, adv, found, point='advance:1', **end):
+        f = facts(point)
+        f['end'].update(upload_bases_advanced=adv, upload_found_committed=found, **end)
+        return {k: (v, d) for k, v, d in cc.judge_course(f)}['start_found']
+
+    def test_abandoned_with_no_loss_passes_and_says_its_path(self):
+        v, d = self.judge('3', '0', **self.CLEAN)
+        self.assertEqual(v, 'ok', d)
+        self.assertIn("the start rule's path", d)
+        self.assertIn('discard_start_whole 1, cuts_abandoned 2', d)
+        self.assertIn('upload_mismatches 0, upload_cuts_lost 0, upload_committed_gone 0', d)
+        self.assertIn('docs/skyzfs-m4-discard-plan.md', d)
+
+    def test_the_runs_status_passes(self):
+        # serve 3 at rest in run 49850167459's cadv (c/end-status.txt).
+        v, d = self.judge('38', '0', uploaded='38', uploaded_whole='1', **self.CLEAN)
+        self.assertEqual(v, 'ok', d)
+
+    def test_a_plain_status_stays_failed_and_says_what_was_wanted(self):
+        v, d = self.judge('3', '0')
+        self.assertEqual(v, 'FAILED', d)
+        self.assertIn("not the start rule's path", d)
+        self.assertIn('at advance:1 the start must find one of [(0, 1)], '
+                      'or (0, 0) when the start rule fired and nothing was lost', d)
+
+    def test_cuts_abandoned_without_the_start_rule_stays_failed(self):
+        for fired in ('0', None):
+            end = dict(self.CLEAN, discard_start_whole=fired)
+            if fired is None:
+                del end['discard_start_whole']
+            v, d = self.judge('3', '0', **end)
+            self.assertEqual(v, 'FAILED', (fired, d))
+            self.assertIn("not the start rule's path", d)
+
+    def test_none_abandoned_stays_failed(self):
+        for abandoned in ('0', None):
+            end = dict(self.CLEAN, cuts_abandoned=abandoned)
+            if abandoned is None:
+                del end['cuts_abandoned']
+            v, d = self.judge('3', '0', **end)
+            self.assertEqual(v, 'FAILED', (abandoned, d))
+
+    def test_a_loss_counter_above_0_or_unsaid_stays_failed(self):
+        for key in NO_LOSS_KEYS:
+            v, d = self.judge('3', '0', **dict(self.CLEAN, **{key: '1'}))
+            self.assertEqual(v, 'FAILED', (key, d))
+            self.assertIn(f'{key} 1', d)
+            f = facts('advance:1')
+            f['end'].update(upload_bases_advanced='3', upload_found_committed='0', **self.CLEAN)
+            del f['end'][key]
+            self.assertEqual(verdicts(cc.judge_course(f))['start_found'], 'FAILED', key)
+
+    def test_zero_one_still_passes(self):
+        for end in ({}, self.CLEAN):
+            v, d = self.judge('3', '1', **end)
+            self.assertEqual(v, 'ok', d)
+            self.assertNotIn("start rule's path", d)
+
+    def test_one_one_still_fails_and_says_the_advance_was_not_written(self):
+        for end in ({}, self.CLEAN):
+            v, d = self.judge('4', '1', **end)
+            self.assertEqual(v, 'FAILED', d)
+            self.assertIn('or (0, 0) when the start rule fired and nothing was lost', d)
+            self.assertIn('(the advance was not written: the start recovered through the pending record)', d)
+
+    def test_every_other_pair_at_advance_1_still_fails(self):
+        for adv, found in (('4', '0'), ('2', '0'), ('2', '1'), ('3', '2'), ('4', '2')):
+            v, d = self.judge(adv, found, **self.CLEAN)
+            self.assertEqual(v, 'FAILED', (adv, found, d))
+            self.assertNotIn("start rule's path", d)
+
+    def test_other_points_are_unchanged(self):
+        # (0, 0) is in the table at put:1, pending:1 and kill already, with or without the start rule.
+        for point in ('put:1', 'pending:1', 'kill'):
+            for end in ({}, self.CLEAN):
+                v, d = self.judge('3', '0', point=point, **end)
+                self.assertEqual(v, 'ok', (point, d))
+                self.assertNotIn("start rule's path", d)
+
+
+NO_LOSS_KEYS = ('upload_mismatches', 'upload_cuts_lost', 'upload_committed_gone')
+
 
 if __name__ == '__main__':
     unittest.main()

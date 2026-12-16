@@ -56,7 +56,9 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   pending commit and finds nothing. It depends on where the kill lands,
   not on the load. The line says which path the start took.
   advance:1: A = U, F = 1 (the advanced base was written: the start
-  opens on it). ckill: one of those three, (A - U, F) in {(0, 0),
+  opens on it), or A = U, F = 0 only by M4.2's start rule, under the
+  same guard as swap:1's (the held cuts were abandoned, so nothing is
+  left to find committed; #313's run 49850167459, cadv). ckill: one of those three, (A - U, F) in {(0, 0),
   (1, 1), (0, 1)}, as the rig's kill lands before a swap, between a swap
   and its advance, or after the advance (the review of #211, N6). A
   daemon that answered the advance without writing it reads as swap:1
@@ -520,19 +522,25 @@ HOOK_LINES = {'put:1': re.compile(r'after segment PUT 1 landed'),
 # advance, or after the advance: one of the three (N6 of the review).
 START_FOUND = {'put:1': {(0, 0)}, 'pending:1': {(0, 0)}, 'swap:1': {(1, 1)}, 'advance:1': {(0, 1)},
                'kill': {(0, 0), (1, 1), (0, 1)}}
-# A deliberate loosening, at swap:1 alone: (1, 0) when serve 3's start
-# fired M4.2's start rule and nothing was lost. After a kill between an
-# applied uberblock and its flush, the start abandons every held cut, the
-# one under upload included, and makes the next cut whole
-# (docs/skyzfs-m4-discard-plan.md, "A rewind makes the next cut whole":
-# "It also fires at ordinary stops"; docs/skyzfs-m4-notes.md, M4.2 as
-# built, "Limits, stated"; discard_start_whole counts it). With no cut
-# held, the start's check finds head at the pending cut's commit and
-# advances the base, so found_committed stays 0. It depends on where the
-# kill lands, not on the load: #313's run 49762921584 (attempt 1, cswap on
+# A deliberate loosening, at swap:1 and advance:1 alone: (1, 0) at swap:1
+# and (0, 0) at advance:1 when serve 3's start fired M4.2's start rule and
+# nothing was lost. After a kill between an applied uberblock and its
+# flush, the start abandons every held cut, the one under upload included,
+# and makes the next cut whole (docs/skyzfs-m4-discard-plan.md, "A rewind
+# makes the next cut whole": "It also fires at ordinary stops";
+# docs/skyzfs-m4-notes.md, M4.2 as built, "Limits, stated";
+# discard_start_whole counts it). With no cut held, nothing is left to
+# find committed, so found_committed stays 0. At swap:1 the start's check
+# finds head at the pending cut's commit and advances the base (advanced
+# less uploaded 1); at advance:1 the advance was written before the kill
+# and nothing is left to advance (0). It depends on where the kill lands,
+# not on the load: #313's run 49762921584 (attempt 1, cswap on
 # ubuntu-26.04) found (1, 0) with discard_start_whole 1, cuts_abandoned 2
-# and every loss counter 0; its rerun found (1, 1) with both 0.
-ABANDONED_AT = {'swap:1': (1, 0)}
+# and every loss counter 0, and its rerun (1, 1) with both 0; #313's run
+# 49850167459 (head bf29dda4, cadv on the arm image) found (0, 0) with
+# discard_start_whole 1, cuts_abandoned 2 (cuts_held 2 at serve 3's start)
+# and every loss counter 0. The guard is the same at both points.
+ABANDONED_AT = {'swap:1': (1, 0), 'advance:1': (0, 0)}
 NO_LOSS = ('upload_mismatches', 'upload_cuts_lost', 'upload_committed_gone')
 
 
