@@ -1035,6 +1035,10 @@ impl<R: Remote> Remote for KillRemote<R> {
         self.inner.pin_base(base).await
     }
 
+    async fn unpin_base(&mut self) -> std::result::Result<(), RemoteError> {
+        self.inner.unpin_base().await
+    }
+
     fn discard(&mut self) {
         self.inner.discard();
     }

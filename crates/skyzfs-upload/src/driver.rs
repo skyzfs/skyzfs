@@ -524,6 +524,9 @@ pub struct Driver<L, R> {
     /// The base this driver last wrote the base pin row for in a
     /// transaction of its own (M4.4: [`Remote::pin_base`]).
     base_pinned: Option<CommitHash>,
+    /// Whether a volume with no base recorded has let its base pin row
+    /// go, once a serve (M4.4: [`Remote::unpin_base`]).
+    base_unpinned: bool,
 }
 
 /// What a `cache` volume's check found of head and the base.
@@ -558,6 +561,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             meter: None,
             landed: false,
             base_pinned: None,
+            base_unpinned: false,
         }
     }
 
@@ -745,6 +749,15 @@ impl<L: Local, R: Remote> Driver<L, R> {
             if !plants.has(crate::gc::GcPlants::BASEPIN_NOT_ROOTED) {
                 in_process.commits.push(base.base);
             }
+        } else if !self.base_unpinned {
+            // A volume that reads no base (`complete`) lets a row left
+            // from its days as `cache` go, once a serve (design note §5).
+            if let Err(e) = self.remote.unpin_base().await {
+                self.figures.errors += 1;
+                self.figures.last_error = Some(e.clone());
+                return Err(e);
+            }
+            self.base_unpinned = true;
         }
         let roots = crate::gc::Roots {
             in_process,

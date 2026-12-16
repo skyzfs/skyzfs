@@ -252,6 +252,15 @@ pub trait Remote {
         Ok(())
     }
 
+    /// Delete the volume's base pin row where there is one and this
+    /// remote pins no base (M4.4, design note §5): a volume that is
+    /// `complete` (promoted by `serve --hydrate`, or left so by a rebase)
+    /// reads no base, and a row left from its days as `cache` would keep
+    /// the old base's closure for good. By default nothing.
+    async fn unpin_base(&mut self) -> Result<(), RemoteError> {
+        Ok(())
+    }
+
     /// Drop the writes not committed.
     fn discard(&mut self);
 
@@ -573,6 +582,23 @@ where
             key,
             value: crate::gc::encode_basepin(&base),
         }];
+        match self.refs.transact(self.vol, ops).await? {
+            skynbd_refs::TxnOutcome::Committed => Ok(()),
+            skynbd_refs::TxnOutcome::Conflict { .. } => Err(RemoteError::Conflict),
+        }
+    }
+
+    async fn unpin_base(&mut self) -> Result<(), RemoteError> {
+        if self.base_pin {
+            return Ok(());
+        }
+        let key = crate::gc::basepin_key(self.vol);
+        if self.refs.meta_get(self.vol, &key).await?.is_none() {
+            return Ok(());
+        }
+        // The row is keyed by this volume, and only the volume's lease
+        // holder writes it: a delete by key takes nothing another wrote.
+        let ops = vec![RefOp::MetaDelete { key }];
         match self.refs.transact(self.vol, ops).await? {
             skynbd_refs::TxnOutcome::Committed => Ok(()),
             skynbd_refs::TxnOutcome::Conflict { .. } => Err(RemoteError::Conflict),
