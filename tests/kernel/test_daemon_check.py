@@ -37,7 +37,7 @@ def as_expected(impl='reference'):
     r = {name: f'{(rest[3:] or [rest[0]])[0]}: seen' for name, (_, *rest) in dc.EXPECTED.items()}
     r.update({name: 'seen' for name in dc.OBSERVED})
     r.update(impl='reference: x', setup='ok', dev_strays='none')
-    r.update(c_run='ok: 26 cases', c_declared=dc.C_DECLARED[impl])
+    r.update(c_run='ok: 29 cases', c_declared=dc.C_DECLARED[impl])
     r.update({f'case_{k}': v for k, v in cases(impl).items()})
     if impl == 'daemon':
         # A pin only the daemon can carry; the tests below set the
@@ -100,7 +100,7 @@ class Cases(unittest.TestCase):
     def test_a_suite_that_declares_otherwise_differs(self):
         # the suite now declares one more case passed in full, and it does
         r = with_cases(weaker_0='PASS: declared PASS: x')
-        r['c_declared'] = 'PASS 2, WEAKER 14, NOT_EXERCISED 10'
+        r['c_declared'] = 'PASS 2, WEAKER 17, NOT_EXERCISED 10'
         _, differs, errors = dc.judge(r, self.C)
         self.assertEqual(len(differs), 1)
         self.assertEqual(errors, [])
@@ -162,7 +162,7 @@ class Cases(unittest.TestCase):
         _, differs, errors = dc.judge(r, self.C)
         self.assertEqual(differs, [])
         self.assertEqual(len(errors), 1)
-        self.assertIn('25 cases', errors[0])
+        self.assertIn('28 cases', errors[0])
 
     def test_check_c_is_asked_for_only_when_it_ran(self):
         r = {k: v for k, v in as_expected().items() if not k.startswith(('c_', 'case_', 'pin_c_'))}

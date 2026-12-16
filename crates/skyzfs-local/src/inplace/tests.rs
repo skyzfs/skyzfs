@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use skyzfs_blk::conformance::{run_all, Config};
+use skyzfs_blk::conformance::{run_all, run_case, Config};
 use skyzfs_blk::{
     Base, BlkError, BlockTarget, Buf, Completion, Op, Request, RequestId, BLOCK_USIZE,
 };
@@ -107,6 +107,8 @@ fn harnesses_io(mutants: u128, io: IoMode) -> Vec<InPlaceHarness> {
             page: 4096,
             held_cuts: false,
             cache: false,
+            more: 0,
+            cut_from_volume: false,
         })
         .collect()
 }
@@ -165,7 +167,11 @@ fn the_in_place_store_passes_the_conformance_suite_with_each_io() {
 /// nothing a client sees. Each of the four happens in each run. At
 /// e905c2e none did but the marking of blocks in the open map: no flush
 /// cut, and each start had a cut state of its own (the review of #98,
-/// S1).
+/// S1). Since M4.2b the suite also judges what each held cut holds,
+/// at its flush and at every later look (`Model::cut_made`): cuts are
+/// judged, some blocks are read as holes, and some hole is read as
+/// content after a kill, in each run, so that the judge cannot pass by
+/// seeing nothing.
 #[test]
 fn the_in_place_store_passes_the_conformance_suite_while_it_holds_cuts() {
     let config = Config {
@@ -187,6 +193,88 @@ fn the_in_place_store_passes_the_conformance_suite_while_it_holds_cuts() {
                 seen.cuts > 0 && seen.copied > 0 && seen.abandoned > 0 && seen.taken_up > 0,
                 "{harness:?}: {seen:?}"
             );
+            assert!(
+                seen.judged > 0 && seen.holes > 0 && seen.forgotten > 0,
+                "{harness:?}: {seen:?}"
+            );
+            // Reported, not required: blocks whose chain of held cuts
+            // ends on a cut no longer held, which no reading names.
+            println!("{harness:?}: {} blocks not judged", seen.unjudged);
+        }
+    }
+}
+
+/// The suite's judge of held cuts notices the defects of discard
+/// tracking that the contract can see (M4.2b), each through the store's
+/// held cuts and in the cases named for it: a write that keeps its
+/// block's discard bit (a cut holds zeros for data written after the
+/// discard), a heir that takes a donor's discard bits unmasked by its
+/// own changed blocks, the discard plane's clearing and moving walked by
+/// the changed blocks' summary (a map let go keeps its bits, and a later
+/// cut is a hole where the block was written), and a copy skipped for a
+/// discarded block (the cuts that need the copy read the bytes written
+/// after their instant). And a defect of the harness: a cut read from
+/// the volume, not from the cut, shows a later write. Only the discard
+/// cases run, on one harness. The defects the judge cannot see are
+/// named in `docs/skyzfs-m4-notes.md`, "M4.2b: as built", with where
+/// each is caught.
+#[test]
+fn the_cut_judge_notices_each_defect_of_discard_tracking() {
+    let config = Config {
+        cases: 8,
+        ..Config::default()
+    };
+    let one_epoch = "discard_and_writes_in_one_epoch";
+    let across = "discard_across_flushes";
+    let plants: [(&str, u32, bool, &[&str]); 5] = [
+        (
+            "discard-keeps-on-write",
+            MoreMutants::DISCARD_KEEPS_ON_WRITE,
+            false,
+            &["discard_never_hits_later_writes", one_epoch],
+        ),
+        ("give-no-mask", MoreMutants::GIVE_NO_MASK, false, &[across]),
+        (
+            "d-by-c-summary",
+            MoreMutants::D_BY_C_SUMMARY,
+            false,
+            &[across],
+        ),
+        (
+            "DISCARD_COPY_SKIPPED",
+            MoreMutants::DISCARD_COPY_SKIPPED,
+            false,
+            &[across],
+        ),
+        (
+            "cut-read-from-volume",
+            0,
+            true,
+            &[one_epoch, "discard_at_the_edges"],
+        ),
+    ];
+    for (plant, more, cut_from_volume, cases) in plants {
+        let mut harness = InPlaceHarness {
+            held_cuts: true,
+            more,
+            cut_from_volume,
+            ..harnesses(0)[1]
+        };
+        for name in cases {
+            let outcome = run_case(&mut harness, &config, name);
+            let Some(outcome) = outcome else {
+                panic!("the suite has no case {name}");
+            };
+            match outcome {
+                Err(failure) => assert!(
+                    // The judge's own words (`held cut N: block B ...`);
+                    // the harness's I/O errors also say "held cut" and
+                    // are no catch.
+                    failure.0.contains("held cut ") && failure.0.contains(": block "),
+                    "{plant}: {name} failed, not by the cut judge: {failure}"
+                ),
+                Ok(status) => panic!("{plant}: {name} passed: {status:?}"),
+            }
         }
     }
 }
