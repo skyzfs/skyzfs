@@ -31,7 +31,9 @@
 //!   0, or 2 (no refs object, or one that does not decode).
 //!
 //! `fsck` exits 0 clean, 1 for any line before the last, and 2 for its
-//! own error. A tab or a line break in a reason is printed as a space.
+//! own error: a store that does not answer, also where `fsck_exact`
+//! words it as its mark given up (`refused` naming a backend error). A
+//! tab or a line break in a reason is printed as a space.
 
 use std::collections::BTreeSet;
 
@@ -48,8 +50,8 @@ pub(crate) struct Said {
 
 /// The line of `objects` for one key.
 pub(crate) fn object_line(l: &Listed) -> String {
-    let _ = l;
-    String::new()
+    let figure = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
+    format!("obj\t{}\t{}\t{}", l.key, figure(l.size), figure(l.mtime))
 }
 
 /// `objects`' lines for the volume `vol`.
@@ -57,8 +59,47 @@ pub(crate) async fn objects_on<S: ObjectStore>(
     store: &S,
     vol: VolumeId,
 ) -> Result<Vec<String>, String> {
-    let _ = (store, vol);
-    Ok(Vec::new())
+    let prefix = skynbd_engine::keys::volume_prefix(vol);
+    let mut listed = store
+        .list_sized(&prefix)
+        .await
+        .map_err(|e| format!("list {prefix}: {e}"))?;
+    listed.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(listed.iter().map(object_line).collect())
+}
+
+/// A reason on one field of a line: tabs and line breaks as spaces.
+fn one_field(why: &str) -> String {
+    why.replace(['\t', '\n', '\r'], " ")
+}
+
+/// How a ref's walk ended in `maintenance::fsck`, by the words of the
+/// engine's error (`EngineError`'s and `StoreError`'s `Display`, pinned
+/// by this module's tests): an object not there (its key), a store that
+/// did not answer (the command's own error), or anything else.
+enum Walk<'a> {
+    Missing(&'a str),
+    NoAnswer,
+    Bad,
+}
+
+fn walk_of(why: &str) -> Walk<'_> {
+    if let Some(key) = why
+        .strip_prefix("store: object not found: ")
+        .or_else(|| why.strip_prefix("corrupt volume state: missing data object "))
+    {
+        return Walk::Missing(key);
+    }
+    if is_no_answer(why) {
+        return Walk::NoAnswer;
+    }
+    Walk::Bad
+}
+
+/// Whether `why` is a store that did not answer (`StoreError::Backend`),
+/// as the engine words it, alone or wrapped.
+fn is_no_answer(why: &str) -> bool {
+    why.starts_with("backend error: ") || why.contains("store: backend error: ")
 }
 
 /// `fsck`'s lines and exit code for the volume `vol`.
@@ -67,30 +108,102 @@ pub(crate) async fn fsck_on<S: ObjectStore, R: RefStore>(
     refs: &R,
     vol: VolumeId,
 ) -> Result<Said, String> {
-    let _ = (store, refs, vol, BTreeSet::<String>::new());
-    Ok(Said {
-        lines: Vec::new(),
-        code: 0,
-    })
+    let report = skynbd_engine::maintenance::fsck(store, refs, vol)
+        .await
+        .map_err(|e| format!("fsck: {e}"))?;
+    let mut missing = BTreeSet::new();
+    let mut bad = Vec::new();
+    for (name, why) in &report.refs {
+        let Some(why) = why else {
+            continue;
+        };
+        match walk_of(why) {
+            Walk::Missing(key) => {
+                missing.insert(key.to_string());
+            }
+            Walk::NoAnswer => return Err(format!("fsck of {name}: {why}")),
+            Walk::Bad => bad.push(format!("bad\t{name}\t{}", one_field(why))),
+        }
+    }
+    let (n, m) = (missing.len(), bad.len());
+    let mut lines: Vec<String> = missing
+        .into_iter()
+        .map(|k| format!("missing\t{k}"))
+        .collect();
+    lines.extend(bad);
+    let code = if lines.is_empty() {
+        lines.push("fsck\tclean".into());
+        0
+    } else {
+        lines.push(format!("fsck\tmissing\t{n}\tbad\t{m}"));
+        1
+    };
+    Ok(Said { lines, code })
 }
 
-/// `fsck --exact`'s lines and exit code for the volume `vol`.
+/// `fsck --exact`'s lines and exit code for the volume `vol`, under
+/// SkyZFS's roots with none of an uploader's own.
 pub(crate) async fn fsck_exact_on<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     vol: VolumeId,
 ) -> Result<Said, String> {
-    let _ = (store, refs, vol);
-    Ok(Said {
-        lines: Vec::new(),
-        code: 0,
-    })
+    let roots = skyzfs_upload::gc::Roots::default();
+    let report = skynbd_engine::sweep::fsck_exact(store, refs, vol, &roots)
+        .await
+        .map_err(|e| format!("fsck --exact: {e}"))?;
+    if let Some(why) = &report.refused {
+        // The mark gives up on a store that does not answer, and
+        // `fsck_exact` says so as a refusal: that is not a finding.
+        if is_no_answer(why) {
+            return Err(format!("fsck --exact: {why}"));
+        }
+        return Ok(Said {
+            lines: vec![
+                format!("refused\t{}", one_field(why)),
+                "fsck\trefused".into(),
+            ],
+            code: 1,
+        });
+    }
+    let mut lines: Vec<String> = report
+        .missing
+        .iter()
+        .map(|k| format!("missing\t{}", one_field(k)))
+        .collect();
+    lines.extend(report.extra.iter().map(|k| format!("extra\t{k}")));
+    let code = if lines.is_empty() {
+        lines.push("fsck\tclean".into());
+        0
+    } else {
+        lines.push(format!(
+            "fsck\tmissing\t{}\textra\t{}",
+            report.missing.len(),
+            report.extra.len()
+        ));
+        1
+    };
+    Ok(Said { lines, code })
+}
+
+/// The line of a meta row, as `decode-refs` and `rows` print it.
+pub(crate) fn meta_line(key: &str, value: &[u8]) -> String {
+    format!(
+        "meta\t{key}\t{}\t{}",
+        value.len(),
+        blake3::hash(value).to_hex()
+    )
 }
 
 /// `rows`' lines: the meta rows of the refs object `body` under `prefix`.
 pub(crate) fn rows_lines(body: &[u8], prefix: &str) -> Result<Vec<String>, String> {
-    let _ = (body, prefix);
-    Ok(Vec::new())
+    use skynbd_format::{Codec, RefsObject};
+    let o = RefsObject::decode(body).map_err(|e| format!("not a refs object: {e}"))?;
+    Ok(o.meta
+        .iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .map(|(key, value)| meta_line(key, value))
+        .collect())
 }
 
 /// `rows`' lines for the volume `vol`, from one GET of its refs object.
@@ -99,8 +212,12 @@ pub(crate) async fn rows_on<S: ObjectStore>(
     vol: VolumeId,
     prefix: &str,
 ) -> Result<Vec<String>, String> {
-    let _ = (store, vol, prefix, refs_key(vol));
-    Ok(Vec::new())
+    let key = refs_key(vol);
+    let body = store
+        .get(&key, None)
+        .await
+        .map_err(|e| format!("{key}: {e}"))?;
+    rows_lines(&body, prefix).map_err(|e| format!("{key}: {e}"))
 }
 
 /// `objects`.
@@ -148,8 +265,8 @@ mod tests {
 
     type Refs = Arc<ObjectRefStore<MemoryStore>>;
 
-    /// A volume of 1 MiB put by the stand-in (`snap/t` and head), in a
-    /// store that also holds another volume's objects.
+    /// A volume of 1 MiB put by the stand-in (`snap/t` and head), with
+    /// no emap, in a store that also holds another volume's objects.
     async fn volume(name: &str) -> (MemoryStore, Refs, VolumeId) {
         let dir =
             std::env::temp_dir().join(format!("skyzfs-nodeb-audit-{name}-{}", std::process::id()));
@@ -171,6 +288,14 @@ mod tests {
             .expect("put");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        // The stand-in writes an emap at its snapshot; the daemon never
+        // does (M4.5b), no sweep deletes one, and `fsck --exact` counts
+        // it extra: taken away, the volume is as a daemon's would be.
+        for k in store.list("").await.expect("list") {
+            if k.contains("/emap/") {
+                store.delete(&k).await.expect("delete");
+            }
+        }
         (store, refs, crate::volume_id(name))
     }
 
@@ -383,6 +508,22 @@ mod tests {
             said.lines.last().map(String::as_str),
             Some("fsck\tmissing\t0\tbad\t2")
         );
+    }
+
+    /// A reason is one field of one line, whatever it holds; a store
+    /// that did not answer is told alone or wrapped by the engine.
+    #[test]
+    fn a_reason_is_one_field_and_no_answer_is_told() {
+        assert_eq!(one_field("a\tb\nc\rd"), "a b c d");
+        let gone =
+            skynbd_engine::EngineError::Store(skynbd_store::StoreError::NotFound("k".into()));
+        assert!(matches!(walk_of(&gone.to_string()), Walk::Missing("k")));
+        let down = skynbd_store::StoreError::Backend("down".into());
+        assert!(is_no_answer(&down.to_string()));
+        assert!(is_no_answer(
+            &skynbd_engine::EngineError::Store(down).to_string()
+        ));
+        assert!(matches!(walk_of("format: bad"), Walk::Bad));
     }
 
     /// A store that does not answer is the command's own error (2), not

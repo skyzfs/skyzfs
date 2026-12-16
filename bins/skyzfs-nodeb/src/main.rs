@@ -1926,11 +1926,7 @@ fn decode_refs_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
         lines.push(format!("pin\t{name}\t{holder}"));
     }
     for (key, value) in &o.meta {
-        lines.push(format!(
-            "meta\t{key}\t{}\t{}",
-            value.len(),
-            blake3::hash(value).to_hex()
-        ));
+        lines.push(audit::meta_line(key, value));
     }
     lines.push(match &o.owner {
         Some((holder, epoch, expires)) => format!("owner\t{holder}\t{epoch}\t{expires}"),
