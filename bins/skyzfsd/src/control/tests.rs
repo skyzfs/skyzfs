@@ -1419,7 +1419,7 @@ mod uploader {
             [
                 "accepted",
                 "accepted",
-                "refused no-upload this daemon's uploader does not sweep (served with --no-sweep)",
+                "refused no-upload this daemon's uploader does not sweep (served without --sweep)",
                 "refused stopped the uploader steps no more: it sweeps nothing",
             ]
         );

@@ -3259,6 +3259,17 @@ mod tests {
         }
     }
 
+    /// Sweeps are off unless `--sweep` (D1 of the review of #313): with
+    /// none the uploader is handed no sweeps, and the channel's `sweep`
+    /// is refused; with it the cadence's figures are `serve`'s options.
+    #[test]
+    fn the_uploader_sweeps_only_with_the_option() {
+        let keep = tempfile::tempdir().expect("a directory");
+        assert!(sweeps_of(&serving(keep.path(), "")).is_none());
+        let on = sweeps_of(&serving(keep.path(), "--sweep --sweep-limit-s 7")).expect("sweeps");
+        assert_eq!(on.params.limit, Duration::from_secs(7));
+    }
+
     /// The place is the file `remote` in the volume's directory (M2.4c):
     /// with none, nothing is uploaded and the options of a lease are
     /// refused; a file that cannot be read refuses the serve, naming it;

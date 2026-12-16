@@ -2463,26 +2463,28 @@ fn serve_takes_one_metrics_endpoint_on_loopback_only() {
     }
 }
 
-/// M4.4: `serve` sweeps unless `--no-sweep`; `--sweep-first-s` and
+/// M4.4: `serve` sweeps only with `--sweep` (off by default: D1 of the
+/// review of #313, the lead's ruling); `--sweep-first-s` and
 /// `--sweep-floor-s` take 1 to 86400 seconds, `--sweep-limit-s` 1 to
-/// 3600, and none of them is taken with `--no-sweep`. The help names
-/// each.
-/// Mutant: a figure out of range taken; a figure taken with
-/// `--no-sweep`; one option's figure put in another's field.
+/// 3600, and each only with `--sweep`. The help names each.
+/// Mutant: sweeps on by default; a figure out of range taken; a figure
+/// taken without `--sweep`; one option's figure put in another's field.
 #[test]
 fn serve_takes_the_sweeps_options_in_range() {
     assert_eq!(serve("serve --dir /v/a").sweep, SweepOptions::default());
+    assert!(!SweepOptions::default().on, "sweeps off by default");
     assert_eq!(
-        serve("serve --dir /v/a --no-sweep").sweep,
+        serve("serve --dir /v/a --sweep").sweep,
         SweepOptions {
-            off: true,
+            on: true,
             ..SweepOptions::default()
         }
     );
     assert_eq!(
-        serve("serve --dir /v/a --sweep-first-s 5 --sweep-floor-s 7 --sweep-limit-s 3").sweep,
+        serve("serve --dir /v/a --sweep --sweep-first-s 5 --sweep-floor-s 7 --sweep-limit-s 3")
+            .sweep,
         SweepOptions {
-            off: false,
+            on: true,
             first_s: Some(5),
             floor_s: Some(7),
             limit_s: Some(3),
@@ -2496,7 +2498,7 @@ fn serve_takes_the_sweeps_options_in_range() {
         for s in [1, most] {
             assert!(
                 matches!(
-                    plain(&format!("serve --dir /v/a {name} {s}")),
+                    plain(&format!("serve --dir /v/a --sweep {name} {s}")),
                     Ok(Command::Serve(_))
                 ),
                 "{name} {s}"
@@ -2510,22 +2512,27 @@ fn serve_takes_the_sweeps_options_in_range() {
         ] {
             assert!(
                 matches!(
-                    plain(&format!("serve --dir /v/a {name} {s}")),
+                    plain(&format!("serve --dir /v/a --sweep {name} {s}")),
                     Err(UsageError::Value(n, _)) if n == name
                 ),
                 "{name} {s}"
             );
         }
         assert_eq!(
-            plain(&format!("serve --dir /v/a --no-sweep {name} 5")),
-            Err(UsageError::Value(name.into(), "not with --no-sweep")),
+            plain(&format!("serve --dir /v/a {name} 5")),
+            Err(UsageError::Value(name.into(), "only with --sweep")),
             "{name}"
         );
         assert!(USAGE.contains(name), "{name}");
         assert!(HELP.contains(name), "{name}");
     }
-    assert!(USAGE.contains("[--no-sweep]"));
-    assert!(HELP.contains("--no-sweep"));
+    assert!(
+        plain("serve --dir /v/a --no-sweep").is_err(),
+        "--no-sweep is gone"
+    );
+    assert!(USAGE.contains("[--sweep]"));
+    assert!(!USAGE.contains("--no-sweep") && !HELP.contains("--no-sweep"));
+    assert!(HELP.contains("--sweep "));
 }
 
 /// M4.4: `--kill-at-sweep PHASE:N` is a test hook: a phase by its name
@@ -2534,7 +2541,7 @@ fn serve_takes_the_sweeps_options_in_range() {
 #[test]
 fn the_kill_points_of_a_sweep_are_parsed() {
     use skynbd_engine::sweep::Phase;
-    let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-sweep {spec}"));
+    let kill = |spec: &str| hooked(&format!("serve --dir /v/a --sweep --kill-at-sweep {spec}"));
     for (spec, phase, n) in [
         ("manifest:1", Phase::Manifests, 1),
         ("commit:2", Phase::Commits, 2),
@@ -2563,6 +2570,14 @@ fn the_kill_points_of_a_sweep_are_parsed() {
         );
     }
     assert!(plain("serve --dir /v/a --kill-at-sweep seg:1").is_err());
+    // A kill in a sweep only where the daemon sweeps (D1 of #313's review).
+    assert_eq!(
+        hooked("serve --dir /v/a --kill-at-sweep seg:1"),
+        Err(UsageError::Value(
+            "--kill-at-sweep".into(),
+            "only with --sweep"
+        ))
+    );
     assert!(HOOKS_USAGE.contains("[--kill-at-sweep manifest:N|commit:N|node:N|seg:N]"));
 }
 
