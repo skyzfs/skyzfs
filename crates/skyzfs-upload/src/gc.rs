@@ -471,7 +471,11 @@ impl<S: ObjectStore, R: RefStore> ReaderPin<S, R> {
     /// from the time that write gave the refs object.
     async fn write(&mut self, mut ops: Vec<RefOp>, compared: &str) -> Result<(), PinError> {
         let key = reader_key(&self.id);
-        let mut before = refs_time(&self.store, self.vol).await.unwrap_or(0);
+        // A listing that fails ends the write before anything is written:
+        // an expiry counted from no time would be already past, and a
+        // sweep would ignore a pin whose reader still reads under its
+        // last deadline (non-blocking 1 of the review of #313).
+        let mut before = refs_time(&self.store, self.vol).await?;
         for round in 0..2 {
             let expires_ms = before.saturating_add(self.ttl_ms);
             let row = ReaderRow {

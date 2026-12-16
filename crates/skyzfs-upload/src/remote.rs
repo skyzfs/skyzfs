@@ -357,6 +357,46 @@ impl<S, R> EngineRemote<S, R> {
 }
 
 impl<S, R: RefStore> EngineRemote<S, R> {
+    /// Remove the reader pin rows expired past `roots`' margin at the
+    /// sweep's `reference` (the store's clock), each only where it is
+    /// still as read (a compare of the row onto itself, then its delete,
+    /// in one transaction), so that a reader that renewed meanwhile keeps
+    /// its row (non-blocking 2 of the review of #313). The sweep ignores
+    /// such a row already, and its reader's deadline is past; a reader
+    /// killed mid-read no longer leaves its row for good, nor blocks
+    /// `delete --clone`. Best effort: a row that cannot be read or
+    /// removed now is left for the next sweep.
+    async fn drop_expired_readers(&self, roots: &crate::gc::Roots, reference: u64) {
+        if roots.plants.has(crate::gc::GcPlants::READER_NEVER_EXPIRES) {
+            return;
+        }
+        let Ok(rows) = self
+            .refs
+            .meta_list(self.vol, crate::gc::READER_PREFIX)
+            .await
+        else {
+            return;
+        };
+        for (key, value) in rows {
+            let Some(row) = crate::gc::ReaderRow::decode(&value) else {
+                continue;
+            };
+            if reference <= row.expires_ms.saturating_add(roots.margin_ms) {
+                continue;
+            }
+            let ops = vec![
+                RefOp::MetaCas {
+                    key: key.clone(),
+                    expected: Some(value.clone()),
+                    value,
+                },
+                RefOp::MetaDelete { key },
+            ];
+            // A conflict: the row moved (renewed), and stays.
+            let _ = self.refs.transact(self.vol, ops).await;
+        }
+    }
+
     /// The holders of the pins on `ref_name` (`snap/<name>`) that hold
     /// `commit`: every pin but one whose row records another commit
     /// ([`Remote::retire`]).
@@ -588,7 +628,13 @@ where
             self.observe().await?;
         }
         let engine = self.engine()?;
-        Ok(engine.sweep(roots, params, gate).await?)
+        let report = engine.sweep(roots, params, gate).await?;
+        if report.ended == Some(skynbd_engine::sweep::SweepEnd::Done) {
+            if let Some(reference) = report.reference_ms {
+                self.drop_expired_readers(roots, reference).await;
+            }
+        }
+        Ok(report)
     }
 
     async fn pin_base(&mut self, base: CommitHash) -> Result<(), RemoteError> {
