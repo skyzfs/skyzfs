@@ -18,6 +18,8 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 ulid = { workspace = true }
+# Segment ids' random part, from the operating system (M4.5b).
+getrandom = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
 postcard = { workspace = true }
