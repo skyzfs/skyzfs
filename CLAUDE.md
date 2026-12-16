@@ -587,8 +587,11 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     abandons every held cut, marks the open epoch whole and clears every
     `D` before its own freeze, so that cut is whole; a start does it once
     where the restored newest cut follows a rewind by the rings, also
-    after a kill between an applied uberblock and its flush (a whole cut
-    the price). Status is version 30
+    after a kill or take-over between an applied uberblock and its flush
+    and after a clean stop with export where a group was synced with no
+    flush the daemon saw (`zfs_nocacheflush=1`): the held cut under
+    upload is abandoned and the next cut is whole, a cost the lead
+    accepted (it cannot be told from `-F`). Status is version 30
     (`SKYZST30`, 2048 bytes; the agent's `hold.rs` reads 24 to 30):
     `upload_discard_saved_blocks` in the slot at 1936 (no longer
     reserved), and `upload_discard_holes`, `discard_ops`,
