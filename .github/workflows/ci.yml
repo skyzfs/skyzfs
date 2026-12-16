@@ -229,6 +229,7 @@ jobs:
       # no longer builds. Its kernel tests are ignored here and run in
       # skyzfs-control-rig.yml.
       - run: cargo test -p skyzfs-ublk-sys --features control-test-program
+      - run: cargo test -p skyzfsd
       - run: cargo test -p skyzfsd --features test-hooks
       - run: cargo test -p skyzfs-agent-cli --features test-hooks
 
@@ -268,6 +269,7 @@ jobs:
       - run: cargo clippy -p skyzfs-agent-cli --features test-hooks --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test -p skyzfs-ublk-sys --features control-test-program
+      - run: cargo test -p skyzfsd
       - run: cargo test -p skyzfsd --features test-hooks
       - run: cargo test -p skyzfs-agent-cli --features test-hooks
 
