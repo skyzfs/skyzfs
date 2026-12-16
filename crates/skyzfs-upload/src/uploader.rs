@@ -253,8 +253,10 @@ pub enum State {
     },
     /// The store kept a committed cut ([`Step::Kept`]), or a `cache`
     /// volume's present map could not record a change of its base
-    /// ([`Step::BaseNotSynced`], M3.1c): nothing more is uploaded by this
-    /// instance. Why, as [`stopped_why`] says it (S-1 of #212's review).
+    /// ([`Step::BaseNotSynced`], M3.1c), or the operating system gave no
+    /// random bytes for a segment id ([`RemoteError::NoRandomness`]):
+    /// nothing more is uploaded by this instance. Why, as
+    /// [`stopped_why`] or the error says it (S-1 of #212's review).
     Stopped(String),
     /// A `cache` volume's head does not descend from its base
     /// ([`Step::NoDescent`], M3.1c): nothing is uploaded nor evicted by
@@ -681,10 +683,12 @@ where
         if self.publishing().stopped() {
             self.refuse_retires();
         }
-        // The lease lost, whether a renewal or the fence found it: no
-        // check of a held cut will come from this instance, so the store
-        // holds no write over the bound for one (M3.8, step 5).
-        if matches!(self.state, State::LeaseLost { .. }) {
+        // The lease lost, whether a renewal or the fence found it, or the
+        // uploads stopped: no check of a held cut will come from this
+        // instance, so the store holds no write over the bound for one
+        // (M3.8, step 5). A driver that stopped itself has told the
+        // store already, and telling it again changes nothing.
+        if matches!(self.state, State::LeaseLost { .. } | State::Stopped(_)) {
             if let Some(driver) = self.driver.as_mut() {
                 driver.no_check_to_come().await;
             }
@@ -738,7 +742,10 @@ where
         let Some(driver) = self.driver.as_mut() else {
             return AT_REST;
         };
-        if driver.doing() == Doing::Stopped {
+        // Stopped for good: by the driver (a cut the store kept, a base
+        // not recorded), or by the uploader where the operating system
+        // gave no random bytes, which leaves the driver as it was.
+        if driver.doing() == Doing::Stopped || matches!(self.state, State::Stopped(_)) {
             // The step that stopped the driver set the state with its
             // reason; a driver stopped before this uploader saw a step of
             // it has none to give.
@@ -870,6 +877,15 @@ where
                 Duration::ZERO
             }
             Err(RemoteError::Fenced { holder, epoch }) => self.fenced(holder, epoch),
+            // No random bytes for a segment id: trying again is not
+            // expected to help, so the uploads stop for the rest of the
+            // instance, as for a cut the store kept; the pool is still
+            // served, and a restart tries afresh.
+            Err(e @ RemoteError::NoRandomness(_)) => {
+                self.state = State::Stopped(e.to_string());
+                driver.publishing().stop();
+                AT_REST
+            }
             // A commit refused: the next step reads the row and head
             // again at once, and the wait comes at its give-up. Only at
             // the commit, where the driver stays to read them, and only

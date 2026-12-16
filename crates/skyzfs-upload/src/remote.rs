@@ -79,6 +79,13 @@ pub enum RemoteError {
     /// answered with an error. A call made again may succeed.
     #[error("object storage: {0}")]
     Store(String),
+    /// The operating system gave no random bytes for a segment id
+    /// (`EngineError::NoRandomness`, M4.5b), and the engine changed
+    /// nothing. Not the store's: a call made again is not expected to
+    /// succeed, so the uploader stops rather than try again for ever
+    /// (the second non-blocking item of #321's review).
+    #[error("no random bytes from the operating system: {0}")]
+    NoRandomness(String),
 }
 
 impl From<EngineError> for RemoteError {
@@ -87,6 +94,7 @@ impl From<EngineError> for RemoteError {
             EngineError::Conflict | EngineError::OpConflict { .. } => RemoteError::Conflict,
             EngineError::Fenced { holder, epoch } => RemoteError::Fenced { holder, epoch },
             EngineError::Corrupt(why) => RemoteError::Volume(why),
+            EngineError::NoRandomness(why) => RemoteError::NoRandomness(why),
             other => RemoteError::Store(other.to_string()),
         }
     }
