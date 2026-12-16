@@ -675,6 +675,13 @@ enum Meddling {
     /// The reader `nodeb-1` renews its pin row (an expiry ten minutes
     /// later) first.
     RenewReader,
+    /// A reader (`nodeb-brief`) puts its pin row first, and lets it go
+    /// once the transaction has been answered, before the delete reads
+    /// the rows again: a reader that pinned and was done at once.
+    ReaderComesAndGoes,
+    /// As [`Meddling::ReaderComesAndGoes`], and a daemon moves the head
+    /// too before the transaction.
+    ReaderComesAndGoesHeadMoved,
 }
 
 /// The refs, with the delete's first transaction on `vol` (or on any
@@ -807,6 +814,54 @@ impl<R: RefStore> Meddle<R> {
                 let taken = self.inner.lease_acquire(vol, "node-b", 30_000).await?;
                 assert!(matches!(taken, LeaseOutcome::Acquired(_)), "{taken:?}");
                 run().await
+            }
+            Meddling::ReaderComesAndGoes | Meddling::ReaderComesAndGoesHeadMoved => {
+                let key = skyzfs_upload::gc::reader_key("nodeb-brief");
+                let pinned = self
+                    .inner
+                    .transact(
+                        vol,
+                        vec![RefOp::MetaPut {
+                            key: key.clone(),
+                            value: skyzfs_upload::gc::ReaderRow {
+                                expires_ms: now_ms() + 120_000,
+                                commits: vec![[0x55; 32]],
+                            }
+                            .encode(),
+                        }],
+                    )
+                    .await?;
+                assert_eq!(pinned, TxnOutcome::Committed);
+                if self.how == Meddling::ReaderComesAndGoesHeadMoved {
+                    let head = self.inner.get(vol, "head").await?;
+                    let moved = self
+                        .inner
+                        .transact(
+                            vol,
+                            vec![RefOp::CasRef {
+                                name: "head".into(),
+                                expected: head,
+                                new_commit: Some([0x77; 32]),
+                            }],
+                        )
+                        .await?;
+                    assert_eq!(moved, TxnOutcome::Committed);
+                }
+                let answered = run().await?;
+                assert_eq!(
+                    answered,
+                    TxnOutcome::Conflict {
+                        op_index: 0,
+                        actual: None
+                    },
+                    "the reader's row is met first"
+                );
+                let let_go = self
+                    .inner
+                    .transact(vol, vec![RefOp::MetaDelete { key }])
+                    .await?;
+                assert_eq!(let_go, TxnOutcome::Committed);
+                Ok(answered)
             }
             Meddling::Fail => Err(skynbd_refs::RefError::Backend("injected".into())),
         }
@@ -1873,4 +1928,90 @@ fn a_reader_after_the_head_is_gone_finds_the_clone_gone() {
         );
         assert_deleted(&world, "pg-clone", lease);
     }
+}
+
+/// Codex's P2 on #313: a reader that pins head after the delete read the
+/// rows and lets its pin go again before the delete reads them after the
+/// conflict leaves the head as it was and no reader row. The conflict is
+/// on the condition that no reader pin row exist (the transaction's
+/// first op while the head is still to be deleted), so the delete is
+/// refused as for a reader still there: nothing deleted past its lease,
+/// which it lets go at once (a serve may take it again), and the same
+/// command then deletes the clone. As first built the delete took an
+/// empty listing for a daemon that uploads, and kept its lease for its
+/// whole term. Both on a served clone (with a cut row) and on one never
+/// served; and a head that moved as well is still refused as in use,
+/// with the lease kept.
+#[test]
+fn a_reader_that_pins_and_lets_go_during_the_head_transaction_is_a_reader() {
+    for served_first in [true, false] {
+        let world = World::new();
+        world.clone("pg-clone", "t").expect("made");
+        if served_first {
+            served(&world, "pg-clone");
+        }
+        let vol = clone_remote("pg-clone").id;
+        let before = state(&world, "pg-clone");
+        let commit = before.head.expect("a head");
+        let refused = meddled(&world, "pg-clone", Meddling::ReaderComesAndGoes, false)
+            .expect_err("refused: a reader pinned the clone");
+        assert!(
+            matches!(&refused, NotDeleted::Refused(why) if why.contains("a reader pinned it")
+                && why.contains("Nothing was deleted")),
+            "served {served_first}: {refused:?}"
+        );
+        let after = state(&world, "pg-clone");
+        assert_eq!(after.head, Some(commit), "head kept");
+        assert!(
+            after.objects.contains(&keys::commit(vol, &commit)),
+            "the commit kept"
+        );
+        assert_eq!(
+            after.lease,
+            fenced_from(before.lease.clone()),
+            "served {served_first}: the delete's lease let go"
+        );
+        assert_eq!(
+            State {
+                lease: before.lease.clone(),
+                ..after.clone()
+            },
+            before,
+            "served {served_first}: nothing else changed"
+        );
+        let lease = after.lease;
+        let done = deleted(&world, "pg-clone", "pg-data").expect("deleted");
+        assert!(done.head, "{done:?}");
+        assert_deleted(&world, "pg-clone", lease);
+    }
+
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let refused = meddled(
+        &world,
+        "pg-clone",
+        Meddling::ReaderComesAndGoesHeadMoved,
+        false,
+    )
+    .expect_err("refused: the head moved");
+    let NotDeleted::InUse(why) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        why.contains("its head moved while it was being deleted"),
+        "{why}"
+    );
+    let left = state(&world, "pg-clone");
+    assert_eq!(
+        left.head,
+        Some([0x77; 32]),
+        "the head as the daemon left it"
+    );
+    let held = left.lease.expect("the lease");
+    assert_eq!(
+        (held.holder.as_str(), held.expires_at_ms > now_ms()),
+        (HOLDER, true),
+        "the delete's lease, kept"
+    );
 }
