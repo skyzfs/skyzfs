@@ -43,7 +43,18 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   from its status at the end (upload_bases_advanced A, uploaded U,
   upload_found_committed F). put:1 and pending:1: A = U, F = 0 (the cut
   is uploaded again). swap:1: A = U + 1, F = 1 (the pending record
-  names the commit, and the start's check advances the base).
+  names the commit, and the start's check advances the base), or
+  A = U + 1, F = 0 only by M4.2's start rule: serve 3's start fired
+  (discard_start_whole at least 1), abandoned the held cuts
+  (cuts_abandoned above 0) and lost nothing (upload_mismatches,
+  upload_cuts_lost and upload_committed_gone each said and 0). A kill
+  between an applied uberblock and its flush makes the start abandon
+  every held cut and the next cut whole (docs/skyzfs-m4-discard-plan.md,
+  "A rewind makes the next cut whole": "It also fires at ordinary
+  stops"; docs/skyzfs-m4-notes.md, M4.2 as built, "Limits, stated");
+  with no cut held, the start's check advances the base from the
+  pending commit and finds nothing. It depends on where the kill lands,
+  not on the load. The line says which path the start took.
   advance:1: A = U, F = 1 (the advanced base was written: the start
   opens on it). ckill: one of those three, (A - U, F) in {(0, 0),
   (1, 1), (0, 1)}, as the rig's kill lands before a swap, between a swap
@@ -509,6 +520,32 @@ HOOK_LINES = {'put:1': re.compile(r'after segment PUT 1 landed'),
 # advance, or after the advance: one of the three (N6 of the review).
 START_FOUND = {'put:1': {(0, 0)}, 'pending:1': {(0, 0)}, 'swap:1': {(1, 1)}, 'advance:1': {(0, 1)},
                'kill': {(0, 0), (1, 1), (0, 1)}}
+# A deliberate loosening, at swap:1 alone: (1, 0) when serve 3's start
+# fired M4.2's start rule and nothing was lost. After a kill between an
+# applied uberblock and its flush, the start abandons every held cut, the
+# one under upload included, and makes the next cut whole
+# (docs/skyzfs-m4-discard-plan.md, "A rewind makes the next cut whole":
+# "It also fires at ordinary stops"; docs/skyzfs-m4-notes.md, M4.2 as
+# built, "Limits, stated"; discard_start_whole counts it). With no cut
+# held, the start's check finds head at the pending cut's commit and
+# advances the base, so found_committed stays 0. It depends on where the
+# kill lands, not on the load: #313's run 49762921584 (attempt 1, cswap on
+# ubuntu-26.04) found (1, 0) with discard_start_whole 1, cuts_abandoned 2
+# and every loss counter 0; its rerun found (1, 1) with both 0.
+ABANDONED_AT = {'swap:1': (1, 0)}
+NO_LOSS = ('upload_mismatches', 'upload_cuts_lost', 'upload_committed_gone')
+
+
+def abandoned_path(st):
+    """serve 3's status -> (whether the start rule's path holds, its words)."""
+    fired, ab = num(st, 'discard_start_whole'), num(st, 'cuts_abandoned')
+    loss = {k: num(st, k) for k in NO_LOSS}
+    ok = (fired is not None and fired >= 1 and ab is not None and ab > 0
+          and all(v == 0 for v in loss.values()))
+    words = (f'discard_start_whole {st.get("discard_start_whole", "(not said)")}, '
+             f'cuts_abandoned {st.get("cuts_abandoned", "(not said)")}, '
+             + ', '.join(f'{k} {st.get(k, "(not said)")}' for k in NO_LOSS))
+    return ok, words
 
 
 def judge_start_found(point, st):
@@ -519,10 +556,18 @@ def judge_start_found(point, st):
     if None in (adv, up, found):
         return 'start_found', 'FAILED', f'serve 3\'s status does not say: {seen}'
     want = START_FOUND[point]
-    ok = (adv - up, found) in want
+    pair = (adv - up, found)
+    ok = pair in want
+    path = ' (found the commit through the pending record)' if ok and pair == (1, 1) else ''
+    if not ok and ABANDONED_AT.get(point) == pair:
+        ok, words = abandoned_path(st)
+        path = (f' (the start rule\'s path: serve 3\'s start abandoned the held cuts and made the next cut whole, '
+                f'M4.2, docs/skyzfs-m4-discard-plan.md; {words})' if ok else f' (not the start rule\'s path: {words})')
     return ('start_found', 'ok' if ok else 'FAILED',
-            f'{seen}: advanced less uploaded {adv - up}, found {found}'
+            f'{seen}: advanced less uploaded {adv - up}, found {found}' + path
             + ('' if ok else f'; at {point} the start must find one of {sorted(want)}'
+               + (f', or {ABANDONED_AT[point]} when the start rule fired and nothing was lost' if point in ABANDONED_AT
+                  else '')
                + (' (the advance was not written: the start recovered through the pending record)'
                   if point == 'advance:1' and (adv - up, found) == (1, 1) else '')))
 
