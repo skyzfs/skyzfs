@@ -391,6 +391,17 @@ struct Put {
     snapshot: [u8; 32],
 }
 
+/// The engine's configuration for every open of node B: no emap is
+/// ever taken (M4.5b, the encryption design's §1), so each open walks
+/// the tree and checks every node's hash. `put` still writes one at its
+/// snapshot (`Engine::snapshot_create`), which no SkyZFS open reads.
+fn engine_config() -> EngineConfig {
+    EngineConfig {
+        use_emap: false,
+        ..EngineConfig::default()
+    }
+}
+
 /// The stand-in's work, on any store: the volume `vol` from the image,
 /// the holes, a commit and the snapshot.
 async fn put_image<S: ObjectStore + Clone + 'static>(
@@ -403,7 +414,7 @@ async fn put_image<S: ObjectStore + Clone + 'static>(
 ) -> Result<Put, String> {
     let mut f = std::fs::File::open(image).map_err(|e| format!("{image}: {e}"))?;
     let size = f.metadata().map_err(|e| format!("{image}: {e}"))?.len();
-    let mut eng = Engine::create_volume(store, refs, vol, size, EngineConfig::default())
+    let mut eng = Engine::create_volume(store, refs, vol, size, engine_config())
         .await
         .map_err(|e| format!("create the volume: {e}"))?;
     let mut buf = vec![0u8; 1 << 20];
@@ -1023,7 +1034,7 @@ async fn move_head_on<S: ObjectStore + Clone + 'static>(
     // unguarded --row also makes an op, and its lost swap is an error.
     let guarded = expect.is_some();
     let ops = row_op(expect, row)?;
-    let mut eng = Engine::open(store, refs, vol, EngineConfig::default())
+    let mut eng = Engine::open(store, refs, vol, engine_config())
         .await
         .map_err(|e| format!("open the volume: {e}"))?;
     eng.write(at, &[0x5a; BLOCK])
@@ -1169,7 +1180,7 @@ async fn rollback_on<S: ObjectStore + Clone + 'static>(
     vol: VolumeId,
     snapshot: &str,
 ) -> Result<RolledBack, String> {
-    let mut eng = Engine::open(store, refs, vol, EngineConfig::default())
+    let mut eng = Engine::open(store, refs, vol, engine_config())
         .await
         .map_err(|e| format!("open the volume: {e}"))?;
     match eng.rollback(snapshot).await {
@@ -1290,7 +1301,7 @@ async fn get_ref<S: ObjectStore + Clone + 'static>(
     else {
         return Ok(Got::Absent);
     };
-    let eng = match Engine::open_ref(store, refs, vol, reference, EngineConfig::default()).await {
+    let eng = match Engine::open_ref(store, refs, vol, reference, engine_config()).await {
         Ok(e) => e,
         Err(e) if about_content(&e) => {
             return Ok(Got::Unreadable(format!("open {reference}: {e}")))
@@ -1325,8 +1336,7 @@ async fn get_commit<S: ObjectStore + Clone + 'static>(
         return Ok(Got::Absent);
     }
     let what = format!("commit {}", hex(&commit));
-    let eng = match Engine::open_at_commit(store, refs, vol, commit, EngineConfig::default()).await
-    {
+    let eng = match Engine::open_at_commit(store, refs, vol, commit, engine_config()).await {
         Ok(e) => e,
         Err(e) if about_content(&e) => return Ok(Got::Unreadable(format!("open {what}: {e}"))),
         Err(e) => return Err(format!("open {what}: {e}")),
