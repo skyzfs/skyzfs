@@ -453,37 +453,56 @@ impl<S: ObjectStore, R: RefStore> ReaderPin<S, R> {
             ops.push(RefOp::MetaDelete { key: key.into() });
         }
         pin.write(ops, key).await?;
-        // The row was written with the store's time before its write:
-        // write it once more from the time its own write gave the refs
-        // object, so that the deadline counts the time to live whole.
-        pin.renew().await?;
         Ok(pin)
     }
 
     /// Write the pin's row with an expiry from the refs object's time,
     /// in a transaction with `ops` first; the deadline counted from just
     /// before the write.
+    ///
+    /// The refs object's time before a write is that of its last write,
+    /// which may be long past (a quiet volume, or the pin's own last
+    /// write): an expiry counted from it would not reach past the one
+    /// before, and a renewal would extend nothing. So the row is written
+    /// twice: once with `ops`, then, guarded by the row it just wrote,
+    /// from the time that write gave the refs object.
     async fn write(&mut self, mut ops: Vec<RefOp>, compared: &str) -> Result<(), PinError> {
-        let before = refs_time(&self.store, self.vol).await.unwrap_or(0);
-        let expires_ms = before.saturating_add(self.ttl_ms);
-        let row = ReaderRow {
-            expires_ms,
-            commits: self.commits.clone(),
-        };
-        ops.push(RefOp::MetaPut {
-            key: reader_key(&self.id),
-            value: row.encode(),
-        });
-        let sent = Instant::now();
-        match self.refs.transact(self.vol, ops).await? {
-            TxnOutcome::Committed => {}
-            TxnOutcome::Conflict { .. } => return Err(PinError::Moved(compared.to_string())),
+        let key = reader_key(&self.id);
+        let mut before = refs_time(&self.store, self.vol).await.unwrap_or(0);
+        for round in 0..2 {
+            let expires_ms = before.saturating_add(self.ttl_ms);
+            let row = ReaderRow {
+                expires_ms,
+                commits: self.commits.clone(),
+            }
+            .encode();
+            ops.push(RefOp::MetaPut {
+                key: key.clone(),
+                value: row.clone(),
+            });
+            let sent = Instant::now();
+            match self.refs.transact(self.vol, ops).await? {
+                TxnOutcome::Committed => {}
+                TxnOutcome::Conflict { .. } if round == 0 => {
+                    return Err(PinError::Moved(compared.to_string()))
+                }
+                TxnOutcome::Conflict { .. } => return Err(PinError::Gone(key)),
+            }
+            // The store's time now is at least the refs object's time
+            // after the write: the expiry is that far from then at most.
+            let after = refs_time(&self.store, self.vol).await?;
+            let left = expires_ms.saturating_sub(after);
+            self.deadline = sent + Duration::from_millis(left);
+            if after <= before {
+                break;
+            }
+            before = after;
+            ops = vec![RefOp::MetaCas {
+                key: key.clone(),
+                expected: Some(row.clone()),
+                value: row,
+            }];
         }
-        // The store's time now is at least the refs object's time after
-        // the write: the expiry is that far from then at most.
-        let after = refs_time(&self.store, self.vol).await?;
-        let left = expires_ms.saturating_sub(after);
-        self.deadline = sent + Duration::from_millis(left);
         Ok(())
     }
 

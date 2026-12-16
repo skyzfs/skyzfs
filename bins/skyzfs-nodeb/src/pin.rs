@@ -34,7 +34,7 @@ use std::time::Duration;
 use skynbd_refs::{ObjectRefStore, RefStore, RefValue};
 use skynbd_store::ObjectStore;
 use skynbd_types::{CommitHash, VolumeId};
-use skyzfs_upload::gc::GcPlants;
+use skyzfs_upload::gc::{GcPlants, PinError, ReaderPin};
 use skyzfs_upload::publish::snap_row_key;
 use skyzfs_upload::ROW_KEY;
 
@@ -98,29 +98,54 @@ pub(crate) fn compare_row(reference: &str) -> String {
 
 /// The pin a read holds, if any.
 pub(crate) struct Held<S: ObjectStore> {
-    _store: std::marker::PhantomData<S>,
+    pin: Option<ReaderPin<S, Refs<S>>>,
 }
 
 impl<S: ObjectStore + Clone + 'static> Held<S> {
     /// No pin.
     pub(crate) fn none() -> Self {
-        Self {
-            _store: std::marker::PhantomData,
-        }
+        Self { pin: None }
     }
 
     /// Whether a pin is held.
     pub(crate) fn pinned(&self) -> bool {
-        false
+        self.pin.is_some()
     }
 
-    /// Before and after each read.
+    /// Before and after each read: Err where the pin is no longer
+    /// valid, or its renewal, due, was refused. A pin past its deadline
+    /// is never renewed: a sweep may already have ignored it.
     pub(crate) async fn check(&mut self) -> Result<(), String> {
+        let Some(pin) = self.pin.as_mut() else {
+            return Ok(());
+        };
+        if !pin.valid() {
+            return Err("the reader's pin ran out before the read ended: stopped reading".into());
+        }
+        if pin.renewal_due() {
+            pin.renew().await.map_err(|e| {
+                format!("the reader's pin could not be renewed ({e}): stopped reading")
+            })?;
+        }
         Ok(())
     }
 
-    /// Let the pin go.
-    pub(crate) async fn release(self) {}
+    /// Let the pin go. A pin that could not be let go runs out at its
+    /// expiry; a line on stderr says so.
+    pub(crate) async fn release(self) {
+        if let Some(pin) = self.pin {
+            if let Err(e) = pin.release().await {
+                eprintln!(
+                    "skyzfs-nodeb: the reader's pin was not let go ({e}): it runs out at its expiry"
+                );
+            }
+        }
+    }
+}
+
+/// A reader's id, new for each read: `nodeb-<ULID>`.
+fn reader_id() -> String {
+    format!("nodeb-{}", ulid::Ulid::new())
 }
 
 /// The refs store node B reads and pins through.
@@ -169,8 +194,22 @@ pub(crate) async fn take<S: ObjectStore + Clone + 'static>(
     seen: Option<Vec<u8>>,
     rd: &Reading,
 ) -> Result<Option<Held<S>>, String> {
-    let _ = (store, refs, vol, commits, row, seen, rd);
-    Ok(Some(Held::none()))
+    match ReaderPin::take(
+        store.clone(),
+        Arc::clone(refs),
+        vol,
+        reader_id(),
+        commits,
+        (row, seen),
+        rd.ttl,
+        rd.plants,
+    )
+    .await
+    {
+        Ok(pin) => Ok(Some(Held { pin: Some(pin) })),
+        Err(PinError::Moved(_)) => Ok(None),
+        Err(e) => Err(format!("the reader's pin: {e}")),
+    }
 }
 
 /// A pin on the commit `commit` read by its hash, with `parent` where
@@ -185,8 +224,29 @@ pub(crate) async fn pin_head<S: ObjectStore + Clone + 'static, P: Pause>(
     rd: &Reading,
     pause: &mut P,
 ) -> Result<Held<S>, String> {
-    let _ = (store, refs, vol, commit, parent, rd, pause);
-    Ok(Held::none())
+    let commits: Vec<CommitHash> = parent.into_iter().chain([commit]).collect();
+    for attempt in 0..PIN_ATTEMPTS {
+        let (head, seen) = lookup(refs, vol, "head", ROW_KEY).await?;
+        if head.map(|h| h.commit) != Some(commit) {
+            return Ok(Held::none());
+        }
+        pause.at(Stage::LookedUp(attempt)).await;
+        let Some(held) = take(store, refs, vol, commits.clone(), ROW_KEY, seen, rd).await? else {
+            continue;
+        };
+        // The pin landed: head must still be the commit it holds.
+        match named(refs, vol, "head").await {
+            Ok(Some(now)) if now == commit => return Ok(held),
+            Ok(_) => held.release().await,
+            Err(e) => {
+                held.release().await;
+                return Err(e);
+            }
+        }
+    }
+    Err(format!(
+        "the cut row moved at each of {PIN_ATTEMPTS} lookups: no pin taken, nothing read"
+    ))
 }
 
 /// The line on stderr of a read by hash that holds no pin.

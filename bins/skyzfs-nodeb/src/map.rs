@@ -1,7 +1,8 @@
 //! `map --commit HEX` (M4.T0a; `docs/skyzfs-m4-t0-plan.md` §5): the
 //! ranges of the volume whose content commit N changed against its
 //! parent N-1, read from the public tree (`commit_extents`), for the
-//! efficiency harness's Map(N). Read-only. A clone (a volume with a
+//! efficiency harness's Map(N). Read-only but for a reader's pin, held
+//! while N is head (`map_with`, `pin.rs`). A clone (a volume with a
 //! base) is out of scope and refused.
 //!
 //! Two rules, which must give the same runs for the uploader's commits
@@ -37,7 +38,8 @@
 //! on stdout. A commit that changed content-addressed (`Cas`) extents,
 //! which the uploader never writes, is outside rule A and inside rule B,
 //! so it ends with 4 as a disagreement (the review of #301).
-//! Exit 2 for a clone and for a store that does not answer.
+//! Exit 2 for a clone, for a store that does not answer, and for a pin
+//! that could not be taken or kept.
 //! Fields are separated by tabs, as every other command's.
 
 use std::collections::HashSet;

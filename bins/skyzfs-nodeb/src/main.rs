@@ -28,8 +28,8 @@
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
 //! refs are the object store's own (`ObjectRefStore`, one object per
-//! volume): neither command keeps anything on the local disk, and
-//! neither takes the volume's lease.
+//! volume): no command keeps anything on the local disk, and none takes
+//! the volume's lease.
 //!
 //! - `put`, the stand-in: creates the volume, writes every 4 KiB block
 //!   of the image that is not all zeros (a new volume reads zeros
@@ -45,7 +45,18 @@
 //!   against their names, into the same image, and prints `read commit
 //!   HEX SIZE`; where the commit object is not in the bucket under the
 //!   volume's prefix, `commit none HEX` and 3. `get` takes exactly one
-//!   of `--ref` and `--commit`.
+//!   of `--ref` and `--commit`. Each read holds a reader's pin (M4.4,
+//!   `pin.rs`): a row `skyzfs/reader/nodeb-<ULID>` in the refs object,
+//!   taken with the lookup by putting back the row it read onto itself
+//!   (`skyzfs/snap/T` for `snap/T`, the cut row `skyzfs/cut` for any
+//!   other ref and for a commit by hash), so that a sweep of the daemon
+//!   that holds the lease keeps what node B reads; renewed while it
+//!   reads, let go at the end. A commit by hash is pinned only while it
+//!   is head; another is read with no pin and a line on stderr that says
+//!   so. A pin that cannot be taken (its row moved at each of 16
+//!   lookups) or kept (it ran out, or its renewal was refused) ends the
+//!   read with 2, as the rig's own error: node B needs write access to
+//!   the refs object to read.
 //! - `row` (M2.T3, the daemon's uploads): head's commit and generation,
 //!   `head HEX GEN` or `head none`, then the cut's row that the daemon's
 //!   uploader writes with each head swap (the meta row `skyzfs/cut`,
@@ -157,8 +168,10 @@
 //!   and puts it back. Where T has no row that reads, `snaprow none` or
 //!   the unreadable row's line, and 3.
 //! - `map` (M4.T0a): the ranges whose content the commit HEX changed
-//!   against its parent, read-only, from the public tree; the lines,
-//!   the two rules and the exit codes are in `map.rs`.
+//!   against its parent, from the public tree, writing nothing but its
+//!   pin; the lines, the two rules and the exit codes are in `map.rs`.
+//!   While HEX is head, the read holds a reader's pin on it and its
+//!   parent, as `get` does; otherwise none, and a line on stderr says so.
 //! - `decode-refs` (M4.T0a): decodes FILE, a body of the refs object as
 //!   a PUT carries it (the efficiency harness's proxy keeps them), with
 //!   the engine's codec, and needs no store: `ref NAME HEX GEN` for each
@@ -189,7 +202,8 @@
 //! could not decode the body. For the rig that is a verdict against
 //! what put the volume there, not its own error. Exit 2: anything else
 //! (a usage error, a store that does not answer, the local file, a
-//! clone given to `map`), the rig's own error. `--commit` on a command
+//! clone given to `map`, a reader's pin of `get` or `map` that could not
+//! be taken or kept), the rig's own error. `--commit` on a command
 //! other than `get` and `map`, and `--from` on one other than `log`,
 //! are usage errors: the command would read another commit.
 
