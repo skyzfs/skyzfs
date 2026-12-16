@@ -27,6 +27,8 @@ c0 is the catch-up's last commit. It maps the aging's backlog (7.6 to 23.9 GB) a
 - c0 = B, a window that includes the tail: the parent's group is not past G, so the pin must FAIL.
 - c0 = T's child, a window that skips two commits: the grandparent's group is past G, so the pin must FAIL.
 
+**The window's first cuts, as INFO** (the lead's answer on this plan). One commit skipped is enough for now, and there is no adaptive rule. Every window prints the ratios of its first four cuts, c1..c4 (c2..c5 in #303's numbering, where c1 was the tail), as `window_first_cuts`. A window whose first cut is above 1.10 gets the line `window_c2_high` (the lead's name, after #303's numbering). That line is INFO and not a failure. It is revisited once there is data.
+
 **Rows already published** (the #303 description, plan §7 and §8's runs) describe a window that includes the tail. **M4 step 7's baseline is not taken from them.** Their "without c1" figures are ΣU / ΣL over c2..cK, 19 commits and not K = 20. They are information only.
 
 ## 2. A full store
@@ -38,14 +40,14 @@ c0 is the catch-up's last commit. It maps the aging's backlog (7.6 to 23.9 GB) a
 - **The de86d53d job.** MinIO refused 81 segment PUTs with **507**. The daemon's free-space hold, at 1.5 GB free under its reserve of 5.0 GB (`serve-1.log`), held the pool's writes, so the generator stopped.
 - **The disk rule** (`eff-record.sh` `need_bytes`) budgets vol × (0.7 + multiple) + 1 GiB for the bucket: 11.8 GiB at 4 GiB, against the 29.1 GB seen. It passes only because the runners have about 120 GB.
 
-**Budget per job and image.** The bucket gets **8 × vol**: 32 GiB at 4 GiB, above the 29.1 GB seen. With 2 × vol for the image and the read-back and 4 GiB of slack, as now, a 4 GiB run then needs 44 GiB, which fits on both images. The workload is unchanged: vol 4 GiB, K 20, 6 MiB/s and aging multiple 2 stay as they are. The floor below stops a catch-up that would fill the disk before it fills, and a job stays within about 45 minutes. The rig deletes nothing from the bucket, because node B reads it.
+**Budget per job and image.** The bucket gets **8 × vol**: 32 GiB at 4 GiB, above the 29.1 GB seen (the lead accepted this). It rests on 21 jobs, all at 4 GiB. The rig fails closed, NOT MEASURED (store full), rather than exceed it. With 2 × vol for the image and the read-back and 4 GiB of slack, as now, a 4 GiB run then needs 44 GiB, which fits on both images. The workload is unchanged: vol 4 GiB, K 20, 6 MiB/s and aging multiple 2 stay as they are. The floor below stops a catch-up that would fill the disk before it fills, and a job stays within about 45 minutes. The rig does no GC and deletes nothing from the bucket.
 
 **The floor.** F = R + W, where:
 
-- R is the daemon's free-space reserve, as the daemon states it.
+- R is the daemon's free-space reserve, 5.0 GB (5016387584 bytes in run 49671923224's log), a documented constant in the rig. There is no daemon change and no new status key in M4. When the daemon's log has its free-space line, the rig checks the constant against it. A log with no such line is INFO and not an error.
 - W is the window's allowance: 2 GiB (three times the largest window seen), plus 1.5 × vol for the seed after the window, plus the ctl_lost phase.
 
-The recording reads the free space of MinIO's filesystem at every poll of the catch-up wait and of the window wait. If the free space drops below F, the recording stops at once, as at the bound: it writes `catchup.txt` with state `store_full`, takes the counts, stops the load and the daemon, and runs the judge.
+The rig reads the free space itself, with df of MinIO's data directory, at every poll of the catch-up wait and of the window wait. If the free space drops below F, the recording stops at once, as at the bound: it writes `catchup.txt` with state `store_full`, takes the counts, stops the load and the daemon, and runs the judge.
 
 **A 507 before cK's swap** means the store is full whatever df says (MinIO keeps a free floor of its own). The judge then reads no ratio. Its 507s are the rig's store and not the daemon's cost.
 
@@ -65,6 +67,7 @@ The recording reads the free space of MinIO's filesystem at every poll of the ca
 Each test fails on the wrong behaviour, and each pin has a planted fault:
 
 1. **`window_clear_of_catchup`.** PASS on the base fixture (c0 = T). FAIL on c0 = B and on c0 = T's child (the two plants).
+   `window_first_cuts` exact on a fixture. `window_c2_high` appears when the first cut is above 1.10 and not at 1.10, and leaves the exit unchanged. A plant that drops the flag must fail its test.
 2. **The tail's lines.** `tail_*` exact on a fixture. A mutation that puts T into the window's sums fails `ratio_window`'s exact value. The tail is never in `u_total`.
 3. **The recording's waits.** A fixture of the loops with a stubbed log: the recording waits for T and then K commits above T, and c0.txt names T. Both waits are bounded by the clock; this fails on the 900-poll window wait.
 4. **`store_room`.** One PASS fixture, and three NOT MEASURED (store full) cases:
@@ -74,14 +77,23 @@ Each test fails on the wrong behaviour, and each pin has a planted fault:
 
    A 500 refused before cK's swap, or upload errors with a non-507 refusal, ends with exit 2. Plants: F ignored, the 507 count ignored.
 5. **The disk rule.** `--need 4 2` gives 44 GiB, and `--check` refuses one byte under it.
-6. **The free-space read.** `EFF_TEST_FREE` stands in for df in the fixture.
+6. **The free-space read.** `EFF_TEST_FREE` stands in for df in the fixture. The reserve's cross-check: a log line that agrees is INFO, one that differs is flagged, and a log with no line is INFO.
 
 **Runs.** The PR's own run (26.04, both autotrim settings). Then one dispatch of `skyzfs-eff-rig.yml` with images `["ubuntu-26.04","ubuntu-26.04-arm"]` and autotrim both: four record jobs, 13 to 20 minutes each when the window opens and up to about 45 when the run stops at the bound or the floor. About an hour of wall time.
 
-## 4. Not done, and unsure
+## 4. Decided, not done, and unsure
 
-- **Skipping one commit may not always be enough.** If T itself uploads slowly, T's child could carry a tail too. In every job seen, c2..cK is 1.003 to 1.023, so the rule skips one commit and no more. A rule by measure (open at the first commit whose span of groups is short) is not proposed.
-- **R, the daemon's reserve,** appears in its log line but may not be in its status file. Should the rig parse the log, or should coding add a status key?
-- **8 × vol rests on 21 completed jobs, all at 4 GiB.** Other sizes are not shown.
-- **Arm with autotrim on opened a window in 1 run of 3.** With the floor, such a run ends store full or at the bound. Step 7 may get no baseline for that job unless the uploader catches up. That is a question for the lead (and for M4.4's GC), not one the harness can settle without lowering the load.
-- **The rig deletes nothing from the bucket.** A rig-side GC of the orphan segments of replaced cuts would save disk, but it would change what node B can read. It is not proposed.
+The lead's answers on this plan:
+
+1. One commit skipped is enough for now. `window_first_cuts` and `window_c2_high` (§1) give the data to revisit it.
+2. No daemon change. The rig reads the free space itself and keeps the reserve as a documented constant (§2).
+3. 8 × vol (32 GiB) is accepted. It rests on 21 jobs at 4 GiB, and the rig fails closed (§2).
+4. **Step 7 takes its baseline from the rows that give one:** 26.04 with autotrim on and off, and arm with autotrim off. Arm with autotrim on opened a window in 1 run of 3. It stays NOT MEASURED until M4.4's GC or a decision on the load. No number is given for it.
+5. The rig does no GC and deletes nothing from the bucket.
+
+Not done: all of it. This PR is the plan only. The code, its tests and the runs follow in the M4.T0c PR.
+
+Unsure:
+
+- If T itself uploads slowly, T's child could carry a tail too. `window_c2_high` will show it, and the rule is revisited with that data.
+- 8 × vol is not shown at sizes other than 4 GiB.
