@@ -941,6 +941,7 @@ fn the_status_shows_the_publishes() {
                 lease: LeaseState::None("none".into()),
                 figures,
                 publishes,
+                sweeps: None,
             },
             "node-a",
         )
@@ -1073,6 +1074,7 @@ fn the_status_shows_why_a_cache_volumes_cut_waits_whole() {
                 lease: LeaseState::None("none".into()),
                 figures: Figures::default(),
                 publishes: Default::default(),
+                sweeps: None,
             },
             "node-a",
         );
@@ -1098,6 +1100,7 @@ fn the_status_shows_the_uploader_as_it_is() {
                 lease,
                 figures,
                 publishes: Default::default(),
+                sweeps: None,
             },
             "node-a",
         )

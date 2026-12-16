@@ -1296,6 +1296,10 @@ mod uploader {
                     _ => Err(RetireRefused::Store("object storage: down".into())),
                 });
             }
+            Control::Sweep { force, reply } => {
+                seen.push(format!("sweep {force}"));
+                let _ = reply.send(skyzfs_upload::SweepAsked::Accepted);
+            }
         });
         assert_eq!(
             handler(&Request::Cuts, Vec::new()),

@@ -1019,6 +1019,19 @@ impl<R: Remote> Remote for KillRemote<R> {
         Ok(retired)
     }
 
+    async fn sweep(
+        &mut self,
+        roots: &skyzfs_upload::gc::Roots,
+        params: &skynbd_engine::sweep::SweepParams,
+        gate: &dyn skynbd_engine::sweep::Gate,
+    ) -> std::result::Result<skynbd_engine::sweep::SweepReport, RemoteError> {
+        self.inner.sweep(roots, params, gate).await
+    }
+
+    async fn pin_base(&mut self, base: CommitHash) -> std::result::Result<(), RemoteError> {
+        self.inner.pin_base(base).await
+    }
+
     fn discard(&mut self) {
         self.inner.discard();
     }

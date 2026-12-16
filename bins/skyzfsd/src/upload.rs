@@ -852,12 +852,14 @@ impl<R: RefStore> Start<R> {
                 lease: self.keeper.state().clone(),
                 figures: Figures::default(),
                 publishes: Default::default(),
+                sweeps: None,
             },
             AtStart::Unreached(why) => Shown {
                 state: State::NoLease(why.clone()),
                 lease: LeaseState::None(why.clone()),
                 figures: Figures::default(),
                 publishes: Default::default(),
+                sweeps: None,
             },
         };
         Some(shown_of(&shown, self.keeper.holder()))

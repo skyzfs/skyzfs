@@ -521,6 +521,9 @@ pub struct Driver<L, R> {
     /// Whether the attempt under way has had its own commit land: what
     /// tells a [`Step::BaseNotSynced`] after the swap from one before.
     landed: bool,
+    /// The base this driver last wrote the base pin row for in a
+    /// transaction of its own (M4.4: [`Remote::pin_base`]).
+    base_pinned: Option<CommitHash>,
 }
 
 /// What a `cache` volume's check found of head and the base.
@@ -554,6 +557,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             start_check: true,
             meter: None,
             landed: false,
+            base_pinned: None,
         }
     }
 
@@ -694,6 +698,65 @@ impl<L: Local, R: Remote> Driver<L, R> {
             }
         }
         result
+    }
+
+    /// Whether the driver is at rest between two cuts, where a sweep may
+    /// run (M4.4, design note §4): at its check, with no cut under way,
+    /// and, for a `cache` volume, no cut recorded as pending onto its
+    /// base (the base is head, or will be found so at the next check).
+    pub async fn at_rest(&mut self) -> bool {
+        if !matches!(self.stage, Stage::Check) {
+            return false;
+        }
+        !self
+            .local
+            .base_recorded()
+            .await
+            .is_some_and(|base| base.pending.is_some())
+    }
+
+    /// Sweep the volume's objects (M4.4), at rest only: `None` where the
+    /// driver is not ([`Driver::at_rest`]). The roots it hands in are the
+    /// publishes' ([`Publishing::in_process_roots`]) and the base a
+    /// `cache` volume's fetcher reads. Its error is counted as a step's.
+    pub async fn sweep(
+        &mut self,
+        params: &skynbd_engine::sweep::SweepParams,
+        gate: &dyn skynbd_engine::sweep::Gate,
+        margin_ms: u64,
+        plants: crate::gc::GcPlants,
+    ) -> Result<Option<skynbd_engine::sweep::SweepReport>, RemoteError> {
+        if !self.at_rest().await || margin_ms == 0 {
+            return Ok(None);
+        }
+        let mut in_process = self.publishing.in_process_roots(plants);
+        if let Some(base) = self.local.base_recorded().await {
+            // The upgrade window (design note §5): a volume made before
+            // the base pin has its row written once, before its first
+            // sweep, so that another holder's sweep keeps the base too.
+            if self.base_pinned != Some(base.base) {
+                if let Err(e) = self.remote.pin_base(base.base).await {
+                    self.figures.errors += 1;
+                    self.figures.last_error = Some(e.clone());
+                    return Err(e);
+                }
+                self.base_pinned = Some(base.base);
+            }
+            if !plants.has(crate::gc::GcPlants::BASEPIN_NOT_ROOTED) {
+                in_process.commits.push(base.base);
+            }
+        }
+        let roots = crate::gc::Roots {
+            in_process,
+            margin_ms,
+            plants,
+        };
+        let result = self.remote.sweep(&roots, params, gate).await;
+        if let Err(e) = &result {
+            self.figures.errors += 1;
+            self.figures.last_error = Some(e.clone());
+        }
+        result.map(Some)
     }
 
     /// The last [`Driver::step_publish`] failed, at `ended`: the publish it

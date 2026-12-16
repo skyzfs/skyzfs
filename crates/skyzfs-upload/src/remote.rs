@@ -228,6 +228,30 @@ pub trait Remote {
     /// also comes before the transaction lands, recorded as bounded.
     async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError>;
 
+    /// Sweep the volume's objects (M4.4): roots from one version of the
+    /// refs object as `roots` reads them, with the uploader's own, and
+    /// each DELETE asked of `gate`. Only at rest: the driver calls it
+    /// with no cut under way. By default a remote does not sweep.
+    async fn sweep(
+        &mut self,
+        roots: &crate::gc::Roots,
+        params: &skynbd_engine::sweep::SweepParams,
+        gate: &dyn skynbd_engine::sweep::Gate,
+    ) -> Result<skynbd_engine::sweep::SweepReport, RemoteError> {
+        let _ = (roots, params, gate);
+        Err(RemoteError::Volume("this remote does not sweep".into()))
+    }
+
+    /// Write the volume's base pin row naming `base` in a transaction of
+    /// its own, where it does not name it already (M4.4, design note §5,
+    /// the upgrade window): a `cache` volume made before the build has no
+    /// row until its first commit. By default nothing: a remote that is
+    /// not a `cache` volume's pins no base.
+    async fn pin_base(&mut self, base: CommitHash) -> Result<(), RemoteError> {
+        let _ = base;
+        Ok(())
+    }
+
     /// Drop the writes not committed.
     fn discard(&mut self);
 
@@ -249,6 +273,9 @@ pub struct EngineRemote<S, R> {
     vol: VolumeId,
     cfg: EngineConfig,
     engine: Option<Engine<S, R>>,
+    /// Whether each commit writes the volume's base pin row (a `cache`
+    /// volume's, M4.4: [`EngineRemote::with_base_pin`]).
+    base_pin: bool,
 }
 
 impl<S: Clone, R: Clone> EngineRemote<S, R> {
@@ -264,6 +291,7 @@ impl<S: Clone, R: Clone> EngineRemote<S, R> {
             vol,
             cfg,
             engine: None,
+            base_pin: false,
         }
     }
 }
@@ -276,6 +304,16 @@ impl<S, R> EngineRemote<S, R> {
     pub fn publishing_through(mut self, store: S, refs: R) -> Self {
         self.publish_store = store;
         self.publish_refs = refs;
+        self
+    }
+
+    /// The remote of a `cache` volume (M4.4, design note §5, Q2): each
+    /// commit's transaction also puts the volume's base pin row
+    /// ([`crate::gc::basepin_key`]), naming the commit it went onto, so
+    /// that the row names head's parent until the base advances and
+    /// head after the next commit; a sweep anywhere keeps that commit.
+    pub fn with_base_pin(mut self) -> Self {
+        self.base_pin = true;
         self
     }
 
@@ -381,16 +419,28 @@ where
         expected: Option<Vec<u8>>,
         token: Option<Token>,
     ) -> Result<Landed, RemoteError> {
+        let base_pin = self
+            .base_pin
+            .then(|| crate::gc::basepin_key(self.vol));
         let engine = self.engine()?;
         engine.set_group(Some(cut.group));
+        // The base this commit goes onto: head as the engine sits on it.
+        let onto = engine.head_commit_hash();
         // The row names the commit it lands with: the engine knows the
         // commit's hash before the swap, and builds the ops from it (F1).
         let ops = move |commit: CommitHash| {
-            vec![RefOp::MetaCas {
+            let mut ops = vec![RefOp::MetaCas {
                 key: ROW_KEY.into(),
                 expected,
                 value: row::encode_with(&cut, &commit, token.as_ref()),
-            }]
+            }];
+            if let Some(key) = base_pin.filter(|_| false) {
+                ops.push(RefOp::MetaPut {
+                    key,
+                    value: crate::gc::encode_basepin(&onto),
+                });
+            }
+            ops
         };
         let commit = engine.commit_naming(CommitKind::Flush, ops).await?;
         // The engine's head is the commit now: its parent is the head the
@@ -497,6 +547,38 @@ where
             }
         }
         Err(RemoteError::Conflict)
+    }
+
+    async fn sweep(
+        &mut self,
+        roots: &crate::gc::Roots,
+        params: &skynbd_engine::sweep::SweepParams,
+        gate: &dyn skynbd_engine::sweep::Gate,
+    ) -> Result<skynbd_engine::sweep::SweepReport, RemoteError> {
+        if self.engine.is_none() {
+            self.observe().await?;
+        }
+        let engine = self.engine()?;
+        Ok(engine.sweep(roots, params, gate).await?)
+    }
+
+    async fn pin_base(&mut self, base: CommitHash) -> Result<(), RemoteError> {
+        if self.base_pin {
+            return Ok(());
+        }
+        let key = crate::gc::basepin_key(self.vol);
+        let current = self.refs.meta_get(self.vol, &key).await?;
+        if current.as_deref().and_then(crate::gc::decode_basepin) == Some(base) {
+            return Ok(());
+        }
+        let ops = vec![RefOp::MetaPut {
+            key,
+            value: crate::gc::encode_basepin(&base),
+        }];
+        match self.refs.transact(self.vol, ops).await? {
+            skynbd_refs::TxnOutcome::Committed => Ok(()),
+            skynbd_refs::TxnOutcome::Conflict { .. } => Err(RemoteError::Conflict),
+        }
     }
 
     fn discard(&mut self) {

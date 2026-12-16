@@ -937,6 +937,14 @@ impl ObjectStore for Recording {
         self.note("delete", key);
         self.inner.delete(key).await
     }
+    async fn list_with_mtime(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>, StoreError> {
+        self.note("list", prefix);
+        self.inner.list_with_mtime(prefix).await
+    }
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<skynbd_store::Listed>, StoreError> {
+        self.note("list", prefix);
+        self.inner.list_sized(prefix).await
+    }
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String), StoreError> {
         self.note("get_versioned", key);
         self.inner.get_versioned(key).await
