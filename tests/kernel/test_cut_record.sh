@@ -1306,6 +1306,7 @@ quiet_run() { # FILE STEP -> "STATUS SLEEPS"; STEP FILE is copied over FILE at t
         eval "$(sed -n '/^txg_state() {/,/}$/p' "$SCRIPT")"
         eval "$(sed -n '/^pool_quiet() {$/,/^}$/p' "$SCRIPT")"
         n=0 step=$2
+        # shellcheck disable=SC2317,SC2329  # called by pool_quiet, eval'd above
         sleep() { n=$((n + 1)); [ "$n" = 1 ] && [ -n "$step" ] && cp "$step" "$T/now"; [ "$n" -gt 200 ] && { echo "unbounded"; exit 0; }; :; }
         cp "$1" "$T/now"
         pool_quiet "$T/now"; echo "$? $n"
