@@ -188,6 +188,23 @@ pub(crate) mod lease {
     }
 }
 
+/// Every row of a volume's refs: its refs, its pins (ref, holder) and its
+/// meta rows, each sorted by name ([`RefStore::rows`], M4.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rows {
+    /// The refs.
+    pub refs: Vec<(String, RefValue)>,
+    /// The pins, one entry per (ref, holder).
+    pub pins: Vec<(String, String)>,
+    /// The meta rows.
+    pub meta: Vec<(String, Vec<u8>)>,
+    /// Whether all of it was read as one version of the volume's state:
+    /// a garbage collector takes its roots only from rows that were
+    /// (design note of M4.4, §3), so that a pin and the ref it holds
+    /// cannot be read on either side of the pin's transaction.
+    pub one_version: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasOutcome {
     /// The swap was applied; contains the new stored value (None = deleted).
@@ -273,6 +290,28 @@ pub trait RefStore: Send + Sync {
     /// Small mutable metadata rows (the design §6.1 `prepared` table).
     async fn meta_get(&self, vol: VolumeId, key: &str) -> Result<Option<Vec<u8>>>;
     async fn meta_list(&self, vol: VolumeId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>>;
+
+    /// Every row of the volume (M4.4). A store that can read them as one
+    /// version of the volume's state (the object store: one GET; the
+    /// memory store: under its locks) says so with
+    /// [`Rows::one_version`]; the default reads them piece by piece and
+    /// does not.
+    async fn rows(&self, vol: VolumeId) -> Result<Rows> {
+        let refs = self.list(vol).await?;
+        let mut pins = Vec::new();
+        for (name, _) in &refs {
+            for holder in self.pins(vol, name).await? {
+                pins.push((name.clone(), holder));
+            }
+        }
+        let meta = self.meta_list(vol, "").await?;
+        Ok(Rows {
+            refs,
+            pins,
+            meta,
+            one_version: false,
+        })
+    }
 
     /// Acquire, renew (same holder, epoch kept) or steal (expired holder,
     /// epoch bumped) the volume's lease (design D-M3). One method for all
@@ -1539,5 +1578,54 @@ mod tests {
             .unwrap();
         assert_eq!(s.list(v1).await.unwrap().len(), 2);
         assert_eq!(s.list(v2).await.unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    fn vol() -> VolumeId {
+        VolumeId(ulid::Ulid::from_parts(7, 7))
+    }
+
+    /// M4.4: the memory store reads its rows as one version, pins of a
+    /// ref that is gone included (a pin outlives its ref in the L2
+    /// window).
+    ///
+    /// Plant: `rows` left to the default: `one_version` false, and the
+    /// pin of a ref that is gone not read.
+    #[tokio::test]
+    async fn the_memory_store_reads_its_rows_as_one_version() {
+        let s = MemoryRefStore::new();
+        let c = [3u8; 32];
+        s.transact(
+            vol(),
+            vec![
+                RefOp::CasRef {
+                    name: "head".into(),
+                    expected: None,
+                    new_commit: Some(c),
+                },
+                RefOp::Pin {
+                    name: "snap/gone".into(),
+                    holder: "clone:x".into(),
+                },
+                RefOp::MetaPut {
+                    key: "k".into(),
+                    value: vec![5],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let rows = s.rows(vol()).await.unwrap();
+        assert!(rows.one_version);
+        assert_eq!(rows.refs.len(), 1);
+        assert_eq!(
+            rows.pins,
+            vec![("snap/gone".to_string(), "clone:x".to_string())]
+        );
+        assert_eq!(rows.meta, vec![("k".to_string(), vec![5])]);
     }
 }
