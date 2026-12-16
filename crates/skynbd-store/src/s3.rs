@@ -572,6 +572,7 @@ mod tests {
         .await;
         store.ensure_bucket().await.unwrap();
         conformance::exercise_object_store(&store).await;
+        conformance::exercise_list_sized(&store, true).await;
     }
 
     /// A range that begins past the object's end is a bad range, as

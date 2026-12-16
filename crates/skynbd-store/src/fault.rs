@@ -212,6 +212,18 @@ mod tests {
     use super::*;
     use crate::MemoryStore;
 
+    /// M4.4: the listing's sizes pass through, and a listing is gated as
+    /// any read is.
+    ///
+    /// Plant: `list_sized` not delegated (the trait's default): no size.
+    #[tokio::test]
+    async fn sizes_pass_through_and_a_listing_is_gated() {
+        let s = FaultStore::new(MemoryStore::new());
+        crate::conformance::exercise_list_sized(&s, true).await;
+        s.arm(FaultOp::Any, "gated/", 0).await;
+        assert!(s.list_sized("gated/").await.is_err());
+    }
+
     #[tokio::test]
     async fn fault_fires_on_nth_matching_put_and_poisons() {
         let s = FaultStore::new(MemoryStore::new());
