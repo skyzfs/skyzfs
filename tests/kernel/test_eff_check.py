@@ -648,6 +648,30 @@ def read_rows(path):
         return [ln.rstrip('\n').split('\t') for ln in f if ln.strip()]
 
 
+def bound_now(fx, partial=True):
+    """`eff_check.py bound DIR` at the moment of the bound: no total line yet, maybe a half-written line."""
+    d = fx.write(3)
+    try:
+        with open(os.path.join(d, 'put-log.tsv')) as f:
+            lines = [ln for ln in f if not ln.startswith('total')]
+        with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
+            f.write(''.join(lines) + ('99999\t1\t2\tPUT\tskynbd/v1/V/seg/S' if partial else ''))
+        with open(os.path.join(d, 'status-close.txt'), 'w') as f:
+            f.write(''.join(f'{a} {b}\n' for a, b in fx.hit_status.items() if b is not None))
+        with open(os.path.join(d, 'put-count.log'), 'w') as f:
+            f.write(''.join(f'{n}\t{t}\n' for n, t in fx.hit_notes))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = eff_check.main(['bound', d])
+        summary = ''
+        if os.path.exists(os.path.join(d, 'summary.md')):
+            with open(os.path.join(d, 'summary.md')) as f:
+                summary = f.read()
+        return code, out.getvalue(), summary
+    finally:
+        shutil.rmtree(d)
+
+
 class TestCatchupBound(unittest.TestCase):
     """The lead's ruling on #303: the catch-up bound hit is NOT MEASURED, exit 0, when it is the only cause."""
 
@@ -668,6 +692,41 @@ class TestCatchupBound(unittest.TestCase):
         code, _, summary = judge_hit(hit_fx(status={'upload_errors': 2}))
         self.assertEqual(code, 2)
         self.assertIn('upload_errors 2', summary)
+        self.assertIn('catch-up bound hit, with upload errors', summary)
+
+    def test_at_the_bound_upload_errors_end_the_run_at_once_naming_the_bound_and_the_error(self):
+        # Run 49671923224 (arm, autotrim on): upload_errors 7 under backoff, and the run ended 10 min
+        # later as "the generator ended with 124", hiding the bound and the errors.
+        err = 'object storage: store: backend error: put: service error'
+        fx = hit_fx(catchup={'head_group': 30, 'aged_group': 451},
+                    status={'upload_errors': 7, 'upload_state': 'backoff', 'upload_last_error': err})
+        seg = next(r for r in fx.lines if '/seg/' in r['key'])
+        seg['outcome'], seg['status'] = 'refused', '507'
+        code, said, summary = bound_now(fx)
+        self.assertEqual(code, 2)
+        for text in (said, summary):
+            self.assertIn('catch-up bound hit, with upload errors', text)
+            for word in ('upload_errors 7', 'head group 30 vs G 451', 'upload_state backoff', err,
+                         'refused PUTs by status: 507 x1'):
+                self.assertIn(word, text)
+            self.assertNotIn('generator', text)
+        self.assertIn('| catchup_bound_hit | HIT |', summary)
+
+    def test_at_the_bound_a_proxy_fault_ends_the_run_at_once(self):
+        code, said, _ = bound_now(hit_fx(notes=[(5, 'seq 40: aborted in the answer: the upstream closed')]))
+        self.assertEqual(code, 2)
+        self.assertIn('catch-up bound hit, with proxy faults', said)
+
+    def test_at_the_bound_a_missing_counter_ends_the_run_at_once(self):
+        code, said, _ = bound_now(hit_fx(status={'upload_errors': None}))
+        self.assertEqual(code, 2)
+        self.assertIn('catch-up bound hit, with counters missing: upload_errors', said)
+
+    def test_at_the_bound_a_clean_cause_goes_on(self):
+        code, said, summary = bound_now(hit_fx())
+        self.assertEqual(code, 0)
+        self.assertIn('catch-up bound hit:', said)
+        self.assertEqual(summary, '')            # the judge writes it once the daemon has stopped
 
     def test_the_bound_hit_with_a_proxy_fault_is_the_rigs_error(self):
         code, _, summary = judge_hit(hit_fx(notes=[(5, 'seq 40: aborted in the answer: the upstream closed')]))

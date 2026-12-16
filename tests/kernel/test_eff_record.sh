@@ -100,6 +100,10 @@ is "the opening waits for head's group past the aging's" \
 # NOT MEASURED, not ended as the rig's error.
 is "the catch-up bound is recorded as bound_hit" "$(grep -c '^    catchup_txt bound_hit$' "$SCRIPT")" 1
 is "the bound runs the judge" "$(sed -n '/^    catchup_txt bound_hit$/,/^fi$/p' "$SCRIPT" | grep -c 'eff_check.py" judge')" 1
+is "the bound's cause is read before the load stops" \
+    "$(sed -n '/^    catchup_txt bound_hit$/,/^    stop_load$/p' "$SCRIPT" | grep -c 'eff_check.py" bound "\$OUT"')" 1
+is "the exit trap waits on nothing without a bound" \
+    "$(sed -n '/^cleanup() {/,/^}/p' "$SCRIPT" | grep -cE '(^|[^_])wait "')" 0
 is "the bound is not the rig's error" "$(grep -c "rig_error \"head's group did not pass" "$SCRIPT")" 0
 is "an opened window is recorded" "$(grep -c '^catchup_txt opened$' "$SCRIPT")" 1
 is "the backlog's commits are mapped" "$(grep -c 'for h in "\${BL\[@\]}"; do one_commit "\$h" map; done' "$SCRIPT")" 1

@@ -209,11 +209,15 @@ cleanup() {
     local rc=$?
     set +e
     touch "$WORK/churn.stop" "$WORK/snap.stop" 2>/dev/null
-    for p in "$CHURN_PID" "$SNAP_PID"; do [ -z "$p" ] || { kill "$p"; wait "$p"; } 2>/dev/null; done
+    # Every wait bounded: a writer on a pool whose disk is full or whose
+    # server is gone may never end (CLAUDE.md, "Easy to miss").
+    for p in "$CHURN_PID" "$SNAP_PID"; do
+        [ -z "$p" ] || { kill "$p"; wait_for "$p" 30 || kill -KILL "$p"; } 2>/dev/null
+    done
     lim 120 zpool export -f "$POOL" > /dev/null 2>&1
-    [ -z "$SERVE_PID" ] || { kill -TERM "$SERVE_PID"; wait "$SERVE_PID"; } 2>/dev/null
+    [ -z "$SERVE_PID" ] || { kill -TERM "$SERVE_PID"; wait_for "$SERVE_PID" 60 || kill -KILL "$SERVE_PID"; } 2>/dev/null
     [ ! -d "$VOL" ] || lim 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN" > /dev/null 2>&1
-    [ -z "$PROXY_PID" ] || { kill -TERM "$PROXY_PID"; wait "$PROXY_PID"; } 2>/dev/null
+    [ -z "$PROXY_PID" ] || { kill -TERM "$PROXY_PID"; wait_for "$PROXY_PID" 60 || kill -KILL "$PROXY_PID"; } 2>/dev/null
     [ -z "$LOOP" ] || losetup -d "$LOOP" 2>/dev/null
     # The workflow keeps these two compressed only: kept on any exit.
     for f in put-log.tsv churn-aging.tsv; do [ ! -f "$OUT/$f" ] || gzip -kf "$OUT/$f"; done
@@ -401,7 +405,14 @@ catchup_txt() { # STATE: catchup.txt, with the PUT log's and the proxy's notes' 
 if [ -z "$C0" ]; then
     catchup_txt bound_hit
     status status-close.txt
-    log "the catch-up bound: head's group ${hg:-none} not past G $AGED_GROUP after $CATCHUP_LIMIT_S s ($(uploader_said status-close.txt))"
+    # The cause, read at once and before anything is stopped: an uploader
+    # error, a proxy fault or a missing counter ends the run here, with
+    # the bound and the error in the summary and rig-error.txt (run
+    # 49671923224 waited on a stuck generator and said only that).
+    rc=0
+    python3 -I "$HERE/eff_check.py" bound "$OUT" > "$OUT/bound.txt" 2> "$OUT/bound.err" || rc=$?
+    [ "$rc" = 0 ] || rig_error "$(tail -n 1 "$OUT/bound.txt" 2>/dev/null)$(tail -n 1 "$OUT/bound.err")"
+    log "$(cat "$OUT/bound.txt")"
     stop_load
     z 300 zpool export "$POOL"
     kill -TERM "$SERVE_PID" 2>/dev/null || true

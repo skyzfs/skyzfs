@@ -5,6 +5,7 @@
     eff_check.py judge DIR                          the pins, the controls, the ratios -> exit 0, 1 or 2
     eff_check.py listing PAGE.xml...                ListObjectsV2 pages -> KEY<TAB>SIZE lines
     eff_check.py window DIR                         c0, then the window's commits, one a line
+    eff_check.py bound DIR                          at the catch-up bound: 0 when it is the only cause, else 2
 
 What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 
@@ -89,10 +90,12 @@ PUT_COLS = ('seq', 'ns_begin', 'ns_end', 'method', 'key', 'offered', 'received',
             'if_match', 'etag')
 
 
-def read_put_log(path):
-    """put-log.tsv -> (requests sorted by seq, the total line or None)."""
+def read_put_log(path, limit=None):
+    """put-log.tsv -> (requests sorted by seq, the total line or None). limit: read only the first lines
+    (the log as it was at the catch-up bound; a line written after it may be half there)."""
     reqs, total = [], None
-    for ln in read_lines(path):
+    lines = read_lines(path)
+    for ln in (lines if limit is None else lines[:limit]):
         w = ln.split('\t')
         if w[0] == 'total':
             if len(w) != 5:
@@ -1187,6 +1190,48 @@ def load_hit(dirn):
     return run
 
 
+def bound_cause(c, st, notes, puts, prefix, refs_key):
+    """The catch-up bound's reading -> (cause, text): cause '' when the bound is the only cause, else
+    'upload errors', 'proxy faults' or 'counters missing'. The text names the bound, head's group and G,
+    upload_state, upload_errors, the uploader's last error and the refused PUTs by status, with the counts
+    (the same words in the summary, rig-error.txt and the NOT MEASURED line)."""
+    at = puts[:c['put_lines']]
+    seg = [r for r in at if r['method'] == 'PUT' and kind_of(r['key'], prefix, refs_key) == 'segment']
+    by, refused = {}, {}
+    for r in seg:
+        by[r['outcome']] = by.get(r['outcome'], 0) + 1
+    for r in at:
+        if r['method'] == 'PUT' and r['outcome'] == 'refused':
+            refused[r['status']] = refused.get(r['status'], 0) + 1
+    notes = notes[:c['proxy_notes']]
+    missing = [k for k in HIT_COUNTERS if not st.get(k, '').isdigit()]
+    errors = int(st['upload_errors']) if 'upload_errors' not in missing else 0
+    cause = ('counters missing: ' + ', '.join(missing) if missing else 'upload errors' if errors > 0
+             else 'proxy faults' if notes or any(r['outcome'] == 'unsupported' for r in at) else '')
+    figures = (f"head group {c['head_group']} vs G {c['aged_group']} after {c['seconds']} s (limit {c['limit']} s); "
+               f"upload_state {st.get('upload_state', '?')}, upload_errors {st.get('upload_errors', '?')}, "
+               f"upload_last_error '{st.get('upload_last_error', 'none')}'; "
+               f"{len(seg)} segment PUTs, {sum(r['offered'] for r in seg)} bytes offered: "
+               f"{', '.join(f'{k} {v}' for k, v in sorted(by.items())) or 'none'}; refused PUTs by status: "
+               f"{', '.join(f'{k} x{v}' for k, v in sorted(refused.items())) or 'none'}; "
+               f"uploaded {st.get('uploaded', '?')}, cuts {st.get('cuts', '?')}, "
+               f"cuts_replaced {st.get('cuts_replaced', '?')}, cuts_abandoned {st.get('cuts_abandoned', '?')} "
+               f"(at the bound); proxy faults {len(notes)}" + (f" (the first: {notes[0][:120]})" if notes else ''))
+    return cause, 'catch-up bound hit' + (f', with {cause}' if cause else '') + ': ' + figures
+
+
+def load_bound(dirn):
+    """What the recording has at the moment of the bound, the proxy still running."""
+    c = read_catchup(dirn)
+    puts, _ = read_put_log(os.path.join(dirn, 'put-log.tsv'), limit=c['put_lines'])
+    refs_key = (read_text(os.path.join(dirn, 'refs-key.txt'), '') or '').strip()
+    if not refs_key.endswith('/refs'):
+        raise RigError(f'refs-key.txt names {refs_key!r}, not a refs key')
+    return {'catchup': c, 'puts': puts, 'refs_key': refs_key, 'prefix': refs_key[:-len('refs')],
+            'status_close': parse_status(read_text(os.path.join(dirn, 'status-close.txt'), '')),
+            'notes': read_lines(os.path.join(dirn, 'put-count.log'))}
+
+
 def judge_hit(run):
     """The catch-up bound was hit: the window never opened. NOT MEASURED, exit 0, only when the bound is the
     cause and every pin that can be read passes; an uploader error, a proxy fault or a missing counter is the
@@ -1195,26 +1240,16 @@ def judge_hit(run):
     unsup = [r for r in run['puts'] if r['outcome'] == 'unsupported']
     if unsup:
         raise RigError(f"the proxy could not carry {len(unsup)} requests (502 unsupported)")
-    missing = [k for k in HIT_COUNTERS if not st.get(k, '').isdigit()]
-    if missing:
-        raise RigError(f"the catch-up bound was hit, and the status lacks {', '.join(missing)}: no cause can be "
-                       'read')
-    if int(st['upload_errors']) > 0:
-        raise RigError(f"the catch-up bound was hit with upload_errors {st['upload_errors']}: the uploader's "
-                       'error, not the bound')
-    notes = run['notes'][:c['proxy_notes']]
-    if notes:
-        raise RigError(f'the catch-up bound was hit after {len(notes)} proxy faults, the first: {notes[0][:160]}')
-    at = run['puts'][:c['put_lines']]
-    seg = [r for r in at if r['method'] == 'PUT' and kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment']
+    cause, text = bound_cause(c, st, run['notes'], run['puts'], run['prefix'], run['refs_key'])
+    if cause:
+        raise RigError(text)
+    seg = [r for r in run['puts'][:c['put_lines']] if r['method'] == 'PUT'
+           and kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment']
     by = {}
     for r in seg:
         by[r['outcome']] = by.get(r['outcome'], 0) + 1
     outcomes = ', '.join(f'{k} {v}' for k, v in sorted(by.items())) or 'none'
-    figures = (f"head group {c['head_group']} vs G {c['aged_group']}; {len(seg)} segment PUTs, "
-               f"{sum(r['offered'] for r in seg)} bytes offered: {outcomes}; uploaded {st['uploaded']}, "
-               f"cuts {st['cuts']}, cuts_replaced {st['cuts_replaced']}, cuts_abandoned {st['cuts_abandoned']} "
-               f"(at the bound), upload_errors {st['upload_errors']}; proxy faults 0")
+    figures = text.split(': ', 1)[1]
     rows = []
     v, detail = pin_catchup(c)
     rows.append(('catchup_bound_hit', v, '', detail))
@@ -1286,6 +1321,23 @@ def main(argv):
         for r in rows:
             print('\t'.join(str(x) for x in r))
         return code
+    if len(argv) == 2 and argv[0] == 'bound':
+        # At the catch-up bound, before anything is stopped: 0 when the bound is the only cause (the
+        # recording goes on to stop the daemon and judge), else 2 at once with the cause in the summary.
+        try:
+            run = load_bound(argv[1])
+            cause, text = bound_cause(run['catchup'], run['status_close'], run['notes'], run['puts'],
+                                      run['prefix'], run['refs_key'])
+        except RigError as e:
+            print(f'eff_check: rig error: {e}', file=sys.stderr)
+            write_out(argv[1], [('rig_error', 'ERROR', '', str(e))], [], 2, str(e))
+            return 2
+        print(text)
+        if cause:
+            v, detail = pin_catchup(run['catchup'])
+            write_out(argv[1], [('catchup_bound_hit', v, '', detail), ('rig_error', 'ERROR', '', text)], [], 2, text)
+            return 2
+        return 0
     if len(argv) == 2 and argv[0] == 'window':
         try:
             run = {'log': parse_log(read_lines(os.path.join(argv[1], 'log.tsv'))),
