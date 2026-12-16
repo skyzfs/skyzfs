@@ -30,6 +30,9 @@ proptest = { workspace = true }
 tempfile = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
 # fork(2) and a pipe, for the test that a copy of the process draws other
-# segment ids (M4.5b).
+# segment ids (M4.5b). Unix only, as that test is: the engine's tests
+# build for Windows too.
 libc = "0.2"
