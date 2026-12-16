@@ -1318,12 +1318,32 @@ is "pool_quiet: quiet and unchanged at once" "$(quiet_run "$T/real" "")" "0 1"
 is "pool_quiet: a new newest group in the second is read again" "$(quiet_run "$T/real" "$T/next")" "0 2"
 is "pool_quiet: syncing, then committed" "$(quiet_run "$T/sync" "$T/real")" "0 2"
 is "pool_quiet: never quiet ends at 60 reads with status 1" "$(quiet_run "$T/sync" "")" "1 60"
+# A kstat with its header and no group (Codex on #320): no group seen is
+# not quiet, so two such reads never let the kill go.
+head -n 1 "$T/real" > "$T/empty"
+is "txg_state: a header and no group is not quiet" "$(eval "$(sed -n '/^txg_state() {/,/}$/p' "$SCRIPT")"; txg_state "$T/empty")" "none busy"
+is "pool_quiet: a kstat with no group is never quiet" "$(quiet_run "$T/empty" "")" "1 60"
+# The other readers of the kstat take its rows by group number too: with
+# one header line, NR > 2 skipped the oldest group (the review of #320).
+fn=$(sed -n '/^committed() { .* }$/p' "$SCRIPT")
+is "committed: every committed group of a real kstat, the oldest included" \
+    "$(eval "$fn"; committed "$T/real" | tr '\n' ' ')" "208 209 210 "
+fn=$(sed -n '/^groups_written() { .* }$/p' "$SCRIPT")
+is "groups_written: the committed groups that wrote, the oldest included" \
+    "$(eval "$fn"; groups_written "$T/real" | tr '\n' ' ')" "208 "
+fn=$(sed -n '/^open_txg() {$/,/^}$/p' "$KDIR/bound-record.sh")
+sed -n '1p; 5p' "$T/real" > "$T/open-only"
+is "open_txg: the open group of a kstat whose only row it is" "$(eval "$fn"; open_txg "$T/open-only")" "211"
+is "open_txg: a real kstat" "$(eval "$fn"; open_txg "$T/real")" "211"
+is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "status $?")" "status 1"
 rm -rf "$T"
 fn=$(sed -n '/^rec_takeover() {$/,/^}$/p' "$SCRIPT")
 is "takeover: writer stopped, waited, synced and quiet before the kill" \
     "$(printf '%s\n' "$fn" | grep -e 'touch "\$WORK/writer.stop"' -e 'wait "\$w" ||' -e '^    z 60 zpool sync "\$POOL"$' \
-    -e '^    pool_quiet "/proc/spl/kstat/zfs/\$POOL/txgs" || rig_error' -e '^    kill_serve$' -e '^    serve_start 2$' | head -6 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    "touch wait z pool_quiet kill_serve serve_start "
+    -e '^    pool_quiet "/proc/spl/kstat/zfs/\$POOL/txgs" || rig_error' -e '^    kill_serve$' -e '^    serve_start 2$' \
+    -e '^    timeout 30 "\$SKYZFSD" status --dir "\$VOL" --run-dir "\$RUN" > "\$RDIR/status-take-over-before.txt"' \
+    | head -7 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "touch wait z pool_quiet timeout kill_serve serve_start "
 is "takeover: no writer runs across the take-over" \
     "$(printf '%s\n' "$fn" | awk '/^    kill_serve$/ { k = 1 } k && /writer/ { n++ } END { print n + 0 }' | head -1)" "0"
 

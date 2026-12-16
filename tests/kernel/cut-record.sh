@@ -551,7 +551,10 @@ load() {
         z 60 zpool sync "$POOL"
     done
 }
-committed() { awk 'NR > 2 && $3 == "C" { print $1 }' "/proc/spl/kstat/zfs/$POOL/txgs"; }
+# [KSTAT] -> the committed groups of the pool's txgs kstat (KSTAT, else
+# POOL's), oldest first. The kstat has one header line: rows are taken by
+# their group number, as in txg_state.
+committed() { awk '$1 ~ /^[0-9]+$/ && $3 == "C" { print $1 }' "${1:-/proc/spl/kstat/zfs/$POOL/txgs}"; }
 
 cleanup() {
     local rc=$?
@@ -953,7 +956,8 @@ rec_rewind() {
 # zdb 2.2 (the userland of ubuntu-24.04, beside a 2.4 module) prints the
 # root block pointer at -uuuu only, as `rootbp =`; 2.4 as `bp =`.
 newest_ub() { timeout 60 zdb -e -p "$DEV" -uuuu "$POOL" 2> /dev/null; }
-groups_written() { awk 'NR > 2 && $3 == "C" && $6 > 0 { print $1 }' "/proc/spl/kstat/zfs/$POOL/txgs"; }
+# [KSTAT] -> those of committed's groups that wrote something.
+groups_written() { awk '$1 ~ /^[0-9]+$/ && $3 == "C" && $6 > 0 { print $1 }' "${1:-/proc/spl/kstat/zfs/$POOL/txgs}"; }
 # KSTAT (a pool's txgs) -> "NEWEST quiet" when every group is committed
 # but the open one, else "NEWEST busy": a group quiescing (Q), waiting
 # (W) or syncing (S) may have an uberblock applied and not yet flushed.
@@ -962,7 +966,9 @@ groups_written() { awk 'NR > 2 && $3 == "C" && $6 > 0 { print $1 }' "/proc/spl/k
 # (127 of 127 in #317's artifacts). The kstat has one header line (the
 # copies in txgs-K.txt show it); rows are those whose first field is a
 # group.
-txg_state() { awk '$1 ~ /^[0-9]+$/ { last = $1; if ($3 != "C" && $3 != "O") busy = 1 } END { print last, (busy ? "busy" : "quiet") }' "$1"; }
+# A kstat with no group at all reads "none busy": nothing seen is not
+# quiet (Codex on #320).
+txg_state() { awk '$1 ~ /^[0-9]+$/ { last = $1; if ($3 != "C" && $3 != "O") busy = 1 } END { if (last == "") print "none busy"; else print last, (busy ? "busy" : "quiet") }' "$1"; }
 # KSTAT -> status 0 once it reads quiet at two reads a second apart with
 # the same newest group, at most 60 s. It is called after the writer
 # stopped and the pool was synced, when nothing should write: a write
@@ -1328,6 +1334,12 @@ rec_takeover() {
     wait "$w" || rig_error "the writer failed before the take-over: $(tail -n 2 "$RDIR/takeover-writer.log")"
     z 60 zpool sync "$POOL"
     pool_quiet "/proc/spl/kstat/zfs/$POOL/txgs" || rig_error "$POOL was not quiet within 60 s of its sync before the take-over: $(txg_state "/proc/spl/kstat/zfs/$POOL/txgs")"
+    # The judge's look before the kill: cuts_abandoned counts since the
+    # state began, so only a rise from here says the take-over abandoned
+    # a cut (held_across_start's words, cut_daemon_check.py).
+    timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" > "$RDIR/status-take-over-before.txt" 2>&1 \
+        && grep -q '^cuts_abandoned ' "$RDIR/status-take-over-before.txt" \
+        || rig_error "no status with cuts_abandoned before the take-over: $(tail -n 2 "$RDIR/status-take-over-before.txt")"
     log "takeover: the kill after $n groups written since the holder left (the newest committed then $g0), the pool synced and quiet ($(txg_state "/proc/spl/kstat/zfs/$POOL/txgs"))"
     kill_serve
     serve_start 2

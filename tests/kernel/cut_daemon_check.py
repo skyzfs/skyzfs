@@ -1535,33 +1535,48 @@ def bound_lines(put, rdir, name, rc, errored):
     return (rc if ok else 1), errored
 
 
+TAKE_OVER_NONE = ('no cut was written by a later instance than the one that counted it with a block from an '
+                  "earlier instance's copy: the recording is there to show copies surviving a start")
+
+
 def start_rule_at_take_over(rdir):
-    """takeover's take-over (the second start): the words for a start that
-    fired M4.2's start rule and abandoned the held cuts, read from its
-    status once it was ready (status-start-2.txt), or ''. After a kill
-    between an applied uberblock and its flush the start abandons every
-    held cut and makes the next cut whole (docs/skyzfs-m4-discard-plan.md,
-    "A rewind makes the next cut whole": "It also fires at ordinary
-    stops"), so no cut is held across it: held_across_start's precondition
-    is not reached, which is the rig's error, not a verdict. The
-    recording syncs the pool and waits for it to be quiet before the kill
-    so that this does not happen; these words say it did."""
-    path = os.path.join(rdir, 'status-start-2.txt')
-    if not os.path.exists(path):
+    """takeover's take-over (the second start) -> held_across_start's words
+    when no cut was held across it, read from the status at that start
+    (status-start-2.txt), or '' without one. After a kill between an
+    applied uberblock and its flush the start abandons every held cut and
+    makes the next cut whole (docs/skyzfs-m4-discard-plan.md, "A rewind
+    makes the next cut whole": "It also fires at ordinary stops"), so no
+    cut is held across it: held_across_start's precondition is not
+    reached, which is the rig's error, not a verdict. The recording syncs
+    the pool and waits for it to be quiet before the kill so that this
+    does not happen; these words say it did.
+
+    discard_start_whole is that start's own (0 or 1), but cuts_abandoned
+    counts since the state began, across starts (status.rs). It says the
+    take-over abandoned a cut only where it rose from the rig's look just
+    before the kill (status-take-over-before.txt); otherwise the words give
+    the counters and infer no cause (Codex on #320)."""
+    if not os.path.exists(os.path.join(rdir, 'status-start-2.txt')):
         return ''
     st = read_status(read_file(rdir, 'status-start-2.txt'))
     fired, ab = st.get('discard_start_whole', ''), st.get('cuts_abandoned', '')
-    rule = fired.isdigit() and int(fired) >= 1
-    if not (rule or (ab.isdigit() and int(ab) >= 1)):
-        return ''
-    # Name the counter that moved: cuts_abandoned alone (the start rule's
-    # own counter at 0) is not the rule firing (the review of #317).
-    what = (f'the start rule (M4.2, discard_start_whole {fired}) abandoned the held cuts at the take-over' if rule
-            else f'cuts were abandoned at the take-over (cuts_abandoned {ab}) with the start rule\'s own counter '
-            f'at {fired or "not said"} (discard_start_whole)')
-    return (f'precondition not reached: {what} (status-start-2.txt: cuts_held {st.get("cuts_held")!r}, '
-            f'cuts_abandoned {ab or "not said"}, discard_start_whole {fired or "not said"}), so no cut could be held '
-            'across it; the recording is there to show copies surviving a start')
+    counters = (f'status-start-2.txt: cuts_held {st.get("cuts_held")!r}, cuts_abandoned {ab or "not said"}, '
+                f'discard_start_whole {fired or "not said"}')
+    tail = f' ({counters}), so no cut could be held across it; the recording is there to show copies surviving a start'
+    if fired.isdigit() and int(fired) >= 1:
+        return (f'precondition not reached: the start rule (M4.2, discard_start_whole {fired}) abandoned the held '
+                'cuts at the take-over' + tail)
+    if os.path.exists(os.path.join(rdir, 'status-take-over-before.txt')):
+        was = read_status(read_file(rdir, 'status-take-over-before.txt')).get('cuts_abandoned', '')
+        if was.isdigit() and ab.isdigit() and int(ab) > int(was):
+            return (f'precondition not reached: cuts were abandoned at the take-over (cuts_abandoned {was} before '
+                    f"the kill, {ab} at start 2) with the start rule's own counter at {fired or 'not said'} "
+                    '(discard_start_whole)' + tail)
+        seen = f'cuts_abandoned {was or "not said"} before the kill'
+    else:
+        seen = 'no status before the kill to compare with'
+    return (f'{TAKE_OVER_NONE} ({counters}; {seen}: no cause inferred, since cuts_abandoned counts since the state '
+            'began)')
 
 
 def held_lines(put, rdir, instances, records, dcuts, status, dev, name='', begun=None):
@@ -1693,9 +1708,7 @@ def held_lines(put, rdir, instances, records, dcuts, status, dev, name='', begun
             f"the write-zeroes: {', '.join(f'cut {n} ({z} blocks)' for n, z in held_over)}")
     if name == 'takeover':
         across = [x for x in held_across_start(records, dcuts, written, blocks) if x[3]]
-        none = (start_rule_at_take_over(rdir) or 'no cut was written by a later instance than the one that '
-                "counted it with a block from an earlier instance's copy: the recording is there to show copies "
-                'surviving a start')
+        none = start_rule_at_take_over(rdir) or TAKE_OVER_NONE
         put('held_across_start', 'INFO' if across else 'ERROR', '; '.join(
             f'cut {n}, counted by instance {c} and written by instance {w}: {b} blocks from copies instance {c} '
             'made' for n, c, w, b in across) if across else none)
