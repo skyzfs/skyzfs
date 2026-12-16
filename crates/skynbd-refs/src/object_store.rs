@@ -513,6 +513,17 @@ impl<S: ObjectStore> RefStore for ObjectRefStore<S> {
         Ok(self.load(vol).await?.0.meta.get(key).cloned())
     }
 
+    /// One GET of the refs object: one version.
+    async fn rows(&self, vol: VolumeId) -> Result<crate::Rows> {
+        let rows = self.volume_rows(vol).await?;
+        Ok(crate::Rows {
+            refs: rows.refs,
+            pins: rows.pins,
+            meta: rows.meta,
+            one_version: true,
+        })
+    }
+
     async fn meta_list(&self, vol: VolumeId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         Ok(self
             .load(vol)

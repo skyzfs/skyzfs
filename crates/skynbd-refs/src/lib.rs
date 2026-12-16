@@ -463,6 +463,9 @@ impl<T: RefStore + ?Sized> RefStore for Arc<T> {
     async fn meta_list(&self, vol: VolumeId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         (**self).meta_list(vol, prefix).await
     }
+    async fn rows(&self, vol: VolumeId) -> Result<Rows> {
+        (**self).rows(vol).await
+    }
     async fn lease_acquire(
         &self,
         vol: VolumeId,
@@ -732,6 +735,32 @@ impl RefStore for MemoryRefStore {
             .filter(|((v, k), _)| *v == vol && k.starts_with(prefix))
             .map(|((_, k), val)| (k.clone(), val.clone()))
             .collect())
+    }
+
+    /// Under the three tables' locks, taken in the order a transaction
+    /// takes them: one version.
+    async fn rows(&self, vol: VolumeId) -> Result<Rows> {
+        let refs = self.inner.read().await;
+        let pins = self.pins.read().await;
+        let meta = self.meta.read().await;
+        Ok(Rows {
+            refs: refs
+                .iter()
+                .filter(|((v, _), _)| *v == vol)
+                .map(|((_, n), val)| (n.clone(), *val))
+                .collect(),
+            pins: pins
+                .iter()
+                .filter(|((v, _), _)| *v == vol)
+                .flat_map(|((_, n), hs)| hs.iter().map(move |h| (n.clone(), h.clone())))
+                .collect(),
+            meta: meta
+                .iter()
+                .filter(|((v, _), _)| *v == vol)
+                .map(|((_, k), val)| (k.clone(), val.clone()))
+                .collect(),
+            one_version: true,
+        })
     }
 
     async fn lease_acquire(
