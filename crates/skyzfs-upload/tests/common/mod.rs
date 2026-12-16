@@ -937,7 +937,10 @@ impl ObjectStore for Recording {
         self.note("delete", key);
         self.inner.delete(key).await
     }
-    async fn list_with_mtime(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>, StoreError> {
+    async fn list_with_mtime(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, StoreError> {
         self.note("list", prefix);
         self.inner.list_with_mtime(prefix).await
     }

@@ -137,10 +137,7 @@ impl ReaderRow {
         if count == 0 || count > READER_COMMITS_MAX || rest.len() != 32 * count {
             return None;
         }
-        let commits = rest
-            .chunks_exact(32)
-            .map(|c| c.try_into().ok())
-            .collect::<Option<Vec<CommitHash>>>()?;
+        let commits: Vec<CommitHash> = rest.as_chunks::<32>().0.to_vec();
         Some(Self {
             expires_ms: u64::from_le_bytes(*expires),
             commits,
@@ -224,8 +221,115 @@ pub struct Roots {
 
 impl RootPolicy for Roots {
     fn roots(&self, vol: VolumeId, rows: &Rows, reference_ms: u64) -> RootSet {
-        let _ = (vol, rows, reference_ms, &self.in_process);
-        RootSet::default()
+        let mut set = RootSet::default();
+        let refs: std::collections::BTreeMap<&str, CommitHash> = rows
+            .refs
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.commit))
+            .collect();
+        let meta: std::collections::BTreeMap<&str, &[u8]> = rows
+            .meta
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let refuse = |set: &mut RootSet, why: String| {
+            if set.refused.is_none() {
+                set.refused = Some(why);
+            }
+        };
+        // 1. Every ref; head with its parent.
+        for (name, commit) in &refs {
+            if *name == "head" {
+                set.with_parent.push(*commit);
+            } else {
+                set.commits.push(*commit);
+            }
+        }
+        for (key, value) in &meta {
+            // 2. Pin rows.
+            if let Some(rest) = key.strip_prefix(PIN_ROW_PREFIX) {
+                let Some(commit) = decode_pin_row(value) else {
+                    refuse(&mut set, format!("the pin row {key} cannot be read"));
+                    continue;
+                };
+                if !self.plants.has(GcPlants::PINS_NOT_ROOTED) {
+                    set.commits.push(commit);
+                }
+                let name = rest.split('/').next().unwrap_or("");
+                if refs.get(format!("snap/{name}").as_str()) != Some(&commit) {
+                    set.stray.push(format!("pin {rest}"));
+                }
+            }
+            // 4. Base pins.
+            if key.starts_with(BASEPIN_PREFIX) {
+                match decode_basepin(value) {
+                    Some(c) if !self.plants.has(GcPlants::BASEPIN_NOT_ROOTED) => {
+                        set.commits.push(c);
+                    }
+                    Some(_) => {}
+                    None => refuse(&mut set, format!("the base pin row {key} cannot be read")),
+                }
+            }
+            // 5. Reader pins, until expired.
+            if key.starts_with(READER_PREFIX) {
+                match ReaderRow::decode(value) {
+                    Some(row) => {
+                        let expired = reference_ms > row.expires_ms.saturating_add(self.margin_ms)
+                            && !self.plants.has(GcPlants::READER_NEVER_EXPIRES);
+                        if !expired {
+                            set.commits.extend(row.commits);
+                        }
+                    }
+                    None => refuse(&mut set, format!("the reader pin row {key} cannot be read")),
+                }
+            }
+            // 8. The manifests of live snapshots.
+            if let Some(name) = key.strip_prefix(SNAP_ROW_PREFIX) {
+                let Ok(row) = SnapRow::decode(value) else {
+                    refuse(&mut set, format!("the snapshot row {key} cannot be read"));
+                    continue;
+                };
+                let named = refs.get(format!("snap/{name}").as_str());
+                let live = if self.plants.has(GcPlants::MANIFESTS_BY_NAME) {
+                    named.is_some()
+                } else {
+                    named == Some(&row.commit)
+                };
+                if live {
+                    set.keys.push(manifest_key(vol, row.snap));
+                    set.keys.push(skynbd_engine::keys::snapshot(vol, row.snap));
+                }
+            }
+        }
+        // 3. Pins with no row.
+        for (name, holder) in &rows.pins {
+            let row = name
+                .strip_prefix("snap/")
+                .map(|t| crate::publish::pin_row_key(t, holder));
+            if row.as_deref().is_some_and(|k| meta.contains_key(k)) {
+                continue;
+            }
+            if refs.contains_key(name.as_str()) {
+                continue;
+            }
+            match holder.strip_prefix("clone:") {
+                Some(clone) => set.clone_pins.push(ClonePin {
+                    pin: format!("{name} by {holder}"),
+                    clone: volume_id(clone),
+                }),
+                None => refuse(
+                    &mut set,
+                    format!("the pin of {name} by {holder} has no row and its ref is gone"),
+                ),
+            }
+        }
+        // 6. The uploader's own.
+        set.commits.extend(self.in_process.commits.iter().copied());
+        for snap in &self.in_process.snaps {
+            set.keys.push(manifest_key(vol, *snap));
+            set.keys.push(skynbd_engine::keys::snapshot(vol, *snap));
+        }
+        set
     }
 }
 
@@ -303,7 +407,7 @@ impl<S: ObjectStore, R: RefStore> ReaderPin<S, R> {
         ttl: Duration,
         plants: GcPlants,
     ) -> Result<Self, PinError> {
-        if !commits.is_empty() {
+        if commits.is_empty() || commits.len() > READER_COMMITS_MAX {
             return Err(PinError::Commits);
         }
         let mut pin = Self {
@@ -462,17 +566,15 @@ pub struct LeaseGate<'a> {
 impl LeaseGate<'_> {
     /// Whether the lease allows a DELETE now.
     pub fn lease_allows(&self) -> bool {
-        if self.margin > Duration::ZERO {
-            return true;
-        }
         let now = Instant::now();
         if self.plants.has(GcPlants::LOST_IGNORED) && self.watch.gone() {
             return true;
         }
         if self.plants.has(GcPlants::LEASE_BY_WALL_CLOCK) {
-            return self.watch.expires_at_ms().is_some_and(|e| {
-                e.saturating_sub((self.wall)()) > self.margin.as_millis() as u64
-            });
+            return self
+                .watch
+                .expires_at_ms()
+                .is_some_and(|e| e.saturating_sub((self.wall)()) > self.margin.as_millis() as u64);
         }
         let left = if self.plants.has(GcPlants::UNSURE_IGNORED) {
             self.watch.left_even_unsure(now)
@@ -597,9 +699,6 @@ impl Cadence {
     /// Why a sweep is due at `now`, with `put` the bytes PUT so far;
     /// `None` where none is.
     pub fn due(&self, now: Instant, put: u64) -> Option<&'static str> {
-        if put < u64::MAX {
-            return None;
-        }
         let held = self.held_at?;
         if self.asked == Some(true) {
             return Some("forced");
@@ -618,7 +717,9 @@ impl Cadence {
             (Some(_), store) => {
                 let grown = put.saturating_sub(self.put_at_last);
                 let threshold = store
-                    .map(|b| b.saturating_mul(self.config.growth_num) / self.config.growth_den.max(1))
+                    .map(|b| {
+                        b.saturating_mul(self.config.growth_num) / self.config.growth_den.max(1)
+                    })
                     .unwrap_or(0)
                     .max(self.config.growth_min);
                 if grown >= threshold {

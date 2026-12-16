@@ -864,9 +864,6 @@ impl Publishing {
     pub fn in_process_roots(&self, plants: crate::gc::GcPlants) -> crate::gc::InProcess {
         use crate::gc::GcPlants;
         let mut roots = crate::gc::InProcess::default();
-        if plants.0 == 0 {
-            return roots;
-        }
         if !plants.has(GcPlants::KNOWN_NOT_ROOTED) {
             roots.commits.extend(self.known.iter().map(|k| k.commit));
         }

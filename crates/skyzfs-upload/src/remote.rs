@@ -419,9 +419,7 @@ where
         expected: Option<Vec<u8>>,
         token: Option<Token>,
     ) -> Result<Landed, RemoteError> {
-        let base_pin = self
-            .base_pin
-            .then(|| crate::gc::basepin_key(self.vol));
+        let base_pin = self.base_pin.then(|| crate::gc::basepin_key(self.vol));
         let engine = self.engine()?;
         engine.set_group(Some(cut.group));
         // The base this commit goes onto: head as the engine sits on it.
@@ -434,7 +432,7 @@ where
                 expected,
                 value: row::encode_with(&cut, &commit, token.as_ref()),
             }];
-            if let Some(key) = base_pin.filter(|_| false) {
+            if let Some(key) = base_pin {
                 ops.push(RefOp::MetaPut {
                     key,
                     value: crate::gc::encode_basepin(&onto),
@@ -563,7 +561,7 @@ where
     }
 
     async fn pin_base(&mut self, base: CommitHash) -> Result<(), RemoteError> {
-        if self.base_pin {
+        if !self.base_pin {
             return Ok(());
         }
         let key = crate::gc::basepin_key(self.vol);

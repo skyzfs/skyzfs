@@ -15,9 +15,7 @@ use skynbd_engine::sweep::{
     fsck_exact, sweep_volume, ClonePin, Open, RootPolicy, RootSet, SweepEnd, SweepParams,
 };
 use skynbd_engine::{keys, Engine};
-use skynbd_refs::{
-    ActingRefStore, ObjectRefStore, RefOp, RefStore, RefValue, Rows,
-};
+use skynbd_refs::{ActingRefStore, ObjectRefStore, RefOp, RefStore, RefValue, Rows};
 use skynbd_store::{FaultOp, FaultWhen};
 use skynbd_types::{CommitHash, SnapId, VolumeId};
 use skyzfs_local::inplace::CommittedCut;
@@ -117,7 +115,10 @@ fn the_rows(vol: VolumeId) -> Rows {
         (pin_row_key("a", "clone:x"), encode_pin_row(&c(2))),
         // A stray pin: snap/old is gone.
         (pin_row_key("old", "clone:y"), encode_pin_row(&c(4))),
-        (format!("{BASEPIN_PREFIX}some-volume"), encode_basepin(&c(5))),
+        (
+            format!("{BASEPIN_PREFIX}some-volume"),
+            encode_basepin(&c(5)),
+        ),
         (
             reader_key("live"),
             ReaderRow {
@@ -249,10 +250,7 @@ fn the_tests_notice_each_defect_of_the_roots() {
         GcPlants::MANIFESTS_BY_NAME,
     ] {
         let set = the_roots(plant).roots(vol, &the_rows(vol), 1_040);
-        assert!(
-            !wrong(vol, &set).is_empty(),
-            "plant {plant:#x} not caught"
-        );
+        assert!(!wrong(vol, &set).is_empty(), "plant {plant:#x} not caught");
     }
 }
 
@@ -299,10 +297,7 @@ fn the_publishes_hand_in_their_own_roots() {
         commit: c(n as u8),
     };
     publishing.committed(known(1));
-    assert_eq!(
-        publishing.ask(request(state, "t", 1, 8)),
-        Answer::Accepted
-    );
+    assert_eq!(publishing.ask(request(state, "t", 1, 8)), Answer::Accepted);
     publishing.committed(known(2));
     let roots = publishing.in_process_roots(GcPlants::default());
     assert_eq!(roots.commits, vec![c(1), c(2)]);
@@ -397,7 +392,10 @@ async fn a_sweep_at_rest_leaves_exactly_the_roots() {
         .expect("the sweep")
         .expect("at rest");
     assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
-    assert!(report.phase(skynbd_engine::sweep::Phase::Commits).deleted >= 6, "{report:?}");
+    assert!(
+        report.phase(skynbd_engine::sweep::Phase::Commits).deleted >= 6,
+        "{report:?}"
+    );
     let after = keys_of(&fx).await;
     assert_eq!(before.len() - after.len(), report.deleted() as usize);
     let found = exact(&fx, &window).await;
@@ -585,7 +583,7 @@ async fn base_after_another_sweep(seed: u64, plant: u32) -> bool {
         .expect("another holder's sweep");
     assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
     match Engine::open_at_commit(inner, refs, fx.vol, base, cfg()).await {
-        Ok(engine) => engine.read(0, SIZE).await.ok() == Some(base_content.into()),
+        Ok(engine) => engine.read(0, SIZE).await.ok() == Some(base_content),
         Err(_) => false,
     }
 }
@@ -691,7 +689,11 @@ async fn a_pin_on_a_row_that_moved_is_not_taken() {
         GcPlants::default(),
     )
     .await;
-    assert!(matches!(taken, Err(PinError::Moved(_))), "{:?}", taken.err());
+    assert!(
+        matches!(taken, Err(PinError::Moved(_))),
+        "{:?}",
+        taken.err()
+    );
     assert_eq!(
         refs.meta_get(fx.vol, &reader_key("reader-1"))
             .await
@@ -934,7 +936,12 @@ fn fenced(fx: &Fixture, clock: &Clock) -> impl FnMut(u64) -> Fenced {
     }
 }
 
-type Swept = Uploader<skyzfs_local::inplace::InPlace<skyzfs_local::sim::SimDisk>, Fenced, LeaseRefs, Box<dyn FnMut(u64) -> Fenced>>;
+type Swept = Uploader<
+    skyzfs_local::inplace::InPlace<skyzfs_local::sim::SimDisk>,
+    Fenced,
+    LeaseRefs,
+    Box<dyn FnMut(u64) -> Fenced>,
+>;
 
 /// An uploader of one cut of group 7 that sweeps with `plant`; `pool@t`
 /// asked of it.
@@ -964,8 +971,7 @@ async fn turn_for(up: &mut Swept, time: Duration) -> u64 {
     let end = Instant::now() + time;
     while Instant::now() < end {
         let wait = up.turn().await;
-        tokio::time::advance(wait.min(end.saturating_duration_since(Instant::now())))
-            .await;
+        tokio::time::advance(wait.min(end.saturating_duration_since(Instant::now()))).await;
         if wait.is_zero() {
             tokio::task::yield_now().await;
         }
@@ -985,7 +991,11 @@ async fn the_uploader_sweeps_on_its_cadence() {
     assert_eq!(turn_for(&mut up, 9 * MINUTE).await, 0, "within ten minutes");
     let head = {
         let refs = ObjectRefStore::new(fx.store.inner().clone());
-        refs.get(fx.vol, "head").await.expect("head").expect("a head").commit
+        refs.get(fx.vol, "head")
+            .await
+            .expect("head")
+            .expect("a head")
+            .commit
     };
     assert_eq!(up.publishing().progress("t"), Progress::Done(head));
     assert_eq!(turn_for(&mut up, 2 * MINUTE).await, 1, "the first");
@@ -1013,7 +1023,11 @@ async fn the_uploader_sweeps_on_its_cadence() {
     assert_eq!(turn_for(&mut up, 11 * MINUTE).await, 1);
     let head = {
         let refs = ObjectRefStore::new(fx.store.inner().clone());
-        refs.get(fx.vol, "head").await.expect("head").expect("a head").commit
+        refs.get(fx.vol, "head")
+            .await
+            .expect("head")
+            .expect("a head")
+            .commit
     };
     assert_eq!(retire(&mut up, "t", head).await, Retired::Retired);
     assert_ne!(

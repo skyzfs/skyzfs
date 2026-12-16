@@ -726,7 +726,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         margin_ms: u64,
         plants: crate::gc::GcPlants,
     ) -> Result<Option<skynbd_engine::sweep::SweepReport>, RemoteError> {
-        if !self.at_rest().await || margin_ms == 0 {
+        if !self.at_rest().await {
             return Ok(None);
         }
         let mut in_process = self.publishing.in_process_roots(plants);
