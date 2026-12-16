@@ -149,3 +149,28 @@ Unsure:
 
 - If T itself uploads slowly, T's child could carry a tail too. `window_first_cut_high` will show it, and the rule is revisited with that data.
 - 8 × vol is not shown at sizes other than 4 GiB, nor at other aging multiples. The largest baseline row's bucket at a window's opening (21.6 GiB) is 8.4 GiB under the 29.9 GiB trip.
+
+## 5. Step 7: the attempt rule (fixed before any step-7 run)
+
+**Why.** The review of #310 (https://github.com/skyzfs/skyzfs/pull/310#issuecomment-7760152984) found that every "store full" in #310's runs was a failed catch-up, not a bucket that filled at a steady rate. The two full jobs lost 29.06 and 29.34 GB of cuts (`lost_cut_bytes`), uploaded 6 and 4 cuts, and abandoned 27 and 32. A failed catch-up gives no window, never a skewed one. So the ratio a window gives can be trusted, but whether a row gets one is chance.
+
+In #310, 26.04 with autotrim off opened a window in 1 of 2 runs, and arm with autotrim on in 0 of 1. Before that, #303 had 1 of 3 for arm with autotrim on. The rule is fixed here so that the number of attempts is not chosen after seeing the results.
+
+**An attempt** is one record job: one image × one autotrim setting, from one dispatch of `skyzfs-eff-rig.yml`.
+
+- **Which attempts count.** Only attempts at one commit of the harness count: the head of the step-7 pull request. Each dispatch runs `images ["ubuntu-26.04","ubuntu-26.04-arm"]` with autotrim `both`, so each row (image × autotrim) gets one attempt per dispatch. Runs from before that head (#303, #310) are listed as history and are not counted, and so is the pull request's own run (26.04 only).
+- **How many.** Three dispatches, so three attempts per row. The count is fixed in advance and does not depend on outcomes: there are no extra dispatches to get a window, and none is skipped because a row already has one.
+- **What each attempt is.** Its outcome is read from its own `summary.md` and `results.tsv`:
+  - **opened:** exit 0 and `ratio_window` INFO. The window was measured. A store that fills after cK still counts here, with `ratio_seed` NOT MEASURED.
+  - **catch-up failed (store full):** exit 0 and NOT MEASURED (store full) before cK, with its `lost_cut_bytes`.
+  - **catch-up failed (bound):** exit 0 and NOT MEASURED, because the catch-up bound was hit.
+  - **rig error:** exit 2. It is listed, but it is not in the rate's count. If rig errors leave a row with fewer than three counted attempts, one more dispatch of that image is made, once.
+  - **verdict:** exit 1. Step 7 stops and the job goes to the lead. A verdict is never averaged away.
+- **What a row reports.** `eff_check.py attempts` produces it from the artifacts, never by hand:
+  - each attempt with its outcome, `ratio_window`, `tail_ratio`, c1's U / L and `lost_cut_bytes`;
+  - the **window-open rate**: opened / counted attempts;
+  - the **row's ratio**: the median `ratio_window` of its opened windows, with their count. A row with no window opened reads NOT MEASURED, with its rate.
+- **What it can claim.** A row's ratio holds only for runs that caught up. The rate says how often that happens; it is a figure, not a verdict. `RATIO_LIMIT` stays `None`. Three attempts measure neither runner noise nor the rate with any precision: 1 of 3 and 3 of 3 differ, 2 of 3 and 3 of 3 may not.
+- **Arm with autotrim on** keeps §4's answer: it is listed with its rate, and no number is given for it, even if one of its attempts opens a window.
+- **Without the proxy.** Step 7 also asks for a dispatch without the proxy (`proxy_cost_*`, M4.T0 plan §3). The recording has no such mode, and building one is not part of this rule. These rows are with the proxy, and `proxy_cost_*` stays open for the lead to schedule.
+- **The failed catch-up** is the uploader's behaviour on an aged image with no holes (M2.4e: "abandoned at the bound again and again"), not the harness's. It is an item of its own for the lead. The rule only counts it.
