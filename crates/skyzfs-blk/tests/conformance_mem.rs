@@ -113,6 +113,9 @@ const TESTED: &[&str] = &[
     "write_zeroes_hides_the_base",
     "discard_leaves_old_zeros_or_base",
     "discard_never_hits_later_writes",
+    "discard_and_writes_in_one_epoch",
+    "discard_across_flushes",
+    "discard_at_the_edges",
     "flushed_operations_survive_power_cut",
     "flush_covers_what_was_acknowledged_before_it",
     "flush_covers_an_earlier_instance",
@@ -249,6 +252,29 @@ fn discard_leaves_old_zeros_or_base() {
 #[test]
 fn discard_never_hits_later_writes() {
     passes("discard_never_hits_later_writes");
+}
+
+/// R6, R8: discards, writes and write-zeroes of the same blocks in one
+/// epoch, in each order: the last write wins, a last discard reads as
+/// R6 allows, after a flush and after a daemon loss (M4.2b).
+#[test]
+fn discard_and_writes_in_one_epoch() {
+    passes("discard_and_writes_in_one_epoch");
+}
+
+/// R6, R7, R9: a discard across map words alone in its epoch, writes
+/// into half of it in the next, a rewrite beyond a small copy bound,
+/// daemon losses and a power cut (M4.2b).
+#[test]
+fn discard_across_flushes() {
+    passes("discard_across_flushes");
+}
+
+/// R6: discards at the first and last blocks of the device and up to a
+/// map word's end, each with a write inside (M4.2b).
+#[test]
+fn discard_at_the_edges() {
+    passes("discard_at_the_edges");
 }
 
 /// R7, R10: every operation acknowledged before a completed flush was

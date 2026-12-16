@@ -173,6 +173,9 @@ const READ_YOUR_WRITES: &str = "read_your_writes";
 const WRITE_ZEROES: &str = "write_zeroes_hides_the_base";
 const DISCARD_LEAVES: &str = "discard_leaves_old_zeros_or_base";
 const DISCARD_LATER: &str = "discard_never_hits_later_writes";
+const DISCARD_ONE_EPOCH: &str = "discard_and_writes_in_one_epoch";
+const DISCARD_ACROSS: &str = "discard_across_flushes";
+const DISCARD_EDGES: &str = "discard_at_the_edges";
 const FLUSHED: &str = "flushed_operations_survive_power_cut";
 const FLUSH_COVERS: &str = "flush_covers_what_was_acknowledged_before_it";
 const FLUSH_EARLIER: &str = "flush_covers_an_earlier_instance";
@@ -226,6 +229,7 @@ const TABLE: [Without; 6] = [
             WRITE_ZEROES,
             DISCARD_LEAVES,
             DISCARD_LATER,
+            DISCARD_ACROSS,
             OVERLAPPING,
             REISSUE,
             REOPENED,
@@ -255,6 +259,9 @@ const TABLE: [Without; 6] = [
             READ_YOUR_WRITES,
             DISCARD_LEAVES,
             DISCARD_LATER,
+            DISCARD_ONE_EPOCH,
+            DISCARD_ACROSS,
+            DISCARD_EDGES,
             FLUSHED,
             EVERY_POINT,
             FIRST_REQUEST,
