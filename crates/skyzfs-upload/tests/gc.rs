@@ -618,6 +618,65 @@ async fn a_cache_volume_pins_its_base_before_its_first_sweep() {
     assert_eq!(row.as_deref().and_then(decode_basepin), Some(base));
 }
 
+/// §5: the base pin is removed once the volume is `complete` (after a
+/// `serve --hydrate` promotion, or a rebase that leaves it complete): its
+/// uploader, which pins no base, deletes a row it finds before its first
+/// sweep, and the sweep then collects what only the old base kept.
+/// Mutant: the row left (a stray pin for good, its base's closure never
+/// collected); the row of a `cache` volume deleted.
+#[tokio::test]
+async fn a_complete_volume_lets_its_base_pin_go_before_its_first_sweep() {
+    let fx = Fixture::new(422).await;
+    let refs = ObjectRefStore::new(fx.store.inner().clone());
+    refs.transact(
+        fx.vol,
+        vec![RefOp::MetaPut {
+            key: basepin_key(fx.vol),
+            value: encode_basepin(&c(9)),
+        }],
+    )
+    .await
+    .expect("a row left by the volume's days as `cache`");
+    let store = fx.start();
+    let mut up = fx.driver(store, 8);
+    cuts_only(&mut up).await;
+    touched(&fx).await;
+    let report = up
+        .sweep(&params(), &Open, 0, GcPlants::default())
+        .await
+        .expect("the sweep")
+        .expect("at rest");
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert_eq!(
+        refs.meta_get(fx.vol, &basepin_key(fx.vol))
+            .await
+            .expect("the row"),
+        None,
+        "a complete volume pins no base"
+    );
+    // A `cache` volume's row is its own to keep.
+    let fx = Fixture::cache(423).await;
+    let base = fx.base.expect("a base");
+    let store = fx.start();
+    let mut up: Up = skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(), 8);
+    cuts_only(&mut up).await;
+    touched(&fx).await;
+    up.sweep(&params(), &Open, 0, GcPlants::default())
+        .await
+        .expect("the sweep")
+        .expect("at rest");
+    up.sweep(&params(), &Open, 0, GcPlants::default())
+        .await
+        .expect("the second sweep")
+        .expect("at rest");
+    let refs = ObjectRefStore::new(fx.store.inner().clone());
+    let row = refs
+        .meta_get(fx.vol, &basepin_key(fx.vol))
+        .await
+        .expect("the row");
+    assert_eq!(row.as_deref().and_then(decode_basepin), Some(base));
+}
+
 // ---------------------------------------------------- a reader's pin
 
 type PinRefs = Arc<ObjectRefStore<Store>>;
