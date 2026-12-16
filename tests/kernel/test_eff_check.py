@@ -49,8 +49,15 @@ class Fx:
         self.map_override = {}
         self.facts_override = {}
         self.parent_override = {}
-        self.aged_group = 99      # the pool's last group at the aging's end: below c0's (100)
-        self.backlog = None       # the commits of the catch-up, oldest first (None: c0 alone)
+        self.aged_group = 99      # the pool's last group at the aging's end: below B's (100)
+        self.backlog = None       # the commits of the catch-up, oldest first (None: B alone)
+        # B, the first commit past G (hx(0), group 100), is made before the first commit asked for; the
+        # tail T, its child (the first commit asked for, group 101), is c0 (docs/skyzfs-m4-t0c-plan.md §1).
+        self.with_b = True
+        self.c0_index = 1
+        self.store = {'state': 'room', 'phase': 'after_ck', 'cause': 'none', 'fs_free': 80 << 30,
+                      'reserve': 5028970496, 'floor': 20 << 30, 'bucket': 1 << 30, 'cap': 32 << 30,
+                      'limit': 32 << 30, 'n507': 0, 'put_lines': 0, 'proxy_notes': 0}
         self.backlog_file = True
         # The window's opening: head's group past the aging's last (catchup.txt).
         self.catchup = {'state': 'opened', 'head_group': 100, 'aged_group': 99, 'seconds': 70, 'limit': 1800,
@@ -105,6 +112,9 @@ class Fx:
         self.commits[h] = parent
 
     def commit(self, i, segs=2, renew_between=False):
+        if self.with_b and not self.order and i != 0:
+            self.commit(0)                    # B, then a renewal, as base() does after each swap
+            self.renew()
         h = hx(i)
         parent = self.state['head'] if self.state else None
         for k in range(segs):
@@ -164,7 +174,7 @@ class Fx:
             for idx in range(len(chain) - 1, -1, -1):
                 p = chain[idx - 1] if idx else None
                 f.write(f"commit\t{chain[idx]}\t{p or 'none'}\t{idx + 100}\t1\n")
-        c0 = chain[0]
+        c0 = chain[self.c0_index]
         with open(os.path.join(d, 'c0.txt'), 'w') as f:
             f.write(c0 + '\n')
         with open(os.path.join(d, 'k.txt'), 'w') as f:
@@ -188,7 +198,8 @@ class Fx:
             facts = {'commit': h, 'size': 4 << 30, 'data_vdev': 0, 'log_vdev': 1, 'l': mapb // 2,
                      'alloc': 3 << 30, 'map': mapb, 'map_data': mapb, 'label': 0, 'ganged': 0, 'bps': 100,
                      'dvas': 120, 'dvas_nonzil': 110, 'log_vdev_dvas': 4, 'leaks_data': 0, 'leaks_log': 0,
-                     'zdb_rc': 0, 'zdb_verdict': '', 'from_bucket': True, 'verified': idx in (1, k),
+                     'zdb_rc': 0, 'zdb_verdict': '', 'from_bucket': True,
+                     'verified': idx in (self.c0_index + 1, self.c0_index + k),
                      'vdev_clause': True, 'vdev_clause_bad': None, 'ctl_logvdev_caught': True,
                      'verify': {'copies': 110, 'bad': 0, 'first_bad': None}, 'ctl_offset': {'copies': 110, 'bad': 97}}
             facts.update(self.facts_override.get(h, {}))
@@ -213,6 +224,9 @@ class Fx:
         if self.catchup is not None:
             with open(os.path.join(d, 'catchup.txt'), 'w') as f:
                 f.write(''.join(f'{a}\t{b}\n' for a, b in self.catchup.items()))
+        if self.store is not None:
+            with open(os.path.join(d, 'store.txt'), 'w') as f:
+                f.write(''.join(f'{a}\t{b}\n' for a, b in self.store.items()))
         if self.backlog_file:
             with open(os.path.join(d, 'backlog.txt'), 'w') as f:
                 f.write(f'aged_group\t{self.aged_group}\n')
@@ -287,7 +301,8 @@ def verdicts(rows):
 
 PINS = ('u_segments_match', 'u_listing_match', 'u_total_match', 'map_rules_agree', 'map_within_segments',
         'l_within_map', 'u_one_swap_per_commit', 'l_offsets_verified', 'refs_chain', 'window_same_cuts',
-        'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup', 'catchup_bound_hit')
+        'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup', 'catchup_bound_hit',
+        'window_clear_of_catchup', 'store_room')
 CONTROLS = ('ctl_miscount', 'ctl_oldmap', 'ctl_whole', 'ctl_shift', 'ctl_renewal_in_cut', 'ctl_offset',
             'ctl_logvdev')
 
@@ -948,7 +963,7 @@ class TestPlantedPins(unittest.TestCase):
     def test_window_after_catchup(self):
         # c0 not past the aging's last group: the window would hold the backlog.
         fx = base()
-        fx.aged_group = 100
+        fx.aged_group = 101
         self.fails(fx, 'window_after_catchup')
 
     def test_u_lost_attributed_the_abort_is_at_half_the_body(self):
@@ -1191,6 +1206,316 @@ class TestPieces(unittest.TestCase):
                 b'<Contents><Key>a/b</Key><Size>12</Size></Contents><Contents><Key>c</Key><Size>0</Size>'
                 b'</Contents></ListBucketResult>')
         self.assertEqual(eff_check.listing_from_xml([page]), [('a/b', 12), ('c', 0)])
+
+
+PER = 2 * SEG_LEN + 4096 + 500 + 300          # one fixture commit's U: two segments, a node, the commit, its swap
+L_FX = (2 * SEG_LEN - 4096) // 2              # one fixture commit's L (facts: half its map)
+
+
+def judge_dir(fx, k=3, extra=None):
+    """eff_check.py judge on the fixture's files -> (exit code, rows by name, summary). extra(d) adds files."""
+    d = fx.write(k)
+    try:
+        if extra:
+            extra(d)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = eff_check.main(['judge', d])
+        rows = {ln[0]: ln for ln in read_rows(os.path.join(d, 'results.tsv'))}
+        with open(os.path.join(d, 'summary.md')) as f:
+            return code, rows, f.read()
+    finally:
+        shutil.rmtree(d)
+
+
+class TestWindowRule(unittest.TestCase):
+    """docs/skyzfs-m4-t0c-plan.md §1: the window starts one commit after the catch-up."""
+
+    def test_c0_is_the_tail_and_the_pins_pass(self):
+        rows, _, code, _ = run_fx(base())
+        self.assertEqual(rows['window_clear_of_catchup'][1], 'PASS', rows['window_clear_of_catchup'])
+        self.assertEqual(rows['window_after_catchup'][1], 'PASS')
+        self.assertEqual(code, 0)
+
+    def test_a_window_that_includes_the_tail_fails_window_clear_of_catchup(self):
+        # G is 100: the fixture's c0 (group 101) is then the first commit past G, today's rule; its child,
+        # the window's c1, is the tail.
+        fx = base()
+        fx.aged_group = 100
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(rows['window_clear_of_catchup'][1], 'FAIL', rows['window_clear_of_catchup'])
+        self.assertEqual(rows['window_after_catchup'][1], 'PASS')     # caught by its own pin only
+        self.assertEqual(code, 1)
+
+    def test_a_c0_with_no_parent_fails_window_clear_of_catchup(self):
+        fx = base()
+        fx.c0_index = 0                       # c0 = B, the first commit of the chain
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(rows['window_clear_of_catchup'][1], 'FAIL', rows['window_clear_of_catchup'])
+        self.assertEqual(code, 1)
+
+    def test_a_window_that_skips_two_commits_fails_window_clear_of_catchup(self):
+        fx = base(k=4)
+        fx.c0_index = 2                       # c0 = T's child
+        rows, _, code, _ = run_fx(fx, k=3)
+        self.assertEqual(rows['window_clear_of_catchup'][1], 'FAIL', rows['window_clear_of_catchup'])
+        self.assertEqual(rows['window_after_catchup'][1], 'PASS')
+        self.assertEqual(code, 1)
+
+    def test_the_tails_lines_are_exact_and_outside_the_window(self):
+        fx = base()
+        fx.facts_override[hx(1)] = {'l': 10000}          # the tail's L differs from the window's cuts'
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(int(rows['tail_u'][2]), PER)
+        self.assertEqual(int(rows['tail_l'][2]), 10000)
+        self.assertEqual(int(rows['tail_map'][2]), 2 * SEG_LEN - 4096)
+        self.assertEqual(rows['tail_groups'][2], '101 .. 101')
+        self.assertEqual(rows['tail_ratio'][2], f'{PER / 10000:.3f}')
+        self.assertEqual(int(rows['u_total'][2]), 3 * PER)                # the tail is never in U
+        self.assertEqual(int(rows['l_total'][2]), 3 * L_FX)
+        self.assertEqual(rows['ratio_window'][2], f'{3 * PER / (3 * L_FX):.3f}')
+        self.assertEqual(code, 0)
+
+    def test_the_window_first_cuts_are_printed(self):
+        fx = base()
+        fx.facts_override[hx(3)] = {'l': 50000}
+        rows, _, _, _ = run_fx(fx)
+        self.assertEqual(rows['window_first_cuts'][2],
+                         f'c1 {PER / L_FX:.3f}, c2 {PER / 50000:.3f}, c3 {PER / L_FX:.3f}')
+
+    def test_a_first_cut_above_1_10_is_flagged_and_at_1_10_is_not(self):
+        # c1's U made a multiple of 11 (a 3-byte PUT more), so that U / L is exactly 1.10 at L = 10 U / 11.
+        extra = (11 - PER % 11) % 11
+
+        def more(fx, i):
+            if i == 2:
+                fx.req('PUT', f'{P}node/extra', extra)
+        u = PER + extra
+        at = 10 * u // 11
+        fx = base(between=more)
+        fx.facts_override[hx(2)] = {'l': at}
+        rows, _, code, _ = run_fx(fx)
+        self.assertNotIn('window_first_cut_high', rows)
+        self.assertEqual(code, 0)
+        fx = base(between=more)
+        fx.facts_override[hx(2)] = {'l': at - 1}
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(rows['window_first_cut_high'][1], 'INFO')
+        self.assertEqual(rows['window_first_cut_high'][2], f'{u / (at - 1):.3f}')
+        self.assertIn(hx(2)[:16], rows['window_first_cut_high'][3])
+        self.assertEqual(code, 0)                                          # not a failure
+
+
+def seed_none(reason):
+    def add(d):
+        with open(os.path.join(d, 'seed.txt'), 'w') as f:
+            f.write(f'none {reason}\n')
+    return add
+
+
+class TestStoreRoom(unittest.TestCase):
+    """docs/skyzfs-m4-t0c-plan.md §2: store_room in a run whose window was read."""
+
+    def test_room_passes(self):
+        rows, _, code, _ = run_fx(base())
+        self.assertEqual(rows['store_room'][1], 'PASS', rows['store_room'])
+        self.assertEqual(code, 0)
+
+    def test_a_507_before_cks_swap_with_store_txt_at_room_fails(self):
+        def refused(fx, i):
+            if i == 3:
+                fx.req('PUT', f'{P}seg/SX507', 5000, outcome='refused', status='507')
+        rows, _, code, _ = run_fx(base(between=refused))
+        self.assertEqual(rows['store_room'][1], 'FAIL', rows['store_room'])
+        self.assertEqual(code, 1)
+
+    def test_a_full_store_before_ck_with_the_window_read_fails(self):
+        fx = base()
+        fx.store.update(state='full', phase='window', cause='cap')
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(rows['store_room'][1], 'FAIL', rows['store_room'])
+        self.assertEqual(code, 1)
+
+    def test_a_cap_after_ck_gives_up_the_seed_and_measures_the_window(self):
+        fx = base()
+        fx.store.update(state='full', phase='after_ck', cause='cap')
+        code, rows, _ = judge_dir(fx, extra=seed_none('store full: the bucket would pass the cap'))
+        self.assertEqual(rows['store_room'][1], 'PASS', rows['store_room'])
+        self.assertEqual(rows['ratio_seed'][1], 'NOT MEASURED')
+        self.assertIn('store full', rows['ratio_seed'][3])
+        self.assertEqual(rows['ratio_window'][1], 'INFO')
+        self.assertEqual(code, 0)
+
+    def test_a_507_after_ck_leaves_the_window_measured(self):
+        fx = base()
+        fx.req('PUT', f'{P}seg/SSEED', 8000, outcome='refused', status='507')     # in the seed
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(rows['store_room'][1], 'PASS', rows['store_room'])
+        self.assertEqual(rows['u_lost_attributed'][1], 'PASS', rows['u_lost_attributed'])
+        self.assertEqual(rows['ratio_seed'][1], 'NOT MEASURED')
+        self.assertIn('store full', rows['ratio_seed'][3])
+        self.assertEqual(rows['ratio_window'][1], 'INFO')
+        self.assertEqual(code, 0)
+
+    def test_no_store_txt_is_the_rigs_error(self):
+        fx = base()
+        fx.store = None
+        code, _, _ = judge_dir(fx)
+        self.assertEqual(code, 2)
+
+    def test_a_full_store_with_no_cause_is_the_rigs_error(self):
+        fx = base()
+        fx.store.update(state='full')
+        code, _, summary = judge_dir(fx)
+        self.assertEqual(code, 2)
+        self.assertIn('store.txt', summary)
+
+
+def store_fx(**over):
+    """A run stopped by a full store in the window wait (catchup.txt at `opened`): the cap tripped."""
+    fx = base(lost=False)
+    notes = over.pop('notes', [])
+    fx.store.update(state='full', phase='window', cause='cap', bucket=30 << 30,
+                    limit=(32 << 30) - (2 << 30) - (64 << 20), put_lines=len(fx.lines), proxy_notes=len(notes))
+    fx.store.update(over.pop('store', {}))
+    fx.catchup.update(over.pop('catchup', {}))
+    fx.hit_status = {'cuts': 300, 'uploaded': 30, 'cuts_replaced': 260, 'cuts_abandoned': 10,
+                     'upload_cuts_lost': 10, 'upload_errors': 0, 'upload_state': 'reading'}
+    fx.hit_status.update(over.pop('status', {}))
+    fx.hit_notes = notes
+    return fx
+
+
+def stop_files(fx):
+    def add(d):
+        with open(os.path.join(d, 'status-close.txt'), 'w') as f:
+            f.write(''.join(f'{a} {b}\n' for a, b in fx.hit_status.items() if b is not None))
+        with open(os.path.join(d, 'put-count.log'), 'w') as f:
+            f.write(''.join(f'{n}\t{t}\n' for n, t in fx.hit_notes))
+    return add
+
+
+def judge_store(fx):
+    d = fx.write(3)
+    try:
+        stop_files(fx)(d)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = eff_check.main(['judge', d])
+        rows = {}
+        if os.path.exists(os.path.join(d, 'results.tsv')):
+            rows = {ln[0]: ln for ln in read_rows(os.path.join(d, 'results.tsv'))}
+        with open(os.path.join(d, 'summary.md')) as f:
+            return code, rows, f.read()
+    finally:
+        shutil.rmtree(d)
+
+
+def store_now(fx):
+    """`eff_check.py store DIR` at the stop: no total line yet."""
+    d = fx.write(3)
+    try:
+        with open(os.path.join(d, 'put-log.tsv')) as f:
+            lines = [ln for ln in f if not ln.startswith('total')]
+        with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
+            f.write(''.join(lines))
+        stop_files(fx)(d)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = eff_check.main(['store', d])
+        summary = ''
+        if os.path.exists(os.path.join(d, 'summary.md')):
+            with open(os.path.join(d, 'summary.md')) as f:
+                summary = f.read()
+        return code, out.getvalue(), summary
+    finally:
+        shutil.rmtree(d)
+
+
+class TestStoreFull(unittest.TestCase):
+    """docs/skyzfs-m4-t0c-plan.md §2: NOT MEASURED (store full), a cause of its own."""
+
+    def test_the_cap_before_ck_alone_is_not_measured_and_exit_0(self):
+        code, rows, summary = judge_store(store_fx())
+        self.assertEqual(code, 0)
+        self.assertEqual(rows['store_room'][1], 'NOT MEASURED')
+        self.assertEqual(rows['ratio_window'][1], 'NOT MEASURED')
+        self.assertIn('store full: cap in the window', rows['ratio_window'][3])
+        self.assertEqual((rows['u_total_match'][1], rows['refs_chain'][1]), ('PASS', 'PASS'))
+        self.assertEqual(rows['catchup_bound_hit'][1], 'PASS')
+        self.assertEqual(rows['window_clear_of_catchup'][1], 'NOT MEASURED')
+        self.assertIn('NOT MEASURED (store full)', summary)
+        self.assertNotIn('| FAIL |', summary)
+
+    def test_the_floor_alone_is_not_measured_and_exit_0(self):
+        code, rows, _ = judge_store(store_fx(store={'cause': 'floor', 'fs_free': 1 << 30, 'bucket': 20 << 30}))
+        self.assertEqual(code, 0)
+        self.assertIn('store full: floor in the window', rows['store_room'][3])
+
+    def test_a_store_full_in_the_catch_up_is_read(self):
+        fx = store_fx(store={'phase': 'catchup'})
+        fx.catchup.update(state='store_full', head_group=95, aged_group=99, seconds=600)
+        code, rows, _ = judge_store(fx)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows['catchup_bound_hit'][1], 'NOT MEASURED')
+        self.assertEqual(rows['store_room'][1], 'NOT MEASURED')
+
+    def test_a_full_store_with_u_total_disagreeing_is_exit_1(self):
+        fx = store_fx()
+        fx.total_delta = 1
+        code, rows, _ = judge_store(fx)
+        self.assertEqual(rows['u_total_match'][1], 'FAIL')
+        self.assertEqual(code, 1)
+
+    def test_a_full_store_with_the_refs_chain_broken_is_exit_1(self):
+        fx = store_fx()
+        oks = [r for r in fx.lines if r['key'] == REFS and r['method'] == 'PUT' and r['outcome'] == 'ok']
+        oks[3]['if_match'] = '"0123456789abcdef0123456789abcdef"'
+        code, rows, _ = judge_store(fx)
+        self.assertEqual(rows['refs_chain'][1], 'FAIL')
+        self.assertEqual(code, 1)
+
+    def test_507s_before_ck_with_upload_errors_all_507_are_the_store_and_exit_0(self):
+        fx = store_fx(store={'cause': '507', 'n507': 1},
+                      status={'upload_errors': 7, 'upload_state': 'backoff',
+                              'upload_last_error': 'object storage: store: backend error: put: service error'})
+        seg = next(r for r in fx.lines if '/seg/' in r['key'])
+        seg['outcome'], seg['status'] = 'refused', '507'
+        code, rows, _ = judge_store(fx)
+        self.assertEqual(code, 0, rows)
+        self.assertIn('refused PUTs by status: 507 x1', rows['store_room'][3])
+
+    def test_a_refusal_other_than_507_is_the_rigs_error(self):
+        fx = store_fx(status={'upload_errors': 2})
+        seg = next(r for r in fx.lines if '/seg/' in r['key'])
+        seg['outcome'], seg['status'] = 'refused', '500'
+        code, _, summary = judge_store(fx)
+        self.assertEqual(code, 2)
+        self.assertIn('store full, with refused PUTs other than 507: 500', summary)
+
+    def test_upload_errors_with_no_507_are_the_rigs_error(self):
+        code, _, summary = judge_store(store_fx(status={'upload_errors': 3}))
+        self.assertEqual(code, 2)
+        self.assertIn('store full, with upload errors', summary)
+
+    def test_a_proxy_fault_or_a_missing_counter_is_the_rigs_error(self):
+        code, _, summary = judge_store(store_fx(notes=[(5, 'seq 40: aborted in the answer')]))
+        self.assertEqual(code, 2)
+        self.assertIn('store full, with proxy faults', summary)
+        code, _, summary = judge_store(store_fx(status={'uploaded': None}))
+        self.assertEqual(code, 2)
+        self.assertIn('store full, with counters missing: uploaded', summary)
+
+    def test_store_at_the_stop_goes_on_when_the_store_is_the_only_cause(self):
+        code, said, summary = store_now(store_fx())
+        self.assertEqual(code, 0)
+        self.assertIn('store full: cap in the window', said)
+        self.assertEqual(summary, '')
+
+    def test_store_at_the_stop_ends_at_once_on_another_cause(self):
+        code, said, summary = store_now(store_fx(status={'upload_errors': 3}))
+        self.assertEqual(code, 2)
+        for text in (said, summary):
+            self.assertIn('store full, with upload errors', text)
+            self.assertIn('upload_errors 3', text)
 
 
 if __name__ == '__main__':

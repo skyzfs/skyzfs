@@ -14,11 +14,20 @@ is() { # name got want
 rc_of() { local rc=0; env "$@" bash "$SCRIPT" --check "$T/out" > /dev/null 2>&1 || rc=$?; echo "$rc"; }
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-G=$((1 << 30))
+G=$((1 << 30)); M=$((1 << 20))
+# zfs_dirty_data_max for the disk rule: 3 x it is 5028000003, not a whole
+# number of 4 MiB regions; the daemon's floor() rounds it up to 5028970496
+# (1199 regions, ubuntu-26.04's reserve in the runs).
+export EFF_TEST_DIRTY_MAX=1676000001
+R=5028970496
 
-# The disk rule: vol x (0.7 + multiple) + 1 GiB, 2 x vol, 4 GiB.
-is "need at 4 GiB and 2x is about 24 GiB" "$(bash "$SCRIPT" --need 4 2)" $((4 * G * 27 / 10 + G + 8 * G + 4 * G))
-is "need at 1 GiB and 2x" "$(bash "$SCRIPT" --need 1 2)" $((G * 27 / 10 + G + 2 * G + 4 * G))
+# The disk rule (docs/skyzfs-m4-t0c-plan.md §2): vol + 8 x vol + (vol +
+# 256 MiB) + R + 4 GiB.
+is "need at 4 GiB and 2x: 4 + 32 + 4.25 GiB + R + 4" "$(bash "$SCRIPT" --need 4 2)" $((44 * G + 256 * M + R))
+is "need at 1 GiB and 2x" "$(bash "$SCRIPT" --need 1 2)" $((14 * G + 256 * M + R))
+is "need: R rounded up to whole 4 MiB regions" "$(( ($(bash "$SCRIPT" --need 4 2) - 44 * G - 256 * M) % (4 * M) ))" 0
+rc=0; bash "$SCRIPT" --need 4 3 > /dev/null 2>&1 || rc=$?
+is "need: an aging multiple other than 2 is refused" "$rc" 2
 need4=$(bash "$SCRIPT" --need 4 2)
 need2=$(bash "$SCRIPT" --need 2 2)
 is "fits: exactly the need of 4 GiB" "$(bash "$SCRIPT" --fits "$need4")" 4
@@ -40,6 +49,7 @@ is "check: the volume's path under a new WORK in EFF_WORK" "$ok" yes
 is "check: the new WORK is empty" "$(find "${vol%/vol}" -mindepth 1 | wc -l)" 0
 is "check: what was in EFF_WORK stays" "$(cat "$T/w/earlier-run/sentinel")" keep
 is "check: the disk lines kept" "$(grep -c -e "^disk_base $T/w " -e "^work ${vol%/vol}\$" "$T/out/disk.txt")" 2
+is "check: the disk lines name the reserve" "$(grep -c " reserve $R\$" "$T/out/disk.txt")" 1
 is "no rm -rf of a work directory" "$(grep -cE 'rm -rf "\$\{?(WORK|BASE)' "$SCRIPT")" 0
 
 # The orphan lookup takes every commit object PUT ok in the run, before
@@ -53,6 +63,42 @@ printf '%s\n' "1	5	6	PUT	skynbd/v1/V/commit/aa11	500	500	600	200	ok	-	-" \
     "total	4	0	0	0" > "$T/put-log.tsv"
 is "commit_puts: every ok commit PUT, none other" "$(commit_puts "$T/put-log.tsv" | tr '\n' ' ')" "aa11 cc33 "
 is "check: 2 GiB at its need" "$(rc_of EFF_WORK="$T/w" EFF_VOL_GIB=2 EFF_TEST_AVAIL="$need2")" 0
+is "check: aging multiple 3 is the rig's error" "$(rc_of EFF_WORK="$T/w" EFF_AGING_MULT=3 EFF_TEST_AVAIL=$((need4 * 2)))" 2
+probe=$(env -u EFF_TEST_DIRTY_MAX bash "$SCRIPT" --probe 2> /dev/null | grep -c '^fits_vol_gib [0-9]')
+is "probe: a size with no zfs module (the reserve estimated)" "$probe" 1
+
+# The store's room at a poll (docs/skyzfs-m4-t0c-plan.md §2), at vol 4:
+# C = 32 GiB, W = 2 GiB + 64 MiB (C - W = 29.94 GiB), RB = 4.25 GiB.
+store_of() { # PHASE BUCKET FREE [N507 [RESERVE [PENDING]]] -> "STATUS STATE CAUSE"
+    local d=$T/st rc=0
+    rm -rf "$d"; mkdir -p "$d"
+    printf '1\t1\t2\tPUT\tskynbd/v1/V/seg/A\t%s\t%s\t0\t200\tok\t-\t-\n' "$2" "$2" > "$d/put-log.tsv"
+    for _ in $(seq 1 "${4:-0}"); do printf '2\t3\t4\tPUT\tskynbd/v1/V/seg/B\t9\t9\t0\t507\trefused\t-\t-\n' >> "$d/put-log.tsv"; done
+    printf 'cuts 3\ncache_reserve %s\ncache_fs_free %s\n' "${5:-$R}" "$3" > "$d/status"
+    EFF_TEST_STATUS=$d/status EFF_TEST_PENDING=${6:-0} bash "$SCRIPT" --store "$1" "$d" > /dev/null 2>&1 || rc=$?
+    echo "$rc $(sed -n 's/^state\t//p; s/^cause\t//p' "$d/store.txt" 2>/dev/null | paste -sd ' ')"
+}
+F=$((80 * G))
+is "store: room in the window" "$(store_of window $((20 * G)) $F)" "0 room none"
+# The seed is not held back before cK (a plant that reserves it trips here).
+is "store: 25 GiB before cK is room" "$(store_of window $((25 * G)) $F)" "0 room none"
+is "store: past C - W before cK is full (cap)" "$(store_of window $((30 * G)) $F)" "1 full cap"
+is "store: past C - W during the catch-up is full (cap)" "$(store_of catchup $((30 * G)) $F)" "1 full cap"
+is "store: within C after cK is room" "$(store_of after_ck $((30 * G)) $F)" "0 room none"
+is "store: past C after cK is full (cap)" "$(store_of after_ck $((32 * G + 1)) $F)" "1 full cap"
+is "store: the seed's allowance counted before the seed" "$(store_of after_ck $((27 * G)) $F 0 "$R" $((6 * G)))" "1 full cap"
+# The floor at a bucket of 20 GiB: R + 4.25 GiB + 12 GiB + 4 GiB.
+floor=$((R + 4 * G + 256 * M + 12 * G + 4 * G))
+is "store: at the floor is room" "$(store_of window $((20 * G)) "$floor")" "0 room none"
+is "store: under the floor is full (floor)" "$(store_of window $((20 * G)) $((floor - 1)))" "1 full floor"
+is "store: a 507 before cK is full" "$(store_of window $((20 * G)) $F 1)" "1 full 507"
+is "store: a 507 after cK leaves room (ratio_seed says it)" "$(store_of after_ck $((20 * G)) $F 1)" "0 room none"
+is "store: cache_reserve 0 is the rig's error" "$(store_of window $((20 * G)) $F 0 0 | cut -d' ' -f1)" 2
+is "store: a cache_reserve other than R is the rig's error" \
+    "$(store_of window $((20 * G)) $F 0 $((R + 4 * M)) | cut -d' ' -f1)" 2
+store_of window $((20 * G)) $F 2 > /dev/null
+is "store: store.txt has every key the judge reads" \
+    "$(cut -f1 "$T/st/store.txt" | paste -sd ' ')" "state phase cause fs_free reserve floor bucket cap limit n507 put_lines proxy_notes"
 
 # The arguments: each out of its range is a usage error, 64.
 for bad in EFF_K=0 EFF_K=x EFF_RATE_MIB=0 EFF_SNAP_S=-1 EFF_VOL_GIB=3 EFF_VOL_GIB=128 EFF_AUTOTRIM=yes \
@@ -104,11 +150,12 @@ is "the catch-up bound is recorded as bound_hit" "$(grep -c '^    catchup_txt bo
 # an opening recorded past the limit (which pin_catchup FAILs). Here the
 # limit is 4 s, each poll takes 2 s and the second poll sees head past G.
 loop=$(sed -n '/^t_wait=\$SECONDS$/,/^done$/p; /^catchup_txt() {/,/^}/p' "$SCRIPT")
-# shellcheck disable=SC2034,SC2329 # read by the loop that eval runs
+# shellcheck disable=SC2034,SC2329,SC2030,SC2031 # read by the loop that eval runs
 ct_of() (
     AGED_GROUP=10 CATCHUP_LIMIT_S=4 WORK=$T/ct OUT=$T/ct C0="" n=0
     mkdir -p "$OUT" && : > "$OUT/put-log.tsv"
     log_now() { sleep 2; n=$((n + 1)); printf 'x\tc%s\tp\t%s\n' "$n" $((n > 1 ? 11 : 9)) > "$WORK/log-now.tsv"; }
+    store_check() { return 0; }
     eval "$loop"
     catchup_txt "$([ -n "$C0" ] && echo opened || echo bound_hit)"
     sed -n 's/^state\t//p; s/^seconds\t//p' "$OUT/catchup.txt" | paste -sd ' '
@@ -117,9 +164,51 @@ read -r ct_state ct_s <<< "$(ct_of)"
 if [ "$ct_state" = bound_hit ]; then ct=$([ "$ct_s" -ge 4 ] && echo ok || echo "bound at $ct_s s")
 else ct=$([ "$ct_s" -lt 4 ] && echo ok || echo "$ct_state at $ct_s s, past the limit"); fi
 is "the catch-up wait: an opening within the limit, a bound at or past it" "$ct" ok
-is "the bound runs the judge" "$(sed -n '/^    catchup_txt bound_hit$/,/^fi$/p' "$SCRIPT" | grep -c 'eff_check.py" judge')" 1
+is "the bound stops and runs the judge" "$(sed -n '/^    catchup_txt bound_hit$/,/^fi$/p' "$SCRIPT" | grep -c '^    stop_and_judge ')" 1
+is "stop_and_judge runs the judge" "$(sed -n '/^stop_and_judge() {/,/^}/p' "$SCRIPT" | grep -c 'eff_check.py" judge')" 1
 is "the bound's cause is read before the load stops" \
-    "$(sed -n '/^    catchup_txt bound_hit$/,/^    stop_load$/p' "$SCRIPT" | grep -c 'eff_check.py" bound "\$OUT"')" 1
+    "$(sed -n '/^    catchup_txt bound_hit$/,/^    stop_and_judge /p' "$SCRIPT" | grep -c 'eff_check.py" bound "\$OUT"')" 1
+is "a full store's cause is read before the load stops" \
+    "$(sed -n '/^store_full() {/,/^}/p' "$SCRIPT" | sed -n '/eff_check.py" store "\$OUT"/,/stop_and_judge/p' | grep -c stop_and_judge)" 1
+is "a full store in the catch-up is recorded" "$(sed -n '/^store_full() {/,/^}/p' "$SCRIPT" | grep -c 'catchup_txt store_full')" 1
+is "the catch-up wait checks the store at every poll" \
+    "$(sed -n '/^t_wait=\$SECONDS$/,/^done$/p' "$SCRIPT" | grep -c '^    store_check catchup || store_full catchup$')" 1
+is "the window wait checks the store at every poll" \
+    "$(sed -n '/^B=\$(tail -n 1/,/^done$/p' "$SCRIPT" | grep -c '^    store_check window || store_full window$')" 1
+is "the store is checked once more when cK has swapped" "$(grep -c '^store_check window || store_full window$' "$SCRIPT")" 1
+is "the seed's wait checks the store" "$(grep -c 'if ! store_check after_ck; then' "$SCRIPT")" 1
+is "the seed is given up when it would pass the cap" "$(grep -c 'store_check after_ck "\$SEED_ALLOW"' "$SCRIPT")" 1
+is "the tail is read back" "$(grep -c '^one_commit "\${CS\[0\]}" plain$' "$SCRIPT")" 1
+
+# The window (docs/skyzfs-m4-t0c-plan.md §1): c0 is T, B's child, and
+# the window is the K commits above it; the wait is bounded by the clock
+# (the 900-poll count it had before).
+is "window: the wait's limit is 1800 s" "$(grep -c '^WINDOW_LIMIT_S=1800$' "$SCRIPT")" 1
+wloop=$(sed -n '/^B=\$(tail -n 1/,/^done$/p' "$SCRIPT" | grep -v '^WINDOW_LIMIT_S=1800$')
+# shellcheck disable=SC2034,SC2329,SC2030,SC2031 # read by the loop that eval runs
+win_of() ( # LIMIT LOGS...: each poll's log (head first), then "C0 ABOVE c0.txt ELAPSED"
+    WORK=$T/win OUT=$T/win K=2 WINDOW_LIMIT_S=$1 n=0; shift
+    rm -rf "$WORK"; mkdir -p "$WORK"; printf 'a\nb\n' > "$WORK/backlog.list"
+    logs=("$@")
+    # A loop with no clock would never end: the 20th poll ends the fixture.
+    log_now() { [ "$n" -lt 20 ] || { echo "none none none no-clock"; exit 0; }
+        local i=$((n < ${#logs[@]} ? n : ${#logs[@]} - 1)); printf '%b' "${logs[$i]}" > "$WORK/log-now.tsv"; n=$((n + 1)); }
+    store_check() { return 0; }
+    status() { :; }
+    sleep() { command sleep 1; }
+    t0=$SECONDS
+    eval "$wloop"
+    echo "${C0:-none} ${above:-none} $(cat "$OUT/c0.txt" 2>/dev/null || echo none) $((SECONDS - t0))"
+)
+l1='commit\tb\ta\t100\t1\n'
+l2='commit\tt\tb\t101\t1\ncommit\tb\ta\t100\t1\n'
+l3='commit\td\tc\t103\t1\ncommit\tc\tt\t102\t1\ncommit\tt\tb\t101\t1\ncommit\tb\ta\t100\t1\n'
+read -r w_c0 w_above w_file _ <<< "$(win_of 60 "$l1" "$l2" "$l3")"
+is "window: c0 is B's child, the tail" "$w_c0" t
+is "window: K commits above the tail" "$w_above" 2
+is "window: c0.txt names the tail" "$w_file" t
+read -r w_c0 w_above _ w_s <<< "$(win_of 3 "$l1" "$l2")"
+is "window: the wait ends by the clock" "$([ "$w_above" = 0 ] && [ "$w_s" -ge 3 ] && [ "$w_s" -le 6 ] && echo ok || echo "above $w_above after $w_s s")" ok
 is "the exit trap waits on nothing without a bound" \
     "$(sed -n '/^cleanup() {/,/^}/p' "$SCRIPT" | grep -cE '(^|[^_])wait "')" 0
 is "the bound is not the rig's error" "$(grep -c "rig_error \"head's group did not pass" "$SCRIPT")" 0

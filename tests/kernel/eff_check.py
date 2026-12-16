@@ -6,6 +6,7 @@
     eff_check.py listing PAGE.xml...                ListObjectsV2 pages -> KEY<TAB>SIZE lines
     eff_check.py window DIR                         c0, then the window's commits, one a line
     eff_check.py bound DIR                          at the catch-up bound: 0 when it is the only cause, else 2
+    eff_check.py store DIR                          at a full store: 0 when it is the only cause, else 2
 
 What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 
@@ -16,10 +17,13 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
 - commits.tsv: for every commit object PUT `ok`, the first line of
   `skyzfs-nodeb log --from HEX` (`commit HEX PARENT GROUP EPOCH`), or
   `unreadable HEX`: a commit's parent read from its own object.
-- c0.txt: head's commit when the window opened. k.txt: K. log.tsv:
+- c0.txt: the window's c0, T, the tail: the child of B, the first commit
+  on head's chain whose group is past G (docs/skyzfs-m4-t0c-plan.md §1).
+  k.txt: K. log.tsv:
   `skyzfs-nodeb log` once the run was drained (head down).
 - map/HEX.tsv and map/HEX.rc: `skyzfs-nodeb map --commit HEX`, for the
-  window's commits, the one below them and the backlog's commits.
+  window's commits, the tail (c0, read back too) and the backlog's
+  commits.
 - get/HEX.txt and get/HEX.rc, zdbc/HEX.txt, zdb/HEX.txt and zdb/HEX.rc:
   the copy read back by hash, `zdb -C` and `zdb -bbbbb` on it. The
   subcommand `commit` reads them with the image, before the image is
@@ -34,10 +38,19 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
   moment. With `bound_hit` the judge reads only the PUT log, the refs
   key, the status at the bound (status-close.txt), put-count.log and
   info.tsv: NOT MEASURED and exit 0 when the bound is the only cause.
+  `store_full`: the store filled before head's group passed G.
+- store.txt: KEY VALUE lines, the store's room at the last check
+  (docs/skyzfs-m4-t0c-plan.md §2): `state` (`room` or `full`), `phase`
+  (`catchup`, `window` or `after_ck`), `cause` (`none`, `cap`, `floor`
+  or `507`), `fs_free` and `reserve` (`skyzfsd status`'s cache_fs_free
+  and cache_reserve), `floor`, `bucket` (the ok PUTs' offered bytes),
+  `cap`, `limit`, `n507`, and `put_lines` and `proxy_notes` then. A
+  full store before cK is NOT MEASURED (store full), read as the bound
+  is; after cK only the seed is given up.
 - backlog.txt: `aged_group G` (the pool's last group when the aging
   ended), then `backlog HEX` for each commit of the catch-up, oldest
   first: above head at the aging's end, up to the first whose group is
-  past G. The window opens at or after that one (c0).
+  past G (B). The tail T is B's child and the window's c0.
 - lost-phase.txt: present when the ctl_lost phase ran. seed.txt: `seed HEX`,
   the first commit of a new cut state on the aged image, or `none REASON`.
 - info.tsv: NAME VALUE [NOTE] lines the recording measured (param_*,
@@ -562,10 +575,15 @@ def pin_zdb(run, window):
 
 CATCHUP_KEYS = ('state', 'head_group', 'aged_group', 'seconds', 'limit', 'put_lines', 'proxy_notes')
 HIT_COUNTERS = ('cuts', 'uploaded', 'cuts_replaced', 'cuts_abandoned', 'upload_errors')
+CATCHUP_STATES = ('opened', 'bound_hit', 'store_full')
+STORE_KEYS = ('state', 'phase', 'cause', 'fs_free', 'reserve', 'floor', 'bucket', 'cap', 'limit', 'n507', 'put_lines',
+              'proxy_notes')
+FIRST_CUT_HIGH = (11, 10)      # window_first_cut_high: c1's U above 11/10 of its L (the lead's answer on #306)
 
 
 def read_catchup(dirn):
-    """catchup.txt -> dict: how the window's opening ended, `opened` or `bound_hit` (the lead's ruling on #303)."""
+    """catchup.txt -> dict: how the window's opening ended, `opened`, `bound_hit` (the lead's ruling on #303)
+    or `store_full` (docs/skyzfs-m4-t0c-plan.md §2)."""
     path = os.path.join(dirn, 'catchup.txt')
     if not os.path.exists(path):
         raise RigError("no catchup.txt: how the window's opening ended is not recorded")
@@ -576,7 +594,7 @@ def read_catchup(dirn):
             raise RigError(f'a catchup.txt line the judge cannot read: {ln[:120]}')
         c[w[0]] = w[1] if w[0] == 'state' else int(w[1]) if w[1].lstrip('-').isdigit() else None
     missing = [k for k in CATCHUP_KEYS if c.get(k) is None]
-    if missing or c['state'] not in ('opened', 'bound_hit'):
+    if missing or c['state'] not in CATCHUP_STATES:
         raise RigError(f"catchup.txt lacks {', '.join(missing) or 'a known state'}")
     return c
 
@@ -589,6 +607,8 @@ def pin_catchup(c):
         if h > g and sec <= lim:
             return 'PASS', f'the window opened after {sec} s: head group {h} past G {g}'
         return 'FAIL', f'an opening recorded with head group {h} and G {g} after {sec} s (limit {lim} s)'
+    if c['state'] == 'store_full':
+        return 'NOT MEASURED', f'the store filled after {sec} s, head group {h} against G {g}: no window'
     if h <= g and sec >= lim:
         return 'HIT', (f'NOT MEASURED (uploader did not catch up within {lim // 60} min): head group {h} '
                        f'never passed G {g}')
@@ -606,6 +626,115 @@ def pin_after_catchup(run, window):
         return False, f"c0 {run['c0'][:16]} is of group {g}, not past the aging's last group {ga}"
     return True, (f"c0 of group {g} past the aging's last group {ga}; c1 .. cK groups "
                   f"{groups.get(window[0])} .. {groups.get(window[-1])}")
+
+
+def read_store(dirn):
+    """store.txt -> dict (docs/skyzfs-m4-t0c-plan.md §2)."""
+    path = os.path.join(dirn, 'store.txt')
+    if not os.path.exists(path):
+        raise RigError("no store.txt: the store's room is not recorded")
+    s = {}
+    for ln in read_lines(path):
+        w = ln.split('\t')
+        if len(w) != 2 or w[0] not in STORE_KEYS:
+            raise RigError(f'a store.txt line the judge cannot read: {ln[:120]}')
+        s[w[0]] = w[1] if w[0] in ('state', 'phase', 'cause') else int(w[1]) if w[1].isdigit() else None
+    missing = [k for k in STORE_KEYS if s.get(k) is None]
+    if (missing or s['state'] not in ('room', 'full') or s['phase'] not in ('catchup', 'window', 'after_ck')
+            or s['cause'] not in ('none', 'cap', 'floor', '507') or (s['state'] == 'full') != (s['cause'] != 'none')):
+        raise RigError(f"store.txt lacks {', '.join(missing) or 'a known state, phase or cause'}")
+    return s
+
+
+def full_before_ck(s):
+    return s['state'] == 'full' and s['phase'] != 'after_ck'
+
+
+def store_words(s):
+    return (f"{s['cause']} in the {s['phase'].replace('_', ' ')}: bucket {s['bucket']} bytes against {s['limit']} "
+            f"(cap {s['cap']}), fs_free {s['fs_free']} against the floor {s['floor']} (reserve {s['reserve']}), "
+            f"{s['n507']} PUTs refused 507")
+
+
+def refused_507(run, lo=0, hi=None):
+    return [r for r in run['puts'] if r['method'] == 'PUT' and r['outcome'] == 'refused' and r['status'] == '507'
+            and lo < r['seq'] and (hi is None or r['seq'] <= hi)]
+
+
+def pin_store_room(run, swaps, window):
+    """store_room: the store had room through cK: store.txt is `room`, or full only after cK, and no PUT before
+    cK's swap was refused 507 (docs/skyzfs-m4-t0c-plan.md §2)."""
+    s = run['store']
+    early = refused_507(run, hi=swaps.get(window[-1], 0))
+    if early:
+        return False, (f"{len(early)} PUTs before cK's swap refused 507 (the first seq {early[0]['seq']}), "
+                       f"store.txt {s['state']}")
+    if s['state'] == 'full' and s['phase'] != 'after_ck':
+        return False, f"store.txt records a full store before cK ({store_words(s)}), yet the window was read"
+    if s['state'] == 'full':
+        return True, f'room through cK; after it: {store_words(s)} (the seed is given up)'
+    return True, f"room at the last check, in the {s['phase'].replace('_', ' ')}: bucket {s['bucket']} of {s['limit']}"
+
+
+def pin_clear_of_catchup(run):
+    """window_clear_of_catchup: c0 is T, the tail: its parent is B, the first commit on head's chain whose group
+    is past G, so the window opens one commit after the catch-up (docs/skyzfs-m4-t0c-plan.md §1)."""
+    by = {c[0]: c for c in run['log']}
+    ga = run['aged_group']
+
+    def group(h):
+        c = by.get(h)
+        return int(c[2]) if c is not None and c[2].isdigit() else None
+    c0 = run['c0']
+    if c0 not in by:
+        return False, f"c0 {c0[:16]} is not on head's chain"
+    b = by[c0][1]
+    if b is None or group(b) is None:
+        return False, f'c0 {c0[:16]} has no parent with a group'
+    if group(b) <= ga:
+        return False, f"c0's parent {b[:16]} is of group {group(b)}, not past G {ga}: the window holds the tail"
+    gp = by[b][1] if b in by else None
+    if gp is not None and (group(gp) is None or group(gp) > ga):
+        return False, (f"c0's grandparent {gp[:16]} is of group {group(gp)}, past G {ga}: the window opens more "
+                       f"than one commit after the catch-up")
+    return True, f"c0 {c0[:16]} (group {group(c0)}) is the child of B {b[:16]}, the first commit past G {ga}"
+
+
+def tail_rows(run, cls, swaps):
+    """The tail T (c0): its own lines, never in the window's ratio (docs/skyzfs-m4-t0c-plan.md §1)."""
+    c0 = run['c0']
+    by = {c[0]: c for c in run['log']}
+    b = by[c0][1] if c0 in by else None
+    if b is None or b not in swaps or c0 not in swaps:
+        return [(n, 'INFO', 'n/a', f'c0 {c0[:16]} has no swapped parent (window_clear_of_catchup says why)')
+                for n in ('tail_u', 'tail_l', 'tail_map', 'tail_groups', 'tail_ratio')]
+    if c0 not in run['facts']:
+        raise RigError(f'no facts of the tail {c0[:16]}: it is read back for tail_l')
+    u = sum(r['offered'] for r in run['puts'] if r['method'] == 'PUT' and swaps[b] < r['seq'] <= swaps[c0]
+            and not (r['key'] == run['refs_key'] and cls[r['seq']]['kind'] in ('lease', 'publish')))
+    lv = run['facts'][c0]['l']
+    gb, gt = by[b][2], by[c0][2]
+    lo = int(gb) + 1 if gb.isdigit() else '?'
+    return [('tail_u', 'INFO', u, f"the tail {c0[:16]}: offered bytes from B's swap to its own; not in ratio_window"),
+            ('tail_l', 'INFO', lv, ''),
+            ('tail_map', 'INFO', run['maps'][c0]['map_data'] if c0 in run['maps'] else 'n/a', 'map_data_bytes'),
+            ('tail_groups', 'INFO', f'{lo} .. {gt}', "B's group + 1 .. the tail's group"),
+            ('tail_ratio', 'INFO', f'{u / lv:.3f}' if lv > 0 else 'n/a', 'U / L of the tail')]
+
+
+def first_cut_rows(run, window, cuts):
+    """window_first_cuts: the ratios of c1..c4; window_first_cut_high when c1's is above 1.10 (INFO)."""
+    shown = []
+    for i, h in enumerate(window[:4], 1):
+        u, lv = cuts[h]['total'], run['facts'].get(h, {}).get('l', 0)
+        shown.append(f'c{i} ' + (f'{u / lv:.3f}' if lv > 0 else 'n/a'))
+    out = [('window_first_cuts', 'INFO', ', '.join(shown), "U / L of the window's first cuts")]
+    u, lv = cuts[window[0]]['total'], run['facts'].get(window[0], {}).get('l', 0)
+    num, den = FIRST_CUT_HIGH
+    if lv > 0 and u * den > lv * num:
+        out.append(('window_first_cut_high', 'INFO', f'{u / lv:.3f}',
+                    f"c1 {window[0][:16]}, the window's first cut, above {num / den:.2f}: not a failure"))
+    return out
 
 
 def backlog_rows(run, cls, swaps):
@@ -651,7 +780,8 @@ def pin_lost(run, cls, swaps, window):
         raise RigError('the ctl_lost phase did not run (no lost-phase.txt)')
     hi = swaps[window[-1]]
     bad = [r for r in run['puts'] if r['method'] == 'PUT' and r['seq'] > hi and r['outcome'] != 'ok'
-           and kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment']
+           and kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment'
+           and not (r['outcome'] == 'refused' and r['status'] == '507')]      # the store's: ratio_seed says so
     ab = [r for r in bad if r['outcome'] == 'aborted']
     rf = [r for r in bad if r['outcome'] == 'refused']
     if len(ab) != 1 or len(rf) != 1 or len(bad) != 2:
@@ -932,6 +1062,7 @@ def load(dirn):
     run['status_close'] = parse_status(read_text(os.path.join(dirn, 'status-close.txt'), ''))
     run['lost_phase'] = os.path.exists(os.path.join(dirn, 'lost-phase.txt'))
     run['catchup'] = read_catchup(dirn)
+    run['store'] = read_store(dirn)
     bl = os.path.join(dirn, 'backlog.txt')
     if not os.path.exists(bl):
         raise RigError("no backlog.txt: the window's opening after the catch-up is not recorded")
@@ -1001,6 +1132,8 @@ def judge(run):
     ok, detail, _ = pin_lost(run, cls, swaps, window)
     pin('u_lost_attributed', (ok, detail))
     pin('window_after_catchup', pin_after_catchup(run, window))
+    pin('window_clear_of_catchup', pin_clear_of_catchup(run))
+    pin('store_room', pin_store_room(run, swaps, window))
     v, detail = pin_catchup(run['catchup'])
     rows.append(('catchup_bound_hit', v if v != 'HIT' else 'FAIL', '', detail))
 
@@ -1131,8 +1264,10 @@ def judge(run):
     ratio('ratio_window', U, L, 'ΣU / ΣL')
     ratio('ratio_no_lost', U - lost - orphan, L, '(ΣU - lost - orphan) / ΣL')
     ratio('ratio_alloc', U, alloc, 'ΣU / Σalloc, the trivial ratio, not the criterion')
+    rows.extend(first_cut_rows(run, window, cuts))
+    rows.extend(tail_rows(run, cls, swaps))
     rows.extend(backlog_rows(run, cls, swaps))
-    rows.append(seed_row(run, cls, swaps))
+    rows.append(seed_row(run, cls, swaps, window))
     for x in run['info']:
         rows.append((x[0], 'INFO', x[1] if len(x) > 1 else '', x[2] if len(x) > 2 else ''))
 
@@ -1150,9 +1285,13 @@ def judge(run):
     return rows, cut_rows, 1 if bad else 0
 
 
-def seed_row(run, cls, swaps):
+def seed_row(run, cls, swaps, window):
     """ratio_seed: U / L of the first commit of a new cut state on the aged image (plan §7, Q-3), from
-    seed.txt (`seed HEX`, or `none REASON`)."""
+    seed.txt (`seed HEX`, or `none REASON`). A PUT refused 507 after cK's swap: NOT MEASURED (store full)."""
+    late = refused_507(run, lo=swaps.get(window[-1], 0))
+    if late:
+        return ('ratio_seed', 'NOT MEASURED', '', f"store full: {len(late)} PUTs after cK's swap refused 507 "
+                f"(the first seq {late[0]['seq']})")
     w = (read_text(os.path.join(run['dir'], 'seed.txt'), '') or '').split(None, 1)
     if not w:
         return ('ratio_seed', 'NOT MEASURED', '', 'the recording ran no seed phase')
@@ -1190,12 +1329,9 @@ def load_hit(dirn):
     return run
 
 
-def bound_cause(c, st, notes, puts, prefix, refs_key):
-    """The catch-up bound's reading -> (cause, text): cause '' when the bound is the only cause, else
-    'upload errors', 'proxy faults' or 'counters missing'. The text names the bound, head's group and G,
-    upload_state, upload_errors, the uploader's last error and the refused PUTs by status, with the counts
-    (the same words in the summary, rig-error.txt and the NOT MEASURED line)."""
-    at = puts[:c['put_lines']]
+def uploader_at(st, notes, at, prefix, refs_key, when):
+    """The uploader's and the proxy's figures at a stop (the bound, a full store) -> (missing counters,
+    upload_errors, refused PUTs by status, proxy notes, text)."""
     seg = [r for r in at if r['method'] == 'PUT' and kind_of(r['key'], prefix, refs_key) == 'segment']
     by, refused = {}, {}
     for r in seg:
@@ -1203,21 +1339,47 @@ def bound_cause(c, st, notes, puts, prefix, refs_key):
     for r in at:
         if r['method'] == 'PUT' and r['outcome'] == 'refused':
             refused[r['status']] = refused.get(r['status'], 0) + 1
-    notes = notes[:c['proxy_notes']]
     missing = [k for k in HIT_COUNTERS if not st.get(k, '').isdigit()]
     errors = int(st['upload_errors']) if 'upload_errors' not in missing else 0
+    text = (f"upload_state {st.get('upload_state', '?')}, upload_errors {st.get('upload_errors', '?')}, "
+            f"upload_last_error '{st.get('upload_last_error', 'none')}'; "
+            f"{len(seg)} segment PUTs, {sum(r['offered'] for r in seg)} bytes offered: "
+            f"{', '.join(f'{k} {v}' for k, v in sorted(by.items())) or 'none'}; refused PUTs by status: "
+            f"{', '.join(f'{k} x{v}' for k, v in sorted(refused.items())) or 'none'}; "
+            f"uploaded {st.get('uploaded', '?')}, cuts {st.get('cuts', '?')}, "
+            f"cuts_replaced {st.get('cuts_replaced', '?')}, cuts_abandoned {st.get('cuts_abandoned', '?')} "
+            f"({when}); proxy faults {len(notes)}" + (f" (the first: {notes[0][:120]})" if notes else ''))
+    return missing, errors, refused, text
+
+
+def bound_cause(c, st, notes, puts, prefix, refs_key):
+    """The catch-up bound's reading -> (cause, text): cause '' when the bound is the only cause, else
+    'upload errors', 'proxy faults' or 'counters missing'. The text names the bound, head's group and G,
+    upload_state, upload_errors, the uploader's last error and the refused PUTs by status, with the counts
+    (the same words in the summary, rig-error.txt and the NOT MEASURED line)."""
+    at = puts[:c['put_lines']]
+    notes = notes[:c['proxy_notes']]
+    missing, errors, _, text = uploader_at(st, notes, at, prefix, refs_key, 'at the bound')
     cause = ('counters missing: ' + ', '.join(missing) if missing else 'upload errors' if errors > 0
              else 'proxy faults' if notes or any(r['outcome'] == 'unsupported' for r in at) else '')
     figures = (f"head group {c['head_group']} vs G {c['aged_group']} after {c['seconds']} s (limit {c['limit']} s); "
-               f"upload_state {st.get('upload_state', '?')}, upload_errors {st.get('upload_errors', '?')}, "
-               f"upload_last_error '{st.get('upload_last_error', 'none')}'; "
-               f"{len(seg)} segment PUTs, {sum(r['offered'] for r in seg)} bytes offered: "
-               f"{', '.join(f'{k} {v}' for k, v in sorted(by.items())) or 'none'}; refused PUTs by status: "
-               f"{', '.join(f'{k} x{v}' for k, v in sorted(refused.items())) or 'none'}; "
-               f"uploaded {st.get('uploaded', '?')}, cuts {st.get('cuts', '?')}, "
-               f"cuts_replaced {st.get('cuts_replaced', '?')}, cuts_abandoned {st.get('cuts_abandoned', '?')} "
-               f"(at the bound); proxy faults {len(notes)}" + (f" (the first: {notes[0][:120]})" if notes else ''))
+               + text)
     return cause, 'catch-up bound hit' + (f', with {cause}' if cause else '') + ': ' + figures
+
+
+def store_cause(s, st, notes, puts, prefix, refs_key):
+    """A full store's reading -> (cause, text), as bound_cause: cause '' when the store is the only cause.
+    Upload errors whose refused PUTs are all 507 belong to it; a refused status other than 507, upload errors
+    with no 507, a proxy fault or a missing counter do not (docs/skyzfs-m4-t0c-plan.md §2)."""
+    at = puts[:s['put_lines']]
+    notes = notes[:s['proxy_notes']]
+    missing, errors, refused, text = uploader_at(st, notes, at, prefix, refs_key, 'at the stop')
+    other = sorted(k for k in refused if k != '507')
+    cause = ('counters missing: ' + ', '.join(missing) if missing
+             else 'refused PUTs other than 507: ' + ', '.join(other) if other
+             else 'upload errors' if errors > 0 and '507' not in refused
+             else 'proxy faults' if notes or any(r['outcome'] == 'unsupported' for r in at) else '')
+    return cause, 'store full' + (f', with {cause}' if cause else '') + ': ' + store_words(s) + '; ' + text
 
 
 def load_bound(dirn):
@@ -1274,6 +1436,58 @@ def judge_hit(run):
     return rows, [], 1 if bad else 0
 
 
+def load_store(dirn, at_stop=False):
+    """What a run stopped by a full store before cK leaves: as load_hit, and store.txt. at_stop: the PUT log
+    only up to store.txt's put_lines (the proxy still running)."""
+    s = read_store(dirn)
+    puts, total = read_put_log(os.path.join(dirn, 'put-log.tsv'), limit=s['put_lines'] if at_stop else None)
+    refs_key = (read_text(os.path.join(dirn, 'refs-key.txt'), '') or '').strip()
+    if not refs_key.endswith('/refs'):
+        raise RigError(f'refs-key.txt names {refs_key!r}, not a refs key')
+    return {'dir': dirn, 'puts': puts, 'total': total, 'refs_key': refs_key, 'prefix': refs_key[:-len('refs')],
+            'catchup': read_catchup(dirn), 'store': s,
+            'status_close': parse_status(read_text(os.path.join(dirn, 'status-close.txt'), '')),
+            'notes': read_lines(os.path.join(dirn, 'put-count.log')),
+            'info': [ln.split('\t') for ln in read_lines(os.path.join(dirn, 'info.tsv'))]
+            if os.path.exists(os.path.join(dirn, 'info.tsv')) else []}
+
+
+def judge_store(run):
+    """The store filled before cK: NOT MEASURED (store full), exit 0, only when it is the cause and every pin
+    that can be read passes; any other cause is the rig's error (docs/skyzfs-m4-t0c-plan.md §2)."""
+    s, st = run['store'], run['status_close']
+    if not full_before_ck(s):
+        raise RigError(f"store.txt records no full store before cK ({s['state']} in the {s['phase']})")
+    unsup = [r for r in run['puts'] if r['outcome'] == 'unsupported']
+    if unsup:
+        raise RigError(f"the proxy could not carry {len(unsup)} requests (502 unsupported)")
+    cause, text = store_cause(s, st, run['notes'], run['puts'], run['prefix'], run['refs_key'])
+    if cause:
+        raise RigError(text)
+    figures = text.split(': ', 1)[1]
+    rows = [('store_room', 'NOT MEASURED', '', f'store full: {figures}')]
+    v, detail = pin_catchup(run['catchup'])
+    rows.append(('catchup_bound_hit', v, '', detail))
+    ok, d = pin_total(run)
+    rows.append(('u_total_match', 'PASS' if ok else 'FAIL', '', d))
+    ok, d = pin_refs_chain(run)
+    rows.append(('refs_chain', 'PASS' if ok else 'FAIL', '', d))
+    rows.append(('ratio_window', 'NOT MEASURED', '', f'store full: {figures}'))
+    for name in ('u_segments_match', 'u_listing_match', 'map_rules_agree', 'map_within_segments', 'l_within_map',
+                 'u_one_swap_per_commit', 'l_offsets_verified', 'window_same_cuts', 'l_from_bucket',
+                 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup', 'window_clear_of_catchup'):
+        rows.append((name, 'NOT MEASURED', '', 'no window read: the store filled before cK'))
+    for k in ('fs_free', 'reserve', 'floor', 'bucket', 'cap', 'limit', 'n507'):
+        rows.append((f'store_{k}', 'INFO', s[k], 'at the stop'))
+    for k in HIT_COUNTERS + ('upload_cuts_lost', 'upload_state'):
+        if k in st:
+            rows.append((f'stop_{k}', 'INFO', st[k], 'the status at the stop'))
+    for x in run['info']:
+        rows.append((x[0], 'INFO', x[1] if len(x) > 1 else '', x[2] if len(x) > 2 else ''))
+    bad = any(v in ('FAIL', 'MISSED') for _, v, _, _ in rows)
+    return rows, [], 1 if bad else 0
+
+
 def write_out(dirn, rows, cut_rows, code, why='', head0=None):
     with open(os.path.join(dirn, 'results.tsv'), 'w') as f:
         for r in rows:
@@ -1307,10 +1521,15 @@ def main(argv):
     if len(argv) == 2 and argv[0] == 'judge':
         head0 = None
         try:
-            if read_catchup(argv[1])['state'] == 'bound_hit':
+            state = read_catchup(argv[1])['state']
+            if state == 'bound_hit':
                 rows, cut_rows, code = judge_hit(load_hit(argv[1]))
                 head0 = ('NOT MEASURED (uploader did not catch up within 30 min): the catch-up bound was hit, '
                          'its cause is the bound alone, and every pin that can be read PASS')
+            elif state == 'store_full' or full_before_ck(read_store(argv[1])):
+                rows, cut_rows, code = judge_store(load_store(argv[1]))
+                head0 = ('NOT MEASURED (store full): the store filled before cK, its cause is the store alone, '
+                         'and every pin that can be read PASS')
             else:
                 rows, cut_rows, code = judge(load(argv[1]))
         except RigError as e:
@@ -1336,6 +1555,22 @@ def main(argv):
         if cause:
             v, detail = pin_catchup(run['catchup'])
             write_out(argv[1], [('catchup_bound_hit', v, '', detail), ('rig_error', 'ERROR', '', text)], [], 2, text)
+            return 2
+        return 0
+    if len(argv) == 2 and argv[0] == 'store':
+        # At a full store before cK, before anything is stopped: as `bound`.
+        try:
+            run = load_store(argv[1], at_stop=True)
+            cause, text = store_cause(run['store'], run['status_close'], run['notes'], run['puts'],
+                                      run['prefix'], run['refs_key'])
+        except RigError as e:
+            print(f'eff_check: rig error: {e}', file=sys.stderr)
+            write_out(argv[1], [('rig_error', 'ERROR', '', str(e))], [], 2, str(e))
+            return 2
+        print(text)
+        if cause:
+            write_out(argv[1], [('store_room', 'NOT MEASURED', '', text), ('rig_error', 'ERROR', '', text)], [], 2,
+                      text)
             return 2
         return 0
     if len(argv) == 2 and argv[0] == 'window':
