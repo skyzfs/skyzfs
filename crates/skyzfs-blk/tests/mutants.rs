@@ -87,22 +87,36 @@ fn catches_write_zeroes_that_shows_the_base() {
 
 /// R6: a target on which a discarded block reads as data that was never
 /// there is caught: only the old content, zeros or the base are allowed.
+/// Each discard case catches it.
 #[test]
 fn catches_discard_that_corrupts() {
     caught(
         Fault::DiscardCorrupts,
-        &["discard_leaves_old_zeros_or_base", CONCURRENT],
+        &[
+            "discard_leaves_old_zeros_or_base",
+            "discard_and_writes_in_one_epoch",
+            "discard_across_flushes",
+            "discard_at_the_edges",
+            CONCURRENT,
+        ],
     );
 }
 
 /// R6, R8: a target that applies a discard late, over data written after
-/// it, is caught. This is one of the two ways the first draft of the
-/// contract allowed a daemon to corrupt a pool.
+/// it, is caught, also by the discard cases that write after a discard
+/// in its epoch (`discard_across_flushes` flushes first). This is one of
+/// the two ways the first draft of the contract allowed a daemon to
+/// corrupt a pool.
 #[test]
 fn catches_discard_applied_to_later_writes() {
     caught(
         Fault::DiscardAppliedLate,
-        &["discard_never_hits_later_writes", CONCURRENT],
+        &[
+            "discard_never_hits_later_writes",
+            "discard_and_writes_in_one_epoch",
+            "discard_at_the_edges",
+            CONCURRENT,
+        ],
     );
 }
 

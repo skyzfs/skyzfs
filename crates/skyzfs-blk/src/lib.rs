@@ -88,8 +88,16 @@
 //! Outside the suite, by §4.1: locked memory and the daemon's files off
 //! its own pools. Not checkable through this interface: that a flush never
 //! waits for upload, that a flush is *held* for a recoverable condition,
-//! that a discard is recorded for the uploader, and the held-then-failed
-//! read against unreachable object storage (M3).
+//! that a discard is recorded for the uploader at all (a held cut may
+//! carry a discarded block's old content: a missing hole is no fault),
+//! the one point of the order a cut is across blocks (the cut rule of
+//! §5.2), and the held-then-failed read against unreachable object
+//! storage (M3). What a held cut holds is checked block by block where
+//! the harness can read the target's cuts
+//! ([`conformance::Harness::held_cut`], M4.2b): never zeros for a block
+//! written after its discard, nothing written after the cut's instant,
+//! and no change while the cut is held but a hole forgotten at a daemon
+//! loss.
 //!
 //! # The shape of the API, and why
 //!
