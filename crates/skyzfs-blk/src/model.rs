@@ -131,6 +131,9 @@ struct Context {
     history: BTreeMap<u64, Vec<Arc<[u8]>>>,
     /// Every interned content, by its id.
     contents: Vec<Arc<[u8]>>,
+    /// Every block a mutation was ever submitted for: what a held cut
+    /// is read for ([`Model::touched`]).
+    touched: BTreeSet<u64>,
 }
 
 impl Context {
@@ -712,6 +715,31 @@ pub enum Violation {
         /// In what way.
         kind: Mismatch,
     },
+    /// A held cut holds for a block what the volume never held at any
+    /// moment the cut's instant may be (rules R6 to R8 and the order
+    /// rule of §4.1): zeros for a block written after its discard, a
+    /// write the cut's flush was submitted after, a write no copy kept,
+    /// a torn block. See [`Model::cut_made`].
+    #[error("held cut {cut}: block {block} is {kind:?}")]
+    BadCut {
+        /// The cut's number, as the harness gave it.
+        cut: u64,
+        /// The first block that cannot be explained.
+        block: u64,
+        /// In what way.
+        kind: Mismatch,
+    },
+    /// A held cut read differently from one look to the next: within one
+    /// start of the daemon a held cut does not change, and after a
+    /// daemon loss only a block that read as zeros may read as content
+    /// (a restart forgets a discard). See [`Model::cut_looked`].
+    #[error("held cut {cut}: block {block} changed between two looks")]
+    CutChanged {
+        /// The cut's number.
+        cut: u64,
+        /// The first block that changed.
+        block: u64,
+    },
 }
 
 /// What a client can see, after a daemon loss, of a request that was in
@@ -754,6 +782,58 @@ pub struct Model {
     health: Health,
     /// After a power cut: the blocks to read back, and what was read.
     recovering: Option<(BTreeSet<u64>, Readback)>,
+    /// Whether held cuts are judged ([`Model::judge_cuts`]): a flush in
+    /// flight then holds back the folding of what it may not cover.
+    judging: bool,
+    /// The held cuts judged, by their numbers.
+    cuts: BTreeMap<u64, Kept>,
+    /// A rule of the cut judge broken on purpose, for the model's own
+    /// tests.
+    #[cfg(test)]
+    plant: JudgePlant,
+}
+
+/// What the judge keeps of a held cut (see [`Model::cut_made`]).
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // until the judge is built
+struct Kept {
+    /// For each block judged, every content the cut may hold: what the
+    /// volume held at some moment of the window the cut's instant lies
+    /// in, in some world.
+    allowed: BTreeMap<u64, Cell>,
+    /// What each block read at the last look.
+    seen: BTreeMap<u64, Cid>,
+    /// How many mutations had been submitted when the cut was made: a
+    /// block none of them covered held its base at the cut's instant.
+    ops: usize,
+    /// The daemon was lost since the last look, and the cut taken up
+    /// again with its discards forgotten (§4.1: a crash may forget a
+    /// discard).
+    loosened: bool,
+}
+
+/// A rule of the cut judge broken on purpose: each has a test of the
+/// model's own that fails with it (`tests`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum JudgePlant {
+    #[default]
+    None,
+    /// The window's lower bound is ignored: a cut may hold a block as it
+    /// was before an operation acknowledged before its flush.
+    NoLowerBound,
+    /// A later look may read zeros as content without a daemon loss.
+    LoosenWithoutKill,
+    /// After a daemon loss a block may change to anything the cut
+    /// allows, content to zeros included.
+    ContentToZerosAfterKill,
+    /// A later look also allows what the block may hold now: a write
+    /// after the cut's instant.
+    LaterWriteAllowed,
+    /// The base of a block the client never touched is not learned.
+    BaseNotLearned,
+    /// A flush in flight does not hold back the folding.
+    HorizonNotHeld,
 }
 
 impl Model {
@@ -771,6 +851,7 @@ impl Model {
             base_cids: BTreeMap::new(),
             history: BTreeMap::new(),
             contents: Vec::new(),
+            touched: BTreeSet::new(),
         };
         cx.intern(&[0u8; BLOCK_USIZE]);
         Self {
@@ -788,7 +869,21 @@ impl Model {
             now: 0,
             health: Health::Healthy,
             recovering: None,
+            judging: false,
+            cuts: BTreeMap::new(),
+            #[cfg(test)]
+            plant: JudgePlant::None,
         }
+    }
+
+    #[cfg(test)]
+    fn planted(&self, plant: JudgePlant) -> bool {
+        self.plant == plant
+    }
+
+    #[cfg(not(test))]
+    fn planted(&self, _plant: JudgePlant) -> bool {
+        false
     }
 
     /// The geometry the model was built for.
@@ -833,6 +928,8 @@ impl Model {
         if self.health == Health::Healthy {
             self.health = Health::Failing;
         }
+        // Nothing a failed volume holds is looked at: no cut either.
+        self.cuts.clear();
     }
 
     fn set_worlds(&mut self, worlds: BTreeSet<World>) {
@@ -907,6 +1004,7 @@ impl Model {
 
     fn mutation(&mut self, first: u64, count: u64, effect: Effect) -> Pending {
         self.cx.touch(first..first + count);
+        self.cx.touched.extend(first..first + count);
         let op = self.cx.ops.len();
         self.cx.ops.push(Mutation {
             first,
@@ -1052,11 +1150,15 @@ impl Model {
     /// Fold what is flushed into the durable content, as far as the reads
     /// still in flight allow.
     fn compact(&mut self) {
+        // Where cuts are judged, a flush in flight holds back what it may
+        // not cover as a read does: its cut may be made before it.
+        let flushes = self.judging && !self.planted(JudgePlant::HorizonNotHeld);
         let horizon = self
             .pending
             .values()
             .filter_map(|p| match p {
                 Pending::Read { since, .. } => Some(*since),
+                Pending::Flush { at } if flushes => Some(*at),
                 _ => None,
             })
             .min()
@@ -1283,6 +1385,10 @@ impl Model {
                 *since = now;
             }
         }
+        // The cut state outlives the daemon; its discards do not.
+        for kept in self.cuts.values_mut() {
+            kept.loosened = true;
+        }
     }
 
     /// Power was cut and the device has returned (rule R10). Requests in
@@ -1292,6 +1398,8 @@ impl Model {
     pub fn power_cut(&mut self) {
         self.now += 1;
         self.pending.clear();
+        // The cut state was in memory: a new one begins.
+        self.cuts.clear();
         // What recovery exposes is durable.
         self.last_ack = None;
         let mut worlds = BTreeSet::new();
@@ -1336,6 +1444,94 @@ impl Model {
     pub fn reopened(&mut self) {
         self.health = Health::Healthy;
         self.power_cut();
+    }
+
+    /// Judge held cuts from here on ([`Model::cut_made`]). Call it before
+    /// the first request: a flush in flight then holds back the folding
+    /// of what it may not cover, as a read in flight does, so that its
+    /// cut can be judged against the state before a write acknowledged
+    /// after it was submitted and made durable by a flush that completed
+    /// first. It costs the model's work only where cuts are judged.
+    pub fn judge_cuts(&mut self) {
+        self.judging = true;
+    }
+
+    /// Every block a write, write-zeroes or discard was ever submitted
+    /// for, in order: what a held cut is read for, with the cut's own
+    /// map. A block outside it holds its base in every cut.
+    pub fn touched(&self) -> Vec<u64> {
+        self.cx.touched.iter().copied().collect()
+    }
+
+    /// The held cuts the model judges, by number, in order.
+    pub fn held_cuts(&self) -> Vec<u64> {
+        self.cuts.keys().copied().collect()
+    }
+
+    /// The target made a held cut at the barrier of flush `flush`, which
+    /// completed successfully: call this with the completion, before
+    /// [`Model::complete`] for it. `blocks` is what the cut holds, a
+    /// block each, as the harness read it; `cut` names the cut at every
+    /// later look.
+    ///
+    /// A cut is the uploader's, not the client's (design §5.2): its
+    /// instant is one point of the daemon's order, at the flush's
+    /// barrier, which the order rule of §4.1 puts after every operation
+    /// acknowledged before the flush was submitted and, at the latest,
+    /// at the flush's completion: the window of a read submitted with
+    /// the flush and completed with it. So a block may hold, in some
+    /// world, any content it held in that window: an operation in flight
+    /// across the flush on either side, a discarded block as its content
+    /// before the discard, zeros or the base (rule R6), and a block
+    /// written after its discard its new content only (never zeros, the
+    /// hazard of discard tracking). The model learns nothing from a cut:
+    /// it does not narrow its worlds, since the client did not see it.
+    /// The union is per block: a cut that mixes two instants for two
+    /// blocks is not caught here.
+    ///
+    /// Ignored, with nothing kept, for a flush that is not in flight as a
+    /// valid flush, and once the log has failed.
+    pub fn cut_made(
+        &mut self,
+        flush: RequestId,
+        cut: u64,
+        blocks: &[(u64, Vec<u8>)],
+    ) -> Result<(), Violation> {
+        let _ = (flush, blocks);
+        // Not judged yet.
+        Err(Violation::BadCut {
+            cut,
+            block: u64::MAX,
+            kind: Mismatch::Unexpected,
+        })
+    }
+
+    /// A later look at held cut `cut`: `blocks` is what it holds now, as
+    /// the harness read it. Within one start of the daemon a held cut
+    /// does not change, so each block must read as it did at the last
+    /// look. After a daemon loss ([`Model::kill`]) the cut is taken up
+    /// with its discards forgotten (§4.1: a crash may forget a discard),
+    /// so a block that read as zeros may read as any content the cut
+    /// allows; one that read as content must read the same. A block
+    /// first read here held its base at the cut's instant if no mutation
+    /// submitted before the cut covered it; one that some did is not
+    /// judged (the harness did not read it when the cut was made).
+    ///
+    /// Ignored for a cut the model does not judge.
+    pub fn cut_looked(&mut self, cut: u64, blocks: &[(u64, Vec<u8>)]) -> Result<(), Violation> {
+        let _ = blocks;
+        // Not judged yet.
+        Err(Violation::BadCut {
+            cut,
+            block: u64::MAX,
+            kind: Mismatch::Unexpected,
+        })
+    }
+
+    /// The harness reports held cut `cut` gone (abandoned, or let go):
+    /// it is not judged any more.
+    pub fn cut_gone(&mut self, cut: u64) {
+        self.cuts.remove(&cut);
     }
 
     fn read_back(&mut self, first: u64, buf: &[u8]) -> Result<(), Violation> {
@@ -2697,6 +2893,332 @@ mod tests {
         }
         c.flush();
         c.sees(0, &[0]).unwrap();
+    }
+
+    // ---- the held-cut judge (M4.2b) ----
+
+    /// One block full of each of `fills`, from `first` on: what a harness
+    /// read of a cut.
+    fn cut_blocks(first: u64, fills: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        fills
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (first + i as u64, vec![*f; B]))
+            .collect()
+    }
+
+    impl Client {
+        /// A client whose model judges cuts, with `plant` broken.
+        fn judging(base: Base, plant: JudgePlant) -> Self {
+            let mut c = Self::on(base, false);
+            c.model.judge_cuts();
+            c.model.plant = plant;
+            c
+        }
+
+        /// Flush `f`, in flight, completes, its cut `cut` read as
+        /// `blocks`: the judge's verdict, then the completion.
+        fn cut_at(
+            &mut self,
+            f: RequestId,
+            cut: u64,
+            blocks: &[(u64, Vec<u8>)],
+        ) -> Result<(), Violation> {
+            self.model.cut_made(f, cut, blocks)?;
+            self.ack(f);
+            Ok(())
+        }
+
+        /// A flush whose cut `cut` reads one block full of each of
+        /// `fills` from `first` on.
+        fn flush_cut(&mut self, cut: u64, first: u64, fills: &[u8]) -> Result<(), Violation> {
+            let f = self.submit(Op::Flush);
+            self.cut_at(f, cut, &cut_blocks(first, fills))
+        }
+
+        /// A later look at cut `cut`.
+        fn looks(&mut self, cut: u64, first: u64, fills: &[u8]) -> Result<(), Violation> {
+            self.model.cut_looked(cut, &cut_blocks(first, fills))
+        }
+
+        /// Block 0 written with 1s, then discarded, both acknowledged.
+        fn written_then_discarded(plant: JudgePlant) -> Self {
+            let mut c = Self::judging(Base::Empty, plant);
+            c.wrote(0, 1, 1);
+            let d = c.discard(0, 1);
+            c.ack(d);
+            c
+        }
+    }
+
+    /// A cut may hold a discarded block that nothing wrote after as zeros
+    /// (the discard noted), or as its content before the discard (the
+    /// discard not noted, or forgotten): rule R6. Not as anything else.
+    fn a_discarded_block_holds_zeros_or_its_old_content(plant: JudgePlant) -> bool {
+        let zeros = Client::written_then_discarded(plant)
+            .flush_cut(1, 0, &[0])
+            .is_ok();
+        let old = Client::written_then_discarded(plant)
+            .flush_cut(1, 0, &[1])
+            .is_ok();
+        let other = Client::written_then_discarded(plant).flush_cut(1, 0, &[2]);
+        zeros
+            && old
+            && matches!(
+                other,
+                Err(Violation::BadCut {
+                    cut: 1,
+                    block: 0,
+                    ..
+                })
+            )
+    }
+
+    /// The hazard of discard tracking: a block written after its discard,
+    /// before the flush was submitted, holds its new content in the cut,
+    /// never zeros and never the content before. The window's lower
+    /// bound decides it.
+    fn a_block_written_after_its_discard_never_holds_zeros(plant: JudgePlant) -> bool {
+        let fresh = || {
+            let mut c = Client::written_then_discarded(plant);
+            c.wrote(0, 1, 2);
+            c
+        };
+        let refused = |r: Result<(), Violation>| {
+            matches!(
+                r,
+                Err(Violation::BadCut {
+                    cut: 7,
+                    block: 0,
+                    kind: Mismatch::Unexpected
+                })
+            )
+        };
+        fresh().flush_cut(7, 0, &[2]).is_ok()
+            && refused(fresh().flush_cut(7, 0, &[0]))
+            && refused(fresh().flush_cut(7, 0, &[1]))
+    }
+
+    /// A write in flight across the flush, submitted before it and
+    /// acknowledged after it was submitted or not at all by its
+    /// completion, may be on either side of the cut's instant; one
+    /// acknowledged before the flush was submitted may not.
+    fn a_write_in_flight_across_the_flush_may_be_on_either_side(plant: JudgePlant) -> bool {
+        let mut ok = true;
+        for acked in [true, false] {
+            for fill in [1, 2] {
+                let mut c = Client::judging(Base::Empty, plant);
+                c.wrote(0, 1, 1);
+                let w = c.write(0, 1, 2);
+                let f = c.submit(Op::Flush);
+                if acked {
+                    c.ack(w);
+                }
+                ok &= c.cut_at(f, 1, &cut_blocks(0, &[fill])).is_ok();
+            }
+        }
+        let mut c = Client::judging(Base::Empty, plant);
+        c.wrote(0, 1, 1);
+        c.wrote(0, 1, 2);
+        ok && c.flush_cut(1, 0, &[1]).is_err()
+    }
+
+    /// A write after the cut's instant never shows in the cut: not at a
+    /// later look in the same start, and not after a daemon loss, where
+    /// a block that read as zeros may read as content, but only content
+    /// the cut's window allows (a copy that was not made, then the
+    /// discard forgotten, shows the write).
+    fn a_write_after_the_instant_never_shows(plant: JudgePlant) -> bool {
+        let mut c = Client::judging(Base::Empty, plant);
+        c.wrote(0, 1, 1);
+        let made = c.flush_cut(1, 0, &[1]).is_ok();
+        c.wrote(0, 1, 2);
+        let same_start = matches!(c.looks(1, 0, &[2]), Err(Violation::BadCut { cut: 1, .. }));
+        let mut c = Client::written_then_discarded(plant);
+        let made_hole = c.flush_cut(1, 0, &[0]).is_ok();
+        c.wrote(0, 1, 2);
+        c.model.kill(InFlight::Reissued);
+        let after_loss = matches!(c.looks(1, 0, &[2]), Err(Violation::BadCut { cut: 1, .. }));
+        made && same_start && made_hole && after_loss
+    }
+
+    /// Within one start a held cut does not change: a hole read as zeros
+    /// is not read as content at the next look.
+    fn a_held_cut_does_not_change_within_a_start(plant: JudgePlant) -> bool {
+        let mut c = Client::written_then_discarded(plant);
+        let made = c.flush_cut(1, 0, &[0]).is_ok();
+        let same = c.looks(1, 0, &[0]).is_ok();
+        made && same && c.looks(1, 0, &[1]) == Err(Violation::CutChanged { cut: 1, block: 0 })
+    }
+
+    /// After a daemon loss the cut is taken up with its discards
+    /// forgotten: a hole may read as the content before the discard, and
+    /// from then on as that content in that start.
+    fn a_hole_may_read_as_content_after_a_daemon_loss(plant: JudgePlant) -> bool {
+        let mut c = Client::written_then_discarded(plant);
+        let made = c.flush_cut(1, 0, &[0]).is_ok();
+        c.model.kill(InFlight::Reissued);
+        let forgotten = c.looks(1, 0, &[1]).is_ok();
+        made && forgotten && c.looks(1, 0, &[0]) == Err(Violation::CutChanged { cut: 1, block: 0 })
+    }
+
+    /// A restart forgets a discard and never makes one: a block that read
+    /// as content does not read as zeros after a daemon loss.
+    fn content_never_becomes_a_hole_after_a_daemon_loss(plant: JudgePlant) -> bool {
+        let mut c = Client::written_then_discarded(plant);
+        let made = c.flush_cut(1, 0, &[1]).is_ok();
+        c.model.kill(InFlight::Reissued);
+        made && c.looks(1, 0, &[0]) == Err(Violation::CutChanged { cut: 1, block: 0 })
+    }
+
+    /// A whole cut holds every block, those the client never touched
+    /// with their base: on a clone, the base's content is accepted for
+    /// them, at the cut and at a later look, and zeros are not.
+    fn a_whole_cut_holds_the_base_where_nothing_was_written(plant: JudgePlant) -> bool {
+        let base = Base::Pattern(3);
+        let read = |block: u64| vec![(block, base_block(base, block))];
+        let mut c = Client::judging(base, plant);
+        c.wrote(0, 1, 1);
+        let f = c.submit(Op::Flush);
+        let made = c.cut_at(f, 1, &read(5)).is_ok();
+        let later = c.model.cut_looked(1, &read(6)).is_ok();
+        let mut c = Client::judging(base, plant);
+        let f = c.submit(Op::Flush);
+        let zeros = c.cut_at(f, 1, &[(5, vec![0; B])]).is_err();
+        made && later && zeros
+    }
+
+    /// The cut of flush F1 may be made before a write W acknowledged
+    /// after F1 was submitted, though a flush F0 submitted after W and
+    /// completed before F1 made W durable: F1, in flight, holds back the
+    /// folding of W.
+    fn a_flush_in_flight_holds_back_what_it_may_not_cover(plant: JudgePlant) -> bool {
+        let fresh = || {
+            let mut c = Client::judging(Base::Empty, plant);
+            let f1 = c.submit(Op::Flush);
+            c.wrote(0, 1, 1);
+            c.flush();
+            (c, f1)
+        };
+        let (mut c, f1) = fresh();
+        let before = c.cut_at(f1, 1, &cut_blocks(0, &[0])).is_ok();
+        let (mut c, f1) = fresh();
+        let after = c.cut_at(f1, 1, &cut_blocks(0, &[1])).is_ok();
+        before && after
+    }
+
+    #[test]
+    fn a_discarded_block_holds_zeros_or_its_old_content_in_a_cut() {
+        assert!(a_discarded_block_holds_zeros_or_its_old_content(
+            JudgePlant::None
+        ));
+    }
+
+    #[test]
+    fn a_block_written_after_its_discard_never_holds_zeros_in_a_cut() {
+        assert!(a_block_written_after_its_discard_never_holds_zeros(
+            JudgePlant::None
+        ));
+    }
+
+    #[test]
+    fn a_write_in_flight_across_a_cuts_flush_may_be_on_either_side() {
+        assert!(a_write_in_flight_across_the_flush_may_be_on_either_side(
+            JudgePlant::None
+        ));
+    }
+
+    #[test]
+    fn a_write_after_a_cuts_instant_never_shows() {
+        assert!(a_write_after_the_instant_never_shows(JudgePlant::None));
+    }
+
+    #[test]
+    fn a_held_cut_does_not_change_within_one_start() {
+        assert!(a_held_cut_does_not_change_within_a_start(JudgePlant::None));
+    }
+
+    #[test]
+    fn a_hole_of_a_cut_may_read_as_content_after_a_daemon_loss() {
+        assert!(a_hole_may_read_as_content_after_a_daemon_loss(
+            JudgePlant::None
+        ));
+    }
+
+    #[test]
+    fn content_of_a_cut_never_becomes_a_hole_after_a_daemon_loss() {
+        assert!(content_never_becomes_a_hole_after_a_daemon_loss(
+            JudgePlant::None
+        ));
+    }
+
+    #[test]
+    fn a_whole_cut_holds_the_base_where_nothing_was_written_on_a_clone() {
+        assert!(a_whole_cut_holds_the_base_where_nothing_was_written(
+            JudgePlant::None
+        ));
+    }
+
+    #[test]
+    fn a_flush_in_flight_holds_back_the_folding_its_cut_needs() {
+        assert!(a_flush_in_flight_holds_back_what_it_may_not_cover(
+            JudgePlant::None
+        ));
+    }
+
+    /// A power cut and a reopen end every cut (a new cut state begins
+    /// there); a cut the harness reports gone is not judged any more.
+    #[test]
+    fn a_power_cut_ends_every_held_cut() {
+        let mut c = Client::written_then_discarded(JudgePlant::None);
+        c.flush_cut(1, 0, &[0]).unwrap();
+        c.flush_cut(2, 0, &[0]).unwrap();
+        assert_eq!(c.model.held_cuts(), vec![1, 2]);
+        c.model.cut_gone(1);
+        assert_eq!(c.model.held_cuts(), vec![2]);
+        c.model.power_cut();
+        assert!(c.model.held_cuts().is_empty());
+        c.looks(2, 0, &[9]).unwrap();
+    }
+
+    /// A test of the cut judge, with one of its rules broken or none.
+    type JudgeTest = fn(JudgePlant) -> bool;
+
+    /// Not a contract rule: each rule of the cut judge has a test above
+    /// that fails with that rule broken, and only the rule's own plant
+    /// is needed for it to fail.
+    #[test]
+    fn each_rule_of_the_cut_judge_fails_its_test_when_broken() {
+        let rules: [(JudgePlant, JudgeTest); 6] = [
+            (
+                JudgePlant::NoLowerBound,
+                a_block_written_after_its_discard_never_holds_zeros,
+            ),
+            (
+                JudgePlant::LoosenWithoutKill,
+                a_held_cut_does_not_change_within_a_start,
+            ),
+            (
+                JudgePlant::ContentToZerosAfterKill,
+                content_never_becomes_a_hole_after_a_daemon_loss,
+            ),
+            (
+                JudgePlant::LaterWriteAllowed,
+                a_write_after_the_instant_never_shows,
+            ),
+            (
+                JudgePlant::BaseNotLearned,
+                a_whole_cut_holds_the_base_where_nothing_was_written,
+            ),
+            (
+                JudgePlant::HorizonNotHeld,
+                a_flush_in_flight_holds_back_what_it_may_not_cover,
+            ),
+        ];
+        for (plant, test) in rules {
+            assert!(test(JudgePlant::None), "{plant:?}: fails unbroken");
+            assert!(!test(plant), "{plant:?}: its test passes with it");
+        }
     }
 
     /// A read must hand back a buffer of the length asked for.
