@@ -816,10 +816,12 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       acknowledged before is in them, and none in part. refused range:
       not inside the volume; refused disk: the disk failed the read.
       sweep asks the uploader for a sweep of the volume's objects in
-      object storage (M4.4) at its next step: `accepted`. With --force it
-      is not held to the cadence's least time between sweeps (it is
-      still held to the lease, to a volume at rest and to the first
-      sweep's wait after the lease is first held). refused no-upload: the
+      object storage (M4.4) at its next step: `accepted`. Without
+      --force it waits until --sweep-floor-s has passed since the last
+      sweep began; with --force it does not. Neither waits for the
+      first sweep's delay (--sweep-first-s), and either runs only with
+      the lease held and the volume at rest (no cut under upload).
+      refused no-upload: the
       daemon sweeps nothing (--no-sweep); refused stopped: its uploader
       has stopped. status says how the sweep went (sweep_last_ended).
       A daemon with no place in object storage, or serving without

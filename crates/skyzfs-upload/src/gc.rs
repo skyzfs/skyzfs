@@ -190,9 +190,9 @@ impl GcPlants {
     pub const READER_IGNORES_EXPIRY: u32 = 1 << 7;
     /// The reader's pin compared by a `CasRef` of the ref onto itself.
     pub const PIN_BY_SELF_SWAP: u32 = 1 << 8;
-    /// The reader opens what it found before its pin lands, and does
-    /// not revalidate.
-    pub const READER_UNPINNED: u32 = 1 << 9;
+    // 1 << 9 is kept for the plant of a reader that opens before its
+    // pin lands (design note §8, tests 1 and 2): a reader's own, built
+    // with the reader that takes a pin.
     /// DELETEs sent after the lease is lost.
     pub const LOST_IGNORED: u32 = 1 << 10;
     /// DELETEs sent while a renewal has failed (`Unsure`).

@@ -480,14 +480,14 @@ const LEN: usize = 2328;
 /// bytes, in the order of [`SWEEP_KEYS`].
 const SWEEPS_AT: usize = 2048;
 /// The sweeps' fields.
-const SWEEP_FIELDS: usize = 35;
+pub const SWEEP_FIELDS: usize = 35;
 /// The thirtieth version, still read: up to the discards, at the same
 /// places.
 const THIRTIETH_MAGIC: &[u8; 8] = b"SKYZST30";
 const THIRTIETH_LEN: usize = 2048;
 
 /// The sweeps' keys, in the file's order (version 31).
-const SWEEP_KEYS: [&str; SWEEP_FIELDS] = [
+pub const SWEEP_KEYS: [&str; SWEEP_FIELDS] = [
     "sweep_sweeping",
     "sweeps",
     "sweeps_done",

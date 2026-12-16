@@ -127,6 +127,91 @@ Per `docs/skyzfs-m4-discard-plan.md`, with its "(check at code)" points answered
 
 **What testing's rigs must add.** The daemon now makes the first cut after a rewind whole, abandoning every cut held before it, and a start after a clean stop with export where a group was synced with no flush the daemon saw (`zfs_nocacheflush=1`; the `takeover` recording's phase (c)), or after a kill or a take-over between an applied uberblock and its flush, abandons the held cuts and makes the next cut whole (`discard_start_whole 1`): the cut rig on the daemon (`rewind`, `rewindsync`, `rewindf`, and any recording whose cut falls below the one before), the publish rig's `prewind` and the `EXPECTED` tables that pin which cuts are held or uploaded after a rewind are to be read again on the first run. The cut rig on the daemon: recordings that discard and rewrite (`autotrim=on`, a trim then a reuse) and the holder's listing with the `D`-only blocks in `held_content`, with the controls `discard-keeps-on-write`, `give-no-mask`, `d-not-cleared-at-let-go`, `d-by-c-summary` CAUGHT. The publish rig: a course `ptrim` (a trim committed, then `-T` before it, then a publish read on node B) with `rewind-keeps-d` and `rewind-not-whole` CAUGHT, each its own setup. `--kill-at-freeze mark` with a `-F` (all four labels), then a start whose next cut is whole (`discard_start_whole 1`), with `no-rewind-start-check` CAUGHT; with a `-T` the start does not fire and the pool's next group does (`discard_start_whole 0`, the next cut whole). The kill rigs' runs that kill between an uberblock and its flush now show `discard_start_whole 1` and a whole cut. M4.T0b's arms with `autotrim` on and off, reading the five new keys.
 
+## M4.4: as built (garbage collection, status 31)
+
+Per `docs/skyzfs-m4-gc-design.md` (#308), in its build order: M4.4b the engine, M4.4c the pins, M4.4d the run. Each step was committed as failing tests, then the code.
+
+- **The store and the refs.** `ObjectStore::list_sized` lists keys with their sizes. S3 reads the sizes from the listing; the memory, fault and meter stores and the daemon's kill stores pass the call on. `RefStore::rows` reads every ref and meta row as one version (`Rows`, `one_version`). The object refs store reads them in one GET of `refs`. The acting store passes the call on. Other refs stores answer from the default method, which reads in pieces, and a sweep on such a store is refused (`rows_in_pieces_refused`).
+- **The engine** (`skynbd-engine/src/sweep.rs`).
+  - The roots come from one `Rows`: the refs, head's parent, the young commits and whatever the caller's `RootPolicy` adds. A young commit is one whose object is newer than the reference: the `LastModified` of exactly the `refs` key, on the store's clock, less a 15 s margin.
+  - The mark keeps a memory of the nodes it has read across the roots.
+  - DELETEs run top-down, phase by phase (manifest, commit, node, seg). Each phase's DELETEs are all answered before the next phase begins. Up to 32 run at a time, and each has a 5 s limit. One 60 s limit covers the whole stop, mark included; a phase that reaches it gives up the rest of its DELETEs.
+  - A `Gate` is asked before each DELETE and told after it.
+  - The report gives the dead slices (*D* = Σ(*T*ₛ − *L*ₛ)) and the stray keys.
+  - Also built: `fsck_exact` and `delete_volume_top_down`. `Engine::sweep` refuses with `DirtyGc` while the engine holds writes not committed.
+- **The pins** (`skyzfs-upload/src/gc.rs`).
+  - `skyzfs/basepin/<volume id>` (version 1, 34 bytes) names a `cache` volume's base. Every commit of a `cache` volume puts it, naming the commit the cut went onto. Before a `cache` volume's first sweep its uploader writes the row in a transaction of its own where the row does not name the base already (the upgrade window). A volume with no base recorded (`complete`) deletes the row it finds before its first sweep, once a serve. `delete --clone` deletes the row with the head.
+  - `skyzfs/reader/<id>` is a reader pin: up to 8 commits and an expiry on the store's clock. `ReaderPin::take` compares the row the lookup read by putting it back onto itself (`MetaCas`), never by swapping a ref onto itself. `renew`, `valid` and `release` are its other calls.
+  - `Roots` roots every pin row, every reader pin not expired, the base pins, the snapshot rows and manifests by rule, and the uploader's own roots (`InProcess`): the publishes' known window, pending and ready publishes, and the base the fetcher reads.
+- **The run** (`driver.rs`, `uploader.rs`).
+  - The sweep runs at rest only: no cut under upload and no slice in flight.
+  - The gate (`LeaseGate`) allows a DELETE only while the lease is held. The time left is measured on a monotonic clock from the send of the last renewal that succeeded, against half the time to live. No DELETE is sent while a renewal is unsure.
+  - The cadence (`Cadence`):
+    - growth: the bytes PUT since the last sweep reach the greater of 1/4 of the store and 1 GiB;
+    - after a retire: at most 24 h after a retire that no sweep followed;
+    - the first sweep: 10 min after the lease is first held;
+    - the floor: never sooner than 10 min after the last sweep began, unless forced;
+    - asked through the channel: an unforced ask waits for the floor only, a forced one for nothing.
+- **The daemon.**
+  - `serve` takes `--no-sweep`, `--sweep-first-s`, `--sweep-floor-s` (1 to 86400) and `--sweep-limit-s` (1 to 3600). None of the three figures is taken with `--no-sweep`.
+  - The test-hooks build takes `--kill-at-sweep manifest:N|commit:N|node:N|seg:N`: SIGKILL after the Nth DELETE of that phase is answered, with one line on stderr.
+  - The channel takes `sweep force=yes|no`, and the command `skyzfsd sweep --dir DIR [--force]` sends it. The answer is `accepted`; `refused no-upload` under `--no-sweep`; `refused stopped` once the uploader steps no more. This lets the soak (M4.T1) force a sweep instead of waiting 10 minutes.
+  - Status version 31 (`SKYZST31`, 2328 bytes) adds 35 `sweep*` keys at 2048 to 2320, each with its kind for the metrics endpoint. `sweep_last_why` (none, forced, asked, first, growth, retire) and `sweep_last_ended` (none, done, refused, given-up, failed) are coded words. Versions 8 to 30 still read, with no sweeps. The agent's `hold.rs` reads 24 to 31.
+  - `delete --clone` deletes the base pin row, then the clone's objects top-down (a new step, `objects`, with `--kill-at objects`), and lets the source pin go last.
+  - `rebase`'s words and `serve`'s help no longer say that commits stay reachable by hash.
+- **Doc fix.** The doc of `LeaseState::Held` now says that the lease is decided on each writer's wall clock.
+
+**Plants and the tests that catch them.**
+- Engine (`Plants`, `skynbd-engine/tests/sweep.rs`, meta-test `the_tests_notice_each_defect_of_the_sweep` and three tests of their own). Each plant is caught:
+  - `BOTTOM_UP`, `PHASE_NOT_DRAINED`: a kill after the Nth DELETE of each phase; every commit left must be whole;
+  - `LIMIT_MARK_ONLY`, `NO_DELETE_LIMIT`: a store that delays DELETEs or never answers them;
+  - `NO_AGE_RULE`, `NODE_CLOCK`, `REFS_BY_PREFIX`, `YOUNG_NOT_ROOTED`, `YOUNG_WALK_SKIPPED`: young garbage, and young commits whose walk fails;
+  - `DIRTY_SWEPT`: a dirty engine;
+  - `NO_MEMORY`: the mark's GETs counted;
+  - `ROWS_IN_PIECES`, `PARENT_NOT_ROOTED`, `ROWLESS_IGNORED`.
+- Upload (`GcPlants`, `skyzfs-upload/tests/gc.rs`, 18 tests). Each plant is caught:
+  - `PINS_NOT_ROOTED`, `MANIFESTS_BY_NAME`, `BASEPIN_NOT_ROOTED`, `READER_NEVER_EXPIRES`: roots from rows;
+  - `KNOWN_NOT_ROOTED`, `READY_NOT_ROOTED`: a publish that waits through a sweep, then lands on a whole commit;
+  - `PENDING_MANIFESTS_NOT_ROOTED`: the publishes' roots only;
+  - `BASEPIN_NOT_ROOTED`: another holder's sweep;
+  - `PIN_BY_SELF_SWAP`: the uploader's next commit fails;
+  - `READER_IGNORES_EXPIRY`;
+  - `LOST_IGNORED`, `UNSURE_IGNORED`, `LEASE_BY_WALL_CLOCK`: the gate, with a test clock stepped back;
+  - `SWEEP_PER_ROUND`: the uploader's cadence.
+- Daemon tests:
+  - cli: the options and their ranges, `--kill-at-sweep`, `sweep`;
+  - control: the verb and its three answers;
+  - the status's mapping of every key;
+  - `delete --clone` with a base pin row and objects (22 tests).
+- Node B: `log` and `get --commit` after a sweep (test 8).
+
+**Departures from the design.**
+1. The gate is asked before every DELETE, in every phase, not only before node and commit DELETEs.
+2. Nodes are not ordered inside a phase.
+3. The base pin row is keyed by the volume's id.
+4. The upgrade-window row is written before the first sweep, not at the start.
+5. The row's removal happens at the next serve of a `complete` volume, before its first sweep. It does not happen at the promotion itself or at `rebase`'s finish, which have no uploader at that moment.
+6. `demote` does not write the row: the demoted volume's first serve writes it before its first sweep, and its first commit writes it too.
+7. Growth counts the bytes the cut view PUT (the meter's `cut_bytes`: committed, lost and abandoned), not the publishes'. The store's size is the segment bytes the last sweep left; until a sweep has measured it, the 1 GiB minimum is the only threshold.
+8. The growth minimum and the 24 h after a retire are not `serve` options.
+9. `fsck --exact` uses an age margin of 0.
+10. The publishes' known window is always rooted in process, so a daemon keeps the commits of its last 64 cuts.
+11. `PENDING_MANIFESTS_NOT_ROOTED` is caught by the roots' content only: a pending publish PUTs its manifests again at each attempt.
+12. Objects left by a `delete --clone` of an earlier build are collected only by a later `delete --clone` of the same clone.
+13. **Not built: reader pins in `skyzfs-nodeb get` and `map`**, and the plant of a reader that opens before its pin (tests 1 and 2). The pin, its renewal and its expiry are built and tested in process. Which row a `snap/<t>` reader compares (the snapshot row or the cut row) is a choice for whoever owns `skyzfs-nodeb`.
+14. Stray pins are reported by name in the report's `stray`, without their age or the bytes only they keep.
+
+**What only a rig can show (for testing).**
+- `--kill-at-sweep` in each phase on a real store: `fsck` clean after the restart, and `fsck --exact` clean after the next sweep.
+- The soak's forced sweep through `skyzfsd sweep --force`, and the status 31 keys read per sweep (§7).
+- The `cache` base after another holder's sweep, with real kills (`--kill-at-upload swap:N`), then `Descent::None` and `rebase --keep-local` K2.
+- A lease lost mid-sweep across two nodes.
+- The sizes of a real S3 listing (MinIO).
+- `delete --clone --kill-at objects`, then the same command again.
+- An unforced `sweep` before the first sweep runs at once.
+- The upgrade window on a bucket written by the previous build.
+- How long the stop takes on the soak's volume: the mark, the DELETEs and the 60 s limit.
+
 ## Progress and rulings (2026-12-16)
 
 What has merged: M4.T1a the snapshot rate (#297), M4.T0a the node B subcommands (#301), M4.1 the metrics (#302), M4.T0b the harness (#303), the M4.2 plan (#304). What is in review is in the pull requests named below; this section records the rulings that the reviews of those pull requests produced, so that they are not found only in comment threads.
