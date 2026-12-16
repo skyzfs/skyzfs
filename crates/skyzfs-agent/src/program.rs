@@ -1821,6 +1821,36 @@ fn refused_failed<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
     }
 }
 
+/// The notice of `run`'s first round that touches the pool (M4.2; Q5 of
+/// the plan of M4.2: a notice, not a refusal): where the pool's
+/// `autotrim` is off, one line on `err` that what ZFS frees is uploaded
+/// as it was until it is written again. Nothing where it is on, or where
+/// it cannot be read (an adapter that offers no answer, or a pool not
+/// imported yet): the publish goes on either way.
+fn autotrim_said<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
+    n: u64,
+    agent: &mut Agent<Z, D, K, C>,
+    err: &mut dyn Write,
+) {
+    if let Ok(false) = agent.autotrim() {
+        let _ = writeln!(
+            err,
+            "skyzfs-agent: round {n}: {}",
+            autotrim_notice(agent.pool())
+        );
+    }
+}
+
+/// The words of the line `run` prints at its first round where the
+/// pool's `autotrim` is off (M4.2).
+pub fn autotrim_notice(pool: &str) -> String {
+    format!(
+        "autotrim is off on pool {pool}: what ZFS frees is not discarded, so the volume \
+         uploads it as it was until it is written again (`zpool set autotrim=on {pool}` \
+         uploads a freed block as a hole; a cache volume gains nothing from it)"
+    )
+}
+
 /// `whole` or `torn`.
 fn note_word(note: &Note) -> &'static str {
     match note {
@@ -2191,6 +2221,9 @@ pub fn schedule_with<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
     let mut reopens = 0u64;
     let mut since_cap = 0u64;
     let mut quick = 0u32;
+    // The notice on `autotrim` (M4.2), asked once, at the first round
+    // that touches the pool.
+    let mut trim_asked = false;
     for n in 1u64.. {
         if !go() {
             break;
@@ -2297,6 +2330,10 @@ pub fn schedule_with<Z: Zfs, D: Daemon, K: Keep, C: Clock>(
                     Ok(()) => restart = false,
                     Err(e) => failed.push(e),
                 }
+            }
+            if !trim_asked {
+                trim_asked = true;
+                autotrim_said(n, agent, err);
             }
             // The pool's care on its volume (M3.8, step 6): the periodic
             // scrub, the scrub's pass-through and the agent's own scrub,
