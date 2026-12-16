@@ -11,6 +11,8 @@
 #   eff-record.sh --check OUT  the argument and disk checks only, no root
 #   eff-record.sh --need VOL_GIB MULT, --fits AVAIL: the disk rule's
 #                              figures (test_eff_record.sh)
+#   eff-record.sh --store PHASE OUT  one check of the store's room
+#                              (test_eff_record.sh, with EFF_TEST_STATUS)
 #
 # Knobs (environment): EFF_SKYZFSD (a release build), EFF_NODEB
 # (skyzfs-nodeb), EFF_K (20), EFF_RATE_MIB (6), EFF_SNAP_S (5),
@@ -22,10 +24,21 @@
 # there. MinIO is started on WORK (tests/bench/minio.sh) with its local
 # keys.
 #
-# The disk a run needs: vol x (0.7 + aging multiple) + 1 GiB for MinIO
-# (the fill, the aging and the window, all kept: no GC on main), 2 x vol
-# for the image and the read-back, and 4 GiB of slack. Below it the run
-# refuses to start, exit 2.
+# The disk a run needs (docs/skyzfs-m4-t0c-plan.md §2): the image (vol),
+# the bucket's cap C = 8 x vol (everything PUT is kept: no GC on main),
+# the read-back RB = vol + 256 MiB, the daemon's reserve R = 3 x
+# zfs_dirty_data_max rounded up to whole 4 MiB regions (as the daemon's
+# floor()), and 4 GiB of slack. Below it the run refuses to start, exit
+# 2; so does an aging multiple other than 2, the only one C rests on.
+# At every poll the rig checks the store's room (store_check): before cK
+# the bucket (the ok PUTs' offered bytes) must stay within C less the
+# window's allowance W (2 GiB and 64 MiB for ctl_lost), after cK within
+# C; skyzfsd status's cache_fs_free must stay at or above R + RB + the
+# cap's room + the slack, and cache_reserve must be R; a PUT refused 507
+# before cK is a full store. A full store before cK ends the run NOT
+# MEASURED (store full); after cK the seed is given up. EFF_TEST_STATUS
+# and EFF_TEST_DIRTY_MAX stand in for skyzfsd status and the zfs
+# parameter in test_eff_record.sh.
 #
 # The seed (plan §7, Q-3, coding's answer from skyzfs-local's
 # volume.rs): a new cut state begins when another open of the volume's
@@ -63,6 +76,31 @@ S3=http://127.0.0.1:9000
 
 usage() { echo "eff-record.sh: $*" >&2; exit 64; }
 
+# The store's budget (docs/skyzfs-m4-t0c-plan.md §2), from VOL_GIB.
+GIB=$((1 << 30)); MIB=$((1 << 20))
+REGION=$((4 * MIB))                       # the daemon's FLOOR_REGION (bound.rs)
+store_budget() {
+    CAP=$((8 * VOL_GIB * GIB))            # the bucket's cap C
+    ALLOW=$((2 * GIB + 64 * MIB))         # W: the window and the ctl_lost phase, held back before cK
+    RB=$((VOL_GIB * GIB + 256 * MIB))     # the read-back: the image and the log device's copy
+    SLACK=$((4 * GIB))
+    SEED_ALLOW=$((VOL_GIB * GIB * 3 / 2)) # what the seed may PUT: it is given up when it would pass C
+}
+# zfs_dirty_data_max: EFF_TEST_DIRTY_MAX, the module's parameter, or (the
+# disk probe, where no zfs module is loaded) OpenZFS's default, 10% of the
+# memory and at most 4 GiB.
+dirty_max() {
+    local f=/sys/module/zfs/parameters/zfs_dirty_data_max
+    if [ -n "${EFF_TEST_DIRTY_MAX:-}" ]; then echo "$EFF_TEST_DIRTY_MAX"
+    elif [ -r "$f" ]; then cat "$f"
+    elif [ "${DIRTY_ESTIMATE:-0}" = 1 ]; then
+        awk '$1 == "MemTotal:" {d = int($2 * 1024 / 10); m = 4 * 1024 * 1024 * 1024; print (d < m ? d : m)}' /proc/meminfo
+    else return 1
+    fi
+}
+# D -> the daemon's reserve: 3 x D rounded up to whole 4 MiB regions (floor(), bound.rs:54-58).
+reserve_of() { echo $(( (3 * $1 + REGION - 1) / REGION * REGION )); }
+
 # The arguments: each a number in its range, or exit 64.
 check_args() {
     [[ $K =~ ^[1-9][0-9]*$ ]] || usage "EFF_K is a count: $K"
@@ -77,10 +115,13 @@ check_args() {
     [[ $SEED_PHASE =~ ^[01]$ ]] || usage "EFF_SEED_PHASE is 0 or 1: $SEED_PHASE"
 }
 
-# VOL_GIB MULT -> the bytes a run needs (above).
+# VOL_GIB MULT -> the bytes a run needs (above): vol + C + RB + R + slack.
+# Status 2 for a multiple other than 2, or no zfs_dirty_data_max.
 need_bytes() {
-    local gib=$((1 << 30))
-    echo $(( $1 * gib * (7 + 10 * $2) / 10 + gib + 2 * $1 * gib + 4 * gib ))
+    local v=$1 d
+    if [ "$2" != 2 ]; then echo "eff-record.sh: the bucket's cap 8 x vol rests on aging multiple 2 only, not $2" >&2; return 2; fi
+    d=$(dirty_max) || { echo "eff-record.sh: no zfs_dirty_data_max (no zfs module)" >&2; return 2; }
+    echo $(( v * GIB + 8 * v * GIB + v * GIB + 256 * MIB + $(reserve_of "$d") + 4 * GIB ))
 }
 
 # The mounted filesystem with the most free space: "AVAIL TARGET".
@@ -91,9 +132,10 @@ largest_fs() {
 
 # The largest power of two (1 to 64 GiB) whose need fits in AVAIL bytes, or 0.
 fits_vol_gib() {
-    local avail=$1 g best=0
+    local avail=$1 g n best=0
     for g in 1 2 4 8 16 32 64; do
-        [ "$(need_bytes "$g" "$AGING_MULT")" -le "$avail" ] && best=$g
+        n=$(need_bytes "$g" "$AGING_MULT") || break
+        [ "$n" -le "$avail" ] && best=$g
     done
     echo "$best"
 }
@@ -111,8 +153,8 @@ check_disk() {
         read -r avail target < <(largest_fs)
         BASE=${target%/}
     fi
-    need=$(need_bytes "$VOL_GIB" "$AGING_MULT")
-    echo "disk_base $BASE avail $avail need $need vol_gib $VOL_GIB"
+    need=$(need_bytes "$VOL_GIB" "$AGING_MULT") || exit 2
+    echo "disk_base $BASE avail $avail need $need vol_gib $VOL_GIB reserve $(reserve_of "$(dirty_max)")"
     if [ "$avail" -lt "$need" ]; then
         echo "eff-record.sh: $BASE has $avail bytes free, a run of $VOL_GIB GiB needs $need" >&2
         exit 2
@@ -144,6 +186,40 @@ uploader_said() { awk '$1 ~ /^(cuts|uploaded|cuts_replaced|cuts_abandoned|upload
 # (an orphan's lookup must not miss one PUT before the window's clock).
 commit_puts() { awk -F'\t' '$4 == "PUT" && $10 == "ok" && $5 ~ /\/commit\/[0-9a-f]+$/ { n = split($5, p, "/"); print p[n] }' "$1" | sort -u; }
 
+# skyzfsd status, or EFF_TEST_STATUS's file in test_eff_record.sh.
+store_status() {
+    if [ -n "${EFF_TEST_STATUS:-}" ]; then cat "$EFF_TEST_STATUS"
+    else timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>&1 || true
+    fi
+}
+# PHASE [PENDING]: the store's room now (docs/skyzfs-m4-t0c-plan.md §2)
+# into OUT/store.txt; status 1 when it is full. PHASE is catchup or
+# window (before cK: the cap less W, and a 507 is a full store) or
+# after_ck (the cap); PENDING bytes are counted as if already PUT (the
+# seed's allowance, before the seed). Sets STORE_BUCKET.
+store_check() {
+    local phase=$1 pending=${2:-0} st r free n507 lines notes room floor limit cause=none state=room
+    st=$(store_status)
+    r=$(awk '$1 == "cache_reserve" {print $2}' <<< "$st")
+    free=$(awk '$1 == "cache_fs_free" {print $2}' <<< "$st")
+    [[ $r =~ ^[1-9][0-9]*$ ]] || rig_error "skyzfsd status gave no cache_reserve above 0 ('$r')"
+    [ "$r" = "$R0" ] || rig_error "skyzfsd status's cache_reserve $r is not the start check's $R0 (3 x zfs_dirty_data_max in 4 MiB regions)"
+    [[ $free =~ ^[0-9]+$ ]] || rig_error "skyzfsd status gave no cache_fs_free ('$free')"
+    read -r STORE_BUCKET n507 < <(awk -F'\t' '$4 == "PUT" && $10 == "ok" {b += $6} $4 == "PUT" && $10 == "refused" && $9 == "507" {n++} END {printf "%.0f %d\n", b, n}' "$OUT/put-log.tsv" 2>/dev/null)
+    lines=$(wc -l < "$OUT/put-log.tsv" 2>/dev/null || echo 0)
+    notes=$(cat "$OUT/put-count.log" 2>/dev/null | wc -l)
+    room=$((CAP - STORE_BUCKET)); [ "$room" -ge 0 ] || room=0
+    floor=$((r + RB + room + SLACK))
+    if [ "$phase" = after_ck ]; then limit=$CAP; else limit=$((CAP - ALLOW)); fi
+    [ $((STORE_BUCKET + pending)) -le "$limit" ] || cause=cap
+    [ "$free" -ge "$floor" ] || cause=floor
+    [ "$phase" = after_ck ] || [ "$n507" = 0 ] || cause=507
+    [ "$cause" = none ] || state=full
+    printf 'state\t%s\nphase\t%s\ncause\t%s\nfs_free\t%s\nreserve\t%s\nfloor\t%s\nbucket\t%s\ncap\t%s\nlimit\t%s\nn507\t%s\nput_lines\t%s\nproxy_notes\t%s\n' \
+        "$state" "$phase" "$cause" "$free" "$r" "$floor" "$STORE_BUCKET" "$CAP" "$limit" "$n507" "$lines" "$notes" > "$OUT/store.txt"
+    [ "$state" = room ]
+}
+
 probe() {
     local avail target
     df -B1 --output=source,avail,target
@@ -153,20 +229,29 @@ probe() {
 }
 
 case "${1:-}" in
-    --probe) check_args; probe; exit 0 ;;
+    --probe) check_args; DIRTY_ESTIMATE=1; probe; exit 0 ;;
     --check) OUT=${2:?usage: eff-record.sh --check OUT}; check_args; mkdir -p "$OUT"; work_paths; echo "vol $VOL"; exit 0 ;;
-    --need) check_args; need_bytes "${2:?VOL_GIB}" "${3:?MULT}"; exit 0 ;;
+    --need) check_args; need_bytes "${2:?VOL_GIB}" "${3:?MULT}" || exit 2; exit 0 ;;
     --fits) check_args; fits_vol_gib "${2:?AVAIL}"; exit 0 ;;
+    --store)
+        OUT=${3:?usage: eff-record.sh --store PHASE OUT}; check_args; store_budget
+        rig_error() { echo "eff-record.sh: $*" >&2; exit 2; }
+        R0=$(reserve_of "$(dirty_max)") || exit 2
+        rc=0; store_check "${2:?PHASE}" "${EFF_TEST_PENDING:-0}" || rc=$?; exit "$rc" ;;
     '' | -*) usage "usage: eff-record.sh OUT | --probe | --check OUT" ;;
 esac
 OUT=$1
 check_args
+store_budget
 [ "$(id -u)" = 0 ] || { echo "needs root" >&2; exit 64; }
+# The zfs module first: the start check reads zfs_dirty_data_max.
+for m in zfs ublk_drv; do modprobe "$m" 2>/dev/null || true; done
 SKYZFSD=${EFF_SKYZFSD:?EFF_SKYZFSD names the daemon}
 NODEB=${EFF_NODEB:?EFF_NODEB names skyzfs-nodeb}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 work_paths
+R0=$(reserve_of "$(dirty_max)")
 df -B1 --output=source,avail,target > "$OUT/df.txt" 2>&1 || true
 INFO=$OUT/info.tsv
 : > "$INFO"
@@ -226,7 +311,6 @@ cleanup() {
 trap cleanup EXIT
 
 # ---- the machine
-for m in zfs ublk_drv; do modprobe "$m" 2>/dev/null || true; done
 [ -r /proc/spl/kstat/zfs/arcstats ] || { echo "the zfs kernel module is not loaded" >&2; exit 64; }
 [ -e /dev/ublk-control ] || { echo "no ublk driver" >&2; exit 64; }
 command -v zdb > /dev/null || { echo "no zdb" >&2; exit 64; }
@@ -241,7 +325,8 @@ for kv in "vol_gib $VOL_GIB" "vol_why $VOL_WHY" "autotrim $AUTOTRIM" "k $K" "rat
     "seed $SEED" "aging_mult $AGING_MULT" "aging_max_s $AGING_MAX_S" "fill 0.70, band 0.65 to 0.75" \
     "pool ashift=12 atime=off compression=on(lz4) recordsize=128K, a 256 MiB log device on a loop file" \
     "aging snapshot every 2 s keep 8; window snapshot every ${SNAP_S} s keep 12" "zfs $user" \
-    "daemon ${EFF_DAEMON_DESC:-the checkout}" "proxy on (put_count.py)"; do
+    "daemon ${EFF_DAEMON_DESC:-the checkout}" "proxy on (put_count.py)" "store_cap $CAP" "store_allowance $ALLOW" \
+    "reserve $R0"; do
     info "param_${kv%% *}" "${kv#* }"
 done
 [ "$VOL_GIB" -ge 4 ] || info param_small_pool "under 4 GiB" "ZFS's reserve (1/32 of the pool, at least 128 MiB) is a larger share: its deferral of reuse ends earlier (design §5.2)"
@@ -387,37 +472,14 @@ sleep 60
 # error or a proxy fault there is still the rig's error.
 C0=""
 CATCHUP_LIMIT_S=1800
-t_wait=$SECONDS
-# Bounded by the clock and not by a count of polls (each poll is a node B
-# log besides the sleep): t_poll is when the poll that read head began, so
-# an opening is always within the limit and a bound always at or past it.
-while :; do
-    t_poll=$((SECONDS - t_wait))
-    [ "$t_poll" -lt "$CATCHUP_LIMIT_S" ] || break
-    log_now
-    hg=$(head -n 1 "$WORK/log-now.tsv" | cut -f4)
-    if [[ $hg =~ ^[0-9]+$ ]] && [ "$hg" -gt "$AGED_GROUP" ]; then
-        C0=$(head -n 1 "$WORK/log-now.tsv" | cut -f2)
-        break
-    fi
-    sleep 2
-done
 catchup_txt() { # STATE: catchup.txt, with the PUT log's and the proxy's notes' lines now
     printf 'state\t%s\nhead_group\t%s\naged_group\t%s\nseconds\t%s\nlimit\t%s\nput_lines\t%s\nproxy_notes\t%s\n' \
         "$1" "${hg:-0}" "$AGED_GROUP" "$t_poll" "$CATCHUP_LIMIT_S" \
         "$(wc -l < "$OUT/put-log.tsv")" "$(cat "$OUT/put-count.log" 2>/dev/null | wc -l)" > "$OUT/catchup.txt"
 }
-if [ -z "$C0" ]; then
-    catchup_txt bound_hit
-    status status-close.txt
-    # The cause, read at once and before anything is stopped: an uploader
-    # error, a proxy fault or a missing counter ends the run here, with
-    # the bound and the error in the summary and rig-error.txt (run
-    # 49671923224 waited on a stuck generator and said only that).
-    rc=0
-    python3 -I "$HERE/eff_check.py" bound "$OUT" > "$OUT/bound.txt" 2> "$OUT/bound.err" || rc=$?
-    [ "$rc" = 0 ] || rig_error "$(tail -n 1 "$OUT/bound.txt" 2>/dev/null)$(tail -n 1 "$OUT/bound.err")"
-    log "$(cat "$OUT/bound.txt")"
+# WHY: the load, the pool, the daemon and the proxy stopped, then the
+# judge; exit as the judge (the catch-up bound, a full store before cK).
+stop_and_judge() {
     stop_load
     z 300 zpool export "$POOL"
     kill -TERM "$SERVE_PID" 2>/dev/null || true
@@ -430,31 +492,92 @@ if [ -z "$C0" ]; then
     kill -TERM "$PROXY_PID"
     wait_for "$PROXY_PID" 60 || rig_error "the proxy did not end on SIGTERM"
     PROXY_PID=""
-    rc=0
+    local rc=0
     python3 -I "$HERE/eff_check.py" judge "$OUT" > "$OUT/judge.txt" 2> "$OUT/judge.err" || rc=$?
-    log "the catch-up bound was hit; the judge ended with $rc"
+    log "$1; the judge ended with $rc"
     exit "$rc"
+}
+# PHASE: the store is full before cK (store.txt says why). Its cause is
+# read at once, as the bound's: anything but the store is the rig's error.
+store_full() {
+    [ "$1" != catchup ] || catchup_txt store_full
+    status status-close.txt
+    local rc=0
+    python3 -I "$HERE/eff_check.py" store "$OUT" > "$OUT/store-stop.txt" 2> "$OUT/store-stop.err" || rc=$?
+    [ "$rc" = 0 ] || rig_error "$(tail -n 1 "$OUT/store-stop.txt" 2>/dev/null)$(tail -n 1 "$OUT/store-stop.err")"
+    log "$(cat "$OUT/store-stop.txt")"
+    stop_and_judge "the store filled in the $1"
+}
+t_wait=$SECONDS
+# Bounded by the clock and not by a count of polls (each poll is a node B
+# log besides the sleep): t_poll is when the poll that read head began, so
+# an opening is always within the limit and a bound always at or past it.
+while :; do
+    t_poll=$((SECONDS - t_wait))
+    [ "$t_poll" -lt "$CATCHUP_LIMIT_S" ] || break
+    store_check catchup || store_full catchup
+    log_now
+    hg=$(head -n 1 "$WORK/log-now.tsv" | cut -f4)
+    if [[ $hg =~ ^[0-9]+$ ]] && [ "$hg" -gt "$AGED_GROUP" ]; then
+        C0=$(head -n 1 "$WORK/log-now.tsv" | cut -f2)
+        break
+    fi
+    sleep 2
+done
+if [ -z "$C0" ]; then
+    catchup_txt bound_hit
+    status status-close.txt
+    # The cause, read at once and before anything is stopped: an uploader
+    # error, a proxy fault or a missing counter ends the run here, with
+    # the bound and the error in the summary and rig-error.txt (run
+    # 49671923224 waited on a stuck generator and said only that).
+    rc=0
+    python3 -I "$HERE/eff_check.py" bound "$OUT" > "$OUT/bound.txt" 2> "$OUT/bound.err" || rc=$?
+    [ "$rc" = 0 ] || rig_error "$(tail -n 1 "$OUT/bound.txt" 2>/dev/null)$(tail -n 1 "$OUT/bound.err")"
+    log "$(cat "$OUT/bound.txt")"
+    stop_and_judge "the catch-up bound was hit"
 fi
 catchup_txt opened
 info catchup_seconds $((SECONDS - t_load)) "from the window's load starting to c0, the settling minute included"
 backlog_of "$WORK/log-now.tsv" "$C_AGED" "$AGED_GROUP" > "$WORK/backlog.list" \
     || rig_error "head at the aging's end ($C_AGED) is not on head's chain"
 { printf 'aged_group\t%s\n' "$AGED_GROUP"; sed 's/^/backlog\t/' "$WORK/backlog.list"; } > "$OUT/backlog.txt"
-echo "$C0" > "$OUT/c0.txt"
 echo "$K" > "$OUT/k.txt"
-status status-open.txt
-w0=$SECONDS
-for _ in $(seq 1 900); do
-    above=$(above_of "$C0")
-    [ -n "$above" ] && [ "$above" -ge "$K" ] && break
+# The window (docs/skyzfs-m4-t0c-plan.md §1): B, the first commit past G,
+# is the backlog's last; its child T, the tail, carries the window's load
+# merged while B uploaded, and is c0: the window is the K commits above
+# it. Bounded by the clock, as the catch-up's wait.
+B=$(tail -n 1 "$WORK/backlog.list")
+C0=""; above=""
+WINDOW_LIMIT_S=1800
+t_win=$SECONDS
+while :; do
+    t_wpoll=$((SECONDS - t_win))
+    [ "$t_wpoll" -lt "$WINDOW_LIMIT_S" ] || break
+    store_check window || store_full window
+    log_now
+    if [ -z "$C0" ]; then
+        C0=$(awk -F'\t' -v b="$B" '$3 == b {print $2; exit}' "$WORK/log-now.tsv")
+        if [ -n "$C0" ]; then
+            echo "$C0" > "$OUT/c0.txt"
+            status status-open.txt
+            w0=$SECONDS
+        fi
+    fi
+    if [ -n "$C0" ]; then
+        above=$(awk -F'\t' -v c="$C0" '$2 == c {print NR - 1; exit}' "$WORK/log-now.tsv")
+        [ -n "$above" ] && [ "$above" -ge "$K" ] && break
+    fi
     sleep 2
 done
 if ! { [ -n "$above" ] && [ "$above" -ge "$K" ]; }; then
     # Not a verdict: no ratio over K commits can be read. What the
     # uploader did meanwhile says why.
     status status-close.txt
-    rig_error "head's chain holds ${above:-no} commits above c0 after 30 minutes ($(uploader_said status-close.txt))"
+    rig_error "head's chain holds ${above:-no} commits above the tail (${C0:-not yet committed}) after $WINDOW_LIMIT_S s ($(uploader_said status-close.txt))"
 fi
+# cK has swapped: every PUT before its swap is in the PUT log now.
+store_check window || store_full window
 status status-close.txt
 info window_seconds $((SECONDS - w0))
 
@@ -479,10 +602,14 @@ done
 touch "$OUT/lost-phase.txt"
 stop_load
 
-# ---- the seed (plan §7, Q-3)
+# ---- the seed (plan §7, Q-3); given up when it would pass the bucket's
+# cap (docs/skyzfs-m4-t0c-plan.md §2): ratio_seed is then NOT MEASURED.
 z 300 zpool export "$POOL"
 drain drain.txt
-if [ "$SEED_PHASE" = 1 ]; then
+SEED_GIVEN_UP=0
+if [ "$SEED_PHASE" = 1 ] && ! store_check after_ck "$SEED_ALLOW"; then
+    echo "none store full: the bucket's $STORE_BUCKET bytes and the seed's allowance $SEED_ALLOW would pass the cap $CAP (store.txt)" > "$OUT/seed.txt"
+elif [ "$SEED_PHASE" = 1 ]; then
     BEFORE=$(head_commit)
     serve_stop
     # As any other open of the directory writes it (volume.rs: every open
@@ -499,11 +626,18 @@ if [ "$SEED_PHASE" = 1 ]; then
         dd if=/dev/urandom of="$MNT/seed-mark" bs=1M count=4 status=none
         z 60 zpool sync "$POOL"
         for _ in $(seq 1 600); do
+            if ! store_check after_ck; then
+                SEED_GIVEN_UP=1
+                echo "none store full while the seed uploaded (store.txt)" > "$OUT/seed.txt"
+                break
+            fi
             above=$(above_of "$BEFORE")
             [ -n "$above" ] && [ "$above" -ge 1 ] && break
             sleep 1
         done
-        if [ -n "$above" ] && [ "$above" -ge 1 ]; then
+        if [ "$SEED_GIVEN_UP" = 1 ]; then
+            :
+        elif [ -n "$above" ] && [ "$above" -ge 1 ]; then
             log_now
             echo "seed $(awk -F'\t' -v c="$BEFORE" '$3 == c {print $2; exit}' "$WORK/log-now.tsv")" > "$OUT/seed.txt"
         else
@@ -511,9 +645,18 @@ if [ "$SEED_PHASE" = 1 ]; then
         fi
     fi
     z 300 zpool export "$POOL"
-    drain drain-seed.txt
+    # A seed given up is not drained: its upload would pass the cap.
+    [ "$SEED_GIVEN_UP" = 1 ] || drain drain-seed.txt
 fi
-serve_stop
+store_check after_ck || true
+if [ "$SEED_GIVEN_UP" = 1 ]; then
+    kill -TERM "$SERVE_PID" 2>/dev/null || true
+    wait_for "$SERVE_PID" 60 || { kill -KILL "$SERVE_PID" 2>/dev/null; wait_for "$SERVE_PID" 30 || true; }
+    SERVE_PID=""
+    z 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN"
+else
+    serve_stop
+fi
 losetup -d "$LOOP"; LOOP=""
 
 # ---- the listing (MinIO directly), then the proxy's total
@@ -586,7 +729,9 @@ one_commit() { # HEX VERIFY
     rm -f "$ZDIR/nodeb.img"
     gzip -f "$OUT/zdb/$h.txt"
 }
-one_commit "${CS[0]}" map
+# The tail (c0) is read back too, for tail_l (docs/skyzfs-m4-t0c-plan.md §1).
+log "the tail: ${CS[0]}"
+one_commit "${CS[0]}" plain
 mapfile -t BL < <(sed -n 's/^backlog\t//p' "$OUT/backlog.txt")
 for h in "${BL[@]}"; do one_commit "$h" map; done
 for i in $(seq 1 "$K"); do
