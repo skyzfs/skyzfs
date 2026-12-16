@@ -101,7 +101,7 @@ step that starts MinIO, at every site: the 11 that run `docker run`
 and each workflow that calls `minio.sh up`. That way its words reach
 the job's log and summary whatever the later step does with its
 output; `minio.sh up` also calls it, and then finds the image present
-and says nothing. Of the callers of `minio.sh up`, only the efficiency
+and says so in one line of its log, nothing in the summary. Of the callers of `minio.sh up`, only the efficiency
 rig loses the script's output if it is left to `minio.sh`:
 `skyzfs-eff-rig.yml:248-251` runs the recorder under `sudo env`, which
 does not pass `GITHUB_STEP_SUMMARY`, and `tests/kernel/eff-record.sh:348`
@@ -119,7 +119,12 @@ that every site says the same thing in the same place.
 
 
 - **When it acts.** If the pinned image is already present it pulls
-  nothing. Otherwise it pulls the copy by digest; only when that fails
+  nothing and says one line, `minio-image: sha256:... present, nothing
+  pulled`, in the log and not in the summary, as `apt-fallback.sh` says
+  "nothing changed" on its own no-op path. The line is chosen over
+  checking a recorded call trace: it costs one line, and it is evidence
+  wherever the output goes (the eff rig's `minio.log` included) with no
+  tracing to set up. Otherwise it pulls the copy by digest; only when that fails
   (any exit, cut at 120 s) does it pull from Docker Hub by the same
   digest. When the copy answers it says one line in the log and nothing
   in the summary.
@@ -179,12 +184,14 @@ Two pull requests and a gate between them:
    merges, one dispatch each shows the others: `nightly.yml`,
    `bench-nightly.yml`, `topology-bench.yml` (one short entry with a
    MinIO row), `skyzfs-m39-pilot.yml`, `skyzfs-m39-restore.yml` and
-   `skyzfs-eff-rig.yml` (`probe: true` if it reaches MinIO; else a short
-   window). In each, the script's own step must stand before the step
-   that starts MinIO, with its line in the job's log, and the eff rig's
-   `minio.log` must show `minio.sh up` finding the image present. The
-   fallback's words in the summary are the canary's, which runs the
-   same script as a step of its own. Then the canary.
+   `skyzfs-eff-rig.yml` (a short recording, `k: 2`, on one image and
+   one autotrim setting: `probe: true` stops at `eff-record.sh:245`,
+   before MinIO starts). In each, the script's own step must stand
+   before the step that starts MinIO, with its line in the job's log,
+   and the eff rig's `minio.log` must hold the script's line "present,
+   nothing pulled" and no pull. The fallback's words in the summary are
+   the canary's, which runs the same script as a step of its own. Then
+   the canary.
 
 ## 5. Tests
 
@@ -195,7 +202,8 @@ empty summary); the copy fails with the 2026-12-16 text (Docker Hub
 pulled, summary and notice name Docker Hub); both fail with auth errors
 (exit 2, "registry outage"); both answer `manifest unknown` (exit 2,
 "the pin is in neither registry"); one of each (outage words); image
-already present (no pull); a pull that succeeds but whose `RepoDigests`
+already present (no pull, the "present, nothing pulled" line in the
+log, nothing in the summary); a pull that succeeds but whose `RepoDigests`
 lack the pin (not tagged, next source tried: a guard that a healthy
 daemon never trips); a malformed pin (64). Every case asserts from the call log that the copy
 was asked first and that there was no `login`, no pull by tag, no `push`.
