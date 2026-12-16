@@ -192,20 +192,22 @@ store_status() {
     else timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>&1 || true
     fi
 }
-# PHASE [PENDING]: the store's room now (docs/skyzfs-m4-t0c-plan.md §2)
+# PHASE [PENDING [HI]]: the store's room now (docs/skyzfs-m4-t0c-plan.md §2)
 # into OUT/store.txt; status 1 when it is full. PHASE is catchup or
 # window (before cK: the cap less W, and a 507 is a full store) or
 # after_ck (the cap); PENDING bytes are counted as if already PUT (the
-# seed's allowance, before the seed). Sets STORE_BUCKET.
+# seed's allowance, before the seed); HI, when above 0, counts only the
+# 507s of PUT log seqs up to it (cK's swap, at the check once cK has
+# swapped: a 507 after it leaves the window measured). Sets STORE_BUCKET.
 store_check() {
-    local phase=$1 pending=${2:-0} st r free n507 lines notes room floor limit cause=none state=room
+    local phase=$1 pending=${2:-0} hi=${3:-0} st r free n507 lines notes room floor limit cause=none state=room
     st=$(store_status)
     r=$(awk '$1 == "cache_reserve" {print $2}' <<< "$st")
     free=$(awk '$1 == "cache_fs_free" {print $2}' <<< "$st")
     [[ $r =~ ^[1-9][0-9]*$ ]] || rig_error "skyzfsd status gave no cache_reserve above 0 ('$r')"
     [ "$r" = "$R0" ] || rig_error "skyzfsd status's cache_reserve $r is not the start check's $R0 (3 x zfs_dirty_data_max in 4 MiB regions)"
     [[ $free =~ ^[0-9]+$ ]] || rig_error "skyzfsd status gave no cache_fs_free ('$free')"
-    read -r STORE_BUCKET n507 < <(awk -F'\t' '$4 == "PUT" && $10 == "ok" {b += $6} $4 == "PUT" && $10 == "refused" && $9 == "507" {n++} END {printf "%.0f %d\n", b, n}' "$OUT/put-log.tsv" 2>/dev/null)
+    read -r STORE_BUCKET n507 < <(awk -F'\t' -v hi="$hi" '$4 == "PUT" && $10 == "ok" {b += $6} $4 == "PUT" && $10 == "refused" && $9 == "507" && (hi == 0 || $1 + 0 <= hi + 0) {n++} END {printf "%.0f %d\n", b, n}' "$OUT/put-log.tsv" 2>/dev/null)
     lines=$(wc -l < "$OUT/put-log.tsv" 2>/dev/null || echo 0)
     notes=$(cat "$OUT/put-count.log" 2>/dev/null | wc -l)
     room=$((CAP - STORE_BUCKET)); [ "$room" -ge 0 ] || room=0
@@ -218,6 +220,17 @@ store_check() {
     printf 'state\t%s\nphase\t%s\ncause\t%s\nfs_free\t%s\nreserve\t%s\nfloor\t%s\nbucket\t%s\ncap\t%s\nlimit\t%s\nn507\t%s\nput_lines\t%s\nproxy_notes\t%s\n' \
         "$state" "$phase" "$cause" "$free" "$r" "$floor" "$STORE_BUCKET" "$CAP" "$limit" "$n507" "$lines" "$notes" > "$OUT/store.txt"
     [ "$state" = room ]
+}
+
+# CK -> the PUT log's seq of cK's swap: the first ok refs PUT whose body's
+# head names CK (as eff_check.swaps_of); status 1 when there is none.
+swap_seq() {
+    local s h
+    while read -r s; do
+        h=$("$NODEB" decode-refs --file "$OUT/refs-bodies/$s.bin" 2> /dev/null | awk -F'\t' '$1 == "ref" && $2 == "head" {print $3}')
+        if [ "$h" = "$1" ]; then echo "$s"; return 0; fi
+    done < <(awk -F'\t' -v k="$REFS_KEY" '$4 == "PUT" && $5 == k && $10 == "ok" {print $1}' "$OUT/put-log.tsv")
+    return 1
 }
 
 probe() {
@@ -237,7 +250,7 @@ case "${1:-}" in
         OUT=${3:?usage: eff-record.sh --store PHASE OUT}; check_args; store_budget
         rig_error() { echo "eff-record.sh: $*" >&2; exit 2; }
         R0=$(reserve_of "$(dirty_max)") || exit 2
-        rc=0; store_check "${2:?PHASE}" "${EFF_TEST_PENDING:-0}" || rc=$?; exit "$rc" ;;
+        rc=0; store_check "${2:?PHASE}" "${EFF_TEST_PENDING:-0}" "${EFF_TEST_HI:-0}" || rc=$?; exit "$rc" ;;
     '' | -*) usage "usage: eff-record.sh OUT | --probe | --check OUT" ;;
 esac
 OUT=$1
@@ -576,8 +589,12 @@ if ! { [ -n "$above" ] && [ "$above" -ge "$K" ]; }; then
     status status-close.txt
     rig_error "head's chain holds ${above:-no} commits above the tail (${C0:-not yet committed}) after $WINDOW_LIMIT_S s ($(uploader_said status-close.txt))"
 fi
-# cK has swapped: every PUT before its swap is in the PUT log now.
-store_check window || store_full window
+# cK has swapped: every PUT before its swap is in the PUT log now. A 507
+# after the swap is not the window's (the review of #310): only those up
+# to it count.
+CK=$(awk -F'\t' -v n=$((above + 1 - K)) 'NR == n {print $2}' "$WORK/log-now.tsv")
+CK_SWAP=$(swap_seq "$CK") || rig_error "no ok refs PUT names cK ${CK:-(none)} as head"
+store_check window 0 "$CK_SWAP" || store_full window
 status status-close.txt
 info window_seconds $((SECONDS - w0))
 
