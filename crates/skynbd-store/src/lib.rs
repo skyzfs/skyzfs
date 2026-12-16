@@ -373,6 +373,34 @@ pub mod conformance {
         );
     }
 
+    /// [`exercise_ranges_past_the_end`]'s contract on an object of zero
+    /// bytes, put at `key` and deleted again (the third non-blocking item
+    /// of #321's review): every non-empty range starts at or past its
+    /// end, so each is [`StoreError::BadRange`] (S3's 416); an empty range
+    /// and the whole object are empty.
+    pub async fn exercise_ranges_of_an_empty_object(store: &dyn ObjectStore, key: &str) {
+        store
+            .put(key, Bytes::new())
+            .await
+            .expect("put an empty object");
+        assert_eq!(store.get(key, None).await.expect("whole"), Bytes::new());
+        for range in [0..1, 0..4096, 0..1 << 40, 1..2, 4096..8192] {
+            let got = store.get(key, Some(range.clone())).await;
+            assert!(
+                matches!(got, Err(StoreError::BadRange { .. })),
+                "a range {range:?} of an empty object: {got:?}"
+            );
+        }
+        for at in [0, 1, 4096] {
+            assert_eq!(
+                store.get(key, Some(at..at)).await.expect("empty range"),
+                Bytes::new(),
+                "an empty range at {at} of an empty object is empty"
+            );
+        }
+        store.delete(key).await.expect("delete the empty object");
+    }
+
     pub async fn exercise_object_store(store: &dyn ObjectStore) {
         let p = "conformance/";
         // Re-runnable against persistent backends: clear leftovers first.
@@ -403,6 +431,7 @@ pub mod conformance {
         assert_eq!(store.get(&key, Some(3..3)).await.unwrap(), Bytes::new());
 
         exercise_ranges_past_the_end(store, &key).await;
+        exercise_ranges_of_an_empty_object(store, &format!("{p}empty")).await;
 
         // missing key
         assert!(matches!(
