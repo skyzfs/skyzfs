@@ -178,13 +178,17 @@ fn wrong(vol: VolumeId, set: &RootSet) -> Vec<String> {
         (2, "a snapshot's ref"),
         (3, "a snapshot's ref"),
         (4, "a stray pin's row"),
-        (5, "a base pin"),
         (6, "a live reader's pin"),
         (10, "the uploader's own"),
     ] {
         if !set.commits.contains(&c(n)) {
             wrong.push(format!("{what} not rooted"));
         }
+    }
+    // A base pin roots its commit where the commit is still there; one
+    // gone is stray (a row another instance left on a deleted clone).
+    if !set.if_present.iter().any(|(h, _)| *h == c(5)) {
+        wrong.push("a base pin not rooted".into());
     }
     if set.commits.contains(&c(7)) {
         wrong.push("an expired reader's pin rooted".into());
@@ -261,7 +265,7 @@ fn a_row_that_cannot_be_read_refuses_the_sweep() {
     let vol = VolumeId(ulid::Ulid::from(77u128));
     for (key, value) in [
         (pin_row_key("a", "clone:x"), vec![9, 9]),
-        (basepin_key(vol), vec![2, 0]),
+        (basepin_key("node-b"), vec![2, 0]),
         (reader_key("r"), vec![1, 0, 0]),
         (snap_row_key("a"), vec![1]),
     ] {
@@ -546,7 +550,8 @@ async fn base_after_another_sweep(seed: u64, plant: u32) -> bool {
     let mut store = fx.start();
     fx.write(&mut store, 10, 0x10);
     fx.group(&mut store, 7);
-    let mut up: Up = skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(), 8);
+    let mut up: Up =
+        skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(HOLDER), 8);
     for _ in 0..200 {
         if up.doing() == Doing::Committing {
             break;
@@ -560,7 +565,7 @@ async fn base_after_another_sweep(seed: u64, plant: u32) -> bool {
     fx.store.disarm().await;
     assert_eq!(up.local().cache_base(), Some(base), "not advanced");
     let row = ObjectRefStore::new(fx.store.inner().clone())
-        .meta_get(fx.vol, &basepin_key(fx.vol))
+        .meta_get(fx.vol, &basepin_key(HOLDER))
         .await
         .expect("the base pin row");
     assert_eq!(
@@ -596,11 +601,12 @@ async fn a_cache_volume_pins_its_base_before_its_first_sweep() {
     let fx = Fixture::cache(421).await;
     let base = fx.base.expect("a base");
     let store = fx.start();
-    let mut up: Up = skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(), 8);
+    let mut up: Up =
+        skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(HOLDER), 8);
     cuts_only(&mut up).await;
     let refs = ObjectRefStore::new(fx.store.inner().clone());
     assert_eq!(
-        refs.meta_get(fx.vol, &basepin_key(fx.vol))
+        refs.meta_get(fx.vol, &basepin_key(HOLDER))
             .await
             .expect("the row"),
         None,
@@ -612,7 +618,7 @@ async fn a_cache_volume_pins_its_base_before_its_first_sweep() {
         .expect("the sweep")
         .expect("at rest");
     let row = refs
-        .meta_get(fx.vol, &basepin_key(fx.vol))
+        .meta_get(fx.vol, &basepin_key(HOLDER))
         .await
         .expect("the row");
     assert_eq!(row.as_deref().and_then(decode_basepin), Some(base));
@@ -631,14 +637,15 @@ async fn a_complete_volume_lets_its_base_pin_go_before_its_first_sweep() {
     refs.transact(
         fx.vol,
         vec![RefOp::MetaPut {
-            key: basepin_key(fx.vol),
+            key: basepin_key(HOLDER),
             value: encode_basepin(&c(9)),
         }],
     )
     .await
     .expect("a row left by the volume's days as `cache`");
     let store = fx.start();
-    let mut up = fx.driver(store, 8);
+    let mut up: Up =
+        skyzfs_upload::Driver::with_slices(store, fx.remote().with_instance(HOLDER), 8);
     cuts_only(&mut up).await;
     touched(&fx).await;
     let report = up
@@ -648,7 +655,7 @@ async fn a_complete_volume_lets_its_base_pin_go_before_its_first_sweep() {
         .expect("at rest");
     assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
     assert_eq!(
-        refs.meta_get(fx.vol, &basepin_key(fx.vol))
+        refs.meta_get(fx.vol, &basepin_key(HOLDER))
             .await
             .expect("the row"),
         None,
@@ -658,7 +665,8 @@ async fn a_complete_volume_lets_its_base_pin_go_before_its_first_sweep() {
     let fx = Fixture::cache(423).await;
     let base = fx.base.expect("a base");
     let store = fx.start();
-    let mut up: Up = skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(), 8);
+    let mut up: Up =
+        skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(HOLDER), 8);
     cuts_only(&mut up).await;
     touched(&fx).await;
     up.sweep(&params(), &Open, 0, GcPlants::default())
@@ -671,10 +679,147 @@ async fn a_complete_volume_lets_its_base_pin_go_before_its_first_sweep() {
         .expect("at rest");
     let refs = ObjectRefStore::new(fx.store.inner().clone());
     let row = refs
-        .meta_get(fx.vol, &basepin_key(fx.vol))
+        .meta_get(fx.vol, &basepin_key(HOLDER))
         .await
         .expect("the row");
     assert_eq!(row.as_deref().and_then(decode_basepin), Some(base));
+}
+
+/// B2 of the review of #313: the base pin row is keyed by the writer's
+/// instance (its holder), so a `cache` writer's commits never overwrite
+/// another instance's row.
+#[tokio::test]
+async fn a_cache_writer_writes_only_its_own_base_pin_row() {
+    let mut fx = Fixture::cache(424).await;
+    let base = fx.base.expect("a base");
+    let refs = ObjectRefStore::new(fx.store.inner().clone());
+    refs.transact(
+        fx.vol,
+        vec![RefOp::MetaPut {
+            key: basepin_key("node-b"),
+            value: encode_basepin(&c(8)),
+        }],
+    )
+    .await
+    .expect("another instance's row");
+    let store = fx.start();
+    let mut up: Up =
+        skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(HOLDER), 8);
+    cut(&mut fx, &mut up, 10, 0x10, 7);
+    cuts_only(&mut up).await;
+    assert_ne!(fx.uploaded().await.head, base, "a commit landed");
+    let row = |key: String| {
+        let refs = &refs;
+        let vol = fx.vol;
+        async move {
+            refs.meta_get(vol, &key)
+                .await
+                .expect("the row")
+                .as_deref()
+                .and_then(decode_basepin)
+        }
+    };
+    assert_eq!(row(basepin_key(HOLDER)).await, Some(base), "its own row");
+    assert_eq!(
+        row(basepin_key("node-b")).await,
+        Some(c(8)),
+        "another instance's row untouched"
+    );
+}
+
+/// B2 of the review of #313: a `complete` writer's first sweep lets only
+/// its own base pin row go; another instance's row stays, and the sweep
+/// keeps the commit it names.
+#[tokio::test]
+async fn a_complete_writer_lets_only_its_own_base_pin_go() {
+    let mut fx = Fixture::new(425).await;
+    let refs = ObjectRefStore::new(fx.store.inner().clone());
+    let first = refs
+        .get(fx.vol, "head")
+        .await
+        .expect("head")
+        .expect("a head")
+        .commit;
+    refs.transact(
+        fx.vol,
+        vec![
+            RefOp::MetaPut {
+                key: basepin_key(HOLDER),
+                value: encode_basepin(&c(9)),
+            },
+            RefOp::MetaPut {
+                key: basepin_key("node-b"),
+                value: encode_basepin(&first),
+            },
+        ],
+    )
+    .await
+    .expect("the rows");
+    let store = fx.start();
+    let mut up: Up =
+        skyzfs_upload::Driver::with_slices(store, fx.remote().with_instance(HOLDER), 8);
+    for (i, txg) in [7u64, 8, 9].into_iter().enumerate() {
+        cut(&mut fx, &mut up, 10 + i as u64, 0x20 + i as u8, txg);
+        cuts_only(&mut up).await;
+    }
+    touched(&fx).await;
+    let report = up
+        .sweep(&params(), &Open, 0, GcPlants::default())
+        .await
+        .expect("the sweep")
+        .expect("at rest");
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert_eq!(
+        refs.meta_get(fx.vol, &basepin_key(HOLDER))
+            .await
+            .expect("the row"),
+        None,
+        "its own row let go"
+    );
+    let other = refs
+        .meta_get(fx.vol, &basepin_key("node-b"))
+        .await
+        .expect("the row");
+    assert_eq!(other.as_deref().and_then(decode_basepin), Some(first));
+    use skynbd_store::ObjectStore;
+    assert!(
+        fx.store
+            .inner()
+            .exists(&keys::commit(fx.vol, &first))
+            .await
+            .expect("exists"),
+        "the commit another instance's base pin names is kept"
+    );
+}
+
+/// A base pin row whose commit is gone (left by another instance on a
+/// clone that `delete --clone` deleted, and the name cloned again) keeps
+/// nothing and is reported as stray: it does not give every sweep up.
+#[tokio::test]
+async fn a_base_pin_on_a_commit_gone_is_stray() {
+    let fx = Fixture::new(426).await;
+    ObjectRefStore::new(fx.store.inner().clone())
+        .transact(
+            fx.vol,
+            vec![RefOp::MetaPut {
+                key: basepin_key("node-gone"),
+                value: encode_basepin(&c(9)),
+            }],
+        )
+        .await
+        .expect("the row");
+    touched(&fx).await;
+    let inner = fx.store.inner().clone();
+    let refs = ObjectRefStore::new(inner.clone());
+    let report = sweep_volume(&inner, &refs, fx.vol, &Roots::default(), &params(), &Open)
+        .await
+        .expect("the sweep");
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert!(
+        report.stray.iter().any(|s| s.contains("node-gone")),
+        "{:?}",
+        report.stray
+    );
 }
 
 // ---------------------------------------------------- a reader's pin

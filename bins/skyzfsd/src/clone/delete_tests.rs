@@ -240,6 +240,7 @@ fn a_served_clone_is_deleted_and_its_name_cloned_again() {
             superblock: true,
             objects,
             pins: vec!["t".into()],
+            stray: Vec::new(),
         }
     );
     assert_eq!(
@@ -981,6 +982,7 @@ fn a_conflict_on_the_head_reads_the_row_again() {
                 superblock: true,
                 objects,
                 pins: vec!["t".into()],
+                stray: Vec::new(),
             },
             "{how:?}"
         );
@@ -1387,11 +1389,15 @@ fn only_the_names_own_pins_on_snapshots_are_let_go() {
     assert_eq!(on_head, [pin_holder("pg-clone")], "not a snapshot's pin");
 }
 
-/// A `cache` clone's base pin row (`skyzfs/basepin/`, M4.4) is one the
-/// delete knows: it goes with the head and the row of the last upload,
+/// A `cache` clone's base pin row (`skyzfs/basepin/<holder>`, M4.4) is
+/// one the delete knows: its own, the row of the instance that last held
+/// the clone's lease, goes with the head and the row of the last upload,
 /// in their transaction, and is said. Before M4.4 the delete refused
 /// every row but the cut row, so every `cache` clone that had uploaded
-/// once would have been undeletable (the design note's §3).
+/// once would have been undeletable (the design note's §3). Another
+/// instance's row (B2 of the review of #313) is not the delete's to take:
+/// it is left and reported as stray, and the delete goes on. A row of a
+/// kind this version does not know is still refused.
 #[test]
 fn a_cache_clones_base_pin_row_goes_with_its_head() {
     let world = World::new();
@@ -1401,7 +1407,7 @@ fn a_cache_clones_base_pin_row_goes_with_its_head() {
     let outcome = block_on(world.refs().transact(
         vol,
         vec![RefOp::MetaPut {
-            key: skyzfs_upload::gc::basepin_key(vol),
+            key: skyzfs_upload::gc::basepin_key("node-a"),
             value: skyzfs_upload::gc::encode_basepin(&world.commit),
         }],
     ))
@@ -1410,25 +1416,66 @@ fn a_cache_clones_base_pin_row_goes_with_its_head() {
     let lease = state(&world, "pg-clone").lease;
     let done = deleted(&world, "pg-clone", "pg-data").expect("deleted");
     assert!(done.head && done.row && done.base_pin, "{done:?}");
+    assert!(done.stray.is_empty(), "{done:?}");
     assert!(done.said("pg-data").contains("its base pin"), "{done:?}");
     assert_deleted(&world, "pg-clone", lease);
 
-    // Another volume's base pin row is not the clone's: refused.
+    // Another instance's base pin row: left, reported as stray.
     let world = World::new();
     world.clone("pg-clone", "t").expect("made");
-    let other = skyzfs_upload::gc::basepin_key(source_remote().id);
+    served(&world, "pg-clone");
+    let other = skyzfs_upload::gc::basepin_key("node-b");
+    let outcome = block_on(world.refs().transact(
+        vol,
+        vec![
+            RefOp::MetaPut {
+                key: skyzfs_upload::gc::basepin_key("node-a"),
+                value: skyzfs_upload::gc::encode_basepin(&world.commit),
+            },
+            RefOp::MetaPut {
+                key: other.clone(),
+                value: skyzfs_upload::gc::encode_basepin(&world.commit),
+            },
+        ],
+    ))
+    .expect("the rows");
+    assert_eq!(outcome, TxnOutcome::Committed);
+    let done = deleted(&world, "pg-clone", "pg-data").expect("deleted");
+    assert!(done.head && done.row && done.base_pin, "{done:?}");
+    assert_eq!(done.stray, ["node-b"], "{done:?}");
+    assert!(
+        done.said("pg-data").contains("node-b"),
+        "{}",
+        done.said("pg-data")
+    );
+    let rows = block_on(world.refs().meta_list(vol, "")).expect("the rows");
+    let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        [other.as_str()],
+        "only the other instance's row is left"
+    );
+    // Run again: nothing of the clone is left but the stray row.
+    let again = deleted(&world, "pg-clone", "pg-data").expect("deleted again");
+    assert!(again.nothing(), "{again:?}");
+    assert_eq!(again.stray, ["node-b"], "{again:?}");
+
+    // A row of a kind this version does not know: refused.
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    let unknown = "skyzfs/unknown/x".to_owned();
     let outcome = block_on(world.refs().transact(
         vol,
         vec![RefOp::MetaPut {
-            key: other.clone(),
-            value: skyzfs_upload::gc::encode_basepin(&world.commit),
+            key: unknown.clone(),
+            value: vec![1],
         }],
     ))
     .expect("the row");
     assert_eq!(outcome, TxnOutcome::Committed);
     let refused = deleted(&world, "pg-clone", "pg-data").expect_err("refused");
     assert!(
-        matches!(&refused, NotDeleted::Refused(why) if why.contains(&other)),
+        matches!(&refused, NotDeleted::Refused(why) if why.contains(&unknown)),
         "{refused:?}"
     );
 }
