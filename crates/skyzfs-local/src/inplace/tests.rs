@@ -267,7 +267,10 @@ fn the_cut_judge_notices_each_defect_of_discard_tracking() {
             };
             match outcome {
                 Err(failure) => assert!(
-                    failure.0.contains("held cut"),
+                    // The judge's own words (`held cut N: block B ...`);
+                    // the harness's I/O errors also say "held cut" and
+                    // are no catch.
+                    failure.0.contains("held cut ") && failure.0.contains(": block "),
                     "{plant}: {name} failed, not by the cut judge: {failure}"
                 ),
                 Ok(status) => panic!("{plant}: {name} passed: {status:?}"),
