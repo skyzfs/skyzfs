@@ -170,7 +170,22 @@ impl ObjectStore for MemoryStore {
         Ok(())
     }
 
+    /// A range is answered as S3 answers it
+    /// ([`conformance::exercise_ranges_past_the_end`]): clamped to the
+    /// object's end, a bad range where a non-empty one starts at or past
+    /// it, and empty where it is empty.
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes> {
+        if let Some(r) = &range {
+            if r.start > r.end {
+                return Err(StoreError::BadRange {
+                    range: r.clone(),
+                    len: 0,
+                });
+            }
+            if r.start == r.end {
+                return Ok(Bytes::new());
+            }
+        }
         let map = self.inner.read().await;
         let (data, _, _) = map
             .get(key)
@@ -179,10 +194,10 @@ impl ObjectStore for MemoryStore {
             None => Ok(data.clone()),
             Some(r) => {
                 let len = data.len() as u64;
-                if r.start > r.end || r.end > len {
+                if r.start >= len {
                     return Err(StoreError::BadRange { range: r, len });
                 }
-                Ok(data.slice(r.start as usize..r.end as usize))
+                Ok(data.slice(r.start as usize..r.end.min(len) as usize))
             }
         }
     }
