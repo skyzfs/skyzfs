@@ -162,6 +162,7 @@ fn the_roots(plant: u32) -> Roots {
             snaps: vec![snap_id(0xc)],
         },
         margin_ms: 50,
+        instance: None,
         plants: plants(plant),
     }
 }
@@ -819,6 +820,103 @@ async fn a_base_pin_on_a_commit_gone_is_stray() {
         report.stray.iter().any(|s| s.contains("node-gone")),
         "{:?}",
         report.stray
+    );
+}
+
+/// §6: a base pin of an instance no longer served is stray, "reported by
+/// name and age" (non-blocking 1 of the delta review of #313). The
+/// policy hands every base pin row but the sweeping daemon's own to the
+/// engine to report, and roots every row as before.
+#[test]
+fn the_base_pins_of_other_instances_are_handed_on_to_be_reported() {
+    let vol = VolumeId(ulid::Ulid::from(78u128));
+    let mut rows = the_rows(vol);
+    rows.meta.push((basepin_key("own"), encode_basepin(&c(11))));
+    let words = "base pin some-volume".to_string();
+    for (instance, reported) in [
+        (
+            None,
+            vec![(c(5), words.clone()), (c(11), "base pin own".into())],
+        ),
+        (Some("own"), vec![(c(5), words.clone())]),
+        (Some("some-volume"), vec![(c(11), "base pin own".into())]),
+    ] {
+        let roots = Roots {
+            instance: instance.map(str::to_owned),
+            ..the_roots(0)
+        };
+        let set = roots.roots(vol, &rows, 1_040);
+        let mut got = set.reported.clone();
+        got.sort();
+        assert_eq!(got, reported, "instance {instance:?}");
+        for base in [c(5), c(11)] {
+            assert!(
+                set.if_present.iter().any(|(h, _)| *h == base),
+                "every row still rooted, instance {instance:?}"
+            );
+        }
+    }
+}
+
+/// §6 (non-blocking 1 of the delta review of #313): another instance's
+/// base pin row is reported by its holder and the age of its commit even
+/// where the commit is there and kept; the sweeping daemon's own row is
+/// not reported. The age is the sweep's reference less the commit's
+/// listed time, both of the store's clock.
+#[tokio::test]
+async fn another_instances_base_pin_is_reported_by_name_and_age_when_kept() {
+    let mut fx = Fixture::cache(427).await;
+    let base = fx.base.expect("a base");
+    let refs = ObjectRefStore::new(fx.store.inner().clone());
+    refs.transact(
+        fx.vol,
+        vec![RefOp::MetaPut {
+            key: basepin_key("node-b"),
+            value: encode_basepin(&base),
+        }],
+    )
+    .await
+    .expect("another instance's row");
+    let store = fx.start();
+    let mut up: Up =
+        skyzfs_upload::Driver::with_slices(store, fx.remote().with_base_pin(HOLDER), 8);
+    cut(&mut fx, &mut up, 10, 0x10, 7);
+    cuts_only(&mut up).await;
+    touched(&fx).await;
+    let report = up
+        .sweep(&params(), &Open, 0, GcPlants::default())
+        .await
+        .expect("the sweep")
+        .expect("at rest");
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert!(
+        !report.stray.iter().any(|s| s.contains(HOLDER)),
+        "its own row is not stray: {:?}",
+        report.stray
+    );
+    let said: Vec<&String> = report
+        .stray
+        .iter()
+        .filter(|s| s.contains("node-b"))
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", report.stray);
+    use skynbd_store::ObjectStore;
+    let listed = fx
+        .store
+        .inner()
+        .list_with_mtime(&keys::commit(fx.vol, &base))
+        .await
+        .expect("the listing");
+    let put = listed
+        .iter()
+        .find_map(|(_, m)| *m)
+        .expect("the base is there, with a time");
+    let reference = report.reference_ms.expect("a reference");
+    let age = reference - put;
+    assert!(age >= 5, "touched 5 ms after: {age}");
+    assert_eq!(
+        said[0].as_str(),
+        format!("base pin node-b: kept; its commit put {age} ms before the sweep's reference"),
     );
 }
 

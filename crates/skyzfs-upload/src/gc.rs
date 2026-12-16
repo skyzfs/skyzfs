@@ -218,6 +218,12 @@ pub struct Roots {
     pub in_process: InProcess,
     /// The margin past a reader pin's expiry before it is ignored, ms.
     pub margin_ms: u64,
+    /// The sweeping daemon's own instance (its lease's holder,
+    /// [`basepin_key`]): every other instance's base pin row is reported
+    /// in the report's `stray` by its holder and its commit's age, kept
+    /// or not (the design note's §6). `None`: every row is another's.
+    /// [`crate::EngineRemote`] fills it with its own where it is `None`.
+    pub instance: Option<String>,
     #[doc(hidden)]
     pub plants: GcPlants,
 }

@@ -762,6 +762,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         let roots = crate::gc::Roots {
             in_process,
             margin_ms,
+            instance: None,
             plants,
         };
         let result = self.remote.sweep(&roots, params, gate).await;

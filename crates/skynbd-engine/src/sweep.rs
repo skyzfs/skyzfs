@@ -164,6 +164,13 @@ pub struct RootSet {
     pub refused: Option<String>,
     /// Pins that hold a commit no ref names: kept, and reported (Q7).
     pub stray: Vec<String>,
+    /// Rows reported in the report's `stray` by their words and the age
+    /// of the commit they name, whether that commit is kept or not (the
+    /// design note's §6: a base pin row of an instance other than the
+    /// sweeping daemon's, "reported by name and age"). Reporting only:
+    /// what such a row keeps is given in `if_present`. One whose commit
+    /// is gone is reported once, as `if_present` reports it.
+    pub reported: Vec<(CommitHash, String)>,
 }
 
 /// Turns one version of the volume's rows into a [`RootSet`].
