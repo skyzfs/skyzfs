@@ -744,18 +744,25 @@ class HeldLines(HeldFixture):
         self.assertIn('precondition not reached: the start rule (M4.2, discard_start_whole 1) abandoned the held '
                       'cuts', t)
         self.assertIn('cuts_abandoned 2', t)
-        # cuts_abandoned risen across the kill with no start-whole counted: the same words
+        self.assertNotIn('cuts were abandoned', t)
+        # cuts_abandoned risen across the kill with no start-whole counted:
+        # the precondition, naming the counter that moved and not the rule
+        # (the review of #317: "discard_start_whole 0 abandoned" says a
+        # rule fired whose own counter says it did not)
         rose = START_STATUS + 'cuts_held 0\ncuts_abandoned 2\ndiscard_start_whole 0\n'
         rc, lines = self.lines(name='takeover', starts=(START_STATUS, rose))
         v, t = lines['held_across_start']
         self.assertEqual((rc, v), ((0, True), 'ERROR'), t)
-        self.assertIn('precondition not reached: the start rule (M4.2, discard_start_whole 0) abandoned the held '
-                      'cuts', t)
+        self.assertIn('precondition not reached: cuts were abandoned at the take-over (cuts_abandoned 2) with the '
+                      "start rule's own counter at 0", t)
+        self.assertNotIn('the start rule (M4.2', t)
+        self.assertNotIn('abandoned the held cuts', t)
         # the rule counted with no cut abandoned (none was held then): the same words
         alone = START_STATUS + 'cuts_held 0\ncuts_abandoned 0\ndiscard_start_whole 1\n'
         rc, lines = self.lines(name='takeover', starts=(START_STATUS, alone))
-        self.assertIn('precondition not reached: the start rule (M4.2, discard_start_whole 1)',
-                      lines['held_across_start'][1])
+        self.assertIn('precondition not reached: the start rule (M4.2, discard_start_whole 1) abandoned the held '
+                      'cuts', lines['held_across_start'][1])
+        self.assertNotIn('cuts were abandoned', lines['held_across_start'][1])
         # a start that abandoned nothing keeps the floor's own words
         calm = START_STATUS + 'cuts_held 2\ncuts_abandoned 0\ndiscard_start_whole 0\n'
         rc, lines = self.lines(name='takeover', starts=(START_STATUS, calm))
@@ -1849,6 +1856,14 @@ class TwoInstances(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertEqual(cdc.numbers_verdict(dcuts)[0], 'PASS')
         self.assertIn('1 writes killed after their applied line', cdc.unstored_detail(self.unstored))
+        self.assertNotIn('by construction', cdc.unstored_detail(self.unstored))
+        self.assertNotIn('by construction', cdc.unstored_detail(self.unstored, 'life'))
+        # takeover's kills have no flush in flight (the review of #317)
+        t = cdc.unstored_detail([], 'takeover')
+        self.assertTrue(t.startswith('0 flushes killed after their barrier'), t)
+        self.assertIn('0 by construction in takeover: its take-over kill comes after the writer stopped, a sync '
+                      'and a quiet pool, and its second kill under zfs_nocacheflush, so no flush is in flight at '
+                      'either', t)
         self.assertIn('taken as a write not applied', cdc.unstored_detail(self.unstored))
         inst = cdc.parse_log(text)
         recs, dcuts = cdc.records_of(cdc.log_lines(inst, {PID2: True}), cdc.read_marks(self.marks))
