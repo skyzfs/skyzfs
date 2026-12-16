@@ -1,13 +1,22 @@
 # A mirror for the MinIO image in CI: plan (M4.T0)
 
-On 2026-12-16 about 15 jobs of #320 and 10 of #313 failed at the
-implicit pull of `docker run ... pgsty/minio:RELEASE.2026-08-04T00-00-00Z`
-with `failed to authorize: failed to fetch oauth token` / `authentication
-required - incorrect username or password` (exit 125). That was Docker
-Hub's token service, not the change under test, yet each job ended red
-or as its rig's own error. This plan makes such a job take the same
-image from a second registry, as `tests/lib/apt-fallback.sh` does for
-apt mirrors.
+On 2026-12-16 jobs failed at the implicit pull of `docker run ...
+pgsty/minio:RELEASE.2026-08-04T00-00-00Z` with `failed to authorize:
+failed to fetch oauth token` / `authentication required - incorrect
+username or password` (exit 125): Docker Hub's token service, not the
+changes under test, yet each job ended red or as its rig's own error.
+The counts differ by who counted. The brief said about 15 of #320 and
+10 of #313; the lead counted 15 on #320 and 19 on #313. The runs API
+(jobs that failed on 2026-12-16 UTC, by failed step) gives: #320, 26
+at `Start MinIO` over three heads (9 at e8ec7c81, 2 at 130e1f43, 15 at
+143ed136, the 15 counted at first); #313, 1 at `Start MinIO` and 2 at
+the buildkit pull (14c8253d, run 49890446094); `main` at d449a47f, 1,
+2 and 1 at binfmt. I could not reproduce 19 on #313: the cause is likely
+a different window or counting the jobs that failed for other reasons
+(#313 had 4 more, at its rigs' own steps), so read the figures as "at
+least". This plan makes a job take the image from a copy of our own, by
+digest, and go to Docker Hub only when the copy fails, in the manner of
+`tests/lib/apt-fallback.sh`.
 
 ## Where the image is pulled today
 
@@ -18,14 +27,13 @@ Every site pulls by tag, implicitly, inside `docker run` (line of the
 |---|---|---|
 | `.github/workflows/ci.yml` | 303, 305 | pull requests |
 | `.github/workflows/e2e.yml` | 63, 65 | pull requests |
-| `.github/workflows/nightly.yml` | 139, 141 | schedule |
-| `.github/actions/bench-setup/action.yml` | 35, 37 | `bench-nightly.yml` |
-| `tests/bench/minio.sh` | 48 (`IMAGE=`), 54 | `topology-bench.yml`, `skyzfs-store-delay.yml`, `skyzfs-m39-pilot.yml`, `skyzfs-m39-restore.yml`, `.github/actions/m39-node` |
+| `.github/workflows/nightly.yml` | 139, 141 | schedule, dispatch |
+| `.github/actions/bench-setup/action.yml` | 35, 37 | `bench-nightly.yml` (schedule, dispatch) |
+| `tests/bench/minio.sh` | 48 (`IMAGE=`), 54 | `skyzfs-store-delay.yml` (pull requests on `minio.sh`); by dispatch only: `topology-bench.yml`, `skyzfs-m39-pilot.yml` (through `.github/actions/m39-node`), `skyzfs-m39-restore.yml`, and `skyzfs-eff-rig.yml` (through `tests/kernel/eff-record.sh:348`; its pull-request paths do not include `minio.sh`) |
 | `.github/workflows/skyzfs-` `agent-rig.yml`, `cache-rig.yml`, `nodeb-rig.yml`, `powercut-rig.yml`, `cut-daemon.yml`, `publish-rig.yml`, `restore-rig.yml` | 237, 239; 462, 464; 101, 103; 124, 126; 182, 184; 154, 156; 239, 241 | pull requests |
 
-`docker start minio` / `docker stop minio` in the rigs' `CUT_S3_UP`,
-`PC_S3_UP` and `minio.sh` pull nothing. `docs/manual-testing.md:33` is
-a manual recipe and stays as it is.
+`docker start/stop minio` (the rigs' `*_S3_UP`, `minio.sh`) pull
+nothing; `docs/manual-testing.md:33` is a manual recipe and stays.
 
 ## 1. Where the image comes from
 
@@ -34,146 +42,181 @@ The tag names an OCI index (Docker Hub's API on 2026-12-16):
 with linux/amd64 and linux/arm64 manifests and two attestation
 manifests. Both architectures are needed (the arm64 rigs).
 
-**Recommended: a copy on ghcr.io, by digest.** `ghcr.io/skyzfs/minio`,
-copied from Docker Hub with the index's bytes unchanged (`skopeo copy
---all --preserve-digests`, or `crane copy`), so that the one pinned
-digest names the image in both registries. The runners already reach
-ghcr.io (`images.yml` pushes there). The copy is made by a new workflow,
-`skyzfs-minio-mirror.yml`, dispatch only, the only one with `packages:
-write`, logged in with `GITHUB_TOKEN`. The testing session dispatches it
-once after it merges and again each time the pin moves, before the pull
-request that moves the pin. The repository is public; once the package
-is public too (a one-time setting of the package, by an owner of the
-organization), every job, a fork's included, pulls it with no login.
-`images.yml`'s cleanup names only its own two packages, so it never
-touches this one.
+**The rule (decided): the copy first, Docker Hub only as the fallback.**
+The outages are Docker Hub's, and a pull by digest cannot drift. A
+Docker Hub digest alone stops a moved tag, but a token outage fails a
+pull by digest as it fails one by tag.
 
-**Not enough alone: the Docker Hub digest.** Pulling
-`docker.io/pgsty/minio@sha256:...` stops a moved tag from changing CI,
-but an outage of Docker Hub's token service fails a pull by digest as it
-fails one by tag. It is half of the plan (section 2), not the remedy.
+The copy, `ghcr.io/skyzfs/minio`, keeps the index's bytes, so one
+pinned digest names the image in both registries (section 2 says how it
+is made). Runners reach ghcr.io (`images.yml` pushes there); once the
+package is public (the gate in section 4) every job, a fork's included,
+pulls it with no login. `images.yml`'s cleanup names only its own two
+packages.
 
-Not chosen: `mirror.gcr.io` (Google's Docker Hub cache; holds only
-what was pulled through it lately), a `docker save` tarball in the
-Actions cache (evicted after 7 days unused, and the Rust caches compete
-for its 10 GB), the fork's MinIO binary with no container (the rigs use
-`docker stop/start/cp/inspect`, and `minio.sh` puts netem in the
-container's namespace). The cost of the choice: ghcr.io is GitHub's, so
-an outage of it together with Docker Hub fails both; in return the copy
-also outlives the fork withdrawing its tag, as `minio/minio` left Docker
-Hub in September 2026.
+Not chosen: `mirror.gcr.io` (holds only what was pulled through it
+lately), a `docker save` tarball in the Actions cache (evicted after 7
+days unused), the bare MinIO binary (the rigs `docker stop/start/cp`,
+and `minio.sh` puts netem in the container). The cost: ghcr.io and
+Docker Hub down together fail both. The gain: the copy outlives the
+fork withdrawing its tag, as `minio/minio` left Docker Hub in 2026-09.
 
 ## 2. How the digest is verified
 
-One file holds the pin, `tests/lib/minio-image.env` (sourced by bash):
-the upstream name `docker.io/pgsty/minio`, the tag (for people; never
-pulled), the index digest, and the mirror `ghcr.io/skyzfs/minio`. Every
-pull is by digest (`NAME@sha256:...`). Docker checks the bytes it
-receives against the digest it asked for and refuses others, from
-either registry. After the pull the script checks that `docker image
-inspect --format '{{json .RepoDigests}}'` holds an entry that ends in
-`@` and the pin (Docker writes Docker Hub's names short, `pgsty/minio@`), then
-tags it with a local name, `skyzfs-minio:pinned`, which is what the
-`docker run`s name. An image whose digest is not the pin is never
-tagged and never run.
+`tests/lib/minio-image.env` (sourced by bash) holds the copy's name,
+Docker Hub's name, the tag (for people; never pulled) and the index
+digest. Every pull is `NAME@sha256:...`; Docker refuses bytes that do
+not match the digest asked for, and the index names every manifest,
+config and layer below it by digest, so the same pin is the same image
+from either registry. The script then tags it `skyzfs-minio:pinned`,
+the name every `docker run` uses. Whether the image is already present
+is judged by its `RepoDigests`, never by the local tag; `minio.sh up`,
+called once per benchmark row, pulls only the first time.
 
-When the upstream tag moves, nothing in CI changes. The mirror workflow
-reports what the tag names now beside the pin (a notice, not a failure).
-Moving the pin is a pull request of its own: dispatch the mirror
-workflow with the new digest first, then change the file.
+A moved upstream tag changes nothing in CI; the mirror workflow reports
+what the tag names now (a notice). Moving the pin: dispatch the mirror
+workflow with the new digest, then a pull request changes the file.
 
-## 3. What a job does when Docker Hub fails
+**The mirror workflow** (`skyzfs-minio-mirror.yml`, dispatch only, the
+only one with `packages: write`, by `GITHUB_TOKEN`; the testing session
+dispatches it after it merges and before any pull request that moves
+the pin): (a) copies from
+`docker://docker.io/pgsty/minio@sha256:PIN`, never from the tag, with
+`skopeo copy --all --preserve-digests` (every instance, attestations
+included; it fails rather than re-encode), or `crane copy` if skopeo is
+missing, never `docker buildx imagetools create` (it rebuilds the
+index); (b) pushes with the release name as tag, so no cleanup of
+untagged versions can remove it; (c) checks `sha256sum` of `skopeo
+inspect --raw` of the copy's index against the pin, and (d) of each
+child manifest the index names against its digest; (e) pulls the copy
+by digest with no login on amd64 and arm64.
+
+## 3. What a job does: the copy, then Docker Hub
 
 A new script, `tests/lib/minio-image.sh`, run by each site before its
 `docker run`, in the conventions of `apt-fallback.sh`:
 
-- **When it acts.** If an image whose `RepoDigests` hold the pin is
-  already present (judged by digest, never by the local tag) it pulls
-  nothing. Otherwise it pulls from Docker Hub by digest; only when that
-  fails (any exit, cut at 120 s) does it pull from the mirror. When the
-  Docker Hub pull succeeds it says one line in the log and nothing in
-  the summary.
+- **When it acts.** If the pinned image is already present it pulls
+  nothing. Otherwise it pulls the copy by digest; only when that fails
+  (any exit, cut at 120 s) does it pull from Docker Hub by the same
+  digest. When the copy answers it says one line in the log and nothing
+  in the summary.
 - **What it says.** On a fallback, in the log and the job's summary:
-  "**MinIO image: the mirror is in use.** docker.io/pgsty/minio@sha256:...
+  "**MinIO image: Docker Hub is in use.** ghcr.io/skyzfs/minio@sha256:...
   could not be pulled (*the first error line*), so this job runs the
-  same image, by the same digest, from ghcr.io/skyzfs/minio." and a
-  `::notice title=MinIO image::`.
-- **What it never changes.** No `docker login`, no registry mirror in
-  the daemon's configuration, no restart of Docker, no pull by tag, no
-  push. It adds one local tag; on a self-hosted runner that is all it
-  leaves behind.
-- **When neither source answers**, it tries each once more after 30 s,
-  then says in the summary which error each registry gave and that this
-  is a registry outage, not the change under test, and exits 2. Each
-  site turns that into its rig's own error as it does today for "MinIO
-  did not answer" (`summary.md` with "the rig's own error, not a
-  verdict", exit 2); the jobs in `ci.yml`, `e2e.yml` and `nightly.yml`
-  fail the step with that message. Exit 64 is a usage error (a pin that
-  is not `sha256:` and 64 hex digits).
+  same image, by the same digest, from docker.io/pgsty/minio." and a
+  `::notice title=MinIO image::`. A fallback means our copy failed (gone,
+  private, or GitHub's registry down), which wants a look.
+- **What it never changes.** No `docker login`, no daemon configuration
+  or restart, no pull by tag, no push. It adds one local tag, on a
+  self-hosted runner too.
+- **When neither source gives the image**, it tries each once more
+  after 30 s, then sorts the errors. `manifest unknown` or `not found`
+  from both: "the pin is in neither registry", which in a pull request
+  that moves the pin is that pull request's own error. Anything else
+  (auth, 429, 5xx, a name that does not resolve, a timeout): "a registry
+  outage, not the change under test", with each registry's first error
+  line. Exit 2 either way; a rig turns it into its own error as it does
+  today for "MinIO did not answer"; `ci.yml`, `e2e.yml` and
+  `nightly.yml` fail the step with those words. Exit 64: a pin that is
+  not `sha256:` and 64 hex digits. An image that is pulled and then
+  fails to serve is not hidden: the `docker run` and the health wait
+  stay as today.
 
 ## 4. What changes, and in which order
 
 | file | change | size |
 |---|---|---|
 | `.github/workflows/skyzfs-minio-mirror.yml` | new, dispatch only: copy, verify, tag drift, canary | about 110 lines |
-| `tests/lib/minio-image.env` | new: the pin | 5 lines |
-| `tests/lib/minio-image.sh` | new: the pull and fallback | about 120 lines, half of it the header |
-| `tests/lib/test_minio_image.sh` | new: the unit test | about 150 lines |
+| `tests/lib/minio-image.env`, `minio-image.sh`, `test_minio_image.sh` | new: the pin, the pull, the unit test | 5, about 120 (half header), about 150 lines |
 | `ci.yml`, `skyzfs-ci.yml` | run the unit test beside `test_apt_fallback.sh` | 1 line each |
 | the 11 sites above other than `minio.sh` | a step that runs the script; the image becomes `skyzfs-minio:pinned` | about +4 -1 each |
 | `tests/bench/minio.sh` | call the script in `up`; `IMAGE=` | about +3 -1 |
 | `CLAUDE.md`, "Package mirrors" | a paragraph on the image's fallback | about 8 lines |
 
-Two pull requests:
+Two pull requests and a gate between them:
 
-1. **The mirror workflow alone**, with the digest as a required input.
-   It starts no rig. After it merges: dispatch it, make the package
-   public, and confirm an anonymous pull by digest on amd64 and arm64.
-2. **The rest.** It touches `tests/lib/` and the rigs' workflows, so it
-   starts every rig whose paths name them (hours of runners). That is
-   also the proof that each site gets its image through the script on a
-   healthy day; then the canary with each planted fault.
+1. **The mirror workflow alone**, the digest a required input; it starts
+   no rig. After it merges the testing session dispatches it.
+2. **Gate, an owner's job (OWNER item 37).** An owner of the organization
+   makes the package `ghcr.io/skyzfs/minio` public (its settings, then
+   visibility; perhaps also the organization's setting that lets
+   container packages be public; `ghcr.io/skyzfs/skynbdd` is pulled
+   anonymously already). Without it every pull of the copy fails and
+   each job falls back. In the same item: **may we redistribute the
+   AGPL-3.0 MinIO image (the pgsty fork) publicly under the
+   organization's name**, and is a label or package description that
+   points to the fork's source at that release enough? The second pull
+   request waits for both answers and for the mirror workflow's
+   anonymous pulls (e).
+3. **The second pull request, the rest.** It touches `tests/lib/` and the rigs' workflows, so it
+   starts every rig whose paths name them (hours of runners), which
+   shows the pull-request sites (and `skyzfs-store-delay.yml`) get the
+   image through the script. After it merges, one dispatch each shows
+   the others: `nightly.yml`, `bench-nightly.yml`, `topology-bench.yml`
+   (one short entry with a MinIO row), `skyzfs-m39-pilot.yml`,
+   `skyzfs-m39-restore.yml` and `skyzfs-eff-rig.yml` (`probe: true` if
+   it reaches MinIO; else a short window). Then the canary.
 
 ## 5. Tests
 
 **Unit test** (`tests/lib/test_minio_image.sh`, no network): a stand-in
 `docker` first on `PATH` logs every call and answers `pull`, `image
-inspect` and `tag` from a scenario. Cases: Docker Hub answers (one pull,
-empty summary); Docker Hub fails with the 2026-12-16 text (mirror pulled,
-summary and notice name it); both fail (exit 2, both reasons in the
-summary); image already present (no pull); a pull that succeeds but
-whose `RepoDigests` lack the pin (not tagged, next source tried); a
-malformed pin (64). Every case asserts from the call log that there was
-no `login`, no pull by tag and no `push`.
+inspect` and `tag` from a scenario. Cases: the copy answers (one pull,
+empty summary); the copy fails with the 2026-12-16 text (Docker Hub
+pulled, summary and notice name Docker Hub); both fail with auth errors
+(exit 2, "registry outage"); both answer `manifest unknown` (exit 2,
+"the pin is in neither registry"); one of each (outage words); image
+already present (no pull); a pull that succeeds but whose `RepoDigests`
+lack the pin (not tagged, next source tried: a guard that a healthy
+daemon never trips); a malformed pin (64). Every case asserts from the call log that the copy
+was asked first and that there was no `login`, no pull by tag, no `push`.
 
 **Canary**, a job of the mirror workflow (dispatch only, input `images`
-as `skyzfs-mirror-canary.yml`, the four images). Input `fault` plants
-one fault per pin through the script's settings, as
-`APT_FALLBACK_LOOKUP` does; each must show its line, and MinIO must
-answer `/minio/health/live` where an image was got:
+as in `skyzfs-mirror-canary.yml`). Input `fault` plants one fault per
+pin through the script's settings, as `APT_FALLBACK_LOOKUP` does; MinIO
+must answer `/minio/health/live` wherever an image was got:
 
 | fault | planted by | pin |
 |---|---|---|
-| none | | Docker Hub used, summary silent |
-| hub | the upstream name set to `docker.io/pgsty/minio-absent` | mirror used, summary says so |
-| mirror | the mirror set to a name that does not exist | Docker Hub used, summary silent |
-| both | both of the above | exit 2, the rig's own error |
-| digest | the pin set to `sha256:` and 64 zeros | no pull by tag, nothing tagged, exit 2 |
-| stale | `skyzfs-minio:pinned` first tagged to a `FROM scratch` image built on the runner | the local tag is not trusted: pulled and tagged anew |
-| tag | the tag drift check asked about `latest` | a notice, the job green |
+| none | | the copy used, summary silent |
+| copy | the copy's name set to one that does not exist | Docker Hub used, the summary names Docker Hub |
+| hub | Docker Hub's name set to `docker.io/pgsty/minio-absent` | the copy used, summary silent (Docker Hub never asked) |
+| both | both of the above | exit 2, "registry outage" (an anonymous pull of a missing repository is answered as denied, on both registries) |
+| digest | the pin set to `sha256:` and 64 zeros | "the pin is in neither registry", no pull by tag, nothing tagged, exit 2 |
+| stale | `skyzfs-minio:pinned` first tagged to a `FROM scratch` image built on the runner | the local tag not trusted: pulled and tagged anew |
+| tag | the drift check asked about `latest` | a notice, the job green |
 
-The `hub` plant is a missing repository, not an auth failure; only the
-unit test reproduces the 2026-12-16 text.
+The plants are missing names, not auth failures; only the unit test
+reproduces the 2026-12-16 text.
 
 ## 6. Not decided, and what I am unsure of
 
-- Order of the sources: Docker Hub first (as here, upstream stays the
-  source of truth) or the mirror first (no Docker Hub rate limits, and
-  Docker Hub becomes the fallback). Same bytes either way.
 - Whether `skopeo copy --preserve-digests` keeps the index byte for byte
   with its attestation manifests, and whether skopeo is on the 26.04
-  images; the mirror workflow must check `sha256sum` of the raw index
+  images; the mirror workflow checks `sha256sum` of the raw index
   against the pin before it says done.
-- Who may make the package public: an owner of the organization, once.
-- The digest above is from Docker Hub's API, not from a pull here (no
-  Docker daemon in this container); the first mirror run confirms it.
+- The digest above is from Docker Hub's API, not a pull here; the first
+  mirror run confirms it.
+- That ghcr.io and Docker Hub answer `manifest unknown` for a missing
+  digest in an existing repository, and "denied" for a missing or
+  private repository, as the sorting in section 3 assumes; the canary's
+  `digest` and `both` rows pin it.
+
+## 7. The other Docker Hub pulls: out of scope, a work item of their own
+
+The same outage failed some of these (the k3s smokes, run 49894005427,
+at `docker pull moby/buildkit`; `images.yml`, run 49894005524, at
+`tonistiigi/binfmt`). They are out of this plan's scope; a work item of
+their own would give each a copy by digest on ghcr.io, as follows.
+
+| image | pulled at | failed | what would be needed |
+|---|---|---|---|
+| `moby/buildkit:buildx-stable-1` | `docker/setup-buildx-action` at `.github/actions/k3s-cluster/action.yml:19` (both k3s smokes) and `images.yml:56` | yes | a copy, given as `driver-opts: image=ghcr.io/skyzfs/buildkit@sha256:...`; the action has no fallback of its own, so copy only, or a step before it that pulls copy-then-Hub and names the result |
+| `tonistiigi/binfmt:latest` | `docker/setup-qemu-action` at `images.yml:53` (push to main and tags only) | yes | a copy, given as the action's `image:` input |
+| `rust:1-bookworm`, `debian:bookworm-slim` | `Dockerfile:18, 121, 133`, built by `images.yml` and the k3s action | not reached | copies behind build arguments; `rust:1` moves, so pinning it changes the build, a decision of its own |
+| k3s's own images (pause, coredns, local-path) | containerd in k3s, `.github/actions/k3s-cluster/action.yml:54` | not reached | k3s's airgap tarball from its GitHub release beside the pinned binary, checked by its sha256 |
+| `busybox:1.36` | the pods in `tests/k3s/*.yaml` (8 files) | not reached | a copy imported with `k3s ctr images import`, or the pods naming the copy |
+
+The CSI sidecars come from `registry.k8s.io` and the project's own
+images from ghcr.io or local tags, so they are not Docker Hub pulls.
