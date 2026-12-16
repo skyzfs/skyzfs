@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2016
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2048
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,7 +18,23 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's twenty-ninth version (M4.1, the bytes PUT;
+//! This is the file's thirtieth version (M4.2, discard tracking;
+//! `docs/skyzfs-m4-discard-plan.md`, "Status and how the harness sees
+//! it"). It puts the uploader's blocks of discards whose read was saved
+//! (`upload_discard_saved_blocks`) in the twenty-ninth's reserved slot
+//! (1936), and appends four counters of 8 bytes from 2016 to 2048: the
+//! uploader's holes over committed content (`upload_discard_holes`),
+//! and the store's discards applied (`discard_ops`), blocks noted
+//! (`discard_blocks`) and whole cuts its start's rewind check marked
+//! (`discard_start_whole`). Nothing else is moved. The discard bits
+//! live in memory only: a restart forgets them, and a held cut taken up
+//! then carries the content of the blocks it had held as discarded. A
+//! `cache` volume notes no discard, and its three counts of blocks read
+//! 0. The twenty-ninth (`SKYZST29`, 2016 bytes) and every version back
+//! to the eighth are still read, with the five as absent, and `status`
+//! prints their lines only for a file of this version.
+//!
+//! The twenty-ninth version (M4.1, the bytes PUT;
 //! `docs/skyzfs-m4-metrics-plan.md` §2). It adds, after the
 //! twenty-eighth's last field (`held_max`, 1808), twenty-five counters
 //! of 8 bytes from 1816 to 2016: the bytes offered to object storage by
@@ -226,7 +242,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST29` |
+//! | 0 | 8 | magic `SKYZST30` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -337,12 +353,16 @@
 //! | 1912 | 8 | `abandoned_bytes`: the last copies of the attempts a mismatch ended. No attempt PUTs before its check, so this is 0: a value above 0 is a defect of the counting or of the driver's order, not a measurement |
 //! | 1920 | 8 | `not_a_cut_lease_bytes`: the lease's PUTs (take, renewals, release); not part of a cut |
 //! | 1928 | 8 | `not_a_cut_publish_bytes`: the publishes' and retires' PUTs; not part of a cut |
-//! | 1936 | 8 | reserved: written 0, not decoded, not printed and not exposed. It was to hold the bytes of the held cuts a mismatch abandons, which are never PUT and are not in the criterion's U; no call reports a held cut's size, so the field was dropped before any release wrote it (M4.1, the plan's §7). The fields after it keep their places |
+//! | 1936 | 8 | `upload_discard_saved_blocks`: among the blocks of the cuts committed, those discarded after a write in the cut's epochs (M4.2): written as zeros, a hole, with their read saved, and the PUT of their content where it was not all zeros. Not in `upload_blocks` nor `upload_zero_blocks`. From the thirtieth version on; reserved and written 0 in the twenty-ninth (it was to hold the bytes of the held cuts a mismatch abandons, dropped before any release wrote it, M4.1, the plan's §7) |
 //! | 1944 | 8 | `put_bytes_sdk_extra_cut`: the bodies the AWS SDK sent again below the store for a cut's PUT (attempts after the first of one call), charged when the cut's attempt ends, with its own bytes: a cut still under way shows none here. Not in `put_bytes_*` |
 //! | 1952 | 8 | `put_bytes_sdk_extra_not_a_cut`: the same for the lease's and the publishes' PUTs |
 //! | 1960 | 8 | `put_sdk_interceptor`: how the SDK's resends are counted: 0 not counted (the two fields above stay 0, and the SDK may have sent up to three times what the store was handed); 1 counted and told apart by caller; 2 counted and not told apart (every resend in `put_bytes_sdk_extra_cut`, an upper bound). Any other value is read as "not said" |
 //! | 1968 | 8 | `last_cut`: the last cut this daemon's uploader committed, its number in its cut state; 0 before the first. Sampled: a cut committed and followed by another between two writes of the file is never seen here |
 //! | 1976 | 40 | that cut's committed bytes by kind: `last_cut_bytes_segment`, `_node`, `_commit`, `_refs`, `_other`. Sampled, as `last_cut` |
+//! | 2016 | 8 | `upload_discard_holes`: among the blocks of the cuts committed, those discarded and not written in the cut's epochs (M4.2): a hole over content committed before, for which no read or PUT was due. Not in `upload_blocks` nor `upload_zero_blocks`. From the thirtieth version on, as the three after it |
+//! | 2024 | 8 | `discard_ops`: the discards the store applied since this daemon started serving (ranges, a `cache` volume's included) |
+//! | 2032 | 8 | `discard_blocks`: the blocks those discards noted as discarded in the open map (whole blocks; a block noted again counted again; before a later write clears it). 0 on a `cache` volume, which notes none (M4.2). The bits are in memory only: a restart forgets them |
+//! | 2040 | 8 | `discard_start_whole`: the times this daemon's start found the newest cut it took up following a rewind of the pool (its group below the rings' top, or the top's group in another state, and the top not the mark the state held) and made the next cut whole, as a rewind seen while serving does; 0 or 1. A rewind seen while serving is not counted here |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -407,10 +427,23 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST29";
+const MAGIC: &[u8; 8] = b"SKYZST30";
 /// The version this crate writes.
-pub const VERSION: u32 = 29;
-const LEN: usize = 2016;
+pub const VERSION: u32 = 30;
+const LEN: usize = 2048;
+
+/// The uploader's blocks of discards whose read was saved (version 30),
+/// in the twenty-ninth version's reserved slot.
+const DISCARD_SAVED_AT: usize = 1936;
+/// Where the four counters of discards the thirtieth version appends
+/// begin: `upload_discard_holes`, `discard_ops`, `discard_blocks`,
+/// `discard_start_whole`.
+const DISCARDS_AT: usize = 2016;
+
+/// The twenty-ninth version, still read: up to the bytes PUT, at the
+/// same places, with the slot at 1936 reserved.
+const TWENTY_NINTH_MAGIC: &[u8; 8] = b"SKYZST29";
+const TWENTY_NINTH_LEN: usize = 2016;
 
 /// Where the bytes PUT begin (version 29): after `held_max`,
 /// [`PUT_BYTES_FIELDS`] fields of 8 bytes, in the order of
@@ -418,8 +451,9 @@ const LEN: usize = 2016;
 const PUT_BYTES_AT: usize = 1816;
 /// The slots of the bytes PUT, the reserved one included.
 const PUT_BYTES_FIELDS: usize = 25;
-/// The reserved slot among them (offset 1936): written 0, read by
-/// nothing.
+/// The slot among them that the twenty-ninth version reserved (offset
+/// 1936): not one of the bytes PUT. The thirtieth puts
+/// `upload_discard_saved_blocks` there ([`DISCARD_SAVED_AT`]).
 const PUT_BYTES_RESERVED: usize = 15;
 /// The fields of the bytes PUT that are read, printed and exposed: every
 /// slot but the reserved one.
@@ -644,6 +678,21 @@ pub struct StoreShown {
     /// A `cache` volume's count and bound (M3.8). `None` in a file of a
     /// version before the twenty-fourth.
     pub cache: Option<CacheShown>,
+    /// The store's discards (M4.2). `None` in a file of a version before
+    /// the thirtieth.
+    pub discards: Option<DiscardsShown>,
+}
+
+/// The store's discards since this daemon started serving (M4.2,
+/// version 30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiscardsShown {
+    /// The discards applied (ranges).
+    pub ops: u64,
+    /// The blocks they noted as discarded; 0 on a `cache` volume.
+    pub blocks: u64,
+    /// The whole cuts the start's rewind check marked: 0 or 1.
+    pub start_whole: u64,
 }
 
 /// The longest of the status file's texts, in bytes.
@@ -1044,6 +1093,14 @@ pub struct UploadFigures {
     /// Whether a `cache` volume's eviction may go on (M3.1c). `None` in
     /// a file of a version before the twenty-third.
     pub eviction: Option<EvictionShown>,
+    /// Among the blocks of the cuts committed, those discarded after a
+    /// write in the cut's epochs: holes whose read was saved (M4.2).
+    /// `None` in a file of a version before the thirtieth.
+    pub discard_saved_blocks: Option<u64>,
+    /// Among the blocks of the cuts committed, those discarded and not
+    /// written in the cut's epochs: holes over committed content (M4.2).
+    /// `None` in a file of a version before the thirtieth.
+    pub discard_holes: Option<u64>,
 }
 
 impl UploadFigures {
@@ -1083,6 +1140,8 @@ impl UploadFigures {
             lost_whole: None,
             bases_advanced: None,
             eviction: None,
+            discard_saved_blocks: None,
+            discard_holes: None,
         }
     }
 }
@@ -1848,6 +1907,22 @@ fn encode(status: &Status) -> [u8; LEN] {
         let at = PUT_BYTES_AT + 8 * i;
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
+    let f = &upload.figures;
+    bytes[DISCARD_SAVED_AT..DISCARD_SAVED_AT + 8]
+        .copy_from_slice(&f.discard_saved_blocks.unwrap_or(0).to_le_bytes());
+    let discards = shown.discards.unwrap_or_default();
+    for (i, field) in [
+        f.discard_holes.unwrap_or(0),
+        discards.ops,
+        discards.blocks,
+        discards.start_whole,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let at = DISCARDS_AT + 8 * i;
+        bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
+    }
     bytes
 }
 
@@ -1979,6 +2054,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        30
+    } else if is(TWENTY_NINTH_LEN, TWENTY_NINTH_MAGIC) {
         29
     } else if is(TWENTY_EIGHTH_LEN, TWENTY_EIGHTH_MAGIC) {
         28
@@ -2120,6 +2197,8 @@ fn decode(bytes: &[u8]) -> Option<Status> {
                 lost_whole: (version >= 19).then(|| field(1408)),
                 bases_advanced: (version >= 23).then(|| field(1456)),
                 eviction: (version >= 23).then(|| EvictionShown::of(field(1464))),
+                discard_saved_blocks: (version >= 30).then(|| field(DISCARD_SAVED_AT)),
+                discard_holes: (version >= 30).then(|| field(DISCARDS_AT)),
                 ..UploadFigures::of(std::array::from_fn(|i| field(472 + 8 * i)))
             },
             checked: CheckedShown::of(field(568)),
@@ -2187,6 +2266,11 @@ fn decode(bytes: &[u8]) -> Option<Status> {
                     }
                 }))
             }),
+            discards: (version >= 30).then(|| DiscardsShown {
+                ops: field(DISCARDS_AT + 8),
+                blocks: field(DISCARDS_AT + 16),
+                start_whole: field(DISCARDS_AT + 24),
+            }),
         };
         (field(112), field(120), field(128), shown)
     } else {
@@ -2206,6 +2290,7 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             upload: None,
             channel: None,
             cache: None,
+            discards: None,
         };
         (
             field(tenth::FAILURES),
@@ -2956,6 +3041,17 @@ pub fn report(
                 lines.push(("cut_hole_chunks", holes.chunks.to_string()));
             }
         }
+        // The discards, from a file of the thirtieth version on (M4.2),
+        // after the held cuts.
+        if let Some(discards) = shown.discards {
+            for (key, value) in [
+                ("discard_ops", discards.ops),
+                ("discard_blocks", discards.blocks),
+                ("discard_start_whole", discards.start_whole),
+            ] {
+                lines.push((key, value.to_string()));
+            }
+        }
         // The intent map, from a file that has it, after the held cuts:
         // every key, as for them.
         if let Some(intent) = shown.intent {
@@ -3025,6 +3121,11 @@ pub fn report(
             // From a file of the seventeenth version on (M2.4e).
             if let Some(zero_blocks) = f.zero_blocks {
                 lines.push(("upload_zero_blocks", zero_blocks.to_string()));
+            }
+            // From a file of the thirtieth version on (M4.2).
+            if let (Some(saved), Some(holes)) = (f.discard_saved_blocks, f.discard_holes) {
+                lines.push(("upload_discard_saved_blocks", saved.to_string()));
+                lines.push(("upload_discard_holes", holes.to_string()));
             }
             lines.push(("upload_checked", upload.checked.said().to_string()));
             lines.push(("upload_rule", upload.rule.said().to_string()));
@@ -3275,6 +3376,9 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("cuts_replaced", Kind::Counter),
     ("cut_holes", Kind::Enumeration),
     ("cut_hole_chunks", Kind::Gauge),
+    ("discard_ops", Kind::Counter),
+    ("discard_blocks", Kind::Counter),
+    ("discard_start_whole", Kind::Counter),
     ("intent_state", Kind::Enumeration),
     ("intent_region_bytes", Kind::Gauge),
     ("intent_regions", Kind::Gauge),
@@ -3309,6 +3413,8 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("upload_given_up", Kind::Counter),
     ("upload_errors", Kind::Counter),
     ("upload_zero_blocks", Kind::Counter),
+    ("upload_discard_saved_blocks", Kind::Counter),
+    ("upload_discard_holes", Kind::Counter),
     ("upload_checked", Kind::Enumeration),
     ("upload_rule", Kind::Enumeration),
     ("upload_last_error", Kind::Text),
@@ -3593,6 +3699,14 @@ pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
         Value::Coded(holes.state.code(), holes.state.said()),
     ));
     n(&mut keys, "cut_hole_chunks", holes.chunks);
+    let discards = shown.discards.unwrap_or_default();
+    for (key, value) in [
+        ("discard_ops", discards.ops),
+        ("discard_blocks", discards.blocks),
+        ("discard_start_whole", discards.start_whole),
+    ] {
+        n(&mut keys, key, value);
+    }
     let intent = shown.intent.unwrap_or_default();
     keys.push((
         "intent_state",
@@ -3655,6 +3769,11 @@ pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
         ("upload_given_up", f.gave_up),
         ("upload_errors", f.errors),
         ("upload_zero_blocks", f.zero_blocks.unwrap_or(0)),
+        (
+            "upload_discard_saved_blocks",
+            f.discard_saved_blocks.unwrap_or(0),
+        ),
+        ("upload_discard_holes", f.discard_holes.unwrap_or(0)),
     ] {
         n(&mut keys, key, value);
     }

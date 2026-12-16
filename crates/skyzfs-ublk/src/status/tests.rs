@@ -104,6 +104,11 @@ fn sample() -> Status {
                 hung_up: Some(82),
             }),
             cache: Some(sample_cache()),
+            discards: Some(DiscardsShown {
+                ops: 230,
+                blocks: 231,
+                start_whole: 1,
+            }),
         },
     }
 }
@@ -172,6 +177,8 @@ fn sample_upload() -> UploadShown {
             lost_whole: Some(78),
             bases_advanced: Some(84),
             eviction: Some(EvictionShown::Stopped),
+            discard_saved_blocks: Some(224),
+            discard_holes: Some(225),
             ..UploadFigures::of(std::array::from_fn(|i| 50 + i as u64))
         },
         checked: CheckedShown::NotTheBase,
@@ -230,8 +237,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 2016);
-    assert_eq!(&bytes[..8], b"SKYZST29");
+    assert_eq!(bytes.len(), 2048);
+    assert_eq!(&bytes[..8], b"SKYZST30");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -374,10 +381,13 @@ fn the_file_has_the_documented_layout() {
     // The twenty-ninth version's (M4.1): the bytes PUT.
     fields.extend((0..10).map(|i| (1816 + 8 * i, 200 + i as u64)));
     fields.extend((0..5).map(|i| (1896 + 8 * i, 210 + i as u64)));
-    // The reserved slot, written 0.
-    fields.extend([(1936, 0), (1944, 216), (1952, 217)]);
+    // The twenty-ninth's reserved slot, the thirtieth's
+    // `upload_discard_saved_blocks` (M4.2).
+    fields.extend([(1936, 224), (1944, 216), (1952, 217)]);
     fields.extend([(1960, 1), (1968, 218)]);
     fields.extend((0..5).map(|i| (1976 + 8 * i, 219 + i as u64)));
+    // The thirtieth version's (M4.2): the discards.
+    fields.extend([(2016, 225), (2024, 230), (2032, 231), (2040, 1)]);
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
     }
@@ -485,6 +495,7 @@ fn as_of(version: u32) -> Status {
     status.shown.upload = None;
     status.shown.channel = None;
     status.shown.cache = None;
+    status.shown.discards = None;
     status.counters.stop_left = 0;
     status.counters.in_flight_max = 0;
     if version < 10 {
@@ -573,7 +584,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 22] = [
+    let versions: [(&[u8; 8], usize); 23] = [
+        (b"SKYZST30", 2048),
         (b"SKYZST29", 2016),
         (b"SKYZST28", 1816),
         (b"SKYZST27", 1760),
@@ -779,6 +791,7 @@ fn a_file_of_the_fourteenth_version_is_read_without_the_uploader() {
 fn without_cache(status: &mut Status) {
     without_m39_prep(status);
     status.shown.cache = None;
+    status.shown.discards = None;
 }
 
 /// What a file of the twenty-fourth version does not say, and reads as
@@ -837,13 +850,98 @@ fn without_m39_prep(status: &mut Status) {
     }
 }
 
+/// What a file of the twenty-ninth version does not say: the discards
+/// (M4.2), which read as none, so that `status` prints none of their
+/// keys.
+fn without_discards(status: &mut Status) {
+    status.shown.discards = None;
+    if let Some(upload) = &mut status.shown.upload {
+        upload.figures.discard_saved_blocks = None;
+        upload.figures.discard_holes = None;
+    }
+}
+
 /// What a file of the twenty-eighth version does not say: the bytes PUT
 /// (M4.1), which read as none, so that `status` prints none of their
-/// keys.
+/// keys, and the discards.
 fn without_put_bytes(status: &mut Status) {
+    without_discards(status);
     if let Some(upload) = &mut status.shown.upload {
         upload.bytes = None;
     }
+}
+
+/// A file of the twenty-ninth version (2016 bytes, `SKYZST29`): this
+/// version's fields up to the bytes PUT, at the same places, the slot at
+/// 1936 reserved and written 0.
+fn twenty_ninth_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..2016].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST29");
+    bytes[1936..1944].fill(0);
+    bytes
+}
+
+/// The discards' keys (M4.2), in `status`'s order.
+const DISCARD_KEYS: [(&str, &str); 5] = [
+    ("discard_ops", "230"),
+    ("discard_blocks", "231"),
+    ("discard_start_whole", "1"),
+    ("upload_discard_saved_blocks", "224"),
+    ("upload_discard_holes", "225"),
+];
+
+/// A file of the twenty-ninth version is still read, every field at
+/// its place, with no discards, and `status` prints none of their keys
+/// (a value found in the reserved slot is read by nothing); the
+/// thirtieth carries them at 1936 and 2016 to 2048, and `status` prints
+/// the store's three after the held cuts and the uploader's two after
+/// `upload_zero_blocks`.
+///
+/// Mutants: the discards read from a file of the twenty-ninth version
+/// (its reserved slot, or past its end); a key printed for it; the
+/// version written as 29.
+#[test]
+fn a_file_of_the_twenty_ninth_version_is_read_with_no_discards() {
+    let mut bytes = twenty_ninth_file();
+    bytes[1936..1944].copy_from_slice(&0xfeed_u64.to_le_bytes());
+    let read = decode(&bytes).expect("a status");
+    let mut expected = sample();
+    expected.version = 29;
+    without_discards(&mut expected);
+    assert_eq!(read, expected);
+    let lines_of = |read: &Status| {
+        report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(read),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        )
+    };
+    let lines = lines_of(&read);
+    assert_eq!(value(&lines, "status_version"), Some("29"));
+    for (key, _) in DISCARD_KEYS {
+        assert_eq!(value(&lines, key), None, "{key}");
+    }
+    assert!(lines.iter().all(|(_, v)| v != &0xfeed_u64.to_string()));
+
+    let bytes = encode(&sample());
+    assert_eq!((bytes.len(), &bytes[..8]), (2048, &b"SKYZST30"[..]));
+    let thirtieth = decode(&bytes).expect("a status");
+    assert_eq!(thirtieth, sample());
+    let lines = lines_of(&thirtieth);
+    assert_eq!(value(&lines, "status_version"), Some("30"));
+    for (key, said) in DISCARD_KEYS {
+        assert_eq!(value(&lines, key), Some(said), "{key}");
+    }
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    assert_eq!(at("discard_ops"), at("cut_hole_chunks") + 1);
+    assert_eq!(at("discard_start_whole"), at("discard_ops") + 2);
+    assert_eq!(
+        at("upload_discard_saved_blocks"),
+        at("upload_zero_blocks") + 1
+    );
+    assert_eq!(at("upload_discard_holes"), at("upload_zero_blocks") + 2);
 }
 
 /// A file of the twenty-eighth version (1816 bytes, `SKYZST28`): this
@@ -886,10 +984,12 @@ fn a_file_of_the_twenty_eighth_version_is_read_with_no_bytes_put() {
         assert_eq!(value(&lines, key), None, "{key}");
     }
 
-    let bytes = encode(&sample());
-    assert_eq!((bytes.len(), &bytes[..8]), (2016, &b"SKYZST29"[..]));
+    let bytes = twenty_ninth_file();
     let twenty_ninth = decode(&bytes).expect("a status");
-    assert_eq!(twenty_ninth, sample());
+    let mut expected = sample();
+    expected.version = 29;
+    without_discards(&mut expected);
+    assert_eq!(twenty_ninth, expected);
     let lines = lines_of(&twenty_ninth);
     assert_eq!(value(&lines, "status_version"), Some("29"));
     let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
@@ -1235,7 +1335,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
     );
 
     let current = decode(&encode(&sample())).expect("a status");
-    assert_eq!(current.version, 29);
+    assert_eq!(current.version, 30);
     let lines = lines_of(&current);
     let keys: Vec<&str> = lines
         .iter()
@@ -2304,6 +2404,7 @@ fn a_file_of_the_twelfth_version_is_read_without_held_cuts() {
     expected.shown.held = None;
     expected.shown.intent = None;
     expected.shown.cache = None;
+    expected.shown.discards = None;
     expected.counters.stop_left = 0;
     expected.counters.in_flight_max = 0;
     assert_eq!(read, expected);
@@ -2420,6 +2521,7 @@ fn a_file_of_the_eleventh_version_is_read_without_whether_the_cut_opens_as_itsel
     expected.shown.held = None;
     expected.shown.intent = None;
     expected.shown.cache = None;
+    expected.shown.discards = None;
     expected.counters.stop_left = 0;
     expected.counters.in_flight_max = 0;
     if let Some(CutsShown {
@@ -2899,6 +3001,9 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "cuts_replaced",
             "cut_holes",
             "cut_hole_chunks",
+            "discard_ops",
+            "discard_blocks",
+            "discard_start_whole",
             "intent_state",
             "intent_region_bytes",
             "intent_regions",
@@ -2935,6 +3040,8 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "upload_given_up",
             "upload_errors",
             "upload_zero_blocks",
+            "upload_discard_saved_blocks",
+            "upload_discard_holes",
             "upload_checked",
             "upload_rule",
             "upload_last_error",
@@ -3415,7 +3522,7 @@ fn a_write_still_owed_at_the_stop_is_written_by_the_stop() {
 fn status_prints_the_version_of_the_file_it_read() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let mut twenty_ninth = encode(&sample()).to_vec();
+    let mut thirtieth = encode(&sample()).to_vec();
     for (version, magic) in [
         ("8", b"SKYZSTA8"),
         ("9", b"SKYZSTA9"),
@@ -3439,6 +3546,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("27", b"SKYZST27"),
         ("28", b"SKYZST28"),
         ("29", b"SKYZST29"),
+        ("30", b"SKYZST30"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3462,7 +3570,8 @@ fn status_prints_the_version_of_the_file_it_read() {
             "26" => twenty_sixth_file(),
             "27" => twenty_seventh_file(),
             "28" => twenty_eighth_file(),
-            _ => std::mem::take(&mut twenty_ninth),
+            "29" => twenty_ninth_file(),
+            _ => std::mem::take(&mut thirtieth),
         };
         bytes[..8].copy_from_slice(magic);
         fs::write(&path, &bytes).expect("write");
@@ -3477,7 +3586,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 29);
+    assert_eq!(VERSION, 30);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.
@@ -3887,18 +3996,19 @@ fn the_last_status_is_read_without_the_lock_the_queue_thread_takes() {
     holder.join().expect("the holder");
 }
 
-/// The slot at 1936 is reserved (M4.1: `abandoned_held_bytes` was
-/// dropped, its offsets kept): written 0 whatever the uploader counted,
-/// and a value found there is not decoded, printed or exposed; the
-/// fields on either side keep their places.
+/// The slot at 1936 was reserved in the twenty-ninth version (M4.1:
+/// `abandoned_held_bytes` was dropped, its offsets kept), and holds
+/// `upload_discard_saved_blocks` from the thirtieth (M4.2): the fields on
+/// either side keep their places, and no key of the dropped field is
+/// printed or exposed.
 ///
-/// Plants: a field written into the slot; the slot read into a field; a
-/// key printed or exposed for it.
+/// Plants: another field written into the slot; the slot read into
+/// another field; a key printed or exposed for the dropped field.
 #[test]
-fn the_reserved_slot_is_written_0_and_read_by_nothing() {
+fn the_slot_at_1936_holds_the_discards_saved_reads() {
     const AT: usize = 1936;
     let bytes = encode(&sample());
-    assert_eq!(u64_at(&bytes, AT), 0, "written 0");
+    assert_eq!(u64_at(&bytes, AT), 224, "upload_discard_saved_blocks");
     assert_eq!(
         u64_at(&bytes, AT - 8),
         214,
@@ -3912,8 +4022,12 @@ fn the_reserved_slot_is_written_0_and_read_by_nothing() {
     let mut planted = bytes;
     planted[AT..AT + 8].copy_from_slice(&0xfeed_u64.to_le_bytes());
     let read = decode(&planted).expect("a status");
-    assert_eq!(read, sample(), "nothing reads the slot");
-    assert_eq!(encode(&read), bytes, "and it is written 0 again");
+    let mut expected = sample();
+    if let Some(upload) = &mut expected.shown.upload {
+        upload.figures.discard_saved_blocks = Some(0xfeed);
+    }
+    assert_eq!(read, expected, "the slot is read into its field alone");
+    assert_eq!(encode(&read), planted);
     let lines = report(
         Some(&located(DeviceState::Live, Whose::Ours)),
         Some(&read),
@@ -3921,17 +4035,22 @@ fn the_reserved_slot_is_written_0_and_read_by_nothing() {
         &[7; 16],
         5,
     );
-    assert!(
-        lines.iter().all(|(key, value)| !key.contains("abandoned_held")
-            && value != &0xfeed_u64.to_string()),
-        "{lines:?}"
-    );
+    let feed = 0xfeed_u64.to_string();
+    let said: Vec<&str> = lines
+        .iter()
+        .filter(|(_, value)| value == &feed)
+        .map(|(key, _)| *key)
+        .collect();
+    assert_eq!(said, ["upload_discard_saved_blocks"]);
+    assert!(lines.iter().all(|(key, _)| !key.contains("abandoned_held")));
     for (key, value) in keys(&read) {
         assert!(!key.contains("abandoned_held"), "{key}");
-        assert_ne!(value, Value::Number(0xfeed), "{key}");
+        if value == Value::Number(0xfeed) {
+            assert_eq!(key, "upload_discard_saved_blocks");
+        }
     }
     assert!(exposed(&read, None)
         .iter()
-        .all(|s| !s.name.contains("abandoned_held") && s.value != 0xfeed_u64.to_string()));
+        .all(|s| !s.name.contains("abandoned_held")));
     assert_eq!(kind_of("abandoned_held_bytes"), None);
 }

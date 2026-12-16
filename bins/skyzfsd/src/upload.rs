@@ -1334,6 +1334,8 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
             Some(true) => EvictionShown::Allowed,
             Some(false) => EvictionShown::Stopped,
         }),
+        discard_saved_blocks: Some(f.discard_saved_blocks),
+        discard_holes: Some(f.discard_holes),
     };
     out.checked = match f.checked {
         Checked::Unchecked => CheckedShown::Unchecked,

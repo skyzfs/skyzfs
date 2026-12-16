@@ -1075,6 +1075,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             kill_at_evict: None,
             plants: Vec::new(),
             kill_at_promote: None,
+            kill_at_freeze: false,
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -1334,7 +1335,9 @@ fn the_plants_are_parsed() {
             Err(UsageError::Value(
                 "--plant".into(),
                 "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, \
-                 punch-first, promote-map-first, hydrate-evicts or hydrate-overwrites"
+                 punch-first, promote-map-first, hydrate-evicts, hydrate-overwrites, \
+                 discard-keeps-on-write, give-no-mask, d-not-cleared-at-let-go, \
+                 d-by-c-summary, rewind-keeps-d, rewind-not-whole or no-rewind-start-check"
             )),
             "{bad:?}"
         );
@@ -1353,6 +1356,69 @@ fn the_plants_are_parsed() {
             .count(),
         1
     );
+}
+
+/// The plants of discard tracking (M4.2) and `--kill-at-freeze mark`:
+/// each name parsed as its plant, alone and with the others, with the
+/// store's plant of the same name; each on a usage line that leaves the
+/// rigs' edit of the first (`|punch-first]`) as it was. Any point of
+/// `--kill-at-freeze` but `mark` is refused.
+///
+/// Mutants: a name parsed as another plant; a name the store does not
+/// know; `--kill-at-freeze` taking another point.
+#[test]
+fn the_plants_of_discard_tracking_and_the_kill_at_freeze_are_parsed() {
+    let planted = |extra: &str| hooked(&format!("serve --dir /v/a {extra}"));
+    let all = [
+        ("discard-keeps-on-write", Plant::DiscardKeepsOnWrite),
+        ("give-no-mask", Plant::GiveNoMask),
+        ("d-not-cleared-at-let-go", Plant::DNotClearedAtLetGo),
+        ("d-by-c-summary", Plant::DByCSummary),
+        ("rewind-keeps-d", Plant::RewindKeepsD),
+        ("rewind-not-whole", Plant::RewindNotWhole),
+        ("no-rewind-start-check", Plant::NoRewindStartCheck),
+    ];
+    for (name, want) in all {
+        let Ok(Command::Serve(serve)) = planted(&format!("--plant {name}")) else {
+            panic!("{name:?}");
+        };
+        assert_eq!(serve.hooks.plants, [want], "{name:?}");
+        assert!(want.discard(), "{name:?}");
+        assert_eq!(want.name(), name);
+        let store = skyzfs_local::inplace::Plant::named(name).expect("the store's plant");
+        assert_eq!(store.name(), name);
+        assert!(HOOKS_USAGE.contains(name), "{name:?}");
+    }
+    let every: String = all
+        .iter()
+        .map(|(name, _)| format!(" --plant {name}"))
+        .collect();
+    let Ok(Command::Serve(serve)) = planted(&every) else {
+        panic!("{every:?}");
+    };
+    assert_eq!(
+        serve.hooks.plants,
+        all.iter().map(|(_, plant)| *plant).collect::<Vec<_>>()
+    );
+    assert!(!Plant::HoldError.discard() && !Plant::NoStartCheck.discard());
+    assert_eq!(HOOKS_USAGE.matches("|punch-first]").count(), 1);
+
+    let Ok(Command::Serve(serve)) = planted("--kill-at-freeze mark") else {
+        panic!("--kill-at-freeze mark");
+    };
+    assert!(serve.hooks.kill_at_freeze);
+    assert!(!self::serve("serve --dir /v/a").hooks.kill_at_freeze);
+    for bad in ["Mark", "mark:1", "freeze", "1"] {
+        assert_eq!(
+            planted(&format!("--kill-at-freeze {bad}")),
+            Err(UsageError::Value(
+                "--kill-at-freeze".into(),
+                "expected mark"
+            )),
+            "{bad:?}"
+        );
+    }
+    assert!(HOOKS_USAGE.contains("[--kill-at-freeze mark]"));
 }
 
 /// `--kill-at-promote STEP` (M3.7): each of the four steps of the

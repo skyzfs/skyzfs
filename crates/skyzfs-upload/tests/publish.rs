@@ -210,10 +210,12 @@ async fn head(fx: &Fixture) -> CommitHash {
 /// the snapshot's. Cut 1 (group 51) is counted before *C*; cut 2
 /// (group 40, written while 51 is still on the labels) is counted after
 /// *C* but does not open as itself; neither is published. Since M2.6a,
-/// cut 2's group, not above cut 1's, also marks a rewind (rule (R)):
-/// `t` ends refused `rewound` at cut 2's check, and asked again with the
-/// count read anew, as the agent does (M2.6), it goes on cut 3
-/// (group 52), the first that carries it. The cut that does not open as
+/// cut 2's group, not above cut 1's, also marks a rewind (rule (R)),
+/// and since M4.2 it abandons every held cut at its freeze, cut 2 with
+/// them, and marks the open epoch whole: cut 3 (group 52) is whole and
+/// `t` ends refused `rewound` at its check; asked again with the count
+/// read anew, as the agent does (M2.6), it goes on cut 4 (group 53),
+/// the first that carries it. The cut that does not open as
 /// itself with no rewind counted, where its opening alone keeps the
 /// publish off it, is
 /// [`a_cut_below_a_group_left_on_the_labels_in_a_new_cut_state_marks_a_rewind`].
@@ -232,25 +234,35 @@ async fn a_cut_before_c_or_not_opening_as_itself_is_not_published() {
 
     fx.write(up.local(), 101, 0x40);
     fx.group(up.local(), 40);
-    let held = up.local().held_cuts();
-    assert_eq!(
-        held.iter()
-            .map(|cut| (cut.number, cut.itself))
-            .collect::<Vec<_>>(),
-        [(2, false)],
-        "group 40 does not open as itself while 51 is on the labels"
-    );
-    let steps = up.run().await.expect("cut 2");
-    assert!(
-        told(&steps)
-            .iter()
-            .all(|step| matches!(step, Step::Began { .. } | Step::Uploaded { .. })),
-        "{steps:?}"
-    );
-    fx.assert_uploaded(40, "cut 2").await;
-    assert!(published(&fx, "t", "cut 2").await.is_none(), "cut 2");
     let cuts = up.local().cuts();
     assert_eq!((cuts.count, cuts.rewound), (2, 2), "cut 2 marks a rewind");
+    assert!(
+        up.local().held_cuts().is_empty(),
+        "cut 2, below group 51, is abandoned at its freeze (M4.2)"
+    );
+    let steps = up.run().await.expect("nothing to upload");
+    assert!(told(&steps).is_empty(), "{steps:?}");
+
+    fx.write(up.local(), 102, 0x52);
+    fx.group(up.local(), 52);
+    let steps = up.run().await.expect("cut 3");
+    assert_eq!(
+        told(&steps),
+        [
+            Step::Began {
+                number: 3,
+                rule: Rule::Whole
+            },
+            Step::Uploaded {
+                number: 3,
+                rule: Rule::Whole,
+                blocks: 256
+            },
+        ],
+        "the cut after the rewind is whole"
+    );
+    fx.assert_uploaded(52, "cut 3").await;
+    assert!(published(&fx, "t", "cut 3").await.is_none(), "cut 3");
     assert_eq!(
         up.publishes().progress("t"),
         Progress::Refused(Refusal::Rewound)
@@ -259,34 +271,34 @@ async fn a_cut_before_c_or_not_opening_as_itself_is_not_published() {
     let steps = up.run().await.expect("the lookup again");
     assert_eq!(steps, [Step::PublishLooked { name: "t".into() }]);
 
-    fx.write(up.local(), 102, 0x52);
-    fx.group(up.local(), 52);
-    let steps = up.run().await.expect("cut 3");
+    fx.write(up.local(), 103, 0x53);
+    fx.group(up.local(), 53);
+    let steps = up.run().await.expect("cut 4");
     let commit = head(&fx).await;
     assert_eq!(
         told(&steps),
         [
             Step::Began {
-                number: 3,
+                number: 4,
                 rule: Rule::Delta
             },
             Step::Uploaded {
-                number: 3,
+                number: 4,
                 rule: Rule::Delta,
                 blocks: 5
             },
             Step::Published {
                 name: "t".into(),
-                number: 3,
+                number: 4,
                 commit,
                 found: false
             },
         ]
     );
-    let snapshot = published(&fx, "t", "cut 3").await.expect("published");
+    let snapshot = published(&fx, "t", "cut 4").await.expect("published");
     assert_eq!(snapshot.commit, commit);
-    assert_eq!(snapshot.row.cut.number, 3);
-    assert_eq!(snapshot.row.cut.group, 52);
+    assert_eq!(snapshot.row.cut.number, 4);
+    assert_eq!(snapshot.row.cut.group, 53);
     assert_eq!(up.publishes().progress("t"), Progress::Done(commit));
     let figures = up.publishes().figures();
     assert_eq!((figures.accepted, figures.published), (2, 1));
@@ -295,10 +307,10 @@ async fn a_cut_before_c_or_not_opening_as_itself_is_not_published() {
             .last
             .as_ref()
             .map(|(name, cut, _)| (name.as_str(), cut.number)),
-        Some(("t", 3))
+        Some(("t", 4))
     );
     // The volume and its refs pass fsck: the snapshot's closure is whole.
-    fx.assert_uploaded(52, "after the publish").await;
+    fx.assert_uploaded(53, "after the publish").await;
 }
 
 /// After a reboot the cut state begins anew, with no cut before its
@@ -307,10 +319,12 @@ async fn a_cut_before_c_or_not_opening_as_itself_is_not_published() {
 /// group 51 in its rings, so cut 1 of the new state (group 40) marks a
 /// rewind, though no cut of its state is before it (rule (R): the
 /// highest group seen since the start, the lead's decision on #140); it
-/// does not open as itself either. `t`, asked at the new state's count 0
-/// for group 40, ends refused `rewound` at cut 1's check, and no cut
-/// carries it. Asked again at count 1, it is carried by cut 2 (group
-/// 52), above 51, which opens as itself.
+/// does not open as itself either, and since M4.2 it is abandoned at its
+/// freeze as the first cut of a fall, the open epoch marked whole. `t`,
+/// asked at the new state's count 0 for group 40, ends refused
+/// `rewound` at the check of cut 2 (group 52, whole), and no cut carries
+/// it. Asked again at count 2, it is carried by cut 3 (group 53), above
+/// 51, which opens as itself.
 ///
 /// M2.5's rule that a cut opens as itself is kept beside (R). With (R) as
 /// built, a cut that (R) does not mark is above every group the store
@@ -334,13 +348,9 @@ async fn a_cut_below_a_group_left_on_the_labels_in_a_new_cut_state_marks_a_rewin
     assert_eq!(ask_now(&mut up, "t", 40), Answer::Accepted);
     fx.write(up.local(), 101, 0x40);
     fx.group(up.local(), 40);
-    let held = up.local().held_cuts();
-    assert_eq!(
-        held.iter()
-            .map(|cut| (cut.number, cut.itself))
-            .collect::<Vec<_>>(),
-        [(1, false)],
-        "group 40 does not open as itself while 51 is on the labels"
+    assert!(
+        up.local().held_cuts().is_empty(),
+        "cut 1, below group 51 on the labels, is abandoned at its freeze (M4.2)"
     );
     let cuts = up.local().cuts();
     assert_eq!(
@@ -348,20 +358,41 @@ async fn a_cut_below_a_group_left_on_the_labels_in_a_new_cut_state_marks_a_rewin
         (1, 1),
         "the start read group 51 in its rings"
     );
-    up.run().await.expect("cut 1");
-    fx.assert_uploaded(40, "cut 1").await;
-    assert!(published(&fx, "t", "cut 1").await.is_none(), "cut 1");
+    let steps = up.run().await.expect("the lookup, no cut to upload");
+    assert_eq!(steps, [Step::PublishLooked { name: "t".into() }]);
+    assert_eq!(up.publishes().progress("t"), Progress::Pending);
+
+    fx.write(up.local(), 102, 0x52);
+    fx.group(up.local(), 52);
+    let steps = up.run().await.expect("cut 2");
+    assert_eq!(
+        told(&steps),
+        [
+            Step::Began {
+                number: 2,
+                rule: Rule::Whole
+            },
+            Step::Uploaded {
+                number: 2,
+                rule: Rule::Whole,
+                blocks: 256
+            },
+        ],
+        "the cut after the rewind is whole"
+    );
+    fx.assert_uploaded(52, "cut 2").await;
+    assert!(published(&fx, "t", "cut 2").await.is_none(), "cut 2");
     assert_eq!(
         up.publishes().progress("t"),
         Progress::Refused(Refusal::Rewound)
     );
 
     assert_eq!(ask_now(&mut up, "t", 40), Answer::Accepted);
-    fx.write(up.local(), 102, 0x52);
-    fx.group(up.local(), 52);
-    up.run().await.expect("cut 2");
-    let snapshot = published(&fx, "t", "cut 2").await.expect("published");
-    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (2, 52));
+    fx.write(up.local(), 103, 0x53);
+    fx.group(up.local(), 53);
+    up.run().await.expect("cut 3");
+    let snapshot = published(&fx, "t", "cut 3").await.expect("published");
+    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (3, 53));
     assert_eq!(snapshot.commit, head(&fx).await);
 }
 
@@ -1573,13 +1604,17 @@ async fn a_publish_past_its_deadline_is_not_made_on_the_cut_that_carries_it() {
 /// (work package M2.6a, rule (R)): `t` is asked after cut 1 of group 12
 /// and waits. Then `zpool import -F` writes group 12 anew, with another
 /// root and a later time, and the flush cuts it: cut 2, of group 12,
-/// counted after *C*, which opens as itself, and so carries `t`, though
-/// the history it opens may lack `pool@t`. Its group is not above cut
-/// 1's, so the store's rewind mark is 2, and the driver gives it at the
-/// cut's check, before the commit: `t` ends refused `rewound`, cut 2 is
+/// counted after *C*, which opens as itself, though the history it
+/// opens may lack `pool@t`. Its group is not above cut 1's, so the
+/// store's rewind mark is 2. Since M4.2 a cut of the same group in
+/// another state also abandons every held cut at its freeze, cut 2
+/// with them (holes of trims before the rewind may be in it), and
+/// marks the open epoch whole: cut 3 (group 13) is whole, counted after
+/// the mark, and the driver gives the mark at its check, before the
+/// commit: `t`, asked at count 1, ends refused `rewound`, cut 3 is
 /// committed with no publish, and `t` asked again with the count read
 /// anew goes on the next cut. Without the mark given at the check, `t`
-/// is published on cut 2.
+/// is published on cut 3.
 #[tokio::test]
 async fn a_publish_asked_before_a_rewind_by_f_is_not_carried_by_its_first_cut() {
     let mut fx = Fixture::new(64).await;
@@ -1601,23 +1636,34 @@ async fn a_publish_asked_before_a_rewind_by_f_is_not_carried_by_its_first_cut() 
         (2, 2),
         "the first cut after the rewind marks it"
     );
-    let held = up.local().held_cuts();
-    assert_eq!(
-        held.iter()
-            .map(|cut| (cut.number, cut.state.txg, cut.itself))
-            .collect::<Vec<_>>(),
-        [(2, 12, true)],
-        "the first group of the new history opens as itself"
-    );
-    let steps = up.run().await.expect("cut 2");
     assert!(
-        told(&steps)
-            .iter()
-            .all(|step| matches!(step, Step::Began { .. } | Step::Uploaded { .. })),
-        "{steps:?}"
+        up.local().held_cuts().is_empty(),
+        "the first cut of the new history is abandoned at its freeze (M4.2)"
     );
-    fx.assert_uploaded(12, "cut 2").await;
-    assert!(published(&fx, "t", "cut 2").await.is_none(), "cut 2");
+    let steps = up.run().await.expect("nothing to upload");
+    assert!(told(&steps).is_empty(), "{steps:?}");
+    assert_eq!(up.publishes().progress("t"), Progress::Pending);
+
+    fx.write(up.local(), 102, 0x13);
+    fx.group(up.local(), 13);
+    let steps = up.run().await.expect("cut 3");
+    assert_eq!(
+        told(&steps),
+        [
+            Step::Began {
+                number: 3,
+                rule: Rule::Whole
+            },
+            Step::Uploaded {
+                number: 3,
+                rule: Rule::Whole,
+                blocks: 256
+            },
+        ],
+        "the cut after the rewind is whole"
+    );
+    fx.assert_uploaded(13, "cut 3").await;
+    assert!(published(&fx, "t", "cut 3").await.is_none(), "cut 3");
     assert_eq!(
         up.publishes().progress("t"),
         Progress::Refused(Refusal::Rewound)
@@ -1627,9 +1673,9 @@ async fn a_publish_asked_before_a_rewind_by_f_is_not_carried_by_its_first_cut() 
     // first, M2.6): the next cut carries it.
     assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted);
     up.run().await.expect("the lookup again");
-    fx.write(up.local(), 102, 0x14);
-    fx.group(up.local(), 13);
-    up.run().await.expect("cut 3");
-    let snapshot = published(&fx, "t", "cut 3").await.expect("published");
-    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (3, 13));
+    fx.write(up.local(), 103, 0x14);
+    fx.group(up.local(), 14);
+    up.run().await.expect("cut 4");
+    let snapshot = published(&fx, "t", "cut 4").await.expect("published");
+    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (4, 14));
 }

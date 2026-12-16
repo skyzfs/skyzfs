@@ -1126,6 +1126,9 @@ impl<D: Dir> InPlace<D> {
     #[cfg(test)]
     pub(crate) fn plant_more(&mut self, mutants: u32) {
         self.more = MoreMutants(mutants);
+        if let Some(state) = &mut self.state {
+            state.plant_more(self.more);
+        }
     }
 
     /// Copy into `buf`, the channel's read of blocks from `first` as the

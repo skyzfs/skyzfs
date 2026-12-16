@@ -328,6 +328,12 @@ pub(crate) enum Event {
     Mark(RequestId, State),
     /// A cut at flush `id`'s barrier, marked by that state.
     Cut(RequestId, Cut, State),
+    /// Cut number `.0`, just counted, is one the rewind trigger of M4.2
+    /// fires at (the store makes the next cut whole): it follows a
+    /// rewind by rule (R) and is the first of its fall (`.1`, true), or
+    /// only its group is not above the cut before it, or is that group in
+    /// another state (`.1`, false).
+    Rewind(u64, bool),
 }
 
 /// The highest group the store has seen since its start (rule (R)).
@@ -376,6 +382,10 @@ pub(crate) struct CutRule {
     /// The highest group seen since the start, in the rings the start
     /// read or an uberblock applied: what rule (R) compares a cut with.
     top: Option<Top>,
+    /// Whether the newest cut follows a rewind by rule (R): the rewind
+    /// trigger fires at the first cut of a fall, not at each cut below
+    /// the top (M4.2).
+    falling: bool,
     cuts: Cuts,
     watching: Watching,
     /// What the cut state is to record, not yet taken.
@@ -404,6 +414,7 @@ impl CutRule {
             previous: None,
             carrying: BTreeMap::new(),
             top: None,
+            falling: false,
             cuts: Cuts::default(),
             watching: Watching::default(),
             events: Vec::new(),
@@ -627,6 +638,27 @@ impl CutRule {
         })
     }
 
+    /// The start's rewind check (M4.2), once the rings are read: whether
+    /// the newest cut the start took up follows a rewind (its group below
+    /// the top, or the top's group in another state), unless the top is
+    /// the state of `mark`, the mark the cut state held (an uberblock
+    /// applied and not yet cut: the pool going on, not rewound). With
+    /// `-F` the top's group was seen in two states, the top names none,
+    /// and the check fires. The fall the newest cut is in is the one the
+    /// next cut is compared with.
+    pub(crate) fn start_follows_a_rewind(&mut self, mark: Option<State>) -> bool {
+        let Some(newest) = self.newest else {
+            return false;
+        };
+        let follows = self.follows_a_rewind(&newest);
+        self.falling = follows;
+        let top_is_mark = self
+            .top
+            .and_then(|top| top.state)
+            .is_some_and(|top| Some(top) == mark);
+        follows && !top_is_mark
+    }
+
     /// Whether an applied uberblock naming `state` marks: whether it is
     /// not a repeat.
     fn marks(&self, state: &State) -> bool {
@@ -655,6 +687,7 @@ impl CutRule {
 
     fn count(&mut self, id: RequestId, uberblock: Uberblock) {
         let state = uberblock.state;
+        let before = self.newest;
         self.newest = Some(state);
         self.cuts.count += 1;
         let by_group = self.mutants.has(Mutants::ORDER_BY_GROUP);
@@ -672,19 +705,32 @@ impl CutRule {
             group: state.txg,
             itself,
         };
+        let follows = self.follows_a_rewind(&state);
         let rewound = if self.mutants.has(Mutants::REWIND_BY_PREVIOUS) {
             // The defect: compared with the cut before it alone.
             self.cuts
                 .newest
                 .is_some_and(|before| cut.group <= before.group)
         } else {
-            self.follows_a_rewind(&state)
+            follows
         };
         if rewound && !self.mutants.has(Mutants::REWIND_UNSEEN) {
             self.cuts.rewound = cut.number;
         }
         self.cuts.newest = Some(cut);
         self.events.push(Event::Cut(id, cut, state));
+        // The rewind trigger (M4.2): the first cut of a fall below the
+        // top, or a cut whose group is not above the cut before it (or
+        // is that group in another state), which a second rewind inside
+        // a fall and a rewind on a pool made anew make; once at each.
+        let first_of_fall = follows && !self.falling;
+        let below_previous = before.is_some_and(|before| {
+            state.txg < before.txg || (state.txg == before.txg && state != before)
+        });
+        if first_of_fall || below_previous {
+            self.events.push(Event::Rewind(cut.number, first_of_fall));
+        }
+        self.falling = follows;
         self.watching.tell(Seen::Cut(id, cut));
     }
 }

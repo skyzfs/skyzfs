@@ -203,7 +203,7 @@ impl Maps {
     }
 
     /// The words of map `map` that its summary says may be set.
-    fn noted_words(&self, region: &impl Region, map: usize) -> Vec<usize> {
+    pub(super) fn noted_words(&self, region: &impl Region, map: usize) -> Vec<usize> {
         let base = self.summary_base(map);
         let mut words = Vec::new();
         for i in 0..self.summary {
@@ -261,6 +261,91 @@ impl Maps {
                 region.store(base + i, 0);
             }
         }
+    }
+
+    /// Word `word` of map `map`: blocks `64 word .. 64 word + 64`.
+    pub(super) fn word(&self, region: &impl Region, map: usize, word: usize) -> u64 {
+        region.load(self.bits_base(map) + word)
+    }
+
+    /// Store `value` as word `word` of map `map`, its summary's bit
+    /// first where the word is set (the discard plane's masking,
+    /// `state/discard.rs`).
+    pub(super) fn put_word(&self, region: &mut impl Region, map: usize, word: usize, value: u64) {
+        if value != 0 {
+            self.note_word(region, map, word);
+        }
+        region.store(self.bits_base(map) + word, value);
+    }
+
+    /// Take blocks `first..first + count` out of map `map`, a word at a
+    /// time; the summary stays, a superset (the discard plane's clearing
+    /// by a write, `state/discard.rs`).
+    pub(super) fn remove_range(
+        &self,
+        region: &mut impl Region,
+        map: usize,
+        first: u64,
+        count: u64,
+    ) {
+        let end = first.saturating_add(count).min(self.blocks);
+        let mut block = first;
+        while block < end {
+            let word = (block / 64) as usize;
+            let within = block % 64;
+            let take = (64 - within).min(end - block);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << within
+            };
+            let at = self.bits_base(map) + word;
+            let bits = region.load(at);
+            if bits & mask != 0 {
+                region.store(at, bits & !mask);
+            }
+            block += take;
+        }
+    }
+
+    /// Move the words `words` of map `from` into map `to`, then clear
+    /// `from`'s summary: [`Maps::move_into`] walking the words given
+    /// rather than `from`'s own summary (the discard plane's, whose
+    /// defect walks the changed blocks' summary instead).
+    pub(super) fn move_words(
+        &self,
+        region: &mut impl Region,
+        from: usize,
+        to: usize,
+        words: &[usize],
+    ) {
+        for &word in words {
+            let at_from = self.bits_base(from) + word;
+            let bits = region.load(at_from);
+            if bits == 0 {
+                continue;
+            }
+            self.note_word(region, to, word);
+            let at_to = self.bits_base(to) + word;
+            let there = region.load(at_to);
+            if there | bits != there {
+                region.store(at_to, there | bits);
+            }
+            region.store(at_from, 0);
+        }
+        self.clear_summary(region, from);
+    }
+
+    /// Clear the words `words` of map `map`, then its summary:
+    /// [`Maps::clear`] walking the words given.
+    pub(super) fn clear_words(&self, region: &mut impl Region, map: usize, words: &[usize]) {
+        for &word in words {
+            let at = self.bits_base(map) + word;
+            if region.load(at) != 0 {
+                region.store(at, 0);
+            }
+        }
+        self.clear_summary(region, map);
     }
 
     /// What a pass over map `map` costs, in words visited.

@@ -828,6 +828,8 @@ impl Store for Holds {
                 zeroes: vec![(from, 1)],
                 next,
                 copied: false,
+                discards: Vec::new(),
+                discard_saved: 0,
             });
         }
         buf.set_blocks(1)
@@ -838,6 +840,8 @@ impl Store for Holds {
             zeroes: Vec::new(),
             next,
             copied: false,
+            discards: Vec::new(),
+            discard_saved: 0,
         })
     }
     fn begin_sync_copies(&mut self, _: u64) -> std::io::Result<()> {

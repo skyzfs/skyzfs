@@ -2551,8 +2551,10 @@ where
 /// *C* = 1, and cut 2 (group 51) is committed. Then the rewind and the
 /// ask ([`a_rewind_and_an_ask_with_an_older_count`]): with the store's
 /// mark given with it, the request is refused `rewound` at once, though
-/// the uploader's own mark is still 0. Asked again with the count read
-/// anew, it is published on the next cut above the abandoned group.
+/// the uploader's own mark is still 0. The rewind's first cut, cut 3,
+/// is abandoned at its freeze (M4.2). Asked again with the count read
+/// anew, it is published on the next cut above the abandoned group,
+/// which is whole.
 ///
 /// Mutant: the mark given with the request not taken (the uploader's
 /// own is 0 until its check of cut 3): the request is accepted, its
@@ -2581,7 +2583,15 @@ async fn a_publish_asked_after_a_rewind_with_an_older_count_is_refused_beside_a_
     let answer = a_rewind_and_an_ask_with_an_older_count(&mut fx, &mut up, state);
     assert_eq!(answer, Answer::Refused(Refusal::Rewound));
     until_idle(&mut up, 100).await;
-    fx.assert_uploaded(40, "cut 3").await;
+    // Cut 3, of the same group in another state, abandoned every held
+    // cut at its freeze, itself with them (M4.2): head is still cut 2.
+    assert!(up
+        .driver()
+        .expect("the driver")
+        .local()
+        .held_cuts()
+        .is_empty());
+    fx.assert_uploaded(51, "cut 3 abandoned").await;
     assert_eq!(snap(&fx, "t").await.0, None, "no cut carries it");
 
     // Asked again with the count read anew (the agent checks `pool@t`
@@ -2619,7 +2629,8 @@ async fn a_publish_asked_after_a_rewind_with_an_older_count_is_refused_beside_a_
 /// uploader's next step. Then the rewind and the ask
 /// ([`a_rewind_and_an_ask_with_an_older_count`]): with the store's mark
 /// given with it, the request is refused `rewound` at once, and no cut
-/// carries it.
+/// carries it: cut 3's freeze abandons every held cut (M4.2), cut 2
+/// under its commit among them.
 ///
 /// Mutant: the mark given with the request not taken: the request is
 /// accepted and waits, and cut 2's commit hands it cut 2, of the old
@@ -2645,7 +2656,16 @@ async fn a_publish_asked_after_a_rewind_with_an_older_count_is_refused_while_a_c
     let answer = a_rewind_and_an_ask_with_an_older_count(&mut fx, &mut up, state);
     assert_eq!(answer, Answer::Refused(Refusal::Rewound));
     until_idle(&mut up, 100).await;
-    fx.assert_uploaded(40, "cut 3").await;
+    // Cut 3, of the same group in another state, abandoned every held
+    // cut at its freeze (M4.2), cut 2 under its commit and itself: head
+    // is still cut 1.
+    assert!(up
+        .driver()
+        .expect("the driver")
+        .local()
+        .held_cuts()
+        .is_empty());
+    fx.assert_uploaded(30, "cuts 2 and 3 abandoned").await;
     assert_eq!(snap(&fx, "t").await.0, None, "no cut carries it");
     assert_eq!(
         up.publishing().progress("t"),

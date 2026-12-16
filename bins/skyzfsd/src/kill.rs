@@ -194,6 +194,14 @@ pub fn promote_sigkill() -> skyzfs_local::inplace::PromoteDie {
     Box::new(|reached: &str| killed("--kill-at-promote", reached))
 }
 
+/// The daemon's hook of `serve --kill-at-freeze mark` (M4.2), which the
+/// store calls on the queue's thread between the freeze of a cut that
+/// follows a rewind and the whole mark its trigger stores: as
+/// [`sigkill`], one line on standard error, then SIGKILL.
+pub fn freeze_sigkill() -> skyzfs_local::inplace::FreezeDie {
+    Box::new(|reached: &str| killed("--kill-at-freeze", reached))
+}
+
 /// The daemon's hook of `rebase --kill-at-rebase STEP` (M3.8 Q8), right
 /// after the discard's step named `reached` (`skyzfs_local`'s
 /// `inplace::rebase::Step`): as [`sigkill`], one line on standard

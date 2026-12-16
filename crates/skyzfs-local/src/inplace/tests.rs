@@ -2387,6 +2387,7 @@ mod ahead;
 mod cache;
 mod cuts;
 mod demote;
+mod discard;
 mod evict;
 mod hold;
 mod hydrate;

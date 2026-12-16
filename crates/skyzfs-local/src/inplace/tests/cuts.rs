@@ -12,10 +12,10 @@ use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
 use super::*;
 
 const KIB: u64 = 1 << 10;
-const SLOT: u64 = 4 * KIB;
+pub(super) const SLOT: u64 = 4 * KIB;
 
 /// Where label `label`'s ring begins on the tests' volume.
-fn ring(label: usize) -> u64 {
+pub(super) fn ring(label: usize) -> u64 {
     Labels::for_size(1 << 20)
         .rings()
         .nth(label)
@@ -38,7 +38,7 @@ fn uberblock(txg: u64, root: u64) -> Buf {
 }
 
 /// The same with the uberblock's time set to `timestamp`.
-fn stamped(txg: u64, root: u64, timestamp: u64) -> Buf {
+pub(super) fn stamped(txg: u64, root: u64, timestamp: u64) -> Buf {
     let mut slot = uberblock(txg, root);
     slot[32..40].copy_from_slice(&timestamp.to_le_bytes());
     slot
@@ -55,7 +55,7 @@ fn multihost(txg: u64, root: u64, timestamp: u64, seq: u64) -> Buf {
 
 /// The uberblock write of group `txg` and root `root` to label `label`,
 /// in the slot the group chooses.
-fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
+pub(super) fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
     slot_write(
         ring(label) + (txg % (RING_SLOTS)) * SLOT,
         uberblock(txg, root),
@@ -64,7 +64,7 @@ fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
 
 /// The write of `data`, one slot, at `offset`, with its label checksum
 /// as ZFS's write of a slot puts it there.
-fn slot_write(offset: u64, mut data: Buf) -> Op {
+pub(super) fn slot_write(offset: u64, mut data: Buf) -> Op {
     seal(&mut data, offset, ByteOrder::Little);
     Op::Write { offset, data }
 }
@@ -1209,7 +1209,7 @@ pub(super) const TEST_BOUND: u64 = 64 * BLOCK;
 pub(super) const TEST_INTENT_REGION: u64 = 64 * BLOCK;
 /// The I/O on the caller's thread: a death at a store of the region
 /// falls at the same point of a request every time.
-const ON_CALLER: IoMode = OTHER_IO[1];
+pub(super) const ON_CALLER: IoMode = OTHER_IO[1];
 
 /// A region for the cut state of the tests' volume.
 pub(super) fn region() -> state::MemRegion {
@@ -1304,7 +1304,7 @@ pub(super) fn group(store: &mut InPlace<SimDisk>, id: u64, txg: u64, root: u64) 
 /// Block `block` of held cut `number` as the cut holds it: from its own
 /// map, or else from the held cuts before it, the oldest of which holds
 /// the whole volume in these tests.
-fn cut_block(store: &mut InPlace<SimDisk>, number: u64, block: u64) -> Vec<u8> {
+pub(super) fn cut_block(store: &mut InPlace<SimDisk>, number: u64, block: u64) -> Vec<u8> {
     let held = store.held_cuts();
     let mut buf = Buf::filled(1, 0xEE);
     for cut in held.iter().rev().filter(|c| c.number <= number) {

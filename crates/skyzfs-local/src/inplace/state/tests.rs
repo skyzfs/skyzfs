@@ -258,6 +258,18 @@ struct World {
     deaths: u64,
     /// Whether the state began with the image's holes (M2.4e).
     holes: bool,
+    /// The defects of discard tracking planted (M4.2).
+    more: MoreMutants,
+    /// For each block, its writes and discards: `(seq, epoch, discard)`,
+    /// in order (M4.2): a cut whose epochs `(lo, number]` end, for the
+    /// block, with a discard made after the last wipe holds it as
+    /// discarded ([`World::discarded_in`]).
+    events: Vec<Vec<(u64, u64, bool)>>,
+    /// The sequence of the next event.
+    seq: u64,
+    /// The sequence at the last wipe of every discard bit: a death (the
+    /// plane is in memory) or a mismatch.
+    wiped: u64,
 }
 
 impl World {
@@ -323,7 +335,45 @@ impl World {
             next_value: 1,
             deaths: 0,
             holes,
+            more: MoreMutants::default(),
+            events: vec![Vec::new(); BLOCKS as usize],
+            seq: 1,
+            wiped: 0,
         }
+    }
+
+    /// Plant `more` in the state, now and after each restart.
+    fn plant_more(&mut self, more: u32) {
+        self.more = MoreMutants(more);
+        self.state.plant_more(self.more);
+    }
+
+    /// Record a write (`discard` false) or a discard of `from..end`.
+    fn note(&mut self, from: u64, end: u64, discard: bool) {
+        let epoch = self.state.count() + 1;
+        for block in from..end {
+            self.events[block as usize].push((self.seq, epoch, discard));
+        }
+        self.seq += 1;
+    }
+
+    /// Every discard bit is gone.
+    fn wipe(&mut self) {
+        self.wiped = self.seq;
+        self.seq += 1;
+    }
+
+    /// Whether a cut of the epochs `(lo, number]` holds `block` as
+    /// discarded: the last of its writes and discards in them is a
+    /// discard made after the last wipe. Which the rules of
+    /// `state/discard.rs` give: a write clears the open map's bit, and a
+    /// heir takes a donor's bit masked by its own changed blocks.
+    fn discarded_in(&self, lo: u64, number: u64, block: u64) -> bool {
+        self.events[block as usize]
+            .iter()
+            .rev()
+            .find(|&&(_, epoch, _)| lo < epoch && epoch <= number)
+            .is_some_and(|&(seq, _, discard)| discard && seq >= self.wiped)
     }
 
     /// Run `step`; a death at a store leaves it to a new instance, which
@@ -347,6 +397,8 @@ impl World {
                     std::panic::resume_unwind(payload);
                 }
                 self.deaths += 1;
+                // The discard bits are in memory: gone with the daemon.
+                self.wipe();
                 // What a reader beside the daemon sees at the store where
                 // it died, before anything is finished: every held cut's
                 // map whole, mid-taking too, and its content.
@@ -434,6 +486,7 @@ impl World {
                 for block in from..end {
                     self.changes[block as usize].insert(epoch);
                 }
+                self.note(from, end, false);
                 if self.mutants.has(Mutants::COPY_AFTER_OVERWRITE) {
                     self.overwrite(from, end, content);
                 }
@@ -447,10 +500,16 @@ impl World {
                 if self.failed {
                     return Ok(());
                 }
-                // Not noted: a discard changes no content in the store.
+                // Noted in the discard plane (M4.2); it changes no
+                // content in the store.
                 let end = (from + n).min(BLOCKS);
                 for block in from..end {
                     self.discarded[block as usize] = true;
+                }
+                self.note(from, end, true);
+                let noted = self.state.discard(from, end - from);
+                if noted != end - from {
+                    return Err(format!("{noted} blocks noted of {}", end - from));
                 }
             }
             Step::Cut => {
@@ -503,6 +562,7 @@ impl World {
                 }
                 let epoch = self.state.count() + 1;
                 let abandoned = self.state.abandon_all();
+                self.wipe();
                 self.whole.insert(epoch);
                 self.rules.mismatch();
                 self.abandoned += abandoned.len() as u64;
@@ -575,7 +635,27 @@ impl World {
                 .map(|&block| (block, 1, false))
                 .collect();
             pieces.extend(slice.zeroes.iter().map(|&(first, n)| (first, n, true)));
+            pieces.extend(slice.discards.iter().map(|&(first, n)| (first, n, true)));
             pieces.sort_unstable();
+            let map = self.state.map(number);
+            let mut saved = 0;
+            for &(first, n) in &slice.discards {
+                for block in first..first + n {
+                    let held = self.state.discarded(number);
+                    if !held.contains(&block) {
+                        return Err(format!(
+                            "cut {number}, block {block}: in a run of discards, not held as one"
+                        ));
+                    }
+                    saved += u64::from(map.contains(&block));
+                }
+            }
+            if saved != slice.discard_saved {
+                return Err(format!(
+                    "cut {number}: {} discards saved a read, not {saved}",
+                    slice.discard_saved
+                ));
+            }
             for (first, n, zeros) in pieces {
                 if n == 0 {
                     return Err(format!("cut {number}: an empty run at {first}"));
@@ -601,10 +681,13 @@ impl World {
                 None => break,
             }
         }
-        let map = self.state.map(number);
+        let mut map = self.state.map(number);
+        map.extend(self.state.discarded(number));
+        map.sort_unstable();
+        map.dedup();
         if covered != map {
             return Err(format!(
-                "cut {number}: its slices hold {covered:?}, and its map is {map:?}"
+                "cut {number}: its slices hold {covered:?}, and its map and discards are {map:?}"
             ));
         }
         Ok(())
@@ -617,6 +700,7 @@ impl World {
         let before = self.state.held();
         self.state = CutState::restore(self.region.clone(), SIZE, self.bound, OWNER, self.mutants)
             .map_err(|(e, _)| e.to_string())?;
+        self.state.plant_more(self.more);
         // Flushes under way are done by the start's sync.
         self.flushing.clear();
         let after = self.state.held();
@@ -781,23 +865,54 @@ impl World {
                 return Err(format!("cut {} has no instant", cut.number));
             };
             for block in 0..BLOCKS {
-                if discarded[block as usize] || !self.touched[block as usize] {
+                if !self.touched[block as usize] {
                     continue;
                 }
-                let read = match state.read(cut.number, block) {
-                    Some(Read::Unchanged) => base[block as usize],
-                    _ => self.read_in(state, cut.number, block)?,
-                };
-                let want = volume[block as usize];
-                if read != Some(want) {
-                    return Err(format!(
-                        "cut {} ({:?}, lo {}), block {block}: reads {read:?}, the volume held {want} \
-                         at its instant; held {:?}",
+                // M4.2: a block the cut holds as discarded reads as
+                // zeros; one it does not reads as the volume did at its
+                // instant, unless it was discarded then (R6: any content
+                // will do). A copy or the image is the content at the
+                // instant whatever the discards (a discard changes
+                // nothing in the store).
+                let how = state.read(cut.number, block);
+                let want_hole = self.discarded_in(cut.lo, cut.number, block);
+                let fail = |read: Option<u64>, why: &str| {
+                    Err(format!(
+                        "cut {} ({:?}, lo {}), block {block}: reads {read:?} ({how:?}), {why}; \
+                         held {:?}",
                         cut.number,
                         cut.phase,
                         cut.lo,
                         state.held()
-                    ));
+                    ))
+                };
+                let want = volume[block as usize];
+                match how {
+                    Some(Read::Zero) if want_hole => continue,
+                    _ if want_hole => {
+                        return fail(None, "and it was discarded in its epochs");
+                    }
+                    Some(Read::Image | Read::Copy(_)) => {
+                        let read = self.read_in(state, cut.number, block)?;
+                        if read != Some(want) {
+                            return fail(read, &format!("the volume held {want} at its instant"));
+                        }
+                    }
+                    _ if discarded[block as usize] => {}
+                    Some(Read::Unchanged) => {
+                        if base[block as usize] != Some(want) {
+                            return fail(
+                                base[block as usize],
+                                &format!("the volume held {want} at its instant"),
+                            );
+                        }
+                    }
+                    _ => {
+                        let read = self.read_in(state, cut.number, block)?;
+                        if read != Some(want) {
+                            return fail(read, &format!("the volume held {want} at its instant"));
+                        }
+                    }
                 }
             }
             for block in map {
@@ -888,8 +1003,20 @@ fn run_in(
     bound_blocks: u64,
     death: Option<u64>,
 ) -> Result<World, String> {
+    run_with(holes, steps, mutants, 0, bound_blocks, death)
+}
+
+/// The same with `more` planted, the defects of discard tracking.
+fn run_with(
+    holes: bool,
+    steps: &[Step],
+    mutants: u128,
+    more: u32,
+    bound_blocks: u64,
+    death: Option<u64>,
+) -> Result<World, String> {
     let mut world = World::begun(mutants, bound_blocks, holes);
-    let base = world.region.stores();
+    world.plant_more(more);
     if let Some(death) = death {
         world.region.die_at(death);
     }
@@ -898,7 +1025,6 @@ fn run_in(
             .step(*step)
             .map_err(|e| format!("step {i} ({step:?}): {e}"))?;
     }
-    let _ = base;
     Ok(world)
 }
 
@@ -1287,6 +1413,152 @@ fn the_tests_notice_each_defect_of_the_cut_state() {
     }
 }
 
+/// Each defect of discard tracking (M4.2) is noticed by the random
+/// programs, with and without holes, at a bound reached often and at one
+/// never reached, or by a death at some store.
+#[test]
+fn the_tests_notice_each_defect_of_discard_tracking() {
+    let caught_with = |more: u32, deaths: bool| -> Option<String> {
+        for holes in [false, true] {
+            for bound in [2, 64] {
+                for seed in 0..200 {
+                    let steps = program(seed, 60);
+                    if let Err(e) = run_with(holes, &steps, 0, more, bound, None) {
+                        return Some(format!("holes {holes}, bound {bound}, seed {seed}: {e}"));
+                    }
+                    if deaths && seed < 10 {
+                        let stores = stores_in(holes, &steps, 0, bound);
+                        for death in 0..stores {
+                            if let Err(e) = run_with(holes, &steps, 0, more, bound, Some(death)) {
+                                return Some(format!(
+                                    "holes {holes}, bound {bound}, seed {seed}, death {death}: {e}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+    let mut missed = Vec::new();
+    for (name, more) in [
+        (
+            "a write that keeps the discard bit",
+            MoreMutants::DISCARD_KEEPS_ON_WRITE,
+        ),
+        ("a heir's bits not masked", MoreMutants::GIVE_NO_MASK),
+        (
+            "a map let go with its discard bits",
+            MoreMutants::D_NOT_CLEARED_AT_LET_GO,
+        ),
+        (
+            "the plane walked by the changed blocks' summary",
+            MoreMutants::D_BY_C_SUMMARY,
+        ),
+        (
+            "the open map's discard bits left to the next cut",
+            MoreMutants::DISCARD_NOT_FROZEN,
+        ),
+        (
+            "no copy for a block a held cut discarded",
+            MoreMutants::DISCARD_COPY_SKIPPED,
+        ),
+    ] {
+        if caught_with(more, false)
+            .or_else(|| caught_with(more, true))
+            .is_none()
+        {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "not noticed: {missed:?}");
+}
+
+/// Discards in words where no block changed (blocks 130, 131 and 197):
+/// frozen with their cut, given whole to the heir that takes a waiting
+/// cut's map, and gone with a map let go, so that a cut frozen later in
+/// that map holds none of them. With `more` planted.
+fn discards_where_no_block_changed(more: u32) -> Result<(), String> {
+    let mut steps = UPLOADED_FIRST.to_vec();
+    steps.extend([
+        Step::Write(0, 1),
+        Step::Discard(130, 2),
+        Step::Cut,
+        Step::Flushed,
+        Step::Write(1, 1),
+        Step::Discard(197, 1),
+        Step::Cut,
+        Step::Flushed,
+        Step::Write(2, 1),
+        Step::Cut,
+        Step::Flushed,
+    ]);
+    let mut world = run_with(false, &steps, 0, more, 64, None)?;
+    let held: Vec<(u64, Vec<u64>)> = world
+        .state
+        .held()
+        .iter()
+        .map(|c| (c.number, world.state.discarded(c.number)))
+        .collect();
+    if held != [(2, vec![130, 131]), (4, vec![197])] {
+        return Err(format!("held with their discards: {held:?}"));
+    }
+    for step in [
+        Step::Release,
+        Step::Release,
+        Step::Write(3, 1),
+        Step::Cut,
+        Step::Flushed,
+        Step::Write(4, 1),
+        Step::Cut,
+        Step::Flushed,
+        Step::Write(5, 1),
+        Step::Cut,
+        Step::Flushed,
+    ] {
+        world.step(step)?;
+    }
+    let held: Vec<(u64, Vec<u64>)> = world
+        .state
+        .held()
+        .iter()
+        .map(|c| (c.number, world.state.discarded(c.number)))
+        .collect();
+    if held != [(5, vec![]), (7, vec![])] {
+        return Err(format!(
+            "after both let go, held with their discards: {held:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_discard_where_no_block_changed_moves_and_goes_with_its_map() {
+    if let Err(e) = discards_where_no_block_changed(0) {
+        panic!("{e}");
+    }
+    for (name, more) in [
+        (
+            "the plane walked by the changed blocks' summary",
+            MoreMutants::D_BY_C_SUMMARY,
+        ),
+        (
+            "a map let go with its discard bits",
+            MoreMutants::D_NOT_CLEARED_AT_LET_GO,
+        ),
+        (
+            "the open map's discard bits left to the next cut",
+            MoreMutants::DISCARD_NOT_FROZEN,
+        ),
+    ] {
+        assert!(
+            discards_where_no_block_changed(more).is_err(),
+            "{name}: not noticed"
+        );
+    }
+}
+
 /// A region of another version is refused, and one with no magic, one
 /// of another volume's size or identity, and one begun in another boot,
 /// each unless its check is planted away; the region comes back with
@@ -1651,6 +1923,78 @@ fn a_refused_copy_for_the_oldest_cut_leaves_the_next_cut_its_lo() {
             map.contains(&block),
             "cut {five} lacks block {block}: {map:?}"
         );
+    }
+}
+
+/// The cuts a refused copy lets go give their discards to the open map,
+/// masked by the blocks it changed (M4.2): cut 3 discarded blocks 35 and
+/// 199 (a word where no block changed), and block 35 was written again
+/// in the open epoch; cut 5 holds 199 as discarded and not 35.
+fn refused_copy_gives_discards(more: u32) -> Vec<u64> {
+    let region = MemRegion::new(words_for(BLOCKS, records_for(REFUSING_BOUND)));
+    let mut state = CutState::begin(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0));
+    state.plant_more(MoreMutants(more));
+    let mut io = Refusing {
+        disk: Disk {
+            image: vec![0; BLOCKS as usize],
+            copies: BTreeMap::new(),
+        },
+        refuse: false,
+    };
+    state.change(10, 1, &mut io).expect("the change");
+    assert_eq!(state.freeze(&marked(1), true), 1);
+    state.flushed(1);
+    assert!(state.release(1));
+    state.change(20, 1, &mut io).expect("the change");
+    assert_eq!(state.freeze(&marked(2), true), 2);
+    state.flushed(2);
+    state.change(30, 3, &mut io).expect("the change");
+    assert_eq!(state.discard(35, 1), 1);
+    assert_eq!(state.discard(199, 1), 1);
+    assert_eq!(state.freeze(&marked(3), true), 3);
+    state.flushed(3);
+    state.change(40, 1, &mut io).expect("the change");
+    assert_eq!(state.freeze(&marked(4), true), 4);
+    state.change(35, 1, &mut io).expect("the change");
+    assert_eq!(state.discarded(3), [35, 199]);
+    io.refuse = true;
+    state.change(32, 2, &mut io).expect("the change goes on");
+    let held: Vec<u64> = state.held().iter().map(|c| c.number).collect();
+    assert_eq!(held, [2]);
+    io.refuse = false;
+    let five = state.freeze(&marked(5), true);
+    state.discarded(five)
+}
+
+#[test]
+fn a_refused_copy_gives_the_discards_of_the_cuts_it_lets_go() {
+    assert_eq!(refused_copy_gives_discards(0), [199]);
+    assert_eq!(
+        refused_copy_gives_discards(MoreMutants::GIVE_NO_MASK),
+        [35, 199]
+    );
+    assert_eq!(
+        refused_copy_gives_discards(MoreMutants::D_BY_C_SUMMARY),
+        Vec::<u64>::new()
+    );
+}
+
+/// Every cut let go at once (a mismatch, or a rewind) takes every
+/// discard with it: the open map's too, which a whole mark makes
+/// pointless (M4.2). Under the defect `REWIND_KEEPS_D` they stay.
+#[test]
+fn abandoning_every_cut_clears_every_discard() {
+    for (more, kept) in [(0, false), (MoreMutants::REWIND_KEEPS_D, true)] {
+        let mut steps = UPLOADED_FIRST.to_vec();
+        steps.extend([
+            Step::Discard(62, 3),
+            Step::Cut,
+            Step::Flushed,
+            Step::Discard(190, 1),
+            Step::Mismatch,
+        ]);
+        let world = run_with(false, &steps, 0, more, 64, None).expect("the run");
+        assert_eq!(world.state.holds_discards(), kept, "planted {more:#x}");
     }
 }
 

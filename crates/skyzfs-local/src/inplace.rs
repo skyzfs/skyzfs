@@ -741,6 +741,47 @@ impl MoreMutants {
     /// firm block's included. Planted by [`Opened::plant_more`], since
     /// the take-up is in the start.
     pub(crate) const TAKE_UP_PUNCHES_PARTIAL_UNITS: u32 = 1 << 7;
+    /// A write or a write-zeroes does not clear the discard bit of its
+    /// blocks: a cut carries zeros for data written after a discard
+    /// (M4.2, `serve --plant discard-keeps-on-write`).
+    pub(crate) const DISCARD_KEEPS_ON_WRITE: u32 = 1 << 8;
+    /// A heir takes a donor's discard bits whole, not masked by its own
+    /// changed blocks (M4.2, `serve --plant give-no-mask`).
+    pub(crate) const GIVE_NO_MASK: u32 = 1 << 9;
+    /// A map let go keeps its discard bits: the next freeze's open map
+    /// carries stale ones (M4.2, `serve --plant d-not-cleared-at-let-go`).
+    pub(crate) const D_NOT_CLEARED_AT_LET_GO: u32 = 1 << 10;
+    /// The discard plane's clearing and moving walk the changed blocks'
+    /// summary, not the plane's own (M4.2, `serve --plant
+    /// d-by-c-summary`).
+    pub(crate) const D_BY_C_SUMMARY: u32 = 1 << 11;
+    /// A rewind keeps every discard bit (M4.2, `serve --plant
+    /// rewind-keeps-d`).
+    pub(crate) const REWIND_KEEPS_D: u32 = 1 << 12;
+    /// A rewind clears every discard bit and abandons nothing: no whole
+    /// mark (M4.2, `serve --plant rewind-not-whole`).
+    pub(crate) const REWIND_NOT_WHOLE: u32 = 1 << 13;
+    /// No rewind check at a start (M4.2, `serve --plant
+    /// no-rewind-start-check`). Planted before the start
+    /// (`Opened::plant_at_start`).
+    pub(crate) const NO_REWIND_START_CHECK: u32 = 1 << 14;
+    /// A freeze leaves the open map's discard bits to the next cut (the
+    /// plan's "`D` not frozen with the cut").
+    pub(crate) const DISCARD_NOT_FROZEN: u32 = 1 << 15;
+    /// No copy is made for a block a held cut has discarded: after a
+    /// restart, which forgets the bit, the cut reads the image's newer
+    /// bytes.
+    pub(crate) const DISCARD_COPY_SKIPPED: u32 = 1 << 16;
+    /// A discard is noted as it is received, not as it is executed: one
+    /// received behind a flush that waits lands in the cut that flush
+    /// makes.
+    pub(crate) const DISCARD_AT_RECEIPT: u32 = 1 << 17;
+    /// A `cache` volume notes discards as a `complete` one does.
+    pub(crate) const DISCARD_ON_CACHE: u32 = 1 << 18;
+    /// The rewind trigger fires on a cut below the top only, never on
+    /// one whose group is not above the cut before it: a second rewind
+    /// inside a marked run is missed.
+    pub(crate) const REWIND_BY_TOP_ONLY: u32 = 1 << 19;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -973,6 +1014,43 @@ pub struct InPlace<D: Dir> {
     hydrate: hydrate::Hydrate,
     /// The defects planted beyond [`Mutants`], for the tests.
     more: MoreMutants,
+    /// Discard tracking's figures (M4.2), since the start.
+    discard_figures: DiscardFigures,
+    /// Whether the store notes discards in the cut state (M4.2): the
+    /// volume's policy as the start read it, `complete`. A `cache`
+    /// volume notes none, and a promotion to `complete` within a serve
+    /// (M3.7's `--hydrate`) does not change it: the next start does.
+    discards_on: bool,
+    /// The mark the cut state held when the start took it up, before a
+    /// start on a created device let it go: what the start's rewind
+    /// check compares the rings' top with (M4.2).
+    start_mark: Option<State>,
+    /// The test build's kill point between a rewind's freeze and its
+    /// whole mark (`serve --kill-at-freeze mark`, M4.2).
+    #[cfg(any(test, feature = "test-hooks"))]
+    freeze_kill: Option<FreezeDie>,
+}
+
+/// What the test build's kill point between a rewind's freeze and its
+/// whole mark does once reached (`serve --kill-at-freeze mark`, M4.2),
+/// given what was reached.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type FreezeDie = Box<dyn FnOnce(&str) + Send>;
+
+/// Discard tracking's figures since the start (M4.2), for the status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiscardFigures {
+    /// The discards the store executed (ranges), on any volume.
+    pub ops: u64,
+    /// The blocks noted as discarded in the cut state (before writes
+    /// clear them): 0 on a `cache` volume and on a store that holds no
+    /// cuts.
+    pub blocks: u64,
+    /// The whole cuts a start's rewind check marked: 0 or 1.
+    pub start_whole: u64,
+    /// The rewinds the running store's trigger acted on (not in the
+    /// status: the start's are `start_whole`).
+    pub rewinds: u64,
 }
 
 /// Writes the failure marker, on whichever thread runs it.
@@ -1264,6 +1342,8 @@ pub(crate) struct Parts<D: Dir> {
     pub(crate) cuts: Option<CutsAtStart>,
     /// A `cache` volume's present map, its file and its fetch.
     pub(crate) cache: Option<cache::CacheStart<D::File>>,
+    /// The defects planted for the start (`Opened::plant_at_start`).
+    pub(crate) more: MoreMutants,
 }
 
 /// What a start did with the cut state its region held
@@ -1419,6 +1499,14 @@ pub struct CutSlice {
     /// Whether a block was read from a copy: the upload syncs the copies
     /// file before it commits a cut it read copies for (M2.4).
     pub copied: bool,
+    /// Runs of blocks, as `(first, count)`, that the cut holds as
+    /// discarded (M4.2), beside `blocks` and `zeroes`: the upload writes
+    /// zeros there (a hole), and nothing is read for them.
+    pub discards: Vec<(u64, u64)>,
+    /// Of the blocks of `discards`, those the cut's map holds as changed
+    /// too (written, then discarded, in its epochs): their read is
+    /// saved. The others are holes over content committed before.
+    pub discard_saved: u64,
 }
 
 /// A sync of the copies file for the upload of a cut, by its number.
@@ -1511,7 +1599,12 @@ impl<D: Dir> InPlace<D> {
             no_wake_allowed_at: None,
             evict_kill: evict::KillPoint::default(),
             hydrate: hydrate::Hydrate::default(),
-            more: MoreMutants::default(),
+            more: parts.more,
+            discard_figures: DiscardFigures::default(),
+            discards_on: parts.cache.is_none(),
+            start_mark: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            freeze_kill: None,
         };
         // What the instance before this one wrote by direct I/O may be
         // in the device's volatile cache only: this sync makes it
@@ -1561,6 +1654,7 @@ impl<D: Dir> InPlace<D> {
         store.note_overshoot();
         store.empty_cache().map_err(StartError::CacheKept)?;
         store.read_rings();
+        store.check_rewind_at_start();
         store.set_up_io().map_err(StartError::Io)?;
         // The free space before the first request, as the timer will
         // read it (M3.8, step 3).
@@ -1974,12 +2068,17 @@ impl<D: Dir> InPlace<D> {
             // discard still counts as a change for the flush behind
             // it: a flush after a client's change always syncs, so it
             // fails on a failed disk whatever the change was (rule R11).
-            Op::Discard { .. } => {
+            Op::Discard { offset, len } => {
                 if !self.mutants.has(Mutants::DISCARD_UNCHANGED) {
                     self.unsynced = true;
                 }
-                // A discard changes no content, and the cut state does
-                // not note it (`state.rs`): a cut holds the content.
+                // A discard changes no content; the cut state notes it
+                // (M4.2, `state/discard.rs`), here on the queue's
+                // thread as it is executed, in the order requests come.
+                self.discard_figures.ops += 1;
+                if !self.more.has(MoreMutants::DISCARD_AT_RECEIPT) {
+                    self.note_discard(offset, len);
+                }
                 self.complete(id, Ok(()), None)
             }
         }
@@ -2398,6 +2497,13 @@ impl<D: Dir> InPlace<D> {
     fn accept(&mut self, request: Request) {
         self.cuts.received(request.id, &request.op);
         self.record_cuts();
+        if let Op::Discard { offset, len } = request.op {
+            if self.more.has(MoreMutants::DISCARD_AT_RECEIPT) {
+                // The defect: noted as received, before a flush that
+                // waits ahead of it reaches its barrier.
+                self.note_discard(offset, len);
+            }
+        }
         let behind = self.waits_behind(&request.op, self.deferred.len());
         if behind || self.must_wait(&request.op) {
             self.deferred.push_back(request);
@@ -3006,6 +3112,7 @@ impl<D: Dir> InPlace<D> {
         let cut_state = match trusted {
             Ok(cut_state) => {
                 let mut cut_state = cut_state.take_up(start);
+                self.start_mark = cut_state.mark();
                 cut_state.hold_present_only(
                     self.cache.is_some()
                         && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
@@ -3058,6 +3165,8 @@ impl<D: Dir> InPlace<D> {
         };
         self.cuts
             .restore(cut_state.count(), cut_state.newest_cut(), cut_state.mark());
+        let mut cut_state = cut_state;
+        cut_state.plant_more(self.more);
         self.state = Some(cut_state);
         self.keep_intent(shape, start, found_map, map_file, intent_header_sync)
             .map_err(|e| StartError::Intent(e.to_string()))
@@ -3555,8 +3664,109 @@ impl<D: Dir> InPlace<D> {
                     let number = state.freeze(&marked, cut.itself);
                     self.flushing.insert(id, number);
                 }
+                cuts::Event::Rewind(cut, below_top) => {
+                    if !below_top && self.more.has(MoreMutants::REWIND_BY_TOP_ONLY) {
+                        continue;
+                    }
+                    self.rewound(cut);
+                }
             }
         }
+    }
+
+    /// The blocks wholly inside bytes `offset` to `offset + len` are
+    /// discarded: noted in the cut state, on a volume that notes
+    /// discards (M4.2).
+    fn note_discard(&mut self, offset: u64, len: u64) {
+        if !self.discards_on && !self.more.has(MoreMutants::DISCARD_ON_CACHE) {
+            return;
+        }
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        let block = skyzfs_blk::BLOCK_SIZE;
+        let first = offset.div_ceil(block);
+        let end = offset.saturating_add(len) / block;
+        if end > first {
+            self.discard_figures.blocks += state.discard(first, end - first);
+        }
+    }
+
+    /// Cut `cut`, just frozen, follows a rewind and is the first of its
+    /// fall, or its group is not above the cut before it (M4.2, the
+    /// plan's "A rewind makes the next cut whole"): the rewound pool may
+    /// need blocks trimmed before the rewind, and holes of them may be
+    /// in cuts already committed. Every held cut is abandoned, the open
+    /// epoch is marked whole (every present block, on a `cache` volume),
+    /// and every discard bit goes: the next cut carries content for the
+    /// whole volume. Acted on in the step of the cut's freeze, before an
+    /// upload can take it.
+    fn rewound(&mut self, cut: u64) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(die) = self.freeze_kill.take() {
+            die(&format!(
+                "mark: cut {cut} follows a rewind; it is frozen, and the open epoch is not \
+                 marked whole"
+            ));
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = cut;
+        self.discard_figures.rewinds += 1;
+        self.rewind_whole();
+    }
+
+    /// What a rewind does to the held cuts ([`InPlace::rewound`]).
+    fn rewind_whole(&mut self) {
+        if self.more.has(MoreMutants::REWIND_NOT_WHOLE) {
+            // The defect: the discard bits go, and nothing is marked.
+            if let Some(state) = &mut self.state {
+                state.clear_discards();
+            }
+            return;
+        }
+        self.abandon_all_cuts();
+    }
+
+    /// The start's rewind check (M4.2): where the newest cut the state
+    /// was taken up with follows a rewind by the rings this start read
+    /// (its group below their top, or the top's group in another state),
+    /// a death may have come between that cut's freeze and the whole
+    /// mark its trigger stores, so the start acts as the trigger does,
+    /// before the first cut of this serve. Not where rule (R)'s top is
+    /// the state of the mark the state held: an uberblock applied and
+    /// not yet cut, the pool going on. The whole cuts it marks are
+    /// counted ([`DiscardFigures::start_whole`]).
+    fn check_rewind_at_start(&mut self) {
+        let mark = self.start_mark.take();
+        if self.state.is_none() {
+            return;
+        }
+        if self.cuts.start_follows_a_rewind(mark)
+            && !self.more.has(MoreMutants::NO_REWIND_START_CHECK)
+        {
+            self.discard_figures.start_whole += 1;
+            self.rewind_whole();
+        }
+    }
+
+    /// Discard tracking's figures since the start (M4.2).
+    pub fn discard_figures(&self) -> DiscardFigures {
+        self.discard_figures
+    }
+
+    /// The test build's kill point between a rewind's freeze and its
+    /// whole mark (`serve --kill-at-freeze mark`, M4.2): `die` is called
+    /// the first time the trigger fires, after the cut's freeze and
+    /// before anything of the rewind is stored.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn kill_at_freeze_mark(&mut self, die: FreezeDie) {
+        self.freeze_kill = Some(die);
+    }
+
+    /// Whether the kill point of [`InPlace::kill_at_freeze_mark`] is armed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn kill_at_freeze_armed(&self) -> bool {
+        self.freeze_kill.is_some()
     }
 
     /// The bytes `offset` to `offset + len` are about to be written or
@@ -3674,12 +3884,32 @@ impl<D: Dir> InPlace<D> {
             .unwrap_or_default()
     }
 
-    /// The blocks in held cut `number`'s map.
+    /// The blocks in held cut `number`'s map as its upload lists them:
+    /// those changed in its epochs and those it holds as discarded (`C`
+    /// union `D`, M4.2), in order. A discarded block reads as zeros
+    /// ([`InPlace::read_cut`]).
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn cut_map(&self, number: u64) -> Vec<u64> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        let mut blocks = state.map(number);
+        let discarded = state.discarded(number);
+        if !discarded.is_empty() {
+            blocks.extend(discarded);
+            blocks.sort_unstable();
+            blocks.dedup();
+        }
+        blocks
+    }
+
+    /// The blocks held cut `number` holds as discarded (M4.2), in
+    /// order.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn cut_discarded(&self, number: u64) -> Vec<u64> {
         self.state
             .as_ref()
-            .map(|state| state.map(number))
+            .map(|state| state.discarded(number))
             .unwrap_or_default()
     }
 
@@ -3776,6 +4006,8 @@ impl<D: Dir> InPlace<D> {
             blocks,
             zeroes,
             next,
+            discards,
+            discard_saved,
         } = state
             .slice_from(number, from, buf.len() / block_bytes)
             .ok_or_else(not_held)?;
@@ -3821,6 +4053,8 @@ impl<D: Dir> InPlace<D> {
             zeroes,
             next,
             copied,
+            discards,
+            discard_saved,
         })
     }
 
