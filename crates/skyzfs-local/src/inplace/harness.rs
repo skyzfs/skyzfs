@@ -83,6 +83,17 @@ pub(crate) struct Seen {
     pub(crate) abandoned: u64,
     /// Starts after a kill that took up held cuts.
     pub(crate) taken_up: u64,
+    /// Readings of held cuts handed to the suite's judge.
+    pub(crate) judged: u64,
+    /// Blocks read as zeros by their discard bit (`cut_discarded`), over
+    /// every reading.
+    pub(crate) holes: u64,
+    /// Blocks read as a hole before a kill and as content after it: the
+    /// discard forgotten by the restart.
+    pub(crate) forgotten: u64,
+    /// Blocks asked for and not read: the cut's chain ends on a cut that
+    /// is not held.
+    pub(crate) unjudged: u64,
 }
 
 thread_local! {
@@ -131,6 +142,9 @@ pub(crate) struct InPlaceHarness {
     /// that ends each fetch at once. A start after a kill or a failure
     /// is in the same boot; one after a power cut in the next.
     pub(crate) cache: bool,
+    /// Defects of the store planted at each start ([`super::MoreMutants`],
+    /// discard tracking's among them).
+    pub(crate) more: u32,
 }
 
 /// A `cache` volume's base and the boot its store runs in.
@@ -195,7 +209,10 @@ impl InPlaceHarness {
         let opened = lock(&disk)
             .and_then(|lock| Opened::open(disk.clone(), lock, options).map_err(|(e, _)| e));
         let mut store = match opened {
-            Ok(opened) => opened,
+            Ok(mut opened) => {
+                opened.plant_more(self.more);
+                opened
+            }
             // A volume marked as failed, or one whose start meets the
             // failed disk, is not served.
             Err(error) => {
@@ -379,6 +396,7 @@ impl Harness for InPlaceHarness {
         // Without the defect under test: the ageing is not what is judged.
         let plain = InPlaceHarness {
             mutants: 0,
+            more: 0,
             ..*self
         };
         let mut first = plain.start(disk, false, false, None, false, self.new_region(), cache)?;
