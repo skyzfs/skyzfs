@@ -2211,8 +2211,10 @@ fn discard_across_flushes<H: Harness>(h: &mut H, cfg: &Config) -> Outcome {
             d.read(first, count)?;
         }
         // More blocks rewritten than a small bound of copies keeps, over
-        // blocks written before the discard.
+        // blocks written before the discard; then an epoch with nothing
+        // written, whose cut takes a map the rewrite's abandons let go.
         d.write(others, rewritten)?;
+        d.flush()?;
         d.flush()?;
         d.kill(round + 2)?;
         for (at, bytes) in &written {

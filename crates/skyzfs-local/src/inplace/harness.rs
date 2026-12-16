@@ -46,22 +46,39 @@
 //! suite writes no uberblock; an uberblock written by the harness would
 //! change blocks the suite reads. So before each flush the suite sends,
 //! the harness marks a new state as an applied uberblock write marks it
-//! ([`InPlace::mark_as_applied`]), and every flush makes a cut. What a
-//! held cut reads is judged by the cut state's own tests; here, that
-//! the cuts change nothing a client sees.
+//! ([`InPlace::mark_as_applied`]), and every flush makes a cut. The
+//! cuts change nothing a client sees, and what each holds is judged by
+//! the suite (M4.2b, [`Harness::held_cut`]): the store tells which flush
+//! made which cut (`Seen::Cut`, through its watcher), and at that
+//! flush's completion and at every later look the harness reads the
+//! cut with [`InPlace::read_cut`] at every block the suite names and
+//! every block of the cut's map. A block outside a delta cut's map is
+//! read from the cut its map was taken against, down to a whole cut;
+//! nothing is released here, so the oldest held cut is whole and every
+//! block is read. A cut abandoned at the bound is reported gone. After
+//! a kill the cut state is kept and its cuts are taken up with no
+//! discard bits, so a hole read before reads as content after, which
+//! the judge accepts. What a cut holds beyond that (the one point of
+//! the order across blocks, the cut rule) is the cut state's own tests'.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use skyzfs_blk::conformance::{Capabilities, Harness, HarnessError, Spec};
-use skyzfs_blk::{BlkError, BlockTarget, Buf, Completion, Geometry, Op, Request, RequestId};
+use skyzfs_blk::conformance::{Capabilities, CutReading, Harness, HarnessError, Spec};
+use skyzfs_blk::{
+    BlkError, BlockTarget, Buf, Completion, Geometry, Op, Request, RequestId, BLOCK_SIZE,
+};
 
 use skyzfs_uberblock::{State, ROOT_WORDS};
 
 use super::state::{self, MemRegion};
-use super::{create, create_cache, lock, InPlace, Mutants, OpenOptions, Opened, VolumeConfig};
+use super::{
+    create, create_cache, lock, InPlace, Mutants, OpenOptions, Opened, Seen as Told, VolumeConfig,
+};
 use crate::fetch::FakeFetch;
+use crate::io::{Dir, File};
 use crate::sim::{SeededCut, SimDisk};
 use crate::store::HOME_NAME;
 
@@ -145,6 +162,24 @@ pub(crate) struct InPlaceHarness {
     /// Defects of the store planted at each start ([`super::MoreMutants`],
     /// discard tracking's among them).
     pub(crate) more: u32,
+    /// A defect of the harness: a held cut is read from the volume as
+    /// it is now, not from the cut, so a write after the cut's instant
+    /// shows in it. It shows that what the judge sees is what the
+    /// harness reads.
+    pub(crate) cut_from_volume: bool,
+}
+
+/// What the harness knows of the held cuts across the starts of one
+/// cut state: which flush each cut was made at, as the store told it,
+/// and which blocks each cut held as holes at its last look.
+#[derive(Debug, Default)]
+struct Looks {
+    /// The cut made at each flush's barrier (`Seen::Cut`), told by the
+    /// store's watcher, until the flush's completion takes it.
+    made: Arc<Mutex<BTreeMap<RequestId, u64>>>,
+    /// For each cut read, the blocks it held as holes at the last look,
+    /// and whether a kill came since.
+    holes: BTreeMap<u64, (BTreeSet<u64>, bool)>,
 }
 
 /// A `cache` volume's base and the boot its store runs in.
@@ -203,6 +238,7 @@ impl InPlaceHarness {
         settle_at_failure: bool,
         region: Option<MemRegion>,
         cache: Option<CacheOn>,
+        looks: Looks,
     ) -> Result<OnSim, HarnessError> {
         disk.set_sync_delay(self.sync_delay);
         let options = self.options(read_only, acknowledge_failure, region.clone());
@@ -226,6 +262,8 @@ impl InPlaceHarness {
                     region,
                     held_cuts: self.held_cuts,
                     cache,
+                    looks,
+                    cut_from_volume: self.cut_from_volume,
                 });
             }
         };
@@ -237,9 +275,19 @@ impl InPlaceHarness {
         }
         let geometry = store.geometry();
         let inner = match store.start_with(None, Mutants(self.mutants)) {
-            Ok(store) => {
+            Ok(mut store) => {
                 if before.is_some() && !store.held_cuts().is_empty() {
                     SEEN.with(|seen| seen.borrow_mut().taken_up += 1);
+                }
+                if self.held_cuts {
+                    let made = looks.made.clone();
+                    store.watch(Box::new(move |told| {
+                        if let Told::Cut(flush, cut) = told {
+                            if let Ok(mut made) = made.lock() {
+                                made.insert(flush, cut.number);
+                            }
+                        }
+                    }));
                 }
                 Inner::Live(Box::new(store))
             }
@@ -255,6 +303,8 @@ impl InPlaceHarness {
             region,
             held_cuts: self.held_cuts,
             cache,
+            looks,
+            cut_from_volume: self.cut_from_volume,
         })
     }
 }
@@ -273,6 +323,10 @@ pub(crate) struct OnSim {
     held_cuts: bool,
     /// A `cache` volume's base and boot ([`InPlaceHarness::cache`]).
     cache: Option<CacheOn>,
+    /// The held cuts, as the harness has seen them.
+    looks: Looks,
+    /// [`InPlaceHarness::cut_from_volume`].
+    cut_from_volume: bool,
 }
 
 enum Inner {
@@ -287,6 +341,92 @@ impl OnSim {
             Inner::Live(store) => Some(store),
             Inner::Gone(_) => None,
         }
+    }
+
+    /// Read held cut `number` at each of `blocks` and at every block of
+    /// its map, for the suite's judge; `None` if it is not held. A block
+    /// outside a delta cut's map is read from the cut its map was taken
+    /// against (`HeldCut::lo`), down to a whole cut; a block whose chain
+    /// ends on a cut no longer held is left out and counted.
+    fn read_cut(
+        &mut self,
+        number: u64,
+        blocks: &[u64],
+    ) -> Result<Option<CutReading>, HarnessError> {
+        let from_volume = self.cut_from_volume;
+        let home = if from_volume {
+            Some(
+                self.disk
+                    .open(HOME_NAME)
+                    .map_err(|e| HarnessError(format!("the home image: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let Inner::Live(store) = &mut self.inner else {
+            return Ok(None);
+        };
+        let held = store.held_cuts();
+        if !held.iter().any(|cut| cut.number == number) {
+            self.looks.holes.remove(&number);
+            return Ok(None);
+        }
+        let mut wanted: BTreeSet<u64> = blocks.iter().copied().collect();
+        wanted.extend(store.cut_map(number));
+        let discarded: BTreeSet<u64> = store.cut_discarded(number).into_iter().collect();
+        let failed = |e: std::io::Error| HarnessError(format!("reading held cut {number}: {e}"));
+        let mut read = Vec::with_capacity(wanted.len());
+        let mut unjudged = 0;
+        // Aligned, for a store whose I/O is direct.
+        let mut buf = Buf::zeroed(1);
+        for block in wanted {
+            let mut cut = number;
+            let found = loop {
+                if store.read_cut(cut, block, &mut buf).map_err(failed)? {
+                    break true;
+                }
+                // The cut's base holds the block: the cut it was taken
+                // against, if that is still held.
+                let base = held.iter().find(|h| h.number == cut).map(|h| h.lo);
+                match base.filter(|lo| held.iter().any(|h| h.number == *lo)) {
+                    Some(lo) => cut = lo,
+                    None => break false,
+                }
+            };
+            if !found {
+                unjudged += 1;
+                continue;
+            }
+            if let Some(home) = &home {
+                home.read_at(block * BLOCK_SIZE, &mut buf).map_err(failed)?;
+            }
+            read.push((block, buf.to_vec()));
+        }
+        // The holes: blocks the cut holds as discarded. One that was a
+        // hole before a kill and is content now: the discard forgotten.
+        let (before, killed) = self.looks.holes.remove(&number).unwrap_or_default();
+        let holes: BTreeSet<u64> = read
+            .iter()
+            .map(|(block, _)| *block)
+            .filter(|block| discarded.contains(block))
+            .collect();
+        let forgotten = if killed {
+            before.difference(&holes).count() as u64
+        } else {
+            0
+        };
+        SEEN.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            seen.judged += 1;
+            seen.holes += holes.len() as u64;
+            seen.forgotten += forgotten;
+            seen.unjudged += unjudged;
+        });
+        self.looks.holes.insert(number, (holes, false));
+        Ok(Some(CutReading {
+            cut: number,
+            blocks: read,
+        }))
     }
 }
 
@@ -397,9 +537,19 @@ impl Harness for InPlaceHarness {
         let plain = InPlaceHarness {
             mutants: 0,
             more: 0,
+            cut_from_volume: false,
             ..*self
         };
-        let mut first = plain.start(disk, false, false, None, false, self.new_region(), cache)?;
+        let mut first = plain.start(
+            disk,
+            false,
+            false,
+            None,
+            false,
+            self.new_region(),
+            cache,
+            Looks::default(),
+        )?;
         let store = first
             .store()
             .ok_or_else(|| HarnessError("the first start did not serve".into()))?;
@@ -452,6 +602,7 @@ impl Harness for InPlaceHarness {
             settles_at_failure(spec.seed),
             region,
             cache,
+            Looks::default(),
         )
     }
 
@@ -464,12 +615,16 @@ impl Harness for InPlaceHarness {
             settle_at_failure,
             region,
             cache,
+            mut looks,
             ..
         } = target;
         if let Inner::Live(store) = inner {
             store.abandon();
         }
         disk.kill();
+        for (_, killed) in looks.holes.values_mut() {
+            *killed = true;
+        }
         self.start(
             disk,
             geometry.read_only(),
@@ -478,6 +633,7 @@ impl Harness for InPlaceHarness {
             settle_at_failure,
             region,
             cache,
+            looks,
         )
     }
 
@@ -511,6 +667,7 @@ impl Harness for InPlaceHarness {
                 boot: c.boot.wrapping_add(1),
                 ..c
             }),
+            Looks::default(),
         )
     }
 
@@ -557,6 +714,38 @@ impl Harness for InPlaceHarness {
             settle_at_failure,
             self.new_region(),
             cache,
+            Looks::default(),
         )
+    }
+
+    fn holds_cuts(&self) -> bool {
+        self.held_cuts
+    }
+
+    /// The cut the store told it made at `flush`'s barrier, if it is
+    /// held still: one abandoned at the bound at once is reported gone.
+    fn held_cut(
+        &mut self,
+        target: &mut OnSim,
+        flush: RequestId,
+        blocks: &[u64],
+    ) -> Result<Option<CutReading>, HarnessError> {
+        let made = match target.looks.made.lock() {
+            Ok(mut made) => made.remove(&flush),
+            Err(_) => return Err(HarnessError("the watcher of cuts panicked".into())),
+        };
+        match made {
+            Some(number) => target.read_cut(number, blocks),
+            None => Ok(None),
+        }
+    }
+
+    fn held_cut_again(
+        &mut self,
+        target: &mut OnSim,
+        cut: u64,
+        blocks: &[u64],
+    ) -> Result<Option<CutReading>, HarnessError> {
+        target.read_cut(cut, blocks)
     }
 }

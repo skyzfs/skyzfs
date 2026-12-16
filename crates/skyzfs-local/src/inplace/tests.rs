@@ -108,6 +108,7 @@ fn harnesses_io(mutants: u128, io: IoMode) -> Vec<InPlaceHarness> {
             held_cuts: false,
             cache: false,
             more: 0,
+            cut_from_volume: false,
         })
         .collect()
 }
@@ -203,68 +204,73 @@ fn the_in_place_store_passes_the_conformance_suite_while_it_holds_cuts() {
     }
 }
 
-/// The cases of the suite about discards: those the held-cut judge sees
-/// discard tracking through.
-const DISCARD_CASES: [&str; 5] = [
-    "discard_leaves_old_zeros_or_base",
-    "discard_never_hits_later_writes",
-    "discard_and_writes_in_one_epoch",
-    "discard_across_flushes",
-    "discard_at_the_edges",
-];
-
 /// The suite's judge of held cuts notices the defects of discard
 /// tracking that the contract can see (M4.2b), each through the store's
-/// held cuts and in the case named for it: a write that keeps its
+/// held cuts and in the cases named for it: a write that keeps its
 /// block's discard bit (a cut holds zeros for data written after the
 /// discard), a heir that takes a donor's discard bits unmasked by its
 /// own changed blocks, the discard plane's clearing and moving walked by
-/// the changed blocks' summary (a stale bit makes a later cut a hole
-/// where the block was written), and a copy skipped for a discarded
-/// block (after a kill forgets the bit, the cut reads the bytes written
-/// after its instant). Only the discard cases run, on one harness. The
-/// defects the judge cannot see are named in `docs/skyzfs-m4-notes.md`,
-/// "M4.2b: as built", with where each is caught.
+/// the changed blocks' summary (a map let go keeps its bits, and a later
+/// cut is a hole where the block was written), and a copy skipped for a
+/// discarded block (the cuts that need the copy read the bytes written
+/// after their instant). And a defect of the harness: a cut read from
+/// the volume, not from the cut, shows a later write. Only the discard
+/// cases run, on one harness. The defects the judge cannot see are
+/// named in `docs/skyzfs-m4-notes.md`, "M4.2b: as built", with where
+/// each is caught.
 #[test]
 fn the_cut_judge_notices_each_defect_of_discard_tracking() {
     let config = Config {
         cases: 8,
         ..Config::default()
     };
-    let plants: [(u32, &[&str]); 4] = [
+    let one_epoch = "discard_and_writes_in_one_epoch";
+    let across = "discard_across_flushes";
+    let plants: [(&str, u32, bool, &[&str]); 5] = [
         (
+            "discard-keeps-on-write",
             MoreMutants::DISCARD_KEEPS_ON_WRITE,
-            &[
-                "discard_never_hits_later_writes",
-                "discard_and_writes_in_one_epoch",
-            ],
+            false,
+            &["discard_never_hits_later_writes", one_epoch],
         ),
-        (MoreMutants::GIVE_NO_MASK, &["discard_across_flushes"]),
-        (MoreMutants::D_BY_C_SUMMARY, &["discard_across_flushes"]),
+        ("give-no-mask", MoreMutants::GIVE_NO_MASK, false, &[across]),
         (
+            "d-by-c-summary",
+            MoreMutants::D_BY_C_SUMMARY,
+            false,
+            &[across],
+        ),
+        (
+            "DISCARD_COPY_SKIPPED",
             MoreMutants::DISCARD_COPY_SKIPPED,
-            &["discard_across_flushes"],
+            false,
+            &[across],
+        ),
+        (
+            "cut-read-from-volume",
+            0,
+            true,
+            &[one_epoch, "discard_at_the_edges"],
         ),
     ];
-    for (more, cases) in plants {
+    for (plant, more, cut_from_volume, cases) in plants {
         let mut harness = InPlaceHarness {
             held_cuts: true,
             more,
+            cut_from_volume,
             ..harnesses(0)[1]
         };
-        for name in DISCARD_CASES {
+        for name in cases {
             let outcome = run_case(&mut harness, &config, name);
             let Some(outcome) = outcome else {
                 panic!("the suite has no case {name}");
             };
-            if cases.contains(&name) {
-                match outcome {
-                    Err(failure) => assert!(
-                        failure.0.contains("held cut"),
-                        "{more:#x}: {name} failed, not by the cut judge: {failure}"
-                    ),
-                    Ok(status) => panic!("{more:#x}: {name} passed: {status:?}"),
-                }
+            match outcome {
+                Err(failure) => assert!(
+                    failure.0.contains("held cut"),
+                    "{plant}: {name} failed, not by the cut judge: {failure}"
+                ),
+                Ok(status) => panic!("{plant}: {name} passed: {status:?}"),
             }
         }
     }
