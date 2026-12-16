@@ -515,6 +515,11 @@ pub(crate) async fn load_base_chain<S: ObjectStore>(
     Ok(chain)
 }
 
+/// A new segment's id: the time now and 80 random bits.
+pub fn new_segment_id() -> Result<SegmentId> {
+    Ok(SegmentId(ulid::Ulid::new()))
+}
+
 struct OpenSegment {
     id: SegmentId,
     buf: BytesMut,
@@ -523,7 +528,7 @@ struct OpenSegment {
 impl OpenSegment {
     fn new() -> Self {
         Self {
-            id: SegmentId(ulid::Ulid::new()),
+            id: new_segment_id().expect("an id"),
             buf: BytesMut::new(),
         }
     }

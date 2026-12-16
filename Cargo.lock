@@ -4046,6 +4046,7 @@ dependencies = [
  "blake3",
  "bytes",
  "futures-util",
+ "libc",
  "postcard",
  "proptest",
  "serde",
