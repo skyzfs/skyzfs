@@ -1218,6 +1218,32 @@ def releases(log):
     return out
 
 
+def held_cuts_problem(st):
+    """Why a start that took the state up and had a cut counted before it
+    and not released is wrong, or None (M4.2). It holds at least one cut, or
+    none where the start counted itself in `discard_start_whole` (1) and
+    abandoned the held cut (`cuts_abandoned` at least 1): a start whose
+    newest cut is below the rings' top (a group synced and never cut: a kill
+    or take-over between an applied uberblock and its flush, or a clean exit
+    after an export under zfs_nocacheflush=1) abandons the held cuts and
+    makes the next cut whole. A volume that lost its held cut with no
+    start-whole counted still fails.
+
+    What it does not show: the branch rests on the daemon's own counters. A
+    daemon that counted `discard_start_whole` falsely would pass it, since
+    the judge cannot see whether the start really found a synced, uncut
+    group (the cut lines could, by comparing the cut's group with the
+    ring's top); that is not checked here."""
+    held = st.get('cuts_held', '')
+    if held.isdigit() and int(held) >= 1:
+        return None
+    ab = st.get('cuts_abandoned', '')
+    if held == '0' and st.get('discard_start_whole', '') == '1' and ab.isdigit() and int(ab) >= 1:
+        return None
+    return (f"(or 0, with discard_start_whole 1 and cuts_abandoned at least 1; here cuts_held {held!r}, "
+            f"discard_start_whole {st.get('discard_start_whole')!r}, cuts_abandoned {ab!r})")
+
+
 def instance_lines(put, rdir, instances, dcuts, records, begun=None):
     """Each instance's start with --hold-cuts (stage 2b): its `cuts` line,
     and its status read once it was ready (DIR/status-start-K.txt) ->
@@ -1284,21 +1310,10 @@ def instance_lines(put, rdir, instances, dcuts, records, begun=None):
             gone = [n for t, n in released if since < t < inst['ns']]
             held = st.get('cuts_held', '')
             if counted and max(counted) > max(gone, default=0) and not (held.isdigit() and int(held) >= 1):
-                # M4.2: a start whose newest cut is below the rings' top (a
-                # group synced and never cut: a kill or take-over between an
-                # applied uberblock and its flush, or a clean exit after an
-                # export under zfs_nocacheflush=1) abandons the held cuts and
-                # makes the next cut whole, and counts itself in
-                # `discard_start_whole`. Only such a start may hold none,
-                # and it must have abandoned the cut: a volume that lost its
-                # held cut with no start-whole counted still fails here.
-                fired = st.get('discard_start_whole', '') == '1'
-                ab = st.get('cuts_abandoned', '')
-                if not (fired and ab.isdigit() and int(ab) >= 1 and held == '0'):
-                    bad.append(f'cuts_held {held!r} at a start that took the state up, wanted at least 1 or, with '
-                               f"discard_start_whole 1 and cuts_abandoned at least 1, 0: cut {max(counted)} was "
-                               f"counted before it and not released (discard_start_whole "
-                               f"{st.get('discard_start_whole')!r}, cuts_abandoned {ab!r})")
+                why = held_cuts_problem(st)
+                if why:
+                    bad.append(f"cuts_held {held!r} at a start that took the state up, wanted at least 1: cut "
+                               f"{max(counted)} was counted before it and not released {why}")
         how = 'the first' if k == 0 else ('took the device over' if bounds[k - 1]['taken_over'] else 'created the device')
         if k and begun[k]:
             how += ', acknowledging a failure'

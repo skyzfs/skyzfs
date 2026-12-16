@@ -2373,5 +2373,33 @@ class ExcusedWiring(unittest.TestCase):
         self.assertLess(assigned[0].lineno, noflush[0].lineno, 'counted must be taken before the no-flush groups go')
 
 
+class HeldAtATakenUpStart(unittest.TestCase):
+    """The `takeover` pin on `cuts_held` (M4.2): a start that took the state
+    up holds at least one cut, or none only where the start counted itself in
+    `discard_start_whole` and abandoned the held cut."""
+
+    def test_none_held_with_a_counted_start_whole_and_an_abandoned_cut_passes(self):
+        self.assertIsNone(cdc.held_cuts_problem({'cuts_held': '0', 'discard_start_whole': '1', 'cuts_abandoned': '1'}))
+
+    def test_none_held_with_no_start_whole_counted_fails(self):
+        for st in ({'cuts_held': '0', 'cuts_abandoned': '1'},
+                   {'cuts_held': '0', 'discard_start_whole': '0', 'cuts_abandoned': '1'}):
+            self.assertIsNotNone(cdc.held_cuts_problem(st), st)
+
+    def test_none_held_with_no_cut_abandoned_fails(self):
+        for ab in ('0', ''):
+            st = {'cuts_held': '0', 'discard_start_whole': '1', 'cuts_abandoned': ab}
+            self.assertIsNotNone(cdc.held_cuts_problem(st), st)
+
+    def test_a_held_cut_passes_with_or_without_a_start_whole(self):
+        self.assertIsNone(cdc.held_cuts_problem({'cuts_held': '1', 'discard_start_whole': '1', 'cuts_abandoned': '0'}))
+        self.assertIsNone(cdc.held_cuts_problem({'cuts_held': '2'}))
+
+    def test_a_cuts_held_that_is_not_a_number_fails(self):
+        for held in ('', 'x', '-1'):
+            st = {'cuts_held': held, 'discard_start_whole': '1', 'cuts_abandoned': '1'}
+            self.assertIsNotNone(cdc.held_cuts_problem(st), st)
+
+
 if __name__ == '__main__':
     unittest.main()
