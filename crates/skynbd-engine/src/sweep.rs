@@ -12,8 +12,11 @@
 //! **The mark** (§3 of the note). The refs object is read once
 //! ([`skynbd_refs::RefStore::rows`]; rows not read as one version are
 //! refused). The reference time is the `LastModified` of exactly the
-//! volume's `refs` key, listed right after the rows (§4): a listing
-//! with no such entry, or one with no time, gives the sweep up. The
+//! volume's `refs` key, listed right before the rows (§4; a time no
+//! later than the rows' version, so that a reader that renews between
+//! the two reads is never judged expired: finding 1 of Codex's review
+//! of #313): a listing with no such entry, or one with no time, gives
+//! the sweep up. The
 //! policy turns the rows into roots; a rowless pin of a clone is
 //! resolved here, by the commit that clone's `base` object names where
 //! it names this volume, and refuses the sweep otherwise. Every commit
@@ -673,15 +676,21 @@ async fn mark<S: ObjectStore, R: RefStore>(
     params: &SweepParams,
     probe: bool,
 ) -> std::result::Result<Marked, MarkEnd> {
+    // The reference is read before the rows: a time of the store's clock
+    // no later than the rows' own version, so that what the rows say (a
+    // reader's expiry) is never judged at a time the refs object reached
+    // only after a renewal the rows do not hold (finding 1 of Codex's
+    // review of #313). An earlier reference is only more cautious: fewer
+    // keys are old, more commits young, fewer readers expired.
+    let reference = reference(store, vol, params)
+        .await
+        .map_err(MarkEnd::GaveUp)?;
     let rows = refs.rows(vol).await.map_err(EngineError::Refs)?;
     if !rows.one_version && !params.plants.has(Plants::ROWS_IN_PIECES) {
         return Err(MarkEnd::Refused(
             "the refs store did not read its rows as one version".into(),
         ));
     }
-    let reference = reference(store, vol, params)
-        .await
-        .map_err(MarkEnd::GaveUp)?;
     let roots = policy.roots(vol, &rows, reference);
     if let Some(why) = roots.refused {
         return Err(MarkEnd::Refused(why));
@@ -758,10 +767,19 @@ async fn mark<S: ObjectStore, R: RefStore>(
             continue;
         }
         // A parent gone (pruned before, or head set by a rollback) is
-        // no root: there is nothing of it to keep.
+        // no root: there is nothing of it to keep. Only its commit object
+        // gone is that: an object below a parent that is there, missing,
+        // gives the sweep up (non-probe) or stays missing (fsck's probe),
+        // as for a base pin (findings 2 and 3 of Codex's review of #313).
+        let missed = m.missing.len();
         match m.commit(&parent).await {
+            Ok(None)
+                if m.missing.len() == missed + 1 && names_commit(&m.missing[missed], &parent) =>
+            {
+                m.missing.pop();
+            }
             Ok(_) => walked += 1,
-            Err(EngineError::Store(StoreError::NotFound(_))) => {}
+            Err(EngineError::Store(StoreError::NotFound(k))) if names_commit(&k, &parent) => {}
             Err(e) => return Err(e.into()),
         }
     }
