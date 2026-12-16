@@ -110,7 +110,7 @@ use skynbd_store::{Meter, MeteredStore, ObjectStore, Precondition, S3Store, Stor
 use skyzfs_ublk::lifecycle::{LockError, OpenError, Volume};
 use skyzfs_ublk::status::{
     CheckedShown, EvictionShown, LeaseShown, PublishShown, PutBytesShown, RetiresShown, RuleShown,
-    Text, UploadFigures, UploadShown, UploadStateShown,
+    SweepEndShown, SweepWhyShown, SweepsShown, Text, UploadFigures, UploadShown, UploadStateShown,
 };
 use skyzfs_upload::{
     Checked, Control, Desk, Doing, EngineRemote, Figures, Keeper, LeaseState, Mismatch, Progress,
@@ -980,6 +980,7 @@ impl Uploads {
         let (holder, vol) = (self.holder, self.vol);
         let mut publishes = publishes;
         publishes.meter = Some(meter);
+        let base_pin = publishes.base_pin;
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         {
             let start_check = self.start_check;
@@ -991,6 +992,7 @@ impl Uploads {
                 (publish_objects, publish_refs),
                 holder,
                 vol,
+                base_pin,
                 kill,
                 die,
                 carry.clone(),
@@ -1018,6 +1020,7 @@ impl Uploads {
                 (publish_objects, publish_refs),
                 holder,
                 vol,
+                base_pin,
             );
             Uploading::start(runtime, keeper, make, desk, publishes, publish, Plain)
         }
@@ -1148,6 +1151,12 @@ pub struct Publishes {
     /// figures. [`Uploads::begin`] gives its views' meter; `None`
     /// counts nothing, and posts no bytes.
     pub meter: Option<Arc<Meter>>,
+    /// How the uploader sweeps the volume's objects (M4.4); `None` where
+    /// it does not.
+    pub sweeps: Option<skyzfs_upload::Sweeps>,
+    /// Whether each commit writes the volume's base pin row: a `cache`
+    /// volume's (M4.4, `EngineRemote::with_base_pin`).
+    pub base_pin: bool,
 }
 
 /// The daemon's line for the publish of `name` that ended as `progress`:
@@ -1161,12 +1170,15 @@ pub fn publish_ended_said(name: &str, progress: &Progress) -> String {
 
 /// [`maker`], the publishes and retires through `publish` (the
 /// objects and refs of the publish view, M4.1) and the engine through
-/// `cut`, each refs object acting as `holder` under the epoch.
+/// `cut`, each refs object acting as `holder` under the epoch; each
+/// commit writing the volume's base pin row where `base_pin` (a `cache`
+/// volume's, M4.4).
 pub fn maker_publishing<S, F>(
     cut: (S, F),
     publish: (S, F),
     holder: String,
     vol: skynbd_types::VolumeId,
+    base_pin: bool,
 ) -> impl FnMut(u64) -> EngineRemote<S, Arc<ActingRefStore<F>>> + Send + 'static
 where
     S: ObjectStore + Clone + 'static,
@@ -1176,8 +1188,13 @@ where
     move |epoch| {
         let acting = ActingRefStore::new(refs.clone(), holder.clone(), epoch);
         let publishing = ActingRefStore::new(publish_refs.clone(), holder.clone(), epoch);
-        EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
-            .publishing_through(publish_objects.clone(), Arc::new(publishing))
+        let remote = EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
+            .publishing_through(publish_objects.clone(), Arc::new(publishing));
+        if base_pin {
+            remote.with_base_pin()
+        } else {
+            remote
+        }
     }
 }
 
@@ -1243,12 +1260,85 @@ impl<V: Volume, F: FnMut() -> Result<(), String>> Volume for Leased<'_, V, F> {
     }
 }
 
+/// The sweeps' figures as the status file says them (M4.4, version
+/// 31): all 0 where the uploader does not sweep.
+pub fn sweeps_shown(f: Option<&skyzfs_upload::SweepFigures>) -> SweepsShown {
+    use skynbd_engine::sweep::{Phase, SweepEnd};
+    let mut out = SweepsShown::default();
+    let Some(f) = f.filter(|_| false) else {
+        return out;
+    };
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    for (key, value) in [
+        ("sweep_sweeping", 1),
+        ("sweeps", f.sweeps),
+        ("sweeps_done", f.done),
+        ("sweeps_given_up", f.given_up),
+        ("sweeps_refused", f.refused),
+        ("sweeps_failed", f.failed),
+        ("sweeps_given_up_in_a_row", f.given_up_in_a_row),
+        ("sweep_deleted", f.deleted),
+        ("sweep_deleted_bytes", f.deleted_bytes),
+        ("sweep_longest_ms", ms(f.longest)),
+        ("sweep_retired_since", f.retired_since),
+        ("sweep_asked", u64::from(f.asked)),
+        ("sweep_last_began_unix_ms", f.last_began_unix_ms.unwrap_or(0)),
+    ] {
+        out.set(key, value);
+    }
+    out.last_why = match f.last_why {
+        Some("forced") => SweepWhyShown::Forced,
+        Some("asked") => SweepWhyShown::Asked,
+        Some("first after the start") => SweepWhyShown::First,
+        Some("growth") => SweepWhyShown::Growth,
+        Some("after a retire") => SweepWhyShown::Retire,
+        Some(_) => SweepWhyShown::Unsaid,
+        None => SweepWhyShown::None,
+    };
+    if f.last_failed {
+        out.last_ended = SweepEndShown::Failed;
+    }
+    let Some(r) = &f.last else {
+        return out;
+    };
+    out.last_ended = match &r.ended {
+        Some(SweepEnd::Done) => SweepEndShown::Done,
+        Some(SweepEnd::Refused(_)) => SweepEndShown::Refused,
+        Some(SweepEnd::GaveUp { .. }) | None => SweepEndShown::GivenUp,
+    };
+    let given_up: u64 = r.phases.iter().map(|p| p.given_up + p.failed).sum();
+    for (key, value) in [
+        ("sweep_last_reference_ms", r.reference_ms.unwrap_or(0)),
+        ("sweep_last_mark_ms", ms(r.mark)),
+        ("sweep_last_took_ms", ms(r.took)),
+        ("sweep_last_roots", r.roots as u64),
+        ("sweep_last_young", r.young as u64),
+        ("sweep_last_gets", r.gets),
+        ("sweep_last_given_up", given_up),
+        ("sweep_last_live_slice_bytes", r.live_slice_bytes),
+        ("sweep_last_dead_slice_bytes", r.dead_slice_bytes),
+        ("sweep_last_segment_bytes", r.segment_bytes),
+        ("sweep_last_unsized_segments", r.unsized_segments),
+        ("sweep_last_stray", r.stray.len() as u64),
+    ] {
+        out.set(key, value);
+    }
+    for phase in Phase::ALL {
+        let count = r.phase(phase);
+        let name = phase.name();
+        out.set(&format!("sweep_last_deleted_{name}"), count.deleted);
+        out.set(&format!("sweep_last_deleted_bytes_{name}"), count.bytes);
+    }
+    out
+}
+
 /// What the status shows of the uploader as it is, whose lease is kept
 /// as `holder`. The holder shown is the one the lease row names: this
 /// daemon's while the lease is held, or unsure (as last held), and
 /// another's when it is lost.
 pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
     let mut out = UploadShown::default();
+    out.sweeps = Some(sweeps_shown(shown.sweeps.as_ref()));
     match &shown.lease {
         LeaseState::None(_) => out.lease = LeaseShown::None,
         LeaseState::Held {
@@ -1475,6 +1565,9 @@ impl Uploading {
                 let meter = publishes.meter;
                 if let Some(meter) = &meter {
                     uploader = uploader.with_meter(Arc::clone(meter));
+                }
+                if let Some(sweeps) = publishes.sweeps {
+                    uploader = uploader.with_sweeps(sweeps);
                 }
                 // The test build's `--plant no-start-check`.
                 #[cfg(all(target_os = "linux", feature = "test-hooks"))]

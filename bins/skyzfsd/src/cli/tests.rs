@@ -517,6 +517,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         metrics: None,
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
+        sweep: SweepOptions::default(),
         hooks: Hooks::default(),
     };
     assert_eq!(
@@ -1076,6 +1077,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             plants: Vec::new(),
             kill_at_promote: None,
             kill_at_freeze: false,
+            kill_at_sweep: None,
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -2458,4 +2460,133 @@ fn serve_takes_one_metrics_endpoint_on_loopback_only() {
     ] {
         assert!(help.contains(said), "{said}");
     }
+}
+
+/// M4.4: `serve` sweeps unless `--no-sweep`; `--sweep-first-s` and
+/// `--sweep-floor-s` take 1 to 86400 seconds, `--sweep-limit-s` 1 to
+/// 3600, and none of them is taken with `--no-sweep`. The help names
+/// each.
+/// Mutant: a figure out of range taken; a figure taken with
+/// `--no-sweep`; one option's figure put in another's field.
+#[test]
+fn serve_takes_the_sweeps_options_in_range() {
+    assert_eq!(serve("serve --dir /v/a").sweep, SweepOptions::default());
+    assert_eq!(
+        serve("serve --dir /v/a --no-sweep").sweep,
+        SweepOptions {
+            off: true,
+            ..SweepOptions::default()
+        }
+    );
+    assert_eq!(
+        serve("serve --dir /v/a --sweep-first-s 5 --sweep-floor-s 7 --sweep-limit-s 3").sweep,
+        SweepOptions {
+            off: false,
+            first_s: Some(5),
+            floor_s: Some(7),
+            limit_s: Some(3),
+        }
+    );
+    for (name, most) in [
+        ("--sweep-first-s", 86_400),
+        ("--sweep-floor-s", 86_400),
+        ("--sweep-limit-s", 3600),
+    ] {
+        for s in [1, most] {
+            assert!(
+                matches!(plain(&format!("serve --dir /v/a {name} {s}")), Ok(Command::Serve(_))),
+                "{name} {s}"
+            );
+        }
+        for s in ["0".to_string(), (most + 1).to_string(), "x".into(), "-1".into()] {
+            assert!(
+                matches!(
+                    plain(&format!("serve --dir /v/a {name} {s}")),
+                    Err(UsageError::Value(n, _)) if n == name
+                ),
+                "{name} {s}"
+            );
+        }
+        assert_eq!(
+            plain(&format!("serve --dir /v/a --no-sweep {name} 5")),
+            Err(UsageError::Value(name.into(), "not with --no-sweep")),
+            "{name}"
+        );
+        assert!(USAGE.contains(name), "{name}");
+        assert!(HELP.contains(name), "{name}");
+    }
+    assert!(USAGE.contains("[--no-sweep]"));
+    assert!(HELP.contains("--no-sweep"));
+}
+
+/// M4.4: `--kill-at-sweep PHASE:N` is a test hook: a phase by its name
+/// and N from 1; anything else is refused, and a default build refuses
+/// the option.
+#[test]
+fn the_kill_points_of_a_sweep_are_parsed() {
+    use skynbd_engine::sweep::Phase;
+    let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-sweep {spec}"));
+    for (spec, phase, n) in [
+        ("manifest:1", Phase::Manifests, 1),
+        ("commit:2", Phase::Commits, 2),
+        ("node:3", Phase::Nodes, 3),
+        ("seg:40", Phase::Segments, 40),
+    ] {
+        let Ok(Command::Serve(serve)) = kill(spec) else {
+            panic!("{spec:?}: {:?}", kill(spec));
+        };
+        assert_eq!(
+            serve.hooks.kill_at_sweep,
+            Some(KillAtSweep { phase, n }),
+            "{spec:?}"
+        );
+    }
+    for bad in ["seg:0", "seg", "seg:", ":1", "segs:1", "Seg:1", "put:1", "seg:1:2"] {
+        assert_eq!(
+            kill(bad),
+            Err(UsageError::Value(
+                "--kill-at-sweep".into(),
+                "PREFIX:N, N from 1"
+            )),
+            "{bad:?}"
+        );
+    }
+    assert!(plain("serve --dir /v/a --kill-at-sweep seg:1").is_err());
+    assert!(HOOKS_USAGE.contains("[--kill-at-sweep manifest:N|commit:N|node:N|seg:N]"));
+}
+
+/// M4.4: `sweep --dir DIR [--force]` asks the daemon for a sweep, forced
+/// only with `--force`; it takes no other option.
+#[test]
+fn sweep_asks_for_a_sweep_forced_or_not() {
+    use crate::control::Request;
+    let volume = Volume {
+        dir: "/v/a".into(),
+        run_dir: "/run/skyzfsd".into(),
+    };
+    for (line, force) in [
+        ("sweep --dir /v/a", false),
+        ("sweep --force --dir /v/a", true),
+    ] {
+        assert_eq!(
+            plain(line),
+            Ok(Command::Ask(Ask {
+                volume: volume.clone(),
+                request: Request::Sweep(force),
+                manifest: None,
+                out: None,
+            })),
+            "{line}"
+        );
+        assert_eq!(plain(line).map(|c| c.name()), Ok("sweep"));
+    }
+    for bad in [
+        "sweep",
+        "sweep --dir /v/a --force=yes",
+        "sweep --dir /v/a --name t",
+    ] {
+        assert!(plain(bad).is_err(), "{bad}");
+    }
+    assert!(USAGE.contains("skyzfsd sweep  --dir DIR [--force] [--run-dir DIR]"));
+    assert!(HELP.contains("skyzfsd sweep --dir DIR [--force] [--run-dir DIR]"));
 }

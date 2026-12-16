@@ -449,6 +449,7 @@ mod socket {
                 Request::Read(r) => format!("read {}", r.offset),
                 Request::Volume => "volume".to_string(),
                 Request::Scrub(_) => "scrub".to_string(),
+                Request::Sweep(force) => format!("sweep {force}"),
             };
             if let Ok(mut names) = asked.lock() {
                 names.push(name.clone());
@@ -1390,6 +1391,41 @@ mod uploader {
             )
             .collect::<Vec<_>>()
         );
+    }
+
+    /// M4.4: `sweep` goes to the uploader with its force, and each of
+    /// the uploader's three answers comes back as its own word.
+    /// Mutant: the force lost on the way; a refusal answered `accepted`;
+    /// one refusal's code given for the other.
+    #[test]
+    fn a_sweep_goes_to_the_uploader_and_its_answer_back() {
+        let (mut handler, thread) = uploader_with(|control, seen| {
+            if let Control::Sweep { force, reply } = control {
+                let answer = match seen.len() {
+                    0 | 1 => skyzfs_upload::SweepAsked::Accepted,
+                    2 => skyzfs_upload::SweepAsked::NotSweeping,
+                    _ => skyzfs_upload::SweepAsked::Stopped,
+                };
+                seen.push(format!("sweep {force}"));
+                let _ = reply.send(answer);
+            }
+        });
+        let words: Vec<_> = [true, false, false, true]
+            .into_iter()
+            .map(|force| handler(&Request::Sweep(force), Vec::new()).line())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "accepted",
+                "accepted",
+                "refused no-upload this daemon's uploader does not sweep (served with --no-sweep)",
+                "refused stopped the uploader steps no more: it sweeps nothing",
+            ]
+        );
+        drop(handler);
+        let seen = thread.join().expect("the uploader");
+        assert_eq!(seen, ["sweep true", "sweep false", "sweep false", "sweep true"]);
     }
 
     /// Mutant: a wait with no limit (the test would not end), or the

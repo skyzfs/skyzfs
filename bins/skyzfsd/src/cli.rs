@@ -170,6 +170,7 @@ pub const USAGE: &str = "usage:
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                  [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
+                 [--no-sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
                  [--hydrate[=MIB]] [--kernel-has-async-delete]
                  [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
                  (one queue is all this version serves)
@@ -190,6 +191,7 @@ pub const USAGE: &str = "usage:
   skyzfsd retire --dir DIR --name T --commit H [--run-dir DIR]
   skyzfsd volume --dir DIR [--run-dir DIR]
   skyzfsd read   --dir DIR --offset O --length L --out FILE [--run-dir DIR]
+  skyzfsd sweep  --dir DIR [--force] [--run-dir DIR]
   skyzfsd help";
 
 /// The test hooks, which a build with the feature `test-hooks` takes and
@@ -219,6 +221,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--plant d-by-c-summary|rewind-keeps-d|rewind-not-whole]...
                  [--plant no-rewind-start-check]... [--kill-at-freeze mark]
                  (discard tracking's, M4.2: on a complete volume that holds cuts)
+                 [--kill-at-sweep manifest:N|commit:N|node:N|seg:N] (M4.4)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]
                  (with --discard-local)
   skyzfsd rebase ... [--kill-at-rebase record|begun|fetch:N|firm|batch:N|copies|token]
@@ -423,6 +426,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                 [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
+                [--no-sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
                 [--hydrate[=MIB]] [--kernel-has-async-delete]
                 [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
       Serve the volume until SIGTERM. When the device serves, one line
@@ -762,6 +766,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
   skyzfsd retire --dir DIR --name T --commit H [--run-dir DIR]
   skyzfsd volume --dir DIR [--run-dir DIR]
   skyzfsd read --dir DIR --offset O --length L --out FILE [--run-dir DIR]
+  skyzfsd sweep --dir DIR [--force] [--run-dir DIR]
       Ask the daemon serving the volume, through its channel (the socket
       control in the volume's run directory, made before the daemon
       prints ready; a daemon answers only its own user and root), and print
@@ -809,6 +814,13 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       multiples of 4096, and L is at most 1 MiB. Every write the daemon
       acknowledged before is in them, and none in part. refused range:
       not inside the volume; refused disk: the disk failed the read.
+      sweep asks the uploader for a sweep of the volume's objects in
+      object storage (M4.4) at its next step: `accepted`. With --force it
+      is not held to the cadence's least time between sweeps (it is
+      still held to the lease, to a volume at rest and to the first
+      sweep's wait after the lease is first held). refused no-upload: the
+      daemon sweeps nothing (--no-sweep); refused stopped: its uploader
+      has stopped. status says how the sweep went (sweep_last_ended).
       A daemon with no place in object storage, or serving without
       upload, answers volume and read, and refuses each other request
       no-upload.
@@ -960,7 +972,7 @@ pub enum UsageError {
     /// No command, or one that does not exist.
     #[error(
         "expected a command: create, serve, detach, rebase, demote, status, cuts, publish, \
-         publish-progress, withdraw, look or retire"
+         publish-progress, withdraw, look, retire, volume, read or sweep"
     )]
     Command,
     /// An argument that is not an option of the command.
@@ -1127,6 +1139,8 @@ pub struct Serve {
     /// store holds, in seconds, where given ([`MIN_STOP_LIMIT_S`] to
     /// [`MAX_STOP_LIMIT_S`]; [`DEFAULT_STOP_LIMIT_S`] otherwise).
     pub stop_limit_s: Option<u64>,
+    /// The sweeps of the volume's objects by its uploader (M4.4).
+    pub sweep: SweepOptions,
     /// `--hydrate[=MIB]`: hydrate a `cache` volume in the background and
     /// promote it once every block is local (M3.7,
     /// `skyzfs_local::inplace`'s `hydrate.rs`), at so many bytes of
@@ -1190,6 +1204,46 @@ pub struct Hooks {
     /// mark and the cut's freeze are stored (`crate::serve`'s
     /// `kill_at_freeze`).
     pub kill_at_freeze: bool,
+    /// `--kill-at-sweep PREFIX:N` (M4.4).
+    pub kill_at_sweep: Option<KillAtSweep>,
+}
+
+/// How the uploader sweeps the volume's objects (M4.4,
+/// `docs/skyzfs-m4-gc-design.md` §4): `--no-sweep`, and the cadence's and
+/// the stop's figures where given (the defaults of
+/// `skyzfs_upload::CadenceConfig` and `skynbd_engine::sweep` otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SweepOptions {
+    /// `--no-sweep`: the uploader sweeps nothing.
+    pub off: bool,
+    /// `--sweep-first-s`: the first sweep this long after the lease is
+    /// first held ([`MIN_SWEEP_S`] to [`MAX_SWEEP_S`]; 600 otherwise).
+    pub first_s: Option<u64>,
+    /// `--sweep-floor-s`: never a sweep sooner than this after the last
+    /// began, unless forced ([`MIN_SWEEP_S`] to [`MAX_SWEEP_S`]; 600
+    /// otherwise).
+    pub floor_s: Option<u64>,
+    /// `--sweep-limit-s`: the one limit on a sweep's stop
+    /// ([`MIN_SWEEP_S`] to [`MAX_SWEEP_LIMIT_S`]; 60 otherwise).
+    pub limit_s: Option<u64>,
+}
+
+/// The least `--sweep-first-s`, `--sweep-floor-s` and `--sweep-limit-s`
+/// take.
+pub const MIN_SWEEP_S: u64 = 1;
+/// The most `--sweep-first-s` and `--sweep-floor-s` take: a day.
+pub const MAX_SWEEP_S: u64 = 86_400;
+/// The most `--sweep-limit-s` takes: an hour.
+pub const MAX_SWEEP_LIMIT_S: u64 = 3600;
+
+/// `--kill-at-sweep PREFIX:N` (M4.4): the daemon is killed right after
+/// the Nth DELETE of that phase of a sweep is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KillAtSweep {
+    /// The phase: `manifest`, `commit`, `node` or `seg`.
+    pub phase: skynbd_engine::sweep::Phase,
+    /// The DELETE's count in it, from 1, over the serve.
+    pub n: u64,
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -1579,6 +1633,7 @@ impl Command {
                 crate::control::Request::Read(_) => "read",
                 crate::control::Request::Volume => "volume",
                 crate::control::Request::Scrub(_) => "scrub",
+                crate::control::Request::Sweep(_) => "sweep",
             },
             Command::Help => "help",
         }
@@ -1691,6 +1746,10 @@ const SERVE: &[Opt] = &[
     opt("--read-ahead-kib", true, false),
     opt("--read-ahead-cap-mib", true, false),
     opt("--stop-limit-s", true, false),
+    opt("--no-sweep", false, false),
+    opt("--sweep-first-s", true, false),
+    opt("--sweep-floor-s", true, false),
+    opt("--sweep-limit-s", true, false),
     flag_with_value("--hydrate"),
     opt("--metrics-listen", true, false),
     flag_with_value("--metrics-socket"),
@@ -1709,10 +1768,18 @@ const SERVE: &[Opt] = &[
     opt("--kill-at-evict", true, true),
     opt("--kill-at-promote", true, true),
     opt("--kill-at-freeze", true, true),
+    opt("--kill-at-sweep", true, true),
     repeated("--plant", true),
 ];
 
 const VOLUME: &[Opt] = &[opt("--dir", true, false), opt("--run-dir", true, false)];
+
+/// The options of `sweep` (M4.4).
+const SWEEP: &[Opt] = &[
+    opt("--dir", true, false),
+    opt("--run-dir", true, false),
+    opt("--force", false, false),
+];
 
 const NAMED: &[Opt] = &[
     opt("--dir", true, false),
@@ -1856,6 +1923,41 @@ impl Given {
     fn number(&self, name: &'static str) -> Result<Option<u64>, UsageError> {
         self.get(name).map(|text| number(name, text)).transpose()
     }
+}
+
+/// The sweeps' options of `serve` (M4.4): each figure in its range, and
+/// none with `--no-sweep`.
+fn sweep_of(given: &Given) -> Result<SweepOptions, UsageError> {
+    let off = given.flag("--no-sweep");
+    let mut sweep = SweepOptions {
+        off,
+        ..SweepOptions::default()
+    };
+    for (name, most, slot) in [
+        ("--sweep-first-s", MAX_SWEEP_S, &mut sweep.first_s),
+        ("--sweep-floor-s", MAX_SWEEP_S, &mut sweep.floor_s),
+        ("--sweep-limit-s", MAX_SWEEP_LIMIT_S, &mut sweep.limit_s),
+    ] {
+        let value = given.number(name)?;
+        if value.is_some_and(|s| s < MIN_SWEEP_S && most == 0) {
+            return Err(UsageError::Value(name.into(), "out of range"));
+        }
+        if value.is_some() && off {
+            return Err(UsageError::Value(name.into(), "not with --no-sweep"));
+        }
+        *slot = value;
+    }
+    Ok(sweep)
+}
+
+/// `--kill-at-sweep PREFIX:N`: PREFIX one of `manifest`, `commit`, `node`
+/// and `seg`, N from 1.
+fn kill_at_sweep(text: &str) -> Result<KillAtSweep, UsageError> {
+    let bad = || UsageError::Value("--kill-at-sweep".into(), "PREFIX:N, N from 1");
+    let (prefix, n) = text.split_once(':').ok_or_else(bad)?;
+    let phase = skynbd_engine::sweep::Phase::named(prefix).ok_or_else(bad)?;
+    let n = n.parse::<u64>().ok().ok_or_else(bad)?;
+    Ok(KillAtSweep { phase, n })
 }
 
 /// A decimal number: digits only, no sign, no unit.
@@ -2392,6 +2494,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 return Err(UsageError::Value("--stop-limit-s".into(), "out of range"));
             }
             let hydrate = hydrate_of(&given)?;
+            let sweep = sweep_of(&given)?;
             // One endpoint at most; an address that is not a loopback
             // IP literal is a usage error.
             let metrics = skyzfs_control::metrics::at(
@@ -2421,6 +2524,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 read_ahead_kib,
                 read_ahead_cap_mib,
                 stop_limit_s,
+                sweep,
                 hydrate,
                 metrics,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
@@ -2449,6 +2553,10 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     plants: plants(&given)?,
                     kill_at_promote: kill_at_promote(&given)?,
                     kill_at_freeze: kill_at_freeze(&given)?,
+                    kill_at_sweep: given
+                        .get("--kill-at-sweep")
+                        .map(kill_at_sweep)
+                        .transpose()?,
                 },
             }))
         }
@@ -2657,6 +2765,15 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     name: snapshot_name(&given)?,
                     commit,
                 }),
+                manifest: None,
+                out: None,
+            }))
+        }
+        "sweep" => {
+            let given = Given::collect(SWEEP, args, hooks)?;
+            Ok(Command::Ask(Ask {
+                volume: volume(&given)?,
+                request: crate::control::Request::Sweep(given.flag("--force") && false),
                 manifest: None,
                 out: None,
             }))

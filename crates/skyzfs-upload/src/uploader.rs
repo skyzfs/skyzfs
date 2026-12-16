@@ -430,6 +430,10 @@ pub struct SweepFigures {
     pub longest: Duration,
     /// When the last sweep began, on the monotonic clock.
     pub last_began: Option<Instant>,
+    /// When it began, Unix milliseconds of the node's wall clock.
+    pub last_began_unix_ms: Option<u64>,
+    /// Whether the last sweep failed to begin (no report).
+    pub last_failed: bool,
     /// Why the last sweep was due.
     pub last_why: Option<&'static str>,
     /// The last sweep's report.
@@ -958,6 +962,7 @@ where
                     sweeps.cadence.began(now, put);
                     self.swept.sweeps += 1;
                     self.swept.last_began = Some(now);
+                    self.swept.last_began_unix_ms = Some((sweeps.wall)());
                     self.swept.last_why = Some(why);
                     self.swept.retired_since = 0;
                     let margin_ms = sweeps.margin.as_millis() as u64;
@@ -989,12 +994,17 @@ where
                             let known = report.reference_ms.map(|_| report.segment_bytes);
                             sweeps.cadence.ended(known);
                             self.swept.last = Some(report);
+                            self.swept.last_failed = false;
                         }
                         Ok(None) => {}
                         Err(RemoteError::Fenced { holder, epoch }) => {
                             return self.fenced(holder, epoch);
                         }
-                        Err(_) => self.swept.failed += 1,
+                        Err(_) => {
+                            self.swept.failed += 1;
+                            self.swept.last = None;
+                            self.swept.last_failed = true;
+                        }
                     }
                     return Duration::ZERO;
                 }

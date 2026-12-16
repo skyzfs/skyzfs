@@ -762,6 +762,7 @@ pub fn maker_publishing<S, F>(
     publish: (S, F),
     holder: String,
     vol: VolumeId,
+    base_pin: bool,
     kill: Option<KillAt>,
     die: Die,
     carry: Option<Arc<Carry>>,
@@ -778,6 +779,7 @@ where
         (publish_objects, publish_refs),
         holder,
         vol,
+        base_pin,
     );
     move |epoch| KillRemote::new(make(epoch), kill, Arc::clone(&die)).carrying(carry.clone())
 }
@@ -1190,3 +1192,26 @@ impl<L: Local> Local for BaseLocal<L> {
 
 #[cfg(test)]
 mod tests;
+
+/// `serve --kill-at-sweep PREFIX:N` (M4.4): told of each DELETE of a
+/// sweep that was answered, the daemon is killed, with one line on
+/// standard error, right after the Nth of `phase` since the serve began.
+pub fn at_sweep(
+    phase: skynbd_engine::sweep::Phase,
+    n: u64,
+) -> Arc<dyn Fn(skynbd_engine::sweep::Phase, u64) + Send + Sync> {
+    let count = Arc::new(AtomicU64::new(0));
+    let die = sigkill();
+    Arc::new(move |answered, _| {
+        if answered != phase {
+            return;
+        }
+        let k = count.fetch_add(1, Ordering::SeqCst) + 1;
+        if k == n {
+            die(&format!(
+                "after DELETE {k} of the phase {} of a sweep was answered",
+                phase.name()
+            ));
+        }
+    })
+}
