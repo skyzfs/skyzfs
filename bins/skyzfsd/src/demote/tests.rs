@@ -546,7 +546,13 @@ fn a_dry_run_says_what_a_demotion_would_do_and_changes_nothing() {
         assert_eq!(output.exit, Exit::Done, "{output:?}");
         assert!(setup.files() == before, "the dry run changed a file");
         let (line, rest) = output.out.split_once('\n').expect("two lines");
-        assert_eq!(rest, "dry run: every check passed; nothing was changed\n");
+        assert_eq!(
+            rest,
+            format!(
+                "{}\ndry run: every check passed; nothing was changed\n",
+                crate::demote::NAMES_EVERY_REGION
+            )
+        );
         let said = line.strip_prefix("would demote to cache: ").expect(line);
         assert_eq!(setup.volume_file().policy, Policy::Complete);
         let real = Demoting {
@@ -618,10 +624,11 @@ fn a_dry_run_says_what_a_demotion_would_do_and_changes_nothing() {
 }
 
 /// Cut off after each step: exit 1 and the step named; before the
-/// rename the volume is `complete` and the command run again demotes
-/// it; after, it is `cache`.
+/// rename the volume is `complete` and the command run again is refused
+/// with 2, nothing changed (M4.2: the first step named every region, so
+/// a cut owes every block); after, it is `cache`.
 #[test]
-fn a_demotion_cut_off_after_any_step_is_whole_and_ended_by_a_rerun() {
+fn a_demotion_cut_off_after_any_step_is_whole_and_refused_again_while_complete() {
     for step in Step::ALL {
         let mut setup = Setup::new(false);
         let demoting = setup.demoting.clone();
@@ -645,9 +652,18 @@ fn a_demotion_cut_off_after_any_step_is_whole_and_ended_by_a_rerun() {
             "{step:?}"
         );
         if !switched {
+            let before = setup.files();
             let output = setup.run();
-            assert_eq!(output.exit, Exit::Done, "{step:?}: {output:?}");
-            assert_eq!(setup.volume_file().policy, Policy::Cache, "{step:?}");
+            assert_eq!(output.exit, Exit::Usage, "{step:?}: {output:?}");
+            assert!(
+                output.err.contains("regions written since"),
+                "{step:?}: {output:?}"
+            );
+            assert!(
+                setup.files() == before,
+                "{step:?}: the refusal changed a file"
+            );
+            assert_eq!(setup.volume_file().policy, Policy::Complete, "{step:?}");
         }
     }
 }

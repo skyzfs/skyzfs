@@ -2,14 +2,16 @@
 //! the module docs of `inplace/demote.rs`): a volume served with its
 //! cuts, every cut committed and let go, is demoted onto head; it starts
 //! as a `cache` volume with every block present, reads every block as
-//! before with no fetch, takes up its intent map and not its held cuts'
-//! state; with a bound, a pass evicts and a read of an evicted block
-//! fetches it back from object storage; stopped after each step, then a
-//! power cut, it starts and reads every block, and a demotion run again
-//! ends it; a volume that is not a committed cut's is refused, and the
-//! refusal changes nothing; hydrated, it is promoted again with no
-//! fetch. Each rule has a planted defect that fails its test
-//! ([`DemoteMutants`]).
+//! before with no fetch, takes up its intent map, every region named
+//! (M4.2), and not its held cuts' state; with a bound, no pass evicts
+//! until its first cut is committed and let go, across a restart, and
+//! then a pass evicts and a read of an evicted block fetches it back
+//! from object storage; stopped after each step, then a power cut, it
+//! starts and reads every block, evicts nothing, and a demotion run
+//! again is refused until a cut is committed, then ends it; a volume
+//! that is not a committed cut's is refused, and the refusal changes
+//! nothing; hydrated, it is promoted again with no fetch. Each rule has
+//! a planted defect that fails its test ([`DemoteMutants`]).
 //!
 //! The tests' volume is 8 MiB, eight chunks: chunks 1 to 6 each have
 //! their first 64 blocks written, then cut 1 is taken and let go.
@@ -246,7 +248,8 @@ fn all_present(store: &InPlace<SimDisk>, control: &FakeControl, what: &str) -> R
 /// region: a `cache` volume, unbounded, its base head, every block
 /// present and read as before with no fetch; the held cuts' state of
 /// the `complete` volume begun anew (not taken up across the change of
-/// policy), the intent map taken up naming nothing.
+/// policy), the intent map taken up naming every region (M4.2: the
+/// first cut uploads every block).
 fn demoted_starts(mutants: u8) -> Result<(), String> {
     let rig = Rig::uploaded(11, false);
     let ended = rig.demote(None, mutants, &mut go_on)?;
@@ -266,7 +269,7 @@ fn demoted_starts(mutants: u8) -> Result<(), String> {
         other => return Err(format!("the held cuts' state: {other:?}")),
     }
     match store.intent_at_start() {
-        Some(IntentAtStart::TakenUp { named: 0, .. }) => {}
+        Some(IntentAtStart::TakenUp { named, regions }) if named == regions && *named > 0 => {}
         other => return Err(format!("the intent map: {other:?}")),
     }
     rig.check(&mut store, "demoted")?;
@@ -283,19 +286,83 @@ fn a_demoted_volume_starts_as_cache_with_every_block_present() {
 }
 
 /// A map made with a block absent fetches it; no new token takes the
-/// held cuts' state of the `complete` volume up as a `cache` one's.
+/// held cuts' state of the `complete` volume up as a `cache` one's; a
+/// map re-stamped unnamed names no region; a map not re-stamped is not
+/// taken up.
 #[test]
 fn the_demotion_test_notices_a_block_absent_and_the_token_kept() {
-    for mutant in [DemoteMutants::BLOCK_ABSENT, DemoteMutants::TOKEN_KEPT] {
+    for mutant in [
+        DemoteMutants::BLOCK_ABSENT,
+        DemoteMutants::TOKEN_KEPT,
+        DemoteMutants::UNNAMED,
+        DemoteMutants::INTENT_NOT_STAMPED,
+    ] {
         caught(&format!("{mutant:#x}"), demoted_starts(mutant));
     }
 }
 
-/// With a bound, eviction allowed and the share set under the image, a
-/// pass evicts chunks the intent map leaves clear; every block reads
-/// as before, those evicted fetched from head.
+/// Eviction allowed (as a start check that passes allows it) and the
+/// share set under the image: the chunks a pass evicted.
+fn evict_now(store: &mut InPlace<SimDisk>) -> u64 {
+    super::evict::set_share(store, 2 << 20);
+    store.allow_cache_eviction(true);
+    store.evict_figures().evicted
+}
+
+/// Eviction tried on a `cache` volume whose first cut since the
+/// demotion has not committed: it evicts nothing (M4.2).
+fn evicts_nothing(store: &mut InPlace<SimDisk>, what: &str) -> Result<(), String> {
+    match evict_now(store) {
+        0 => Ok(()),
+        evicted => Err(format!(
+            "{what}: {evicted} chunks evicted before the first cut since the demotion committed"
+        )),
+    }
+}
+
+/// Commit held cut `number` of group `group` as `commit`: the pending
+/// cut, the advance, the release.
+fn commit_as(
+    store: &mut InPlace<SimDisk>,
+    number: u64,
+    group: u64,
+    commit: [u8; 32],
+) -> Result<(), String> {
+    let pending = PendingCut {
+        cut: CommittedCut {
+            state: [0x5b; 16],
+            number,
+            group,
+        },
+        token: Some(*b"the next cut tok"),
+    };
+    for change in [BaseChange::Pending(pending), BaseChange::Advance(commit)] {
+        store
+            .change_cache_base(change)
+            .map_err(|e| format!("{e:?}"))?;
+        match store.cache_base_changed(true) {
+            Some(Ok(_)) => {}
+            other => return Err(format!("the base's change: {other:?}")),
+        }
+    }
+    if !store.release_cut(number) {
+        return Err(format!("cut {number} not let go"));
+    }
+    Ok(())
+}
+
+/// With a bound, eviction allowed and the share set under the image: no
+/// pass evicts before the first cut since the demotion is committed and
+/// let go (M4.2: head may hold holes of discards over blocks the image
+/// still holds), at the first start and again after a restart in a
+/// later boot. Once it is, a pass evicts chunks the intent map leaves
+/// clear; every block reads as written, those evicted fetched from the
+/// new head (the cut wrote only label blocks, in chunks the pass does
+/// not evict: the test's fetch reads the image as demoted, so a fetch
+/// of one would fail the check).
 fn demoted_evicts(mutants: u8) -> Result<(), String> {
-    let rig = Rig::uploaded(21, false);
+    const NEWER: [u8; 32] = [0xc2; 32];
+    let mut rig = Rig::uploaded(21, false);
     let bound = Bound {
         bytes: 64 << 20,
         dirty_data_max: 1 << 20,
@@ -305,12 +372,33 @@ fn demoted_evicts(mutants: u8) -> Result<(), String> {
     if volume.bound != Some(bound) {
         return Err(format!("the volume file: {volume:?}"));
     }
-    let (mut store, control, _) = rig.start(BOOT, true)?;
-    super::evict::set_share(&mut store, 2 << 20);
-    store.allow_cache_eviction(true);
-    let f = store.evict_figures();
-    if f.evicted == 0 {
-        return Err(format!("nothing evicted: {f:?}"));
+    for (boot, what) in [(BOOT, "the first start"), (LATER, "a restart")] {
+        if boot == LATER {
+            rig.disk.power_cut(KeepAll);
+        }
+        let (mut store, _, _) = rig.start(boot, true)?;
+        evicts_nothing(&mut store, what)?;
+        rig.check(&mut store, what)?;
+        drop(store);
+        rig.disk.kill();
+    }
+    let (mut store, control, _) = rig.start(LATER, true)?;
+    evicts_nothing(&mut store, "before the cut")?;
+    super::cuts::group(&mut store, 300, 8, 80);
+    let number = store
+        .held_cuts()
+        .last()
+        .map(|cut| cut.number)
+        .ok_or("no cut taken")?;
+    // The cut's group wrote label blocks: what the store reads now.
+    rig.image = Arc::new(read_all(&mut store)?);
+    commit_as(&mut store, number, 8, NEWER)?;
+    let evicted = evict_now(&mut store);
+    if evicted == 0 {
+        return Err(format!(
+            "nothing evicted once the cut committed: {:?}",
+            store.evict_figures()
+        ));
     }
     rig.check(&mut store, "evicted")?;
     if control.asked().is_empty() {
@@ -324,14 +412,11 @@ fn a_demoted_volume_with_a_bound_evicts_and_reads_back_from_head() {
     demoted_evicts(0).unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// The intent map not re-stamped under the new token: the start does
-/// not take it up, every region is named, and nothing is evictable.
+/// The intent map re-stamped without naming every region: a pass
+/// evicts before the first cut since the demotion commits.
 #[test]
-fn the_eviction_test_notices_the_intent_map_not_stamped() {
-    caught(
-        "INTENT_NOT_STAMPED",
-        demoted_evicts(DemoteMutants::INTENT_NOT_STAMPED),
-    );
+fn the_eviction_test_notices_the_regions_unnamed() {
+    caught("UNNAMED", demoted_evicts(DemoteMutants::UNNAMED));
 }
 
 /// A demotion with a bound under the volume's size, then a start with
@@ -422,8 +507,10 @@ enum Loss {
 /// in the same boot where `death_first`, then a power cut of each kind
 /// and a start in a later boot: the volume is `complete` until the
 /// rename (a map left is removed by the start) and `cache` after it,
-/// with every block present; every start reads every block as before;
-/// a `complete` one is demoted again to the end.
+/// with every block present; every start reads every block as before,
+/// and a `cache` one evicts nothing (its first cut not committed); a
+/// `complete` one's demotion run again is refused (every region named,
+/// M4.2) until a cut is taken and let go, then runs to the end.
 fn stopped_at(step: Step, mutants: u8) -> Result<(), String> {
     for death_first in [false, true] {
         for (i, loss) in [Loss::All, Loss::Nothing, Loss::Seeded(5)]
@@ -431,7 +518,7 @@ fn stopped_at(step: Step, mutants: u8) -> Result<(), String> {
             .enumerate()
         {
             let what = format!("{}, {loss:?}, a death first: {death_first}", step.name());
-            let rig = Rig::uploaded(40 + i as u64, false);
+            let mut rig = Rig::uploaded(40 + i as u64, false);
             let ended = rig.demote(None, mutants, &mut |at| {
                 if at == step {
                     ControlFlow::Break(())
@@ -462,6 +549,7 @@ fn stopped_at(step: Step, mutants: u8) -> Result<(), String> {
                 rig.check(&mut store, &format!("{what}, the same boot"))?;
                 if switched {
                     all_present(&store, &control, &what)?;
+                    evicts_nothing(&mut store, &format!("{what}, the same boot"))?;
                 }
                 drop(store);
                 rig.disk.kill();
@@ -477,9 +565,26 @@ fn stopped_at(step: Step, mutants: u8) -> Result<(), String> {
             rig.check(&mut store, &format!("{what}, after the cut"))?;
             if store.cache_figures().is_some() {
                 all_present(&store, &control, &what)?;
+                evicts_nothing(&mut store, &format!("{what}, after the cut"))?;
                 continue;
             }
-            // Still `complete`: run again, the demotion ends.
+            // Still `complete`: run again, the demotion is refused, every
+            // region named; a cut taken and let go, it ends.
+            drop(store);
+            rig.disk.kill();
+            match demotable_with(&rig.disk, DemoteMutants(mutants)) {
+                Err(NotDemotable::NotUploaded(_)) => {}
+                other => return Err(format!("{what}: run again before a cut: {other:?}")),
+            }
+            let (mut store, _, _) = rig.start(LATER, true)?;
+            super::cuts::group(&mut store, 300, 8, 80);
+            let Some(first) = store.held_cuts().last().map(|cut| cut.number) else {
+                return Err(format!("{what}: no cut taken"));
+            };
+            if !store.release_cut(first) {
+                return Err(format!("{what}: cut {first} not let go"));
+            }
+            rig.image = Arc::new(read_all(&mut store)?);
             drop(store);
             rig.disk.kill();
             let ended = rig.demote(None, mutants, &mut go_on)?;
@@ -510,6 +615,19 @@ fn the_stop_test_notices_the_switch_before_the_map_is_synced() {
         "SWITCH_FIRST at sync",
         stopped_at(Step::Sync, DemoteMutants::SWITCH_FIRST),
     );
+}
+
+/// Step 1 re-stamps without naming every region: stopped after the
+/// switch, a pass evicts before the first cut commits; stopped before
+/// it, the demotion run again is not refused.
+#[test]
+fn the_stop_test_notices_the_regions_unnamed() {
+    for step in [Step::Token, Step::Sync] {
+        caught(
+            &format!("UNNAMED at {}", step.name()),
+            stopped_at(step, DemoteMutants::UNNAMED),
+        );
+    }
 }
 
 /// A death inside step `token`, between its two writes: the intent map
@@ -756,13 +874,15 @@ fn the_steps_and_the_plants_are_named() {
         [
             "demote-switch-first",
             "demote-block-absent",
-            "demote-named-taken"
+            "demote-named-taken",
+            "demote-unnamed"
         ]
     );
     for (plant, bit) in Plant::ALL.into_iter().zip([
         DemoteMutants::SWITCH_FIRST,
         DemoteMutants::BLOCK_ABSENT,
         DemoteMutants::NAMED_TAKEN,
+        DemoteMutants::UNNAMED,
     ]) {
         assert_eq!(Plant::named(plant.name()), Some(plant));
         assert_eq!(DemoteMutants::of(&[plant]), DemoteMutants(bit));
@@ -770,7 +890,10 @@ fn the_steps_and_the_plants_are_named() {
     assert_eq!(
         DemoteMutants::of(&Plant::ALL),
         DemoteMutants(
-            DemoteMutants::SWITCH_FIRST | DemoteMutants::BLOCK_ABSENT | DemoteMutants::NAMED_TAKEN
+            DemoteMutants::SWITCH_FIRST
+                | DemoteMutants::BLOCK_ABSENT
+                | DemoteMutants::NAMED_TAKEN
+                | DemoteMutants::UNNAMED
         )
     );
 }

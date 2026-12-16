@@ -229,6 +229,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  (--plant again for more than one, each name once)
   skyzfsd demote ... [--kill-at-demote token|map|synced|new|rename|sync]
                  [--plant demote-switch-first|demote-block-absent|demote-named-taken]...
+                 [--plant demote-unnamed]...
                  (--plant again for more than one, each name once)";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
@@ -711,16 +712,19 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       it (zfs_dirty_data_max is read, and a bound under the least is
       refused with status 2); without it the volume is unbounded and
       nothing is evicted. The steps: the intent map and the start token
-      renewed (the next serve takes up the map, not the held cuts), the
+      renewed, the map naming every region (the next serve takes up the
+      map, not the held cuts; head may hold holes of discards over
+      blocks the image still holds, so the first serve uploads every
+      block and evicts nothing until that cut is committed), the
       present map written with every block present and synced, then the
       volume file rewritten to say cache (a new file, synced, renamed,
       the directory synced). Cut off before the rename is durable the
       volume is complete, and its next start removes the half-made map;
       after, it is cache with every block present. Cut off after a step
-      while complete, demote run again ends it; cut off inside the first
-      step (the intent map renewed, the token not yet), demote is refused
-      with status 2 until the volume has been served and a cut taken
-      since has been uploaded (intent_named 0). One line is printed: the
+      or inside the first (the intent map renewed, the token not yet)
+      while complete, demote is refused with status 2 until the volume
+      has been served and a cut taken since has been uploaded
+      (intent_named 0). One line is printed: the
       base, the blocks and the bound, and with a bound the image's bytes
       (every block present) against its share of the bound (the bound
       less the copies' bound and the state) and how far over it the
@@ -729,7 +733,9 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --hydrate promotes it to complete again, with no fetch.
       --dry-run checks every one of the above, object storage included,
       and changes nothing: it prints the line the demotion would print,
-      prefixed would demote, and a line that says nothing was changed,
+      prefixed would demote, a line that says every region will be
+      named and a whole upload follows, and a line that says nothing was
+      changed,
       and exits 0; where the demotion would be refused (2, 4 or 5) it
       says why and exits 2; where it cannot tell (1: no file remote,
       object storage not answering, zfs_dirty_data_max unreadable) it
@@ -2591,8 +2597,8 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 .map(|name| {
                     skyzfs_local::inplace::demote::Plant::named(name).ok_or(UsageError::Value(
                         "--plant".into(),
-                        "expected demote-switch-first, demote-block-absent or \
-                         demote-named-taken",
+                        "expected demote-switch-first, demote-block-absent, \
+                         demote-named-taken or demote-unnamed",
                     ))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
