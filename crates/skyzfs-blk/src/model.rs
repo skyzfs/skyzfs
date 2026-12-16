@@ -52,6 +52,14 @@
 //!   **read-back** of every block an unflushed operation touched before
 //!   anything else is submitted, keeps the worlds that explain it, and
 //!   makes what was read durable in them.
+//! - A **held cut** (design §5.2), where the target keeps one and the
+//!   harness can read it ([`Model::judge_cuts`]), is judged at its
+//!   flush's completion ([`Model::cut_made`]) and at every later look
+//!   ([`Model::cut_looked`]): each block holds what the volume held at
+//!   some moment of the window the cut's instant lies in, and a held
+//!   cut does not change, except that a daemon loss may turn a hole
+//!   (a discarded block read as zeros) back into content. The cut
+//!   teaches the model nothing: it is not the client's.
 //!
 //! # Limits
 //!
@@ -68,6 +76,11 @@
 //!   only requires that everything fails, until the volume is opened
 //!   again ([`Model::reopened`]). There the volume is as after a power
 //!   cut, as rule R11 says.
+//! - A held cut is judged block by block, not as one point of the order
+//!   across blocks (the cut rule of §5.2 is the cut rigs' and the cut
+//!   state's tests'), with what was possible at its flush's completion:
+//!   a later read that settles the order does not narrow it. A missing
+//!   hole is no fault: a discarded block may hold its old content.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -471,6 +484,29 @@ impl World {
         false
     }
 
+    /// Every content `block` may hold at some moment between the
+    /// operations `certain` marks and the end of the tail, added to
+    /// `out`: the union of the answers [`World::explains`] tests one at a
+    /// time. `out` is left unsorted.
+    fn may_hold(&self, cx: &Context, block: u64, certain: &[bool], out: &mut Cell) {
+        let last_certain = (0..self.tail.len())
+            .rev()
+            .find(|i| certain[*i] && cx.ops[self.tail[*i].op].covers(block));
+        let mut cell = cx.cell(&self.durable, block);
+        if last_certain.is_none() {
+            out.extend(cell.iter().copied());
+        }
+        for (i, placed) in self.tail.iter().enumerate() {
+            let op = &cx.ops[placed.op];
+            if op.covers(block) {
+                cell = cx.step(op, block, cell);
+                if last_certain.is_none_or(|c| i >= c) {
+                    out.extend(cell.iter().copied());
+                }
+            }
+        }
+    }
+
     /// What a block may hold after a power cut, by the volatile-cache
     /// disk (rule R10): its content at the last completed flush that
     /// covered it (or its durable content, if none did), and every
@@ -795,7 +831,6 @@ pub struct Model {
 
 /// What the judge keeps of a held cut (see [`Model::cut_made`]).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // until the judge is built
 struct Kept {
     /// For each block judged, every content the cut may hold: what the
     /// volume held at some moment of the window the cut's instant lies
@@ -1497,13 +1532,69 @@ impl Model {
         cut: u64,
         blocks: &[(u64, Vec<u8>)],
     ) -> Result<(), Violation> {
-        let _ = (flush, blocks);
-        // Not judged yet.
-        Err(Violation::BadCut {
+        let Some(Pending::Flush { at }) = self.pending.get(&flush) else {
+            return Ok(());
+        };
+        let at = *at;
+        if self.health != Health::Healthy || self.recovering.is_some() {
+            return Ok(());
+        }
+        // A whole cut holds blocks the client never touched: their base.
+        if !self.planted(JudgePlant::BaseNotLearned) {
+            for (block, _) in blocks {
+                self.cx.touch(*block..*block + 1);
+            }
+        }
+        // Each operation in flight was applied by now, or not yet.
+        let mut worlds = BTreeSet::new();
+        for world in &self.worlds {
+            worlds.extend(world.settle(&self.cx, self.now, &|_| true, None));
+        }
+        let mut allowed: BTreeMap<u64, Cell> = BTreeMap::new();
+        for world in &worlds {
+            let certain = if self.planted(JudgePlant::NoLowerBound) {
+                vec![false; world.tail.len()]
+            } else {
+                world.closure(&self.cx, &|p| p.ub < at)
+            };
+            for (block, _) in blocks {
+                world.may_hold(
+                    &self.cx,
+                    *block,
+                    &certain,
+                    allowed.entry(*block).or_default(),
+                );
+            }
+        }
+        for cell in allowed.values_mut() {
+            cell.sort_unstable();
+            cell.dedup();
+        }
+        let mut seen = BTreeMap::new();
+        for (block, bytes) in blocks {
+            let id = self
+                .cx
+                .lookup(bytes)
+                .filter(|id| allowed.get(block).is_some_and(|cell| cell.contains(id)));
+            let Some(id) = id else {
+                return Err(Violation::BadCut {
+                    cut,
+                    block: *block,
+                    kind: self.classify(*block, bytes),
+                });
+            };
+            seen.insert(*block, id);
+        }
+        self.cuts.insert(
             cut,
-            block: u64::MAX,
-            kind: Mismatch::Unexpected,
-        })
+            Kept {
+                allowed,
+                seen,
+                ops: self.cx.ops.len(),
+                loosened: false,
+            },
+        );
+        Ok(())
     }
 
     /// A later look at held cut `cut`: `blocks` is what it holds now, as
@@ -1519,13 +1610,63 @@ impl Model {
     ///
     /// Ignored for a cut the model does not judge.
     pub fn cut_looked(&mut self, cut: u64, blocks: &[(u64, Vec<u8>)]) -> Result<(), Violation> {
-        let _ = blocks;
-        // Not judged yet.
-        Err(Violation::BadCut {
-            cut,
-            block: u64::MAX,
-            kind: Mismatch::Unexpected,
-        })
+        let Some(mut kept) = self.cuts.remove(&cut) else {
+            return Ok(());
+        };
+        let result = self.look(cut, &mut kept, blocks);
+        kept.loosened = false;
+        self.cuts.insert(cut, kept);
+        result
+    }
+
+    fn look(
+        &mut self,
+        cut: u64,
+        kept: &mut Kept,
+        blocks: &[(u64, Vec<u8>)],
+    ) -> Result<(), Violation> {
+        let loosened = kept.loosened || self.planted(JudgePlant::LoosenWithoutKill);
+        for (block, bytes) in blocks {
+            let block = *block;
+            if !kept.allowed.contains_key(&block) {
+                if self.cx.ops[..kept.ops].iter().any(|op| op.covers(block)) {
+                    continue;
+                }
+                self.cx.touch(block..block + 1);
+                kept.allowed.insert(block, vec![self.cx.base_cid(block)]);
+            }
+            let mut allowed = kept.allowed.get(&block).cloned().unwrap_or_default();
+            if self.planted(JudgePlant::LaterWriteAllowed) {
+                for world in &self.worlds {
+                    world.may_hold(
+                        &self.cx,
+                        block,
+                        &vec![false; world.tail.len()],
+                        &mut allowed,
+                    );
+                }
+            }
+            let Some(id) = self.cx.lookup(bytes).filter(|id| allowed.contains(id)) else {
+                return Err(Violation::BadCut {
+                    cut,
+                    block,
+                    kind: self.classify(block, bytes),
+                });
+            };
+            let forgets = |before: Cid| {
+                loosened && (before == ZERO || self.planted(JudgePlant::ContentToZerosAfterKill))
+            };
+            match kept.seen.get(&block) {
+                Some(before) if *before == id => {}
+                Some(before) if !forgets(*before) => {
+                    return Err(Violation::CutChanged { cut, block });
+                }
+                _ => {
+                    kept.seen.insert(block, id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The harness reports held cut `cut` gone (abandoned, or let go):
