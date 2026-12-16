@@ -69,13 +69,13 @@ is "probe: a size with no zfs module (the reserve estimated)" "$probe" 1
 
 # The store's room at a poll (docs/skyzfs-m4-t0c-plan.md §2), at vol 4:
 # C = 32 GiB, W = 2 GiB + 64 MiB (C - W = 29.94 GiB), RB = 4.25 GiB.
-store_of() { # PHASE BUCKET FREE [N507 [RESERVE [PENDING]]] -> "STATUS STATE CAUSE"
+store_of() { # PHASE BUCKET FREE [N507 [RESERVE [PENDING [HI]]]] -> "STATUS STATE CAUSE"
     local d=$T/st rc=0
     rm -rf "$d"; mkdir -p "$d"
     printf '1\t1\t2\tPUT\tskynbd/v1/V/seg/A\t%s\t%s\t0\t200\tok\t-\t-\n' "$2" "$2" > "$d/put-log.tsv"
     for _ in $(seq 1 "${4:-0}"); do printf '2\t3\t4\tPUT\tskynbd/v1/V/seg/B\t9\t9\t0\t507\trefused\t-\t-\n' >> "$d/put-log.tsv"; done
     printf 'cuts 3\ncache_reserve %s\ncache_fs_free %s\n' "${5:-$R}" "$3" > "$d/status"
-    EFF_TEST_STATUS=$d/status EFF_TEST_PENDING=${6:-0} bash "$SCRIPT" --store "$1" "$d" > /dev/null 2>&1 || rc=$?
+    EFF_TEST_STATUS=$d/status EFF_TEST_PENDING=${6:-0} EFF_TEST_HI=${7:-0} bash "$SCRIPT" --store "$1" "$d" > /dev/null 2>&1 || rc=$?
     echo "$rc $(sed -n 's/^state\t//p; s/^cause\t//p' "$d/store.txt" 2>/dev/null | paste -sd ' ')"
 }
 F=$((80 * G))
@@ -93,6 +93,22 @@ is "store: at the floor is room" "$(store_of window $((20 * G)) "$floor")" "0 ro
 is "store: under the floor is full (floor)" "$(store_of window $((20 * G)) $((floor - 1)))" "1 full floor"
 is "store: a 507 before cK is full" "$(store_of window $((20 * G)) $F 1)" "1 full 507"
 is "store: a 507 after cK leaves room (ratio_seed says it)" "$(store_of after_ck $((20 * G)) $F 1)" "0 room none"
+# Once cK has swapped (the review of #310): the 507s (seq 2) count only up to its swap.
+is "store: a 507 after cK's swap leaves the window measured" "$(store_of window $((20 * G)) $F 1 "$R" 0 1)" "0 room none"
+is "store: a 507 at cK's swap is full" "$(store_of window $((20 * G)) $F 1 "$R" 0 2)" "1 full 507"
+# cK's swap: the first ok refs PUT whose head names it (a stub decode-refs
+# prints each body as it is).
+eval "$(sed -n '/^swap_seq() {/,/^}/p' "$SCRIPT")"
+sw=$T/sw; mkdir -p "$sw/refs-bodies"
+printf '#!/bin/sh\ncat "$3"\n' > "$sw/decode"; chmod +x "$sw/decode"
+for x in "3 ok aa" "5 refused ck" "6 ok ck" "7 ok ck"; do
+    read -r q o h <<< "$x"
+    printf '%s\t1\t2\tPUT\tskynbd/v1/V/refs\t9\t9\t0\t200\t%s\t-\t-\n' "$q" "$o" >> "$sw/put-log.tsv"
+    printf 'ref\thead\t%s\t1\nref\tsnap/t\tck\t1\n' "$h" > "$sw/refs-bodies/$q.bin"
+done
+printf '4\t1\t2\tPUT\tskynbd/v1/V/seg/ck\t9\t9\t0\t200\tok\t-\t-\n' >> "$sw/put-log.tsv"
+is "swap_seq: the first ok refs PUT whose head is cK" "$(OUT=$sw NODEB=$sw/decode REFS_KEY=skynbd/v1/V/refs swap_seq ck)" 6
+is "swap_seq: none names it" "$(OUT=$sw NODEB=$sw/decode REFS_KEY=skynbd/v1/V/refs swap_seq zz || echo none)" none
 is "store: cache_reserve 0 is the rig's error" "$(store_of window $((20 * G)) $F 0 0 | cut -d' ' -f1)" 2
 is "store: a cache_reserve other than R is the rig's error" \
     "$(store_of window $((20 * G)) $F 0 $((R + 4 * M)) | cut -d' ' -f1)" 2
@@ -175,7 +191,8 @@ is "the catch-up wait checks the store at every poll" \
     "$(sed -n '/^t_wait=\$SECONDS$/,/^done$/p' "$SCRIPT" | grep -c '^    store_check catchup || store_full catchup$')" 1
 is "the window wait checks the store at every poll" \
     "$(sed -n '/^B=\$(tail -n 1/,/^done$/p' "$SCRIPT" | grep -c '^    store_check window || store_full window$')" 1
-is "the store is checked once more when cK has swapped" "$(grep -c '^store_check window || store_full window$' "$SCRIPT")" 1
+is "the store is checked once more when cK has swapped, its 507s up to the swap" \
+    "$(grep -c '^store_check window 0 "\$CK_SWAP" || store_full window$' "$SCRIPT")" 1
 is "the seed's wait checks the store" "$(grep -c 'if ! store_check after_ck; then' "$SCRIPT")" 1
 is "the seed is given up when it would pass the cap" "$(grep -c 'store_check after_ck "\$SEED_ALLOW"' "$SCRIPT")" 1
 is "the tail is read back" "$(grep -c '^one_commit "\${CS\[0\]}" plain$' "$SCRIPT")" 1
@@ -209,6 +226,12 @@ is "window: K commits above the tail" "$w_above" 2
 is "window: c0.txt names the tail" "$w_file" t
 read -r w_c0 w_above _ w_s <<< "$(win_of 3 "$l1" "$l2")"
 is "window: the wait ends by the clock" "$([ "$w_above" = 0 ] && [ "$w_s" -ge 3 ] && [ "$w_s" -le 6 ] && echo ok || echo "above $w_above after $w_s s")" ok
+# cK, read once the wait ends: K commits above the tail on head's chain.
+# shellcheck disable=SC2034 # read by the line that eval runs
+ck_of() ( K=$1 above=$2 WORK=$T/ck; mkdir -p "$WORK"; printf '%b' "$3" > "$WORK/log-now.tsv"
+    eval "$(grep '^CK=' "$SCRIPT")"; echo "$CK" )
+is "cK is K commits above the tail" "$(ck_of 2 2 "$l3")" d
+is "cK of a window with one more commit" "$(ck_of 1 2 "$l3")" c
 is "the exit trap waits on nothing without a bound" \
     "$(sed -n '/^cleanup() {/,/^}/p' "$SCRIPT" | grep -cE '(^|[^_])wait "')" 0
 is "the bound is not the rig's error" "$(grep -c "rig_error \"head's group did not pass" "$SCRIPT")" 0
