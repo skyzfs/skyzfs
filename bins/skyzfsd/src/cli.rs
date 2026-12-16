@@ -398,8 +398,11 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       worst a pin with no clone, which keeps blocks of SOURCE and loses
       none. The same command deletes what is left; on a name with
       nothing left it says so and exits 0. A name under which only
-      a pin is left is accepted. NAME's commits and segments stay in the
-      bucket: nothing in this version removes them. NAME's lease is
+      a pin is left is accepted. With the head go NAME's own base pin
+      row (skyzfs/basepin/HOLDER, of the daemon that last held NAME's
+      lease); another instance's base pin row is left and said as
+      stray. NAME's commits, nodes, segments and manifests are deleted,
+      top-down, before the pins on SOURCE are let go. NAME's lease is
       taken first, at a newer epoch where NAME was served, which fences
       the daemon that served it, and let go at the end; the lease row is
       kept, so that a later serve of the name takes it at a newer epoch
@@ -412,7 +415,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       status 1: a NAME that is not a clone of SOURCE (a volume create
       made, a clone of another volume, a superblock alone with no pin on
       SOURCE); a clone with refs other than its head (snapshots of it
-      published) or rows other than that of its last upload; DIR a
+      published) or rows other than that of its last upload and base
+      pin rows (a live reader's pin among them); DIR a
       symbolic link or not a directory. Object
       storage failing is status 1 too, and says what was deleted before.
       With --dir DIR, the volume in DIR is locked for the whole delete,
