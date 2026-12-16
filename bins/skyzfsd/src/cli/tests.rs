@@ -1385,8 +1385,13 @@ fn the_plants_of_discard_tracking_and_the_kill_at_freeze_are_parsed() {
         assert_eq!(serve.hooks.plants, [want], "{name:?}");
         assert!(want.discard(), "{name:?}");
         assert_eq!(want.name(), name);
-        let store = skyzfs_local::inplace::Plant::named(name).expect("the store's plant");
-        assert_eq!(store.name(), name);
+        // The store's plants exist only with its test hooks, which a
+        // plain `cargo test -p skyzfsd` does not enable.
+        #[cfg(feature = "test-hooks")]
+        {
+            let store = skyzfs_local::inplace::Plant::named(name).expect("the store's plant");
+            assert_eq!(store.name(), name);
+        }
         assert!(HOOKS_USAGE.contains(name), "{name:?}");
     }
     let every: String = all
