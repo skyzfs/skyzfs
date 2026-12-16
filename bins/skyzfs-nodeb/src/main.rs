@@ -204,6 +204,9 @@ use skynbd_store::{ObjectStore, S3Store};
 use skynbd_types::VolumeId;
 
 mod map;
+mod pin;
+
+use pin::{Held, NoPause, Pause, Reading, Refs, Stage};
 
 const BLOCK: usize = 4096;
 /// Commit after this much written, so that the engine's memory stays bounded.
@@ -1274,45 +1277,172 @@ fn exit_code(g: &Got) -> u8 {
     }
 }
 
-/// Node B's read, on any store: the ref's content into `out`. Err is
-/// the rig's own error: a store that does not answer, or the local file.
+/// Node B's read, on any store: the ref's content into `out`, under a
+/// reader's pin (`pin.rs`). Err is the rig's own error: a store that
+/// does not answer, the local file, or a pin that could not be taken or
+/// kept.
 async fn get_ref<S: ObjectStore + Clone + 'static>(
     store: S,
-    refs: Arc<ObjectRefStore<S>>,
+    refs: Refs<S>,
     vol: VolumeId,
     reference: &str,
     out_path: &str,
 ) -> Result<Got, String> {
-    let Some(rv) = refs
-        .get(vol, reference)
-        .await
-        .map_err(|e| format!("refs: {e}"))?
-    else {
-        return Ok(Got::Absent);
-    };
-    let eng = match Engine::open_ref(store, refs, vol, reference, EngineConfig::default()).await {
-        Ok(e) => e,
-        Err(e) if about_content(&e) => {
-            return Ok(Got::Unreadable(format!("open {reference}: {e}")))
+    get_ref_with(
+        store,
+        refs,
+        vol,
+        reference,
+        out_path,
+        &Reading::default(),
+        &mut NoPause,
+    )
+    .await
+}
+
+/// [`get_ref`] with the pin's parameters and a pause at each stage.
+async fn get_ref_with<S: ObjectStore + Clone + 'static, P: Pause>(
+    store: S,
+    refs: Refs<S>,
+    vol: VolumeId,
+    reference: &str,
+    out_path: &str,
+    rd: &Reading,
+    pause: &mut P,
+) -> Result<Got, String> {
+    let row = pin::compare_row(reference);
+    let what = format!("open {reference}");
+    // The plant: the commit opened at the first lookup, before the pin,
+    // and read whatever the pin then holds.
+    let mut early = None;
+    let mut found = None;
+    for attempt in 0..pin::PIN_ATTEMPTS {
+        let (rv, seen) = pin::lookup(&refs, vol, reference, &row).await?;
+        let Some(rv) = rv else {
+            return Ok(Got::Absent);
+        };
+        if rd
+            .plants
+            .has(skyzfs_upload::gc::GcPlants::READER_OPENS_BEFORE_PIN)
+            && early.is_none()
+        {
+            match open_commit(store.clone(), Arc::clone(&refs), vol, rv.commit, &what).await? {
+                Ok(eng) => early = Some(eng),
+                Err(got) => return Ok(got),
+            }
         }
-        Err(e) => return Err(format!("open {reference}: {e}")),
+        pause.at(Stage::LookedUp(attempt)).await;
+        let Some(held) = pin::take(&store, &refs, vol, vec![rv.commit], &row, seen, rd).await?
+        else {
+            continue;
+        };
+        // The pin landed: the ref must still name what it holds.
+        match pin::named(&refs, vol, reference).await {
+            Ok(Some(now)) if now == rv.commit => {
+                found = Some((rv.commit, held));
+                break;
+            }
+            Ok(_) => held.release().await,
+            Err(e) => {
+                held.release().await;
+                return Err(e);
+            }
+        }
+    }
+    let Some((commit, mut held)) = found else {
+        return Err(format!(
+            "{reference} moved at each of {} lookups: no pin taken, nothing read",
+            pin::PIN_ATTEMPTS
+        ));
+    };
+    pause.at(Stage::Pinned).await;
+    let got = read_held(
+        store, refs, vol, commit, &what, out_path, early, &mut held, pause,
+    )
+    .await;
+    held.release().await;
+    got
+}
+
+/// The commit `commit` opened by its hash: Ok(Err(got)) where the
+/// bucket's content cannot be read.
+async fn open_commit<S: ObjectStore + Clone + 'static>(
+    store: S,
+    refs: Refs<S>,
+    vol: VolumeId,
+    commit: [u8; 32],
+    what: &str,
+) -> Result<Result<Engine<S, Refs<S>>, Got>, String> {
+    match Engine::open_at_commit(store, refs, vol, commit, EngineConfig::default()).await {
+        Ok(e) => Ok(Ok(e)),
+        Err(e) if about_content(&e) => Ok(Err(Got::Unreadable(format!("{what}: {e}")))),
+        Err(e) => Err(format!("{what}: {e}")),
+    }
+}
+
+/// The read under `held`: the commit opened after the pin (or the
+/// engine `early` opened before it, the plant), its content into
+/// `out_path`, with the pin checked before the open, before each chunk
+/// and after the last.
+#[allow(clippy::too_many_arguments)]
+async fn read_held<S: ObjectStore + Clone + 'static, P: Pause>(
+    store: S,
+    refs: Refs<S>,
+    vol: VolumeId,
+    commit: [u8; 32],
+    what: &str,
+    out_path: &str,
+    early: Option<Engine<S, Refs<S>>>,
+    held: &mut Held<S>,
+    pause: &mut P,
+) -> Result<Got, String> {
+    held.check().await?;
+    let eng = match early {
+        Some(eng) => eng,
+        None => match open_commit(store, refs, vol, commit, what).await? {
+            Ok(eng) => eng,
+            Err(got) => return Ok(got),
+        },
     };
     let size = eng.size();
-    Ok(match write_image(&eng, out_path).await? {
-        None => Got::Read(rv.commit, size),
+    Ok(match write_image(&eng, out_path, held, pause).await? {
+        None => Got::Read(commit, size),
         Some(why) => Got::Unreadable(why),
     })
 }
 
 /// `get --commit` on any store (M4.T0a): the content of the commit
-/// named `commit` into `out`, read by its hash and not through a ref.
-/// Absent where the commit object is not under the volume's prefix.
+/// named `commit` into `out`, read by its hash and not through a ref,
+/// under a reader's pin while it is head (`pin.rs`). Absent where the
+/// commit object is not under the volume's prefix.
 async fn get_commit<S: ObjectStore + Clone + 'static>(
     store: S,
-    refs: Arc<ObjectRefStore<S>>,
+    refs: Refs<S>,
     vol: VolumeId,
     commit: [u8; 32],
     out_path: &str,
+) -> Result<Got, String> {
+    get_commit_with(
+        store,
+        refs,
+        vol,
+        commit,
+        out_path,
+        &Reading::default(),
+        &mut NoPause,
+    )
+    .await
+}
+
+/// [`get_commit`] with the pin's parameters and a pause at each stage.
+async fn get_commit_with<S: ObjectStore + Clone + 'static, P: Pause>(
+    store: S,
+    refs: Refs<S>,
+    vol: VolumeId,
+    commit: [u8; 32],
+    out_path: &str,
+    rd: &Reading,
+    pause: &mut P,
 ) -> Result<Got, String> {
     // The volume's own prefix, where every commit the volume made is
     // (a clone's base commit is under its base's, and reads as absent).
@@ -1324,32 +1454,37 @@ async fn get_commit<S: ObjectStore + Clone + 'static>(
     {
         return Ok(Got::Absent);
     }
-    let what = format!("commit {}", hex(&commit));
-    let eng = match Engine::open_at_commit(store, refs, vol, commit, EngineConfig::default()).await
-    {
-        Ok(e) => e,
-        Err(e) if about_content(&e) => return Ok(Got::Unreadable(format!("open {what}: {e}"))),
-        Err(e) => return Err(format!("open {what}: {e}")),
-    };
-    let size = eng.size();
-    Ok(match write_image(&eng, out_path).await? {
-        None => Got::Read(commit, size),
-        Some(why) => Got::Unreadable(why),
-    })
+    let what = format!("open commit {}", hex(&commit));
+    let mut held = pin::pin_head(&store, &refs, vol, commit, None, rd, pause).await?;
+    if !held.pinned() {
+        eprintln!("{}", pin::unpinned_note(&commit));
+    }
+    pause.at(Stage::Pinned).await;
+    let got = read_held(
+        store, refs, vol, commit, &what, out_path, None, &mut held, pause,
+    )
+    .await;
+    held.release().await;
+    got
 }
 
 /// The engine's content into `out_path`, a file of the volume's size,
 /// sparse where the content is zeros: None, or why the bucket's content
-/// could not be read. Err is the rig's own error.
-async fn write_image<S: ObjectStore + Clone + 'static, R: RefStore>(
-    eng: &Engine<S, R>,
+/// could not be read. Err is the rig's own error, a pin that ran out
+/// among them: `held` is checked before each chunk and after the last.
+async fn write_image<S: ObjectStore + Clone + 'static, P: Pause>(
+    eng: &Engine<S, Refs<S>>,
     out_path: &str,
+    held: &mut Held<S>,
+    pause: &mut P,
 ) -> Result<Option<String>, String> {
     let size = eng.size();
     let mut out = std::fs::File::create(out_path).map_err(|e| format!("{out_path}: {e}"))?;
     out.set_len(size).map_err(|e| format!("{out_path}: {e}"))?;
     let mut at = 0u64;
     while at < size {
+        pause.at(Stage::Chunk(at)).await;
+        held.check().await?;
         let n = (size - at).min(READ_CHUNK);
         let b = match eng.read(at, n).await {
             Ok(b) => b,
@@ -1366,6 +1501,7 @@ async fn write_image<S: ObjectStore + Clone + 'static, R: RefStore>(
         }
         at += n;
     }
+    held.check().await?;
     out.sync_all().map_err(|e| format!("{out_path}: {e}"))?;
     Ok(None)
 }
