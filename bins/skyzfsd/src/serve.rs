@@ -1863,7 +1863,7 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         kill_at_evict(&mut served, serve, crate::kill::evict_sigkill());
         // The kill point of the promotion (`--kill-at-promote`).
         kill_at_promote(&mut served, serve, crate::kill::promote_sigkill());
-        // The kill point of a rewind's freeze (`--kill-at-freeze`).
+        // The kill point of a rewind's trigger (`--kill-at-freeze`).
         kill_at_freeze(&mut served, serve, crate::kill::freeze_sigkill())?;
         // The rule broken on purpose (`--plant`).
         plant(&mut served, serve)?;
@@ -2520,10 +2520,10 @@ fn kill_at_promote<D: skyzfs_local::io::Dir>(
     }
 }
 
-/// The test build's kill point between the freeze of a cut that follows
-/// a rewind and the whole mark its trigger stores, as `--kill-at-freeze
-/// mark` asks, if it does (M4.2): the store calls `die` the first time
-/// the trigger fires. `run` arms it here with
+/// The test build's kill point where the trigger of a cut that follows
+/// a rewind fires, before its whole mark and the cut's freeze are
+/// stored, as `--kill-at-freeze mark` asks, if it does (M4.2): the
+/// store calls `die` the first time the trigger fires. `run` arms it here with
 /// [`crate::kill::freeze_sigkill`]. Refused on a volume that holds no
 /// cuts, where no trigger fires.
 #[cfg(feature = "test-hooks")]

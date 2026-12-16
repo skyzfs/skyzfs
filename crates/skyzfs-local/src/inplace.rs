@@ -1021,18 +1021,15 @@ pub struct InPlace<D: Dir> {
     /// volume notes none, and a promotion to `complete` within a serve
     /// (M3.7's `--hydrate`) does not change it: the next start does.
     discards_on: bool,
-    /// The mark the cut state held when the start took it up, before a
-    /// start on a created device let it go: what the start's rewind
-    /// check compares the rings' top with (M4.2).
-    start_mark: Option<State>,
-    /// The test build's kill point between a rewind's freeze and its
-    /// whole mark (`serve --kill-at-freeze mark`, M4.2).
+    /// The test build's kill point where a rewind's trigger fires,
+    /// before its whole mark and its cut's freeze (`serve
+    /// --kill-at-freeze mark`, M4.2).
     #[cfg(any(test, feature = "test-hooks"))]
     freeze_kill: Option<FreezeDie>,
 }
 
-/// What the test build's kill point between a rewind's freeze and its
-/// whole mark does once reached (`serve --kill-at-freeze mark`, M4.2),
+/// What the test build's kill point at a rewind's trigger, before its
+/// whole mark and its cut's freeze, does once reached (`serve --kill-at-freeze mark`, M4.2),
 /// given what was reached.
 #[cfg(any(test, feature = "test-hooks"))]
 pub type FreezeDie = Box<dyn FnOnce(&str) + Send>;
@@ -1602,7 +1599,6 @@ impl<D: Dir> InPlace<D> {
             more: parts.more,
             discard_figures: DiscardFigures::default(),
             discards_on: parts.cache.is_none(),
-            start_mark: None,
             #[cfg(any(test, feature = "test-hooks"))]
             freeze_kill: None,
         };
@@ -3112,7 +3108,6 @@ impl<D: Dir> InPlace<D> {
         let cut_state = match trusted {
             Ok(cut_state) => {
                 let mut cut_state = cut_state.take_up(start);
-                self.start_mark = cut_state.mark();
                 cut_state.hold_present_only(
                     self.cache.is_some()
                         && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
@@ -3692,21 +3687,21 @@ impl<D: Dir> InPlace<D> {
         }
     }
 
-    /// Cut `cut`, just frozen, follows a rewind and is the first of its
-    /// fall, or its group is not above the cut before it (M4.2, the
-    /// plan's "A rewind makes the next cut whole"): the rewound pool may
-    /// need blocks trimmed before the rewind, and holes of them may be
-    /// in cuts already committed. Every held cut is abandoned, the open
-    /// epoch is marked whole (every present block, on a `cache` volume),
-    /// and every discard bit goes: the next cut carries content for the
-    /// whole volume. Acted on in the step of the cut's freeze, before an
-    /// upload can take it.
+    /// Cut `cut`, counted and not yet frozen, follows a rewind and is the
+    /// first of its fall, or its group is not above the cut before it
+    /// (M4.2, the plan's "A rewind makes the next cut whole"): the
+    /// rewound pool may need blocks trimmed before the rewind, and holes
+    /// of them may be in cuts already committed. Every held cut is
+    /// abandoned, the open epoch is marked whole (every present block,
+    /// on a `cache` volume), and every discard bit goes, all before the
+    /// cut's freeze stores it as the newest cut: the cut itself then
+    /// holds the whole volume and carries content, and no death leaves
+    /// it stored as the newest cut with the mark not stored.
     fn rewound(&mut self, cut: u64) {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(die) = self.freeze_kill.take() {
             die(&format!(
-                "mark: cut {cut} follows a rewind; it is frozen, and the open epoch is not \
-                 marked whole"
+                "mark: cut {cut} follows a rewind; neither it nor the whole mark is stored"
             ));
         }
         #[cfg(not(any(test, feature = "test-hooks")))]
@@ -3730,19 +3725,20 @@ impl<D: Dir> InPlace<D> {
     /// The start's rewind check (M4.2): where the newest cut the state
     /// was taken up with follows a rewind by the rings this start read
     /// (its group below their top, or the top's group in another state),
-    /// a death may have come between that cut's freeze and the whole
-    /// mark its trigger stores, so the start acts as the trigger does,
-    /// before the first cut of this serve. Not where rule (R)'s top is
-    /// the state of the mark the state held: an uberblock applied and
-    /// not yet cut, the pool going on. The whole cuts it marks are
+    /// the cut that would fire the trigger may never be counted: a death
+    /// came before its trigger stored anything, or before its flush, and
+    /// the pool's next group, above the top, fires nothing. So the start
+    /// acts as the trigger does, before the first cut of this serve. It
+    /// also fires where the top is an uberblock applied and not yet cut
+    /// with the pool going on: the rings and the mark held cannot tell
+    /// that from the first group of an import by `-F` applied and not
+    /// cut, so a whole cut is the price. The whole cuts it marks are
     /// counted ([`DiscardFigures::start_whole`]).
     fn check_rewind_at_start(&mut self) {
-        let mark = self.start_mark.take();
         if self.state.is_none() {
             return;
         }
-        if self.cuts.start_follows_a_rewind(mark)
-            && !self.more.has(MoreMutants::NO_REWIND_START_CHECK)
+        if self.cuts.start_follows_a_rewind() && !self.more.has(MoreMutants::NO_REWIND_START_CHECK)
         {
             self.discard_figures.start_whole += 1;
             self.rewind_whole();
@@ -3754,10 +3750,10 @@ impl<D: Dir> InPlace<D> {
         self.discard_figures
     }
 
-    /// The test build's kill point between a rewind's freeze and its
-    /// whole mark (`serve --kill-at-freeze mark`, M4.2): `die` is called
-    /// the first time the trigger fires, after the cut's freeze and
-    /// before anything of the rewind is stored.
+    /// The test build's kill point at a rewind's trigger (`serve
+    /// --kill-at-freeze mark`, M4.2): `die` is called the first time the
+    /// trigger fires, before anything of the rewind or the cut's freeze
+    /// is stored: the newest cut stored is the one before the rewind.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn kill_at_freeze_mark(&mut self, die: FreezeDie) {
         self.freeze_kill = Some(die);

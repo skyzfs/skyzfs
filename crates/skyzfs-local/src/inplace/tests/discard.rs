@@ -241,13 +241,13 @@ fn rewinds_over(groups: &[(u64, u64)], more: u32) -> Vec<(u64, Vec<u64>, bool, V
 }
 
 /// An import by `-T` back to group 10 after group 12: cut 4 is the first
-/// of the fall and fires the rewind (every held cut abandoned, cut 4
-/// with them, the open epoch whole, every discard bit gone, block 20's
-/// included), so cut 5 is whole; the cuts after it, still marked by rule
-/// (R) until the pool passes group 12, do not fire again. A second `-T`
-/// inside that marked run (back to 10 after 11) fires again though its
-/// cut is not the first of a fall: its group is not above the cut before
-/// it. A trigger by the top alone (`REWIND_BY_TOP_ONLY`) misses it; a
+/// of the fall and fires the rewind before its freeze (every held cut
+/// abandoned, the open epoch whole, every discard bit gone, block 20's
+/// included), so cut 4 is whole and alone held; the cuts after it,
+/// still marked by rule (R) until the pool passes group 12, do not fire
+/// again. A second `-T` inside that marked run (back to 10 after 11)
+/// fires again though its cut is not the first of a fall: its group is
+/// not above the cut before it. A trigger by the top alone (`REWIND_BY_TOP_ONLY`) misses it; a
 /// rewind that keeps the discard bits, or clears them and marks nothing,
 /// is noticed.
 #[test]
@@ -264,11 +264,11 @@ fn a_rewind_abandons_every_cut_and_makes_the_next_whole() {
     let seen = rewinds_over(&groups, 0);
     let rewinds: Vec<u64> = seen.iter().map(|s| s.0).collect();
     assert_eq!(rewinds, [0, 0, 0, 1, 1, 2, 2]);
-    assert!(seen[3].1.is_empty(), "every cut abandoned: {:?}", seen[3]);
-    assert_eq!(seen[4].1, [5]);
-    assert!(seen[4].2, "the cut after the rewind is whole");
-    assert!(seen[4].3.is_empty(), "with no discard: {:?}", seen[4]);
-    assert!(seen[5].1.is_empty() && seen[6].1 == [7] && seen[6].2);
+    assert_eq!(seen[3].1, [4], "every cut before it abandoned");
+    assert!(seen[3].2, "the first cut after the rewind is whole");
+    assert!(seen[3].3.is_empty(), "with no discard: {:?}", seen[3]);
+    assert!(!seen[4].2, "the next is not: {:?}", seen[4]);
+    assert!(seen[5].1 == [6] && seen[5].2, "{:?}", seen[5]);
 
     let top_only = rewinds_over(&groups, MoreMutants::REWIND_BY_TOP_ONLY);
     assert_eq!(
@@ -278,13 +278,13 @@ fn a_rewind_abandons_every_cut_and_makes_the_next_whole() {
     );
     let kept = rewinds_over(&groups, MoreMutants::REWIND_KEEPS_D);
     assert_eq!(
-        kept[4].3,
+        kept[3].3,
         [20],
         "a rewind that keeps the discards: not noticed"
     );
     let not_whole = rewinds_over(&groups, MoreMutants::REWIND_NOT_WHOLE);
     assert!(
-        !not_whole[4].2,
+        !not_whole[3].2,
         "a rewind that marks nothing whole: not noticed"
     );
 }
@@ -300,15 +300,30 @@ fn a_rewind_on_a_pool_made_anew_fires() {
 }
 
 /// How a store started after a death in a rewind's step comes up:
-/// `before` writes groups to the store, `kill` arms the kill point
-/// between the rewind's freeze and its whole mark; then the store is
-/// lost, and the next one is started with `more` planted for its start.
-/// What the start did (`start_whole`), the cuts it holds, and whether
-/// the next cut, group 13's, is whole.
+/// `before` writes groups to the store, `kill` arms the kill point where
+/// the rewind's trigger fires, before its whole mark and its cut's
+/// freeze; then the store is lost, and the next one is started on the
+/// device it took over, with `more` planted for its start. What the
+/// start did (`start_whole`), the cuts it holds, and whether the next
+/// cut, group `next`'s, is whole.
 fn start_after(
     before: &dyn Fn(&mut InPlace<SimDisk>),
     kill: bool,
     more: u32,
+    next: u64,
+) -> (u64, Vec<u64>, bool) {
+    start_after_on(before, kill, more, true, next)
+}
+
+/// [`start_after`], the next start on the device taken over where
+/// `taken_over`, else on a device created anew (a re-import after a
+/// reboot).
+fn start_after_on(
+    before: &dyn Fn(&mut InPlace<SimDisk>),
+    kill: bool,
+    more: u32,
+    taken_over: bool,
+    next: u64,
 ) -> (u64, Vec<u64>, bool) {
     state::tests::quiet_deaths();
     let disk = created(64, 0);
@@ -339,40 +354,58 @@ fn start_after(
     let mut opened = Opened::open(disk.clone(), lock(&disk).expect("the lock"), options)
         .map_err(|(e, _)| e)
         .expect("opens");
-    opened.device_taken_over();
+    if taken_over {
+        opened.device_taken_over();
+    }
     opened.plant_more(more);
     let mut store = opened
         .start_with(None, Mutants(0))
         .expect("the in-place store");
     let start_whole = store.discard_figures().start_whole;
     let held: Vec<u64> = store.held_cuts().iter().map(|c| c.number).collect();
-    group(&mut store, 9000, 13, 130);
+    group(&mut store, 9000, next, next * 10);
     let newest = store.held_cuts().last().map_or(0, |c| c.number);
     (start_whole, held, store.cut_is_whole(newest))
 }
 
-/// Groups 10 to 12, then an import by `-T` back to 10: the daemon is
-/// lost between cut 4's freeze and the whole mark its rewind stores.
+/// Groups 10 to 12, then an import by `-T` back to 10 and its flush,
+/// which counts cut 4 and fires the trigger.
 fn rewind_by_t(store: &mut InPlace<SimDisk>) {
     for (step, (txg, root)) in [(10, 1), (11, 2), (12, 3), (10, 4)].into_iter().enumerate() {
         group(store, 100 * (step as u64 + 1), txg, root);
     }
 }
 
-/// Group 12, then an import by `-F`: group 12 again in another state,
-/// with a later time, to labels 0 and 1 and the flush after them. The
-/// rings hold both states of group 12, so rule (R)'s top names none.
-fn rewind_by_f(store: &mut InPlace<SimDisk>) {
-    group(store, 100, 11, 1);
-    group(store, 200, 12, 2);
-    for label in 0..2 {
+/// Group 12 again in another state, with a later time, as the first
+/// group of an import by `-F` writes it: to its slot in every label, as
+/// ZFS writes each uberblock, so the rings no longer hold the state
+/// before it and rule (R)'s top is the new state.
+fn group_12_anew(store: &mut InPlace<SimDisk>) {
+    for label in 0..skyzfs_uberblock::LABELS {
         let write = slot_write(
             ring(label) + 12 * super::cuts::SLOT,
             stamped(12, 9, 9_999_999),
         );
         assert!(run(store, 300 + label as u64, write).result.is_ok());
     }
+}
+
+/// Groups 11 and 12, then an import by `-F`: group 12 anew
+/// ([`group_12_anew`]) and the flush after it.
+fn rewind_by_f(store: &mut InPlace<SimDisk>) {
+    group(store, 100, 11, 1);
+    group(store, 200, 12, 2);
+    group_12_anew(store);
     assert!(run(store, 310, Op::Flush).result.is_ok());
+}
+
+/// Groups 11 and 12, then an import by `-F` whose group 12 anew is
+/// applied to every label, and the daemon lost before its flush: the
+/// mark held is the new state, and so is the rings' top.
+fn rewind_by_f_not_cut(store: &mut InPlace<SimDisk>) {
+    group(store, 100, 11, 1);
+    group(store, 200, 12, 2);
+    group_12_anew(store);
 }
 
 /// Groups 10 and 11 cut, then group 12's uberblock written to every
@@ -387,35 +420,72 @@ fn mark_not_cut(store: &mut InPlace<SimDisk>) {
     }
 }
 
-/// A death between a rewind's freeze and its whole mark leaves the first
-/// cut after the rewind as the newest cut held, with nothing stored that
-/// says a rewind was seen: the next start finds that cut below the
-/// rings' top (`-T`), or under a top seen in two states (`-F`), and acts
-/// as the trigger would. Every held cut goes, and the next cut is
-/// whole. No such check at a start (`NO_REWIND_START_CHECK`) is noticed.
-/// A daemon lost between an applied uberblock and its flush, the pool
-/// going on, leaves the newest cut below the rings' top too, but the top
-/// is the state of the mark held: no fire.
+/// A death where a rewind's trigger fires, before its whole mark and
+/// its cut's freeze, leaves the newest cut held from before the rewind
+/// and nothing stored that says a rewind was seen. After `-F` that cut
+/// is group 12 in the state before it, under a top of group 12 in the
+/// new state: the start acts as the trigger would, every held cut goes,
+/// and the next cut, group 13's, is whole; no such check at a start
+/// (`NO_REWIND_START_CHECK`) is noticed. After `-T` back to 10 the
+/// newest cut is group 12, the top: the start does not fire, and the
+/// pool's next group, 11, is below that cut and fires the trigger
+/// itself. A daemon lost between an applied uberblock and its flush,
+/// the pool going on, leaves the newest cut below the rings' top too:
+/// the start cannot tell it from the first group of an import by `-F`
+/// applied and not cut, and fires.
 #[test]
 fn a_start_after_a_death_in_a_rewind_makes_the_next_cut_whole() {
-    for (name, before) in [
-        ("-T", &rewind_by_t as &dyn Fn(&mut InPlace<SimDisk>)),
-        ("-F", &rewind_by_f),
-    ] {
-        let (start_whole, held, whole) = start_after(before, true, 0);
-        assert_eq!(start_whole, 1, "{name}");
-        assert!(held.is_empty(), "{name}: {held:?}");
-        assert!(whole, "{name}: the next cut is whole");
+    let (start_whole, held, whole) = start_after(&rewind_by_f, true, 0, 13);
+    assert_eq!(start_whole, 1, "-F");
+    assert!(held.is_empty(), "-F: {held:?}");
+    assert!(whole, "-F: the next cut is whole");
+    let (start_whole, held, whole) =
+        start_after(&rewind_by_f, true, MoreMutants::NO_REWIND_START_CHECK, 13);
+    assert!(
+        start_whole == 0 && !held.is_empty() && !whole,
+        "-F: no rewind check at a start: not noticed"
+    );
+    let (start_whole, held, whole) = start_after(&rewind_by_t, true, 0, 11);
+    assert_eq!(
+        (start_whole, held.last()),
+        (0, Some(&3)),
+        "-T: group 12's cut is the newest held"
+    );
+    assert!(whole, "-T: the cut of group 11 fires and is whole");
+    let (start_whole, held, whole) = start_after(&mark_not_cut, false, 0, 13);
+    assert_eq!(
+        (start_whole, held, whole),
+        (1, vec![], true),
+        "an uberblock applied and not cut"
+    );
+}
+
+/// A daemon lost after the first group of an import by `-F` was applied
+/// to every label and before its flush, then started on a device made
+/// anew (a re-import): the mark held is that group's new state, and so
+/// is the rings' top, but the newest cut held is the same group in the
+/// state before the rewind. The start acts as the trigger would: every
+/// held cut goes and the next cut is whole.
+#[test]
+fn a_start_after_a_death_before_the_first_flush_of_an_import_by_f_fires() {
+    for taken_over in [false, true] {
         let (start_whole, held, whole) =
-            start_after(before, true, MoreMutants::NO_REWIND_START_CHECK);
+            start_after_on(&rewind_by_f_not_cut, false, 0, taken_over, 13);
+        assert_eq!(start_whole, 1, "taken over: {taken_over}");
+        assert!(held.is_empty(), "taken over: {taken_over}: {held:?}");
+        assert!(whole, "taken over: {taken_over}: the next cut is whole");
+        let (start_whole, _, whole) = start_after_on(
+            &rewind_by_f_not_cut,
+            false,
+            MoreMutants::NO_REWIND_START_CHECK,
+            taken_over,
+            13,
+        );
         assert!(
-            start_whole == 0 && !held.is_empty() && !whole,
-            "{name}: no rewind check at a start: not noticed"
+            start_whole == 0 && !whole,
+            "taken over: {taken_over}: no rewind check at a start: not noticed"
         );
     }
-    let (start_whole, held, _) = start_after(&mark_not_cut, false, 0);
-    assert_eq!(start_whole, 0, "an uberblock applied and not cut fired");
-    assert_eq!(held, [1, 2]);
 }
 
 /// A discard across a word of the map (blocks 60 to 67, around 64) and

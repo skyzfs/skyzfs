@@ -195,9 +195,10 @@ pub fn promote_sigkill() -> skyzfs_local::inplace::PromoteDie {
 }
 
 /// The daemon's hook of `serve --kill-at-freeze mark` (M4.2), which the
-/// store calls on the queue's thread between the freeze of a cut that
-/// follows a rewind and the whole mark its trigger stores: as
-/// [`sigkill`], one line on standard error, then SIGKILL.
+/// store calls on the queue's thread where the trigger of a cut that
+/// follows a rewind fires, before its whole mark and the cut's freeze
+/// are stored: as [`sigkill`], one line on standard error, then
+/// SIGKILL.
 pub fn freeze_sigkill() -> skyzfs_local::inplace::FreezeDie {
     Box::new(|reached: &str| killed("--kill-at-freeze", reached))
 }

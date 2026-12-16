@@ -1185,9 +1185,10 @@ pub struct Hooks {
     /// Where the promotion of a `cache` volume served with `--hydrate`
     /// kills the daemon (M3.7, `crate::serve`'s `kill_at_promote`).
     pub kill_at_promote: Option<skyzfs_local::inplace::PromotePoint>,
-    /// `--kill-at-freeze mark` (M4.2): the daemon is killed between the
-    /// freeze of a cut that follows a rewind and the whole mark its
-    /// trigger stores (`crate::serve`'s `kill_at_freeze`).
+    /// `--kill-at-freeze mark` (M4.2): the daemon is killed where the
+    /// trigger of a cut that follows a rewind fires, before its whole
+    /// mark and the cut's freeze are stored (`crate::serve`'s
+    /// `kill_at_freeze`).
     pub kill_at_freeze: bool,
 }
 

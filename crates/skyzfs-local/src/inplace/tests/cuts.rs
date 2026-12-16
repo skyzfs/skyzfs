@@ -2562,7 +2562,10 @@ fn a_held_cut_is_taken_up_only_where_its_state_is_trusted() {
 /// that the flush ZFS sends after the marked write cuts its group; a
 /// start on a created device drops it, since no client of the old
 /// device can send that flush to the new one (M2.2b). Keeping it is
-/// noticed.
+/// noticed. Since M4.2 each start finds cut 7 below the rings' top
+/// (group 8, applied and not cut) and acts as a rewind's trigger does:
+/// cut 7 is abandoned, and only the cut of group 8, where the mark is
+/// kept, is held.
 #[test]
 fn a_start_on_a_created_device_keeps_no_mark() {
     let after_the_next_flush = |mutants: u128, taken_over: bool| -> Vec<u64> {
@@ -2583,11 +2586,11 @@ fn a_start_on_a_created_device_keeps_no_mark() {
         assert!(run(&mut store, 201, Op::Flush).result.is_ok());
         store.held_cuts().iter().map(|c| c.state.txg).collect()
     };
-    assert_eq!(after_the_next_flush(0, true), [7, 8]);
-    assert_eq!(after_the_next_flush(0, false), [7]);
+    assert_eq!(after_the_next_flush(0, true), [8]);
+    assert_eq!(after_the_next_flush(0, false), Vec::<u64>::new());
     assert_eq!(
         after_the_next_flush(Mutants::MARK_KEPT_ON_CREATED, false),
-        [7, 8],
+        [8],
         "a mark kept on a created device is not noticed"
     );
 }
@@ -2947,7 +2950,7 @@ fn a_slot_known_not_to_verify_is_followed_by_the_rest_of_its_bytes() {
 /// What a death at store `death` of group 8's flush leaves, after the
 /// next instance has had the flush again: whether the run died, the
 /// count, and the held cuts' numbers and groups.
-fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>) {
+fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>, u64) {
     state::tests::quiet_deaths();
     let disk = created(33, 0);
     let region = region();
@@ -2976,10 +2979,12 @@ fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>) {
         Err(payload) if payload.downcast_ref::<state::Lost>().is_some() => true,
         Err(payload) => std::panic::resume_unwind(payload),
     };
+    let mut fired = 0;
     if died {
         drop(store);
         disk.kill();
         store = start_on(&disk, 0, &region, ON_CALLER);
+        fired = store.discard_figures().start_whole;
         // The flush's completion never went out: the kernel issues it again.
         assert!(run(&mut store, 211, Op::Flush).result.is_ok());
     }
@@ -2989,30 +2994,44 @@ fn lost_in_a_cut(death: u64) -> (bool, u64, Vec<(u64, u64)>) {
         .iter()
         .map(|c| (c.number, c.state.txg))
         .collect();
-    (died, store.cuts().count, held)
+    (died, store.cuts().count, held, fired)
 }
 
 /// A death at any store of a cut's flush, through the store: the
 /// kernel issues the flush again, and the group is cut once. Fails where
 /// the start keeps a mark the newest cut took, or leaves the newest
 /// cut's state unmade, or where the next instance is not given the
-/// count (the review of #98, S2).
+/// count (the review of #98, S2). Since M4.2 a death before the
+/// freeze stores cut 2 as the newest cut leaves cut 1 below the rings'
+/// top, and the start acts as a rewind's trigger does: cut 1 is
+/// abandoned and cut 2 alone is held. It fires there only.
 #[test]
 fn a_death_at_any_store_of_a_cuts_flush_cuts_the_group_once() {
     let mut death = 0;
+    let mut fires = 0;
     loop {
-        let (died, count, held) = lost_in_a_cut(death);
+        let (died, count, held, fired) = lost_in_a_cut(death);
+        let want = if fired == 1 {
+            vec![(2, 8)]
+        } else {
+            vec![(1, 7), (2, 8)]
+        };
         assert_eq!(
-            (count, held.clone()),
-            (2, vec![(1, 7), (2, 8)]),
-            "death at store {death}: count {count}, held {held:?}"
+            (count, held.clone(), fired <= 1),
+            (2, want, true),
+            "death at store {death}: count {count}, held {held:?}, fired {fired}"
         );
+        fires += fired;
         if !died {
             break;
         }
         death += 1;
     }
     assert!(death > 20, "{death} stores");
+    assert!(
+        fires > 0 && fires < death,
+        "{fires} of {death} starts fired"
+    );
 }
 
 /// ZFS writes labels 0 and 2 and flushes, which cuts the group; the
