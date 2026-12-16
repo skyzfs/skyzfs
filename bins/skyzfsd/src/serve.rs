@@ -1189,10 +1189,11 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
 
 /// How the uploader of `serve` sweeps the volume's objects (M4.4): by
 /// the cadence's defaults and `serve`'s options, with a lease margin of
-/// half the lease's time; `None` with `--no-sweep`. A test-hooks build
-/// puts `--kill-at-sweep` on each DELETE answered.
+/// half the lease's time; `None` without `--sweep` (sweeps are off by
+/// default: D1 of the review of #313). A test-hooks build puts
+/// `--kill-at-sweep` on each DELETE answered.
 fn sweeps_of(serve: &Serve) -> Option<skyzfs_upload::Sweeps> {
-    if serve.sweep.off {
+    if !serve.sweep.on {
         return None;
     }
     let ttl_s = serve

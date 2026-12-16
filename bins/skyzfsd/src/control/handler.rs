@@ -285,7 +285,7 @@ fn answer<R: RefStore>(
                 SweepAsked::Accepted => Reply::Accepted,
                 SweepAsked::NotSweeping => Reply::Refused(
                     Code::NoUpload,
-                    "this daemon's uploader does not sweep (served with --no-sweep)".into(),
+                    "this daemon's uploader does not sweep (served without --sweep)".into(),
                 ),
                 SweepAsked::Stopped => Reply::Refused(
                     Code::Stopped,

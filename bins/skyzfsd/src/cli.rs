@@ -170,7 +170,7 @@ pub const USAGE: &str = "usage:
                  [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                  [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                  [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
-                 [--no-sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
+                 [--sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
                  [--hydrate[=MIB]] [--kernel-has-async-delete]
                  [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
                  (one queue is all this version serves)
@@ -426,7 +426,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
                 [--io-threads N] [--hold-cuts] [--intent-region-mib N] [--no-intent-header-sync]
                 [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
                 [--read-ahead-kib N] [--read-ahead-cap-mib N] [--stop-limit-s N]
-                [--no-sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
+                [--sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
                 [--hydrate[=MIB]] [--kernel-has-async-delete]
                 [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
       Serve the volume until SIGTERM. When the device serves, one line
@@ -536,6 +536,16 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       any other end keeps it until its time runs out. status shows the
       upload. The three options are refused (status 1) for a volume
       with no file remote.
+      --sweep has the uploader sweep the volume's objects in object
+      storage (M4.4): it deletes what no ref, pin, base pin, reader pin
+      or publish under way keeps, at rest between two cuts, under the
+      lease. Without it nothing is deleted. The first sweep is due
+      --sweep-first-s after the lease is first held (600 unless given),
+      none sooner than --sweep-floor-s after the last began (600 unless
+      given), and each stops within --sweep-limit-s (60 unless given);
+      the three are taken only with --sweep (status 2 otherwise). A
+      volume whose refs are moved by tools other than the daemon's own
+      (move-head, copy-ref, rollback, move-snap) is served without it.
       A cache volume (one made from a commit: clone makes one) reads each block it does not hold from that
       commit, in its place in object storage (its file remote), and with
       it, as far as storage answers, the blocks around it: the aligned
@@ -822,7 +832,7 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       first sweep's delay (--sweep-first-s), and either runs only with
       the lease held and the volume at rest (no cut under upload).
       refused no-upload: the
-      daemon sweeps nothing (--no-sweep); refused stopped: its uploader
+      daemon sweeps nothing (served without --sweep); refused stopped: its uploader
       has stopped. status says how the sweep went (sweep_last_ended).
       A daemon with no place in object storage, or serving without
       upload, answers volume and read, and refuses each other request
@@ -1212,13 +1222,14 @@ pub struct Hooks {
 }
 
 /// How the uploader sweeps the volume's objects (M4.4,
-/// `docs/skyzfs-m4-gc-design.md` §4): `--no-sweep`, and the cadence's and
+/// `docs/skyzfs-m4-gc-design.md` §4): `--sweep`, and the cadence's and
 /// the stop's figures where given (the defaults of
 /// `skyzfs_upload::CadenceConfig` and `skynbd_engine::sweep` otherwise).
+/// Off by default (D1 of the review of #313).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SweepOptions {
-    /// `--no-sweep`: the uploader sweeps nothing.
-    pub off: bool,
+    /// `--sweep`: the uploader sweeps; without it, nothing.
+    pub on: bool,
     /// `--sweep-first-s`: the first sweep this long after the lease is
     /// first held ([`MIN_SWEEP_S`] to [`MAX_SWEEP_S`]; 600 otherwise).
     pub first_s: Option<u64>,
@@ -1749,7 +1760,7 @@ const SERVE: &[Opt] = &[
     opt("--read-ahead-kib", true, false),
     opt("--read-ahead-cap-mib", true, false),
     opt("--stop-limit-s", true, false),
-    opt("--no-sweep", false, false),
+    opt("--sweep", false, false),
     opt("--sweep-first-s", true, false),
     opt("--sweep-floor-s", true, false),
     opt("--sweep-limit-s", true, false),
@@ -1929,11 +1940,11 @@ impl Given {
 }
 
 /// The sweeps' options of `serve` (M4.4): each figure in its range, and
-/// none with `--no-sweep`.
+/// only with `--sweep`.
 fn sweep_of(given: &Given) -> Result<SweepOptions, UsageError> {
-    let off = given.flag("--no-sweep");
+    let on = given.flag("--sweep");
     let mut sweep = SweepOptions {
-        off,
+        on,
         ..SweepOptions::default()
     };
     for (name, most, slot) in [
@@ -1945,8 +1956,8 @@ fn sweep_of(given: &Given) -> Result<SweepOptions, UsageError> {
         if value.is_some_and(|s| !(MIN_SWEEP_S..=most).contains(&s)) {
             return Err(UsageError::Value(name.into(), "out of range"));
         }
-        if value.is_some() && off {
-            return Err(UsageError::Value(name.into(), "not with --no-sweep"));
+        if value.is_some() && !on {
+            return Err(UsageError::Value(name.into(), "only with --sweep"));
         }
         *slot = value;
     }
@@ -2556,10 +2567,16 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     plants: plants(&given)?,
                     kill_at_promote: kill_at_promote(&given)?,
                     kill_at_freeze: kill_at_freeze(&given)?,
-                    kill_at_sweep: given
-                        .get("--kill-at-sweep")
-                        .map(kill_at_sweep)
-                        .transpose()?,
+                    kill_at_sweep: match given.get("--kill-at-sweep") {
+                        Some(_) if !sweep.on => {
+                            return Err(UsageError::Value(
+                                "--kill-at-sweep".into(),
+                                "only with --sweep",
+                            ))
+                        }
+                        Some(text) => Some(kill_at_sweep(text)?),
+                        None => None,
+                    },
                 },
             }))
         }
