@@ -2757,6 +2757,77 @@ mod tests {
         );
     }
 
+    /// Design note M4.4 §8, test 8: a sweep keeps head, its parent and
+    /// the commit `snap/t` names, and collects the commits below them
+    /// that nothing names; `log` then ends at the first commit that is
+    /// gone, as a result, and `get --commit` of one answers that it is
+    /// not there (3), not an error.
+    #[tokio::test]
+    async fn after_a_sweep_log_and_get_commit_say_the_history_is_gone() {
+        let (store, refs, vol, _) = put_small("log-swept").await;
+        let first = named(&refs, vol, "head").await.expect("head");
+        let second = new_head(&store, vol, 7).await;
+        let third = new_head(&store, vol, 9).await;
+        // The refs object written after every commit, on the store's
+        // clock: nothing is young.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        refs.transact(
+            vol,
+            vec![skynbd_refs::RefOp::MetaPut {
+                key: "test/touched".into(),
+                value: vec![1],
+            }],
+        )
+        .await
+        .expect("touched");
+        let report = skynbd_engine::sweep::sweep_volume(
+            &store,
+            refs.as_ref(),
+            vol,
+            &skyzfs_upload::gc::Roots::default(),
+            &skynbd_engine::sweep::SweepParams {
+                age_margin_ms: 0,
+                ..Default::default()
+            },
+            &skynbd_engine::sweep::Open,
+        )
+        .await
+        .expect("the sweep");
+        assert_eq!(
+            report.ended,
+            Some(skynbd_engine::sweep::SweepEnd::Done),
+            "{report:?}"
+        );
+        assert!(report.phase(skynbd_engine::sweep::Phase::Commits).deleted >= 1);
+        let fresh = ObjectRefStore::new(store.clone());
+        let got = log_on(&store, &fresh, vol).await.expect("log");
+        // put's volume begins with commits of its own below `first`,
+        // which `snap/t` names.
+        assert_eq!(named(&refs, vol, "snap/t").await, Some(first));
+        assert_eq!(
+            got.commits.iter().map(|c| c.commit).collect::<Vec<_>>(),
+            [third, second, first]
+        );
+        let below = got.commits[2].parent.expect("put's commits below snap/t");
+        let why = got.unreadable.clone().expect("why");
+        assert!(
+            why.contains("is not there") && why.contains(&hex(&below)),
+            "{why}"
+        );
+        let out = out_file("log-swept");
+        let path = out.to_str().expect("path");
+        let gone = get_commit(store.clone(), Arc::clone(&refs), vol, below, path)
+            .await
+            .expect("get");
+        assert_eq!(gone, Got::Absent);
+        assert_eq!(get_commit_said(&below, &gone).1, 3);
+        let kept = get_commit(store, refs, vol, second, path)
+            .await
+            .expect("get");
+        let _ = std::fs::remove_file(&out);
+        assert!(matches!(kept, Got::Read(c, _) if c == second), "{kept:?}");
+    }
+
     /// No head: an empty log.
     #[tokio::test]
     async fn log_of_a_volume_with_no_head_is_empty() {

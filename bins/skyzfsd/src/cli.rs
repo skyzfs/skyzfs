@@ -658,11 +658,12 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       volume's base becomes head as approved, so that the next serve's
       first cut, whole, goes up as a child of head whose content is
       exactly what this volume's pool holds. There is no merge: head's
-      own changes are not in it. Nothing in object storage is deleted:
-      the other writer's commits stay reachable as head and its
-      ancestors; where head does not descend from the old base, this
-      volume's own commits after the fork stay reachable by hash and
-      snapshot only. Offline only, refused with status 5 as the discard
+      own changes are not in it. Nothing in object storage is deleted
+      by it: the other writer's commits stay head and its ancestors, and
+      where head does not descend from the old base this volume's own
+      commits after the fork leave head's chain. The uploader's sweep
+      (M4.4) keeps head, its parent and the commits a snapshot or a pin
+      names, and collects the others. Offline only, refused with status 5 as the discard
       is, and the same refusals and dry run, with these besides: exit
       17 where the old base cannot be read (one block of it is
       fetched), nothing changed (discard instead); exit 18 where the
