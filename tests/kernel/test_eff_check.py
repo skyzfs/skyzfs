@@ -1734,6 +1734,14 @@ class TestAttempts(unittest.TestCase):
         code, _, _ = attempts(os.path.join(self.root, 'no-such-root'))
         self.assertEqual(code, 2)
 
+    def test_an_existing_empty_root_is_the_rigs_error(self):
+        # Nothing downloaded is not a table with no rows (the review of #312).
+        code, att, rows = attempts(self.root)
+        self.assertEqual((code, att, rows), (2, [], {}))
+        os.makedirs(os.path.join(self.root, '11'))                     # a run folder with nothing in it
+        code, _, _ = attempts(self.root)
+        self.assertEqual(code, 2)
+
     def test_a_missing_artifact_is_the_rigs_error_not_a_dropped_attempt(self):
         for run in (11, 12):
             attempt_dir(self.root, run, 'ubuntu-26.04', 'on', rows=opened('1.006'))
