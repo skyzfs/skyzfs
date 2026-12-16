@@ -313,6 +313,26 @@ const SEGMENT_KEY_SITES: &[(&str, &str)] = &[
         "bins/skyzfsd/src/kill.rs",
         "Self::Segment => key.contains(\"/seg/\"),",
     ),
+    // The sweep (M4.4): the `seg/` prefix it lists, the key of a leaf's
+    // segment it marks live and probes with `exists` (as the closure
+    // walk does), and the key it sizes and deletes. It never GETs a
+    // segment's bytes.
+    (
+        "crates/skynbd-engine/src/sweep.rs",
+        "Phase::Segments => vec![format!(\"{p}seg/\")],",
+    ),
+    (
+        "crates/skynbd-engine/src/sweep.rs",
+        "keys::segment(self.vol, segment)",
+    ),
+    (
+        "crates/skynbd-engine/src/sweep.rs",
+        "crate::maintenance::DataKey::Seg(segment)",
+    ),
+    (
+        "crates/skynbd-engine/src/sweep.rs",
+        "(keys::segment(self.vol, *seg), total)",
+    ),
 ];
 
 /// The workspace's root, two levels above this crate.

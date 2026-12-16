@@ -951,6 +951,7 @@ fn the_status_shows_the_publishes() {
                 lease: LeaseState::None("none".into()),
                 figures,
                 publishes,
+                sweeps: None,
             },
             "node-a",
         )
@@ -1083,6 +1084,7 @@ fn the_status_shows_why_a_cache_volumes_cut_waits_whole() {
                 lease: LeaseState::None("none".into()),
                 figures: Figures::default(),
                 publishes: Default::default(),
+                sweeps: None,
             },
             "node-a",
         );
@@ -1108,6 +1110,7 @@ fn the_status_shows_the_uploader_as_it_is() {
                 lease,
                 figures,
                 publishes: Default::default(),
+                sweeps: None,
             },
             "node-a",
         )
@@ -1430,6 +1433,8 @@ fn uploading_with(world: &World, take: bool, before: impl FnOnce(&Runtime)) -> U
         inbox,
         told: Box::new(|_, _| {}),
         meter: None,
+        sweeps: None,
+        base_pin: false,
     };
     uploading_from(world, take, before, publishes)
 }
@@ -1790,6 +1795,8 @@ fn the_thread_answers_the_channel_for_its_attachment_and_state() {
             let _ = told.send((name.to_owned(), progress.clone()));
         }),
         meter: None,
+        sweeps: None,
+        base_pin: false,
     };
     let (up, posts, queue, _) = uploading_from(&world, true, |_| {}, publishes);
     idle_and_held(&posts);
@@ -1887,6 +1894,8 @@ fn the_carry_hook_passes_the_channel_on_and_counts_the_publishes_accepted() {
         inbox,
         told: Box::new(|_, _| {}),
         meter: None,
+        sweeps: None,
+        base_pin: false,
     };
     let carry = crate::kill::Carry::new(
         Some(crate::cli::KillAt::CarrySwap(1)),
@@ -2060,6 +2069,8 @@ fn the_plant_no_start_check_makes_no_start_check() {
             inbox,
             told: Box::new(|_, _| {}),
             meter: None,
+            sweeps: None,
+            base_pin: false,
         };
         let around = Planted::new(Plain, start_check);
         let (up, posts, queue, _) =
@@ -2250,4 +2261,155 @@ fn the_views_count_on_one_meter_each_as_its_own() {
     );
     assert!(Arc::ptr_eq(cut.meter(), &views.meter));
     assert!(Arc::ptr_eq(publish.meter(), &views.meter));
+}
+
+/// M4.4: the status shows no sweeping where the uploader sweeps nothing,
+/// and otherwise each figure under its own key: the counts, the last
+/// sweep's why and end, and its report by phase.
+/// Mutant: a figure under another's key; a phase's count under another
+/// phase; a cadence's reason shown as another (or as unsaid); a failed
+/// begin shown as a sweep that ended.
+#[test]
+fn the_sweeps_are_shown_each_under_its_key() {
+    use skynbd_engine::sweep::{Phase, PhaseCount, Stage, SweepEnd, SweepReport};
+    use skyzfs_ublk::status::{SweepEndShown, SweepWhyShown};
+    let none = crate::upload::sweeps_shown(None);
+    assert_eq!(none.get("sweep_sweeping"), 0);
+    assert_eq!(none.get("sweeps"), 0);
+    assert_eq!(
+        (none.last_why, none.last_ended),
+        (SweepWhyShown::None, SweepEndShown::None)
+    );
+    let mut phases = [PhaseCount::default(); 4];
+    for (i, p) in phases.iter_mut().enumerate() {
+        let i = i as u64;
+        *p = PhaseCount {
+            deleted: 10 + i,
+            bytes: 100 + i,
+            given_up: i,
+            failed: 1,
+        };
+    }
+    let report = SweepReport {
+        ended: Some(SweepEnd::Done),
+        reference_ms: Some(77),
+        mark: Duration::from_millis(12),
+        took: Duration::from_millis(34),
+        roots: 5,
+        young: 6,
+        live_objects: 99,
+        gets: 7,
+        phases,
+        live_slice_bytes: 8,
+        dead_slice_bytes: 9,
+        segment_bytes: 11,
+        unsized_segments: 13,
+        stray: vec!["a".into(), "b".into()],
+    };
+    let figures = skyzfs_upload::SweepFigures {
+        sweeps: 21,
+        done: 22,
+        given_up: 23,
+        refused: 24,
+        failed: 25,
+        given_up_in_a_row: 26,
+        deleted: 27,
+        deleted_bytes: 28,
+        longest: Duration::from_millis(29),
+        last_began: None,
+        last_began_unix_ms: Some(30),
+        last_failed: false,
+        last_why: Some("growth"),
+        last: Some(report.clone()),
+        retired_since: 31,
+        asked: true,
+    };
+    let shown = crate::upload::sweeps_shown(Some(&figures));
+    for (key, want) in [
+        ("sweep_sweeping", 1),
+        ("sweeps", 21),
+        ("sweeps_done", 22),
+        ("sweeps_given_up", 23),
+        ("sweeps_refused", 24),
+        ("sweeps_failed", 25),
+        ("sweeps_given_up_in_a_row", 26),
+        ("sweep_deleted", 27),
+        ("sweep_deleted_bytes", 28),
+        ("sweep_longest_ms", 29),
+        ("sweep_retired_since", 31),
+        ("sweep_asked", 1),
+        ("sweep_last_began_unix_ms", 30),
+        ("sweep_last_reference_ms", 77),
+        ("sweep_last_mark_ms", 12),
+        ("sweep_last_took_ms", 34),
+        ("sweep_last_roots", 5),
+        ("sweep_last_young", 6),
+        ("sweep_last_gets", 7),
+        ("sweep_last_given_up", 4 + 6),
+        ("sweep_last_live_slice_bytes", 8),
+        ("sweep_last_dead_slice_bytes", 9),
+        ("sweep_last_segment_bytes", 11),
+        ("sweep_last_unsized_segments", 13),
+        ("sweep_last_stray", 2),
+        ("sweep_last_deleted_manifest", 10),
+        ("sweep_last_deleted_commit", 11),
+        ("sweep_last_deleted_node", 12),
+        ("sweep_last_deleted_seg", 13),
+        ("sweep_last_deleted_bytes_manifest", 100),
+        ("sweep_last_deleted_bytes_commit", 101),
+        ("sweep_last_deleted_bytes_node", 102),
+        ("sweep_last_deleted_bytes_seg", 103),
+    ] {
+        assert_eq!(shown.get(key), want, "{key}");
+    }
+    assert_eq!(Phase::ALL.len(), 4);
+    assert_eq!(
+        (shown.last_why, shown.last_ended),
+        (SweepWhyShown::Growth, SweepEndShown::Done)
+    );
+    // Each of the cadence's reasons (`skyzfs_upload::Cadence::due`).
+    for (why, want) in [
+        ("forced", SweepWhyShown::Forced),
+        ("asked", SweepWhyShown::Asked),
+        ("first after the start", SweepWhyShown::First),
+        ("growth", SweepWhyShown::Growth),
+        ("after a retire", SweepWhyShown::Retire),
+    ] {
+        let f = skyzfs_upload::SweepFigures {
+            last_why: Some(why),
+            ..figures.clone()
+        };
+        assert_eq!(
+            crate::upload::sweeps_shown(Some(&f)).last_why,
+            want,
+            "{why}"
+        );
+    }
+    for (ended, want) in [
+        (SweepEnd::Refused("pin".into()), SweepEndShown::Refused),
+        (
+            SweepEnd::GaveUp {
+                at: Stage::Phase(Phase::Nodes),
+                why: "limit".into(),
+            },
+            SweepEndShown::GivenUp,
+        ),
+    ] {
+        let f = skyzfs_upload::SweepFigures {
+            last: Some(SweepReport {
+                ended: Some(ended),
+                ..report.clone()
+            }),
+            ..figures.clone()
+        };
+        assert_eq!(crate::upload::sweeps_shown(Some(&f)).last_ended, want);
+    }
+    let failed = skyzfs_upload::SweepFigures {
+        last: None,
+        last_failed: true,
+        ..figures
+    };
+    let shown = crate::upload::sweeps_shown(Some(&failed));
+    assert_eq!(shown.last_ended, SweepEndShown::Failed);
+    assert_eq!(shown.get("sweep_last_took_ms"), 0);
 }

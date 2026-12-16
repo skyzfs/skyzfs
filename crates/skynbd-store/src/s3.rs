@@ -264,6 +264,15 @@ impl ObjectStore for S3Store {
     }
 
     async fn list_with_mtime(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>> {
+        Ok(self
+            .list_sized(prefix)
+            .await?
+            .into_iter()
+            .map(|l| (l.key, l.mtime))
+            .collect())
+    }
+
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<crate::Listed>> {
         let mut keys = Vec::new();
         let mut cont: Option<String> = None;
         loop {
@@ -281,7 +290,12 @@ impl ObjectStore for S3Store {
                     let mtime = obj
                         .last_modified()
                         .map(|t| (t.as_secs_f64() * 1000.0) as u64);
-                    keys.push((k.to_string(), mtime));
+                    let size = obj.size().and_then(|s| u64::try_from(s).ok());
+                    keys.push(crate::Listed {
+                        key: k.to_string(),
+                        mtime,
+                        size,
+                    });
                 }
             }
             match out.next_continuation_token() {
@@ -289,7 +303,7 @@ impl ObjectStore for S3Store {
                 None => break,
             }
         }
-        keys.sort();
+        keys.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(keys)
     }
 
@@ -575,6 +589,7 @@ mod tests {
         .await;
         store.ensure_bucket().await.unwrap();
         conformance::exercise_object_store(&store).await;
+        conformance::exercise_list_sized(&store, true).await;
     }
 
     /// A range that begins past the object's end is a bad range, as

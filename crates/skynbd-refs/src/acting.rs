@@ -118,6 +118,10 @@ impl<R: RefStore> RefStore for ActingRefStore<R> {
         self.inner.meta_list(vol, prefix).await
     }
 
+    async fn rows(&self, vol: VolumeId) -> Result<crate::Rows> {
+        self.inner.rows(vol).await
+    }
+
     async fn lease_acquire(
         &self,
         vol: VolumeId,

@@ -591,3 +591,88 @@ async fn a_take_between_the_renewals_read_and_its_write_is_not_undone() {
         .expect("the row");
     assert_eq!(unchanged, row, "node-b's row stands");
 }
+
+/// M4.4: a sweep's roots come from one version of the refs object: the
+/// refs, pins and meta rows `rows` gives were read in one GET, and say
+/// so (`one_version`).
+///
+/// Plant: `rows` left to the trait's default (three loads): two GETs or
+/// more, and `one_version` false.
+#[tokio::test]
+async fn the_rows_come_from_one_get() {
+    use skynbd_refs::{RefOp, RefStore};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone, Default)]
+    struct Counting(MemoryStore, Arc<AtomicU64>);
+    #[async_trait::async_trait]
+    impl ObjectStore for Counting {
+        async fn put(&self, k: &str, d: bytes::Bytes) -> skynbd_store::Result<()> {
+            self.0.put(k, d).await
+        }
+        async fn get(
+            &self,
+            k: &str,
+            r: Option<std::ops::Range<u64>>,
+        ) -> skynbd_store::Result<bytes::Bytes> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.get(k, r).await
+        }
+        async fn exists(&self, k: &str) -> skynbd_store::Result<bool> {
+            self.0.exists(k).await
+        }
+        async fn list(&self, p: &str) -> skynbd_store::Result<Vec<String>> {
+            self.0.list(p).await
+        }
+        async fn delete(&self, k: &str) -> skynbd_store::Result<()> {
+            self.0.delete(k).await
+        }
+        async fn get_versioned(&self, k: &str) -> skynbd_store::Result<(bytes::Bytes, String)> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.get_versioned(k).await
+        }
+        async fn put_if(
+            &self,
+            k: &str,
+            d: bytes::Bytes,
+            p: skynbd_store::Precondition,
+        ) -> skynbd_store::Result<String> {
+            self.0.put_if(k, d, p).await
+        }
+    }
+    let store = Counting::default();
+    let refs = ObjectRefStore::new(store.clone());
+    let v = vol(41);
+    let c = [9u8; 32];
+    refs.transact(
+        v,
+        vec![
+            RefOp::CasRef {
+                name: "head".into(),
+                expected: None,
+                new_commit: Some(c),
+            },
+            RefOp::Pin {
+                name: "head".into(),
+                holder: "h".into(),
+            },
+            RefOp::MetaPut {
+                key: "skyzfs/x".into(),
+                value: vec![1, 2],
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    store.1.store(0, Ordering::SeqCst);
+    let rows = refs.rows(v).await.unwrap();
+    assert_eq!(store.1.load(Ordering::SeqCst), 1, "one GET");
+    assert!(rows.one_version);
+    assert_eq!(rows.refs.len(), 1);
+    assert_eq!(rows.refs[0].1.commit, c);
+    assert_eq!(rows.pins, vec![("head".to_string(), "h".to_string())]);
+    assert_eq!(rows.meta, vec![("skyzfs/x".to_string(), vec![1, 2])]);
+    // An absent object is an empty volume, in one version.
+    let empty = refs.rows(vol(42)).await.unwrap();
+    assert!(empty.one_version && empty.refs.is_empty() && empty.meta.is_empty());
+}

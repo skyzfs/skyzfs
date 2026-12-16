@@ -188,6 +188,23 @@ pub(crate) mod lease {
     }
 }
 
+/// Every row of a volume's refs: its refs, its pins (ref, holder) and its
+/// meta rows, each sorted by name ([`RefStore::rows`], M4.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rows {
+    /// The refs.
+    pub refs: Vec<(String, RefValue)>,
+    /// The pins, one entry per (ref, holder).
+    pub pins: Vec<(String, String)>,
+    /// The meta rows.
+    pub meta: Vec<(String, Vec<u8>)>,
+    /// Whether all of it was read as one version of the volume's state:
+    /// a garbage collector takes its roots only from rows that were
+    /// (design note of M4.4, §3), so that a pin and the ref it holds
+    /// cannot be read on either side of the pin's transaction.
+    pub one_version: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasOutcome {
     /// The swap was applied; contains the new stored value (None = deleted).
@@ -273,6 +290,28 @@ pub trait RefStore: Send + Sync {
     /// Small mutable metadata rows (the design §6.1 `prepared` table).
     async fn meta_get(&self, vol: VolumeId, key: &str) -> Result<Option<Vec<u8>>>;
     async fn meta_list(&self, vol: VolumeId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>>;
+
+    /// Every row of the volume (M4.4). A store that can read them as one
+    /// version of the volume's state (the object store: one GET; the
+    /// memory store: under its locks) says so with
+    /// [`Rows::one_version`]; the default reads them piece by piece and
+    /// does not.
+    async fn rows(&self, vol: VolumeId) -> Result<Rows> {
+        let refs = self.list(vol).await?;
+        let mut pins = Vec::new();
+        for (name, _) in &refs {
+            for holder in self.pins(vol, name).await? {
+                pins.push((name.clone(), holder));
+            }
+        }
+        let meta = self.meta_list(vol, "").await?;
+        Ok(Rows {
+            refs,
+            pins,
+            meta,
+            one_version: false,
+        })
+    }
 
     /// Acquire, renew (same holder, epoch kept) or steal (expired holder,
     /// epoch bumped) the volume's lease (design D-M3). One method for all
@@ -360,6 +399,16 @@ pub enum RefOp {
     MetaDelete {
         key: String,
     },
+    /// A condition and no change: the whole transaction aborts with
+    /// `Conflict` (`op_index` this op, `actual` always `None`) where any
+    /// meta row whose key begins with `prefix` exists. Checked against
+    /// the state the transaction applies to, so a store that retries on
+    /// a newer version checks it again there (M4.4: `delete --clone`
+    /// removes head only while no reader pin row exists, so that a
+    /// reader that pinned head after the delete read the rows is seen).
+    MetaNoneUnder {
+        prefix: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,6 +472,9 @@ impl<T: RefStore + ?Sized> RefStore for Arc<T> {
     }
     async fn meta_list(&self, vol: VolumeId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
         (**self).meta_list(vol, prefix).await
+    }
+    async fn rows(&self, vol: VolumeId) -> Result<Rows> {
+        (**self).rows(vol).await
     }
     async fn lease_acquire(
         &self,
@@ -540,6 +592,16 @@ impl MemoryRefStore {
                         actual: None,
                     });
                 }
+                RefOp::MetaNoneUnder { prefix }
+                    if meta.range((vol, prefix.clone())..).next().is_some_and(
+                        |((v, key), _)| *v == vol && key.starts_with(prefix.as_str()),
+                    ) =>
+                {
+                    return Ok(TxnOutcome::Conflict {
+                        op_index: i,
+                        actual: None,
+                    });
+                }
                 _ => {}
             }
         }
@@ -587,6 +649,7 @@ impl MemoryRefStore {
                 RefOp::MetaDelete { key } => {
                     meta.remove(&(vol, key));
                 }
+                RefOp::MetaNoneUnder { .. } => {}
             }
         }
         drop((refs, pins, meta));
@@ -693,6 +756,32 @@ impl RefStore for MemoryRefStore {
             .filter(|((v, k), _)| *v == vol && k.starts_with(prefix))
             .map(|((_, k), val)| (k.clone(), val.clone()))
             .collect())
+    }
+
+    /// Under the three tables' locks, taken in the order a transaction
+    /// takes them: one version.
+    async fn rows(&self, vol: VolumeId) -> Result<Rows> {
+        let refs = self.inner.read().await;
+        let pins = self.pins.read().await;
+        let meta = self.meta.read().await;
+        Ok(Rows {
+            refs: refs
+                .iter()
+                .filter(|((v, _), _)| *v == vol)
+                .map(|((_, n), val)| (n.clone(), *val))
+                .collect(),
+            pins: pins
+                .iter()
+                .filter(|((v, _), _)| *v == vol)
+                .flat_map(|((_, n), hs)| hs.iter().map(move |h| (n.clone(), h.clone())))
+                .collect(),
+            meta: meta
+                .iter()
+                .filter(|((v, _), _)| *v == vol)
+                .map(|((_, k), val)| (k.clone(), val.clone()))
+                .collect(),
+            one_version: true,
+        })
     }
 
     async fn lease_acquire(
@@ -996,6 +1085,92 @@ pub mod conformance {
             v1,
             vec![RefOp::MetaDelete {
                 key: "origin".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        // MetaNoneUnder (M4.4): a condition on the absence of every row
+        // under a prefix, of this volume only, that aborts the whole
+        // transaction and changes nothing itself.
+        let none_under = |prefix: &str| RefOp::MetaNoneUnder {
+            prefix: prefix.into(),
+        };
+        s.transact(
+            v2,
+            vec![RefOp::MetaPut {
+                key: "reader/x".into(),
+                value: b"other volume".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+        let out = s
+            .transact(
+                v1,
+                vec![
+                    none_under("reader/"),
+                    RefOp::MetaPut {
+                        key: "kept".into(),
+                        value: b"1".to_vec(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, TxnOutcome::Committed, "no row under the prefix here");
+        s.transact(
+            v1,
+            vec![
+                RefOp::MetaPut {
+                    key: "reade".into(),
+                    value: b"before".to_vec(),
+                },
+                RefOp::MetaPut {
+                    key: "reader/y".into(),
+                    value: b"1".to_vec(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let out = s
+            .transact(
+                v1,
+                vec![
+                    RefOp::MetaDelete { key: "kept".into() },
+                    none_under("reader/"),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            TxnOutcome::Conflict {
+                op_index: 1,
+                actual: None
+            },
+            "a row under the prefix aborts it"
+        );
+        assert_eq!(
+            s.meta_get(v1, "kept").await.unwrap().as_deref(),
+            Some(&b"1"[..]),
+            "an aborted MetaNoneUnder txn applies nothing"
+        );
+        let out = s
+            .transact(v1, vec![none_under("reader/z"), none_under("readers")])
+            .await
+            .unwrap();
+        assert_eq!(out, TxnOutcome::Committed, "only keys that begin with it");
+        for key in ["kept", "reade", "reader/y"] {
+            s.transact(v1, vec![RefOp::MetaDelete { key: key.into() }])
+                .await
+                .unwrap();
+        }
+        s.transact(
+            v2,
+            vec![RefOp::MetaDelete {
+                key: "reader/x".into(),
             }],
         )
         .await
@@ -1539,5 +1714,54 @@ mod tests {
             .unwrap();
         assert_eq!(s.list(v1).await.unwrap().len(), 2);
         assert_eq!(s.list(v2).await.unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    fn vol() -> VolumeId {
+        VolumeId(ulid::Ulid::from_parts(7, 7))
+    }
+
+    /// M4.4: the memory store reads its rows as one version, pins of a
+    /// ref that is gone included (a pin outlives its ref in the L2
+    /// window).
+    ///
+    /// Plant: `rows` left to the default: `one_version` false, and the
+    /// pin of a ref that is gone not read.
+    #[tokio::test]
+    async fn the_memory_store_reads_its_rows_as_one_version() {
+        let s = MemoryRefStore::new();
+        let c = [3u8; 32];
+        s.transact(
+            vol(),
+            vec![
+                RefOp::CasRef {
+                    name: "head".into(),
+                    expected: None,
+                    new_commit: Some(c),
+                },
+                RefOp::Pin {
+                    name: "snap/gone".into(),
+                    holder: "clone:x".into(),
+                },
+                RefOp::MetaPut {
+                    key: "k".into(),
+                    value: vec![5],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let rows = s.rows(vol()).await.unwrap();
+        assert!(rows.one_version);
+        assert_eq!(rows.refs.len(), 1);
+        assert_eq!(
+            rows.pins,
+            vec![("snap/gone".to_string(), "clone:x".to_string())]
+        );
+        assert_eq!(rows.meta, vec![("k".to_string(), vec![5])]);
     }
 }

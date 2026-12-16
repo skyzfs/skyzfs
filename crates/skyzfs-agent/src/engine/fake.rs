@@ -1416,6 +1416,7 @@ impl World {
             Request::Read(_) => "read",
             Request::Volume => "volume",
             Request::Scrub(_) => "scrub",
+            Request::Sweep(_) => "sweep",
         });
         if *request == Request::Cuts {
             let k = self.cuts_read;
@@ -1522,6 +1523,10 @@ impl World {
             // The agent asks neither; the fake reads no volume.
             Request::Read(_) | Request::Volume => {
                 Reply::Refused(Code::Malformed, "the fake daemon reads no volume".into())
+            }
+            // The agent never asks for a sweep; the fake keeps no store.
+            Request::Sweep(_) => {
+                Reply::Refused(Code::NoUpload, "the fake daemon keeps no store".into())
             }
         })
     }
