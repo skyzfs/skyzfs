@@ -78,6 +78,16 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         .expect("the runtime runs")
 }
 
+/// M4.5b: no open of the daemon takes an emap (the encryption design,
+/// §1): every one is made from this config, at any epoch. What a planted
+/// emap would do to one is in `clone::tests`.
+#[test]
+fn the_daemons_engine_never_takes_an_emap() {
+    for epoch in [0, 1, u64::MAX] {
+        assert!(!engine_config(epoch).use_emap, "at epoch {epoch}");
+    }
+}
+
 /// `create`'s volume: the superblock of the size asked with shards of
 /// 128 MiB, and head the empty commit; a second create of the name finds
 /// it so and takes it.

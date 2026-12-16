@@ -1697,3 +1697,88 @@ fn a_bounded_clone_run_again_after_dirty_data_max_was_raised_is_done_as_it_was()
     assert_eq!(world.pins("t"), [pin_holder("pg-bounded")]);
     assert!(world.objects(other.remote.id).is_empty());
 }
+
+/// The emap of commit `from` of volume `from_vol` put under the name of
+/// commit `onto` of `onto_vol`, as a writer of the bucket can (the
+/// encryption design, §1: nothing ties an emap's columns to the tree).
+pub(super) fn plant_emap(
+    store: &Mem,
+    (from_vol, from): (VolumeId, skynbd_types::CommitHash),
+    (onto_vol, onto): (VolumeId, skynbd_types::CommitHash),
+) {
+    block_on(async {
+        let raw = store
+            .get(&keys::emap(from_vol, &from), None)
+            .await
+            .expect("the emap");
+        let header = skynbd_format::decode_emap_header(&raw).expect("its header");
+        let body = skynbd_format::emap_header_end(&raw).expect("its header");
+        let shards = header
+            .shards
+            .iter()
+            .map(|&(off, len)| {
+                (len > 0).then(|| {
+                    let at = body + off as usize;
+                    skynbd_format::decode_emap_shard(&raw[at..at + len as usize]).expect("a shard")
+                })
+            })
+            .collect();
+        let planted = skynbd_format::encode_emap(onto, header.shard_bytes, header.objects, shards)
+            .expect("encoded");
+        store
+            .put(&keys::emap(onto_vol, &onto), planted.into())
+            .await
+            .expect("planted");
+    });
+}
+
+/// M4.5b: no open of the daemon takes an emap, so one planted in the
+/// bucket under the clone's first commit, holding the source's head
+/// (label 0 written again), changes nothing the clone reads. The
+/// control: an open that takes emaps reads the planted map's bytes.
+#[test]
+fn a_clones_labels_never_come_from_an_emap() {
+    use skyzfs_uberblock::LABEL_SIZE;
+    let world = World::new();
+    let moved = world.write_source(8, 0x72);
+    let cloned = world.clone("pg-clone", "t").expect("cloned");
+    let vol = clone_remote("pg-clone").id;
+    block_on(async {
+        let engine = Engine::open(
+            world.store.clone(),
+            world.refs(),
+            source_remote().id,
+            engine_config(0),
+        )
+        .await
+        .expect("the source");
+        assert_eq!(engine.head_commit_hash(), moved);
+        engine.write_emap().await.expect("the source's emap");
+    });
+    plant_emap(
+        &world.store,
+        (source_remote().id, moved),
+        (vol, cloned.base),
+    );
+
+    let taking = block_on(Engine::open_at_commit(
+        world.store.clone(),
+        world.refs(),
+        vol,
+        cloned.base,
+        skynbd_engine::EngineConfig {
+            use_emap: true,
+            ..engine_config(0)
+        },
+    ))
+    .expect("opened");
+    let planted = block_on(taking.read(0, BLOCK as u64)).expect("read");
+    assert_eq!(planted[0], 0x72, "the control: the planted map is taken");
+
+    let labels =
+        block_on(labels(world.store.clone(), world.refs(), vol, &cloned)).expect("the labels");
+    assert_eq!(labels[0].0, 0);
+    assert_eq!(labels[0].1.len(), LABEL_SIZE as usize);
+    assert_eq!(labels[0].1[0], 0x71, "the snapshot's byte, not the emap's");
+    assert_eq!(labels[0].1[..], world.at_snapshot[..LABEL_SIZE as usize]);
+}

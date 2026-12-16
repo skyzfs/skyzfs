@@ -3671,6 +3671,105 @@ mod tests {
         std::env::temp_dir().join(format!("skyzfs-nodeb-{name}-{}.img", std::process::id()))
     }
 
+    /// The emap of commit `from` put under the name of commit `onto`, as
+    /// a writer of the bucket can (the encryption design, §1: nothing
+    /// ties an emap's columns to the tree). `from`'s emap is written
+    /// first, by an engine opened at it.
+    async fn plant_emap(
+        store: &skynbd_store::MemoryStore,
+        refs: &Arc<ObjectRefStore<skynbd_store::MemoryStore>>,
+        vol: VolumeId,
+        from: [u8; 32],
+        onto: [u8; 32],
+    ) {
+        let at = Engine::open_at_commit(
+            store.clone(),
+            Arc::clone(refs),
+            vol,
+            from,
+            EngineConfig::default(),
+        )
+        .await
+        .expect("open");
+        at.write_emap().await.expect("the emap");
+        let raw = store
+            .get(&skynbd_engine::keys::emap(vol, &from), None)
+            .await
+            .expect("the emap");
+        let header = skynbd_format::decode_emap_header(&raw).expect("its header");
+        let body = skynbd_format::emap_header_end(&raw).expect("its header");
+        let shards = header
+            .shards
+            .iter()
+            .map(|&(off, len)| {
+                (len > 0).then(|| {
+                    let at = body + off as usize;
+                    skynbd_format::decode_emap_shard(&raw[at..at + len as usize]).expect("a shard")
+                })
+            })
+            .collect();
+        let planted = skynbd_format::encode_emap(onto, header.shard_bytes, header.objects, shards)
+            .expect("encoded");
+        store
+            .put(&skynbd_engine::keys::emap(vol, &onto), planted.into())
+            .await
+            .expect("planted");
+    }
+
+    /// The byte the first block of the image `get` wrote at `out` is
+    /// made of; None where it is not one byte throughout.
+    fn first_block(out: &std::path::Path) -> Option<u8> {
+        let image = std::fs::read(out).expect("image");
+        let _ = std::fs::remove_file(out);
+        let block = &image[..BLOCK];
+        block.iter().all(|&b| b == block[0]).then_some(block[0])
+    }
+
+    /// M4.5b: `get --commit` and `get` of a ref never take an emap (the
+    /// encryption design, §1): one planted under the commit asked for,
+    /// holding another commit's map, changes nothing they read. The
+    /// control: an open that takes emaps reads the planted map's bytes.
+    #[tokio::test]
+    async fn get_never_reads_through_an_emap() {
+        let (store, refs, vol, c) = three_commits("get-emap").await;
+        plant_emap(&store, &refs, vol, c[2], c[1]).await;
+        plant_emap(&store, &refs, vol, c[0], c[2]).await;
+        let taking = Engine::open_at_commit(
+            store.clone(),
+            Arc::clone(&refs),
+            vol,
+            c[1],
+            EngineConfig::default(),
+        )
+        .await
+        .expect("open");
+        let planted = taking.read(0, BLOCK as u64).await.expect("read");
+        assert!(
+            planted.iter().all(|&b| b == 3),
+            "the control: the planted map is taken"
+        );
+
+        let out = out_file("get-emap-commit");
+        let got = get_commit(
+            store.clone(),
+            Arc::clone(&refs),
+            vol,
+            c[1],
+            out.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
+        assert_eq!(got, Got::Read(c[1], 1 << 20));
+        assert_eq!(first_block(&out), Some(2), "commit 1's, not the emap's");
+
+        let out = out_file("get-emap-head");
+        let got = get_ref(store, refs, vol, "head", out.to_str().expect("path"))
+            .await
+            .expect("get");
+        assert_eq!(got, Got::Read(c[2], 1 << 20));
+        assert_eq!(first_block(&out), Some(3), "head's, not the emap's");
+    }
+
     /// Plan §4, test 1: `--commit` of the middle commit reads the middle
     /// content, not head's, into an image of the volume's size.
     #[tokio::test]
