@@ -16,9 +16,10 @@
 //! twenty-seventh (`SKYZST27`, 1760 bytes, M3.7: hydration, after
 //! these), its twenty-eighth (`SKYZST28`, 1816 bytes, M3.9's
 //! preparation: the ENOSPC pass-through's counts and G2's figures,
-//! after these) and its twenty-ninth (`SKYZST29`, 2016 bytes, M4.1: the
-//! bytes PUT, after these), which keep these fields at the same places,
-//! each 8 bytes little endian:
+//! after these), its twenty-ninth (`SKYZST29`, 2016 bytes, M4.1: the
+//! bytes PUT, after these) and its thirtieth (`SKYZST30`, 2048 bytes,
+//! M4.2: the discards, after these), which keep these fields at the same
+//! places, each 8 bytes little endian:
 //!
 //! | Offset | Field |
 //! |---|---|
@@ -35,7 +36,7 @@
 //!   `SKYZST10` to `SKYZST23`): a daemon before M3.8's step 3, which
 //!   holds no write. Read as no status.
 //! - **Any other file** (another length, a foreign magic, or a version
-//!   after the twenty-ninth): an error. The agent cannot tell whether a
+//!   after the thirtieth): an error. The agent cannot tell whether a
 //!   write is held, so a person's barred command is refused and the
 //!   agent's own waits, as during a hold ([`crate::engine::admin`]).
 //!   Agent and daemon are deployed together, and a later status
@@ -80,13 +81,14 @@ pub const STATUS: &str = "status";
 const MAGIC_STEM: &[u8; 6] = b"SKYZST";
 
 /// The versions read, by magic and length.
-const READ: [(&[u8; 8], usize); 6] = [
+const READ: [(&[u8; 8], usize); 7] = [
     (b"SKYZST24", 1664),
     (b"SKYZST25", 1680),
     (b"SKYZST26", 1704),
     (b"SKYZST27", 1760),
     (b"SKYZST28", 1816),
     (b"SKYZST29", 2016),
+    (b"SKYZST30", 2048),
 ];
 
 /// The places of the fields read ([module docs](self)).

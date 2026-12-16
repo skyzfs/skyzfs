@@ -2659,3 +2659,37 @@ fn a_bound_too_small_for_every_block_refuses_hydration() {
         .expect_err("a small bound taken, unnoticed");
     eprintln!("caught: {e}");
 }
+
+/// A `cache` volume notes no discard (M4.2, the lead's decision N5): a
+/// committed hole could lie over a block that is then absent, which
+/// eviction would take for what head holds. A discard of written blocks
+/// is executed, counted among the discards, and noted nowhere: the next
+/// cut holds none of them as discarded. Noted as on a `complete` volume
+/// (the defect `DISCARD_ON_CACHE`), the cut holds them.
+fn cache_discards(more: u32) -> (Vec<u64>, crate::inplace::DiscardFigures) {
+    let (_rig, mut store, _control) = committed(70, 0);
+    store.plant_more(more);
+    let first = CHUNK;
+    let done = run(
+        &mut store,
+        500,
+        Op::Discard {
+            offset: first * BLOCK,
+            len: 4 * BLOCK,
+        },
+    );
+    assert!(done.result.is_ok());
+    super::cuts::group(&mut store, 600, 8, 80);
+    let newest = store.held_cuts().last().map_or(0, |c| c.number);
+    (store.cut_discarded(newest), store.discard_figures())
+}
+
+#[test]
+fn a_cache_volume_notes_no_discard() {
+    let (discarded, figures) = cache_discards(0);
+    assert!(discarded.is_empty(), "{discarded:?}");
+    assert_eq!((figures.ops, figures.blocks), (1, 0));
+    let (discarded, figures) = cache_discards(MoreMutants::DISCARD_ON_CACHE);
+    assert_eq!(discarded, [CHUNK, CHUNK + 1, CHUNK + 2, CHUNK + 3]);
+    assert_eq!(figures.blocks, 4, "discards on a cache volume: not noticed");
+}

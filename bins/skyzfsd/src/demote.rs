@@ -29,12 +29,21 @@
 //! With `--dry-run` (M3.9's preparation) every check above is made,
 //! object storage's included, and nothing is changed: no step is run,
 //! the lock is taken and let go. It prints the line the demotion would
-//! print, with "would demote" for "demoted", and a line that nothing
-//! was changed, exit 0; a refusal (2, 4 or 5 above) is said as above
+//! print, with "would demote" for "demoted", a line that every region
+//! will be named and a whole upload follows, eviction waiting for it
+//! (M4.2), and a line that nothing was changed, exit 0; a refusal (2, 4 or 5 above) is said as above
 //! and ends with 2; where it cannot tell (1 above) it ends with 1.
 //!
+//! The first step names every region of the intent map (M4.2): head may
+//! hold holes of discards over blocks the image still holds, which
+//! eviction must not take for what head holds. The next serve's first
+//! cut is therefore whole, every block uploaded, and nothing is evicted
+//! until that cut is committed and let go.
+//!
 //! A demotion cut off after one of its steps leaves the volume whole:
-//! `complete` before the rename, and the command run again ends it;
+//! `complete` before the rename, and the command run again is refused
+//! with 2 (every region named) until the volume has been served and a
+//! cut taken since has been uploaded (`intent_named 0`), then ends it;
 //! `cache` with every block present after. One cut off inside its first
 //! step, `token` (the intent map re-stamped under a new start token, the
 //! token not yet in `volume.start`), leaves the volume `complete` and
@@ -58,6 +67,11 @@ use skyzfs_upload::Row;
 use crate::cli::{Demoting, Exit, Volume};
 use crate::commands::{Output, LOCK_PAUSE, LOCK_RETRIES};
 use crate::rebase::Looked;
+
+/// The dry run's line on what the first step does (M4.2).
+pub(crate) const NAMES_EVERY_REGION: &str =
+    "every region of the intent map will be named: the next serve uploads every block \
+     (a whole cut), and nothing is evicted until that cut is committed";
 use crate::remote::Remote;
 
 /// Defects of [`demote`] a test plants, one bit each, to see that a test
@@ -207,7 +221,8 @@ fn demote_or(
         return Ok(Output {
             exit: Exit::Done,
             out: format!(
-                "would demote to cache: {}\ndry run: every check passed; nothing was changed\n",
+                "would demote to cache: {}\n{NAMES_EVERY_REGION}\n\
+                 dry run: every check passed; nothing was changed\n",
                 demoted_line(&looked.head, &found, bound)
             ),
             err,
@@ -221,7 +236,8 @@ fn demote_or(
                 Exit::Error,
                 format!(
                     "stopped after step {}: the volume is complete or cache, whole either way; \
-                     run demote again while it is complete",
+                     while it is complete, serve it until a cut is uploaded (intent_named 0), \
+                     then run demote again",
                     step.name()
                 ),
             );

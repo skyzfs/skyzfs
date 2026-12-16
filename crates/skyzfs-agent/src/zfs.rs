@@ -564,6 +564,17 @@ pub trait Zfs {
             "zpool status {pool}: not offered by this adapter"
         )))
     }
+    /// Whether the pool's `autotrim` is `on` (M4.2): a pool without it
+    /// sends the volume no discard of what it frees, so the daemon
+    /// uploads a freed block as it was until it is written again. Only
+    /// the notice of `run`'s first round asks it
+    /// ([`crate::program::schedule`]); an adapter that offers none says
+    /// so, and no notice is printed.
+    fn autotrim(&mut self, pool: &str) -> Result<bool, ZfsError> {
+        Err(ZfsError::Other(format!(
+            "zpool get autotrim {pool}: not offered by this adapter"
+        )))
+    }
     /// The value of the property `name` set locally on the pool's root
     /// dataset (`zfs get -s local`); `None` where it is not set there.
     /// For the user properties of the periodic scrub

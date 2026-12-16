@@ -215,6 +215,10 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--plant hold-error|no-fallback|no-evict|no-wake|no-start-check|punch-first]...
                  [--plant promote-map-first|hydrate-evicts|hydrate-overwrites]... (with --hydrate)
                  (--plant again for more than one, each name once; three pairs are refused)
+                 [--plant discard-keeps-on-write|give-no-mask|d-not-cleared-at-let-go]...
+                 [--plant d-by-c-summary|rewind-keeps-d|rewind-not-whole]...
+                 [--plant no-rewind-start-check]... [--kill-at-freeze mark]
+                 (discard tracking's, M4.2: on a complete volume that holds cuts)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]
                  (with --discard-local)
   skyzfsd rebase ... [--kill-at-rebase record|begun|fetch:N|firm|batch:N|copies|token]
@@ -225,6 +229,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  (--plant again for more than one, each name once)
   skyzfsd demote ... [--kill-at-demote token|map|synced|new|rename|sync]
                  [--plant demote-switch-first|demote-block-absent|demote-named-taken]...
+                 [--plant demote-unnamed]...
                  (--plant again for more than one, each name once)";
 
 /// What a usage error prints: [`USAGE`], and in a build with the test
@@ -707,16 +712,19 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       it (zfs_dirty_data_max is read, and a bound under the least is
       refused with status 2); without it the volume is unbounded and
       nothing is evicted. The steps: the intent map and the start token
-      renewed (the next serve takes up the map, not the held cuts), the
+      renewed, the map naming every region (the next serve takes up the
+      map, not the held cuts; head may hold holes of discards over
+      blocks the image still holds, so the first serve uploads every
+      block and evicts nothing until that cut is committed), the
       present map written with every block present and synced, then the
       volume file rewritten to say cache (a new file, synced, renamed,
       the directory synced). Cut off before the rename is durable the
       volume is complete, and its next start removes the half-made map;
       after, it is cache with every block present. Cut off after a step
-      while complete, demote run again ends it; cut off inside the first
-      step (the intent map renewed, the token not yet), demote is refused
-      with status 2 until the volume has been served and a cut taken
-      since has been uploaded (intent_named 0). One line is printed: the
+      or inside the first (the intent map renewed, the token not yet)
+      while complete, demote is refused with status 2 until the volume
+      has been served and a cut taken since has been uploaded
+      (intent_named 0). One line is printed: the
       base, the blocks and the bound, and with a bound the image's bytes
       (every block present) against its share of the bound (the bound
       less the copies' bound and the state) and how far over it the
@@ -725,7 +733,9 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --hydrate promotes it to complete again, with no fetch.
       --dry-run checks every one of the above, object storage included,
       and changes nothing: it prints the line the demotion would print,
-      prefixed would demote, and a line that says nothing was changed,
+      prefixed would demote, a line that says every region will be
+      named and a whole upload follows, and a line that says nothing was
+      changed,
       and exits 0; where the demotion would be refused (2, 4 or 5) it
       says why and exits 2; where it cannot tell (1: no file remote,
       object storage not answering, zfs_dirty_data_max unreadable) it
@@ -1175,6 +1185,11 @@ pub struct Hooks {
     /// Where the promotion of a `cache` volume served with `--hydrate`
     /// kills the daemon (M3.7, `crate::serve`'s `kill_at_promote`).
     pub kill_at_promote: Option<skyzfs_local::inplace::PromotePoint>,
+    /// `--kill-at-freeze mark` (M4.2): the daemon is killed where the
+    /// trigger of a cut that follows a rewind fires, before its whole
+    /// mark and the cut's freeze are stored (`crate::serve`'s
+    /// `kill_at_freeze`).
+    pub kill_at_freeze: bool,
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -1285,6 +1300,27 @@ pub enum Plant {
     /// goes over a write made while it was under way. With `--hydrate`
     /// only.
     HydrateOverwrites,
+    /// `discard-keeps-on-write` (M4.2): a write or a write-zeroes leaves
+    /// its blocks' discard bits, so a cut carries zeros for data written
+    /// after a discard.
+    DiscardKeepsOnWrite,
+    /// `give-no-mask` (M4.2): a heir takes a donor's discard bits whole,
+    /// not masked by the blocks it changed.
+    GiveNoMask,
+    /// `d-not-cleared-at-let-go` (M4.2): a map let go keeps its discard
+    /// bits, which the next freeze's open map carries.
+    DNotClearedAtLetGo,
+    /// `d-by-c-summary` (M4.2): the discard plane's clearing and moving
+    /// walk the changed blocks' summary, not the plane's own.
+    DByCSummary,
+    /// `rewind-keeps-d` (M4.2): a rewind keeps every discard bit.
+    RewindKeepsD,
+    /// `rewind-not-whole` (M4.2): a rewind clears the discard bits and
+    /// abandons nothing, so no cut after it is whole.
+    RewindNotWhole,
+    /// `no-rewind-start-check` (M4.2): the start does not check whether
+    /// the newest cut it takes up follows a rewind.
+    NoRewindStartCheck,
 }
 
 impl Plant {
@@ -1300,7 +1336,30 @@ impl Plant {
             Plant::PromoteMapFirst => "promote-map-first",
             Plant::HydrateEvicts => "hydrate-evicts",
             Plant::HydrateOverwrites => "hydrate-overwrites",
+            Plant::DiscardKeepsOnWrite => "discard-keeps-on-write",
+            Plant::GiveNoMask => "give-no-mask",
+            Plant::DNotClearedAtLetGo => "d-not-cleared-at-let-go",
+            Plant::DByCSummary => "d-by-c-summary",
+            Plant::RewindKeepsD => "rewind-keeps-d",
+            Plant::RewindNotWhole => "rewind-not-whole",
+            Plant::NoRewindStartCheck => "no-rewind-start-check",
         }
+    }
+
+    /// Whether it is one of discard tracking's (M4.2): refused on a
+    /// `cache` volume, which notes no discard, and where the store holds
+    /// no cuts.
+    pub fn discard(self) -> bool {
+        matches!(
+            self,
+            Plant::DiscardKeepsOnWrite
+                | Plant::GiveNoMask
+                | Plant::DNotClearedAtLetGo
+                | Plant::DByCSummary
+                | Plant::RewindKeepsD
+                | Plant::RewindNotWhole
+                | Plant::NoRewindStartCheck
+        )
     }
 
     /// Whether it is one of hydration's (M3.7): taken only with
@@ -1649,6 +1708,7 @@ const SERVE: &[Opt] = &[
     opt("--hold-read-in-store", true, true),
     opt("--kill-at-evict", true, true),
     opt("--kill-at-promote", true, true),
+    opt("--kill-at-freeze", true, true),
     repeated("--plant", true),
 ];
 
@@ -1956,8 +2016,21 @@ fn kill_at_promote(
     Ok(Some(point))
 }
 
+/// `--kill-at-freeze mark` (M4.2): the only point it takes.
+fn kill_at_freeze(given: &Given) -> Result<bool, UsageError> {
+    match given.get("--kill-at-freeze") {
+        None => Ok(false),
+        Some("mark") => Ok(true),
+        Some(_) => Err(UsageError::Value(
+            "--kill-at-freeze".into(),
+            "expected mark",
+        )),
+    }
+}
+
 /// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake`,
-/// `no-start-check` or `punch-first`.
+/// `no-start-check` or `punch-first`, hydration's, or discard
+/// tracking's.
 fn plant(text: &str) -> Result<Plant, UsageError> {
     match text {
         "hold-error" => Ok(Plant::HoldError),
@@ -1969,10 +2042,19 @@ fn plant(text: &str) -> Result<Plant, UsageError> {
         "promote-map-first" => Ok(Plant::PromoteMapFirst),
         "hydrate-evicts" => Ok(Plant::HydrateEvicts),
         "hydrate-overwrites" => Ok(Plant::HydrateOverwrites),
+        "discard-keeps-on-write" => Ok(Plant::DiscardKeepsOnWrite),
+        "give-no-mask" => Ok(Plant::GiveNoMask),
+        "d-not-cleared-at-let-go" => Ok(Plant::DNotClearedAtLetGo),
+        "d-by-c-summary" => Ok(Plant::DByCSummary),
+        "rewind-keeps-d" => Ok(Plant::RewindKeepsD),
+        "rewind-not-whole" => Ok(Plant::RewindNotWhole),
+        "no-rewind-start-check" => Ok(Plant::NoRewindStartCheck),
         _ => Err(UsageError::Value(
             "--plant".into(),
             "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, punch-first, \
-             promote-map-first, hydrate-evicts or hydrate-overwrites",
+             promote-map-first, hydrate-evicts, hydrate-overwrites, discard-keeps-on-write, \
+             give-no-mask, d-not-cleared-at-let-go, d-by-c-summary, rewind-keeps-d, \
+             rewind-not-whole or no-rewind-start-check",
         )),
     }
 }
@@ -2366,6 +2448,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .transpose()?,
                     plants: plants(&given)?,
                     kill_at_promote: kill_at_promote(&given)?,
+                    kill_at_freeze: kill_at_freeze(&given)?,
                 },
             }))
         }
@@ -2515,8 +2598,8 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 .map(|name| {
                     skyzfs_local::inplace::demote::Plant::named(name).ok_or(UsageError::Value(
                         "--plant".into(),
-                        "expected demote-switch-first, demote-block-absent or \
-                         demote-named-taken",
+                        "expected demote-switch-first, demote-block-absent, \
+                         demote-named-taken or demote-unnamed",
                     ))
                 })
                 .collect::<Result<Vec<_>, _>>()?;

@@ -216,8 +216,8 @@ use skyzfs_ublk::pump::{Pump, Stopped, STOP_LOOK};
 use skyzfs_ublk::records::{self, Files};
 use skyzfs_ublk::status::{
     self, Board, CacheShown, ChannelShown, ChannelStateShown, CutHolesShown, CutStateShown,
-    HeaderSyncShown, HeldShown, HoldShown, HolesShown, HydrateShown, IntentShown, Pace, Status,
-    StoreShown, ZeroesShown,
+    DiscardsShown, HeaderSyncShown, HeldShown, HoldShown, HolesShown, HydrateShown, IntentShown,
+    Pace, Status, StoreShown, ZeroesShown,
 };
 use skyzfs_ublk::volume::StoreVolume;
 use skyzfs_ublk_sys::control::{block_device, Kernel};
@@ -637,6 +637,17 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
             cache_shown_of(store.cache_figures(), store.space_figures()),
             store.hydrate_figures(),
         )),
+        discards: Some(discards_shown(store.discard_figures())),
+    }
+}
+
+/// The store's discards as the status file shows them (M4.2, version
+/// 30).
+fn discards_shown(figures: skyzfs_local::inplace::DiscardFigures) -> DiscardsShown {
+    DiscardsShown {
+        ops: figures.ops,
+        blocks: figures.blocks,
+        start_whole: figures.start_whole,
     }
 }
 
@@ -1215,7 +1226,18 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
     // free-space and ENOSPC holds too, which any volume takes.
     // The plant of the uploader's start check is a `cache` volume's
     // too, with a bound or without.
+    // Discard tracking's (M4.2) are a `complete` volume's: a `cache`
+    // volume notes no discard.
     let plants = &serve.hooks.plants;
+    let discard_plant = plants
+        .iter()
+        .find(|plant| plant.discard())
+        .map(|plant| plant.name());
+    let plants: Vec<crate::cli::Plant> = plants
+        .iter()
+        .copied()
+        .filter(|plant| !plant.discard())
+        .collect();
     let cache_plant = plants
         .iter()
         .map(|plant| plant.name())
@@ -1264,6 +1286,20 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
             ));
         }
         return Ok(None);
+    }
+    if let Some(name) = discard_plant {
+        return Err(format!(
+            "{} is a cache volume, which notes no discard (M4.2): --plant {name} is a \
+             complete volume's",
+            serve.dir.display()
+        ));
+    }
+    if serve.hooks.kill_at_freeze {
+        return Err(format!(
+            "{} is a cache volume, which notes no discard (M4.2): --kill-at-freeze is a \
+             complete volume's",
+            serve.dir.display()
+        ));
     }
     if start_plant && serve.serve_without_upload {
         return Err(format!(
@@ -1681,6 +1717,18 @@ fn run(serve: &Serve) -> Result<Exit, String> {
     if let Some(fetcher) = fetch.take() {
         ready.store.serve_cache(Box::new(fetcher), boot);
     }
+    // The start's own plant (`--plant no-rewind-start-check`, M4.2), which
+    // must be in before the start's rewind check.
+    #[cfg(feature = "test-hooks")]
+    if serve
+        .hooks
+        .plants
+        .contains(&crate::cli::Plant::NoRewindStartCheck)
+    {
+        ready
+            .store
+            .plant_at_start(skyzfs_local::inplace::Plant::NoRewindStartCheck);
+    }
     let waker = Waker::new({
         let wake = wake.clone();
         move || wake.wake()
@@ -1815,6 +1863,8 @@ fn run(serve: &Serve) -> Result<Exit, String> {
         kill_at_evict(&mut served, serve, crate::kill::evict_sigkill());
         // The kill point of the promotion (`--kill-at-promote`).
         kill_at_promote(&mut served, serve, crate::kill::promote_sigkill());
+        // The kill point of a rewind's trigger (`--kill-at-freeze`).
+        kill_at_freeze(&mut served, serve, crate::kill::freeze_sigkill())?;
         // The rule broken on purpose (`--plant`).
         plant(&mut served, serve)?;
         served
@@ -2470,6 +2520,31 @@ fn kill_at_promote<D: skyzfs_local::io::Dir>(
     }
 }
 
+/// The test build's kill point where the trigger of a cut that follows
+/// a rewind fires, before its whole mark and the cut's freeze are
+/// stored, as `--kill-at-freeze mark` asks, if it does (M4.2): the
+/// store calls `die` the first time the trigger fires. `run` arms it here with
+/// [`crate::kill::freeze_sigkill`]. Refused on a volume that holds no
+/// cuts, where no trigger fires.
+#[cfg(feature = "test-hooks")]
+fn kill_at_freeze<D: skyzfs_local::io::Dir>(
+    served: &mut skyzfs_local::inplace::InPlace<D>,
+    serve: &Serve,
+    die: skyzfs_local::inplace::FreezeDie,
+) -> Result<(), String> {
+    if !serve.hooks.kill_at_freeze {
+        return Ok(());
+    }
+    if served.cut_state_id().is_none() {
+        return Err(format!(
+            "{} holds no cuts: --kill-at-freeze would never be reached",
+            serve.dir.display()
+        ));
+    }
+    served.kill_at_freeze_mark(die);
+    Ok(())
+}
+
 /// The test build's plants, as each `--plant NAME` asks, if any does:
 /// the store breaks each rule of the holds or of eviction named on
 /// purpose, from the start of serving (`skyzfs_local::inplace`'s
@@ -2486,8 +2561,25 @@ fn plant<D: skyzfs_local::io::Dir>(
 ) -> Result<(), String> {
     use skyzfs_local::inplace::Plant;
     let mut store = Vec::new();
-    for name in serve.hooks.plants.iter().map(|plant| plant.name()) {
-        if name == crate::cli::Plant::NoStartCheck.name() {
+    for given in &serve.hooks.plants {
+        let name = given.name();
+        if *given == crate::cli::Plant::NoStartCheck {
+            continue;
+        }
+        // Discard tracking's (M4.2) need a cut state: a volume that holds
+        // cuts (`--hold-cuts`, or one that uploads).
+        if given.discard() && served.cut_state_id().is_none() {
+            return Err(format!(
+                "{} holds no cuts: --plant {name} would change nothing",
+                serve.dir.display()
+            ));
+        }
+        // The start's own was planted before the start.
+        if *given == crate::cli::Plant::NoRewindStartCheck {
+            crate::to_stderr(&format!(
+                "skyzfsd: test hook --plant {name}: planted, the store breaks this rule on \
+                 purpose\n"
+            ));
             continue;
         }
         let Some(plant) = Plant::named(name) else {

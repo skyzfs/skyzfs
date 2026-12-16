@@ -878,6 +878,12 @@ impl<Z: Zfs, D: Daemon, K: Keep, C: Clock> Agent<Z, D, K, C> {
         self.scrub_every
     }
 
+    /// Whether the pool's `autotrim` is on ([`Zfs::autotrim`]; M4.2).
+    pub fn autotrim(&mut self) -> Result<bool, ZfsError> {
+        let pool = self.pool.clone();
+        self.zfs.autotrim(&pool)
+    }
+
     /// The volume's id.
     pub fn volume(&self) -> [u8; 16] {
         self.volume

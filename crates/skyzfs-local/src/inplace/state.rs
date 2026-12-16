@@ -17,12 +17,15 @@
 //!   number, its `lo`, its map, its group and root block pointer and
 //!   whether it opens as itself) is written into a free slot before that
 //!   store, and is a cut only once the count reaches its number.
-//! - **A discard is not noted** (coding's reading, M2.2, put to the
-//!   lead with the layout): it changes no content in the store (design
-//!   §5.1), so a cut holds the block's content as it was, which the
-//!   discard rule allows, and nothing is copied for it. Holes in cuts
-//!   come with discard tracking (M4). A noted discard would need either
-//!   a copy before it or one more bit a block.
+//! - **A discard is noted in a plane of its own** (M4.2,
+//!   `state/discard.rs`): a discard bit `D` a block in each map, in
+//!   memory only, beside the changed bit `C` of the region. It changes
+//!   no content in the store (design §5.1) and sets no `C`, so it makes
+//!   no copy; a write or a write-zeroes clears it. A cut reads a block
+//!   whose `D` its map holds as zeros ([`Read::Zero`]), and its upload
+//!   carries it as a hole. Copies stay decided by `C` alone, so a
+//!   restart, which forgets every `D`, leaves each held cut reading the
+//!   content it held: a crash may forget a discard (design §4.1).
 //! - **Each held cut's `lo`**: its map is the changes in the epochs
 //!   `(lo, number]`. The `lo` says from which epoch a block's content
 //!   in the cut can date, and so which copies the cut reads.
@@ -200,7 +203,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use skyzfs_blk::BLOCK_SIZE;
 use skyzfs_uberblock::{State, ROOT_WORDS};
 
-use super::Mutants;
+use super::{MoreMutants, Mutants};
 use maps::Maps;
 
 /// Where the state lives: words that a death leaves as the last store
@@ -860,6 +863,16 @@ pub struct Slice {
     pub zeroes: Vec<(u64, u64)>,
     /// The block to go on from; `None` once the cut is read to its end.
     pub next: Option<u64>,
+    /// Runs of blocks, as `(first, count)`, that the cut holds as
+    /// discarded (M4.2): they read as zeros, and the upload carries them
+    /// as holes, apart from `zeroes`; none of them is in `blocks` or in
+    /// `zeroes`.
+    pub discards: Vec<(u64, u64)>,
+    /// Of the blocks of `discards`, those the cut's map holds as changed
+    /// too (`C` and `D`: written, then discarded, in its epochs), or all
+    /// of them in a cut that counts every block: a read saved. The rest
+    /// (`D` and not `C`) are holes over content committed before.
+    pub discard_saved: u64,
 }
 
 /// The most runs of zeros a slice names: a slice is small whatever the
@@ -954,6 +967,15 @@ pub struct CutState<R: Region> {
     /// it on every state of a `cache` volume, begun or taken up, since a
     /// volume is `cache` or not for good.
     present_only: bool,
+    /// The discard plane (M4.2, `state/discard.rs`): a discard bit a
+    /// block in each map, laid out as the maps are, in memory only.
+    /// `None` until the first discard, and after a rewind: no bit.
+    discards: Option<discard::Plane>,
+    /// The plane's layout: the maps', from word 0.
+    dmaps: Maps,
+    /// The defects of discard tracking (`MoreMutants`), planted after
+    /// the state is had ([`CutState::plant_more`]).
+    more: MoreMutants,
 }
 
 impl<R: Region> std::fmt::Debug for CutState<R> {
@@ -1311,6 +1333,9 @@ impl<R: Region> CutState<R> {
             volatile: BTreeMap::new(),
             replaced: 0,
             present_only: false,
+            discards: None,
+            dmaps: Maps::new(0, blocks, Mutants::default()),
+            more: MoreMutants::default(),
         }
     }
 
@@ -1683,10 +1708,17 @@ impl<R: Region> CutState<R> {
         (0..MAPS).find(|&map| !owned[map])
     }
 
-    /// Clear map `map` if nothing names it any more.
+    /// Clear map `map` if nothing names it any more: its discard bits
+    /// too, so that a map the next freeze takes as the clean open map
+    /// carries none (M4.2, hazard H). They are cleared first, while the
+    /// changed blocks' summary still names its words (which only the
+    /// defect `D_BY_C_SUMMARY` walks).
     fn let_go(&mut self, map: usize) {
-        if map < MAPS && !self.mutants.has(Mutants::MAP_NOT_CLEARED) && !self.owned()[map] {
-            self.maps.clear(&mut self.region, map);
+        if map < MAPS && !self.owned()[map] {
+            self.let_go_discards(map);
+            if !self.mutants.has(Mutants::MAP_NOT_CLEARED) {
+                self.maps.clear(&mut self.region, map);
+            }
         }
     }
 
@@ -1741,6 +1773,9 @@ impl<R: Region> CutState<R> {
             } else {
                 (parts.first, also)
             };
+            // The discard bits first, by role, while `first`'s changed
+            // blocks are as they were before the move (M4.2).
+            self.take_discards(parts.first, also, small, large);
             self.maps.move_into(&mut self.region, small, large);
             large
         };
@@ -1856,6 +1891,10 @@ impl<R: Region> CutState<R> {
         self.put_state(base + 4, state);
         if !self.mutants.has(Mutants::FREEZE_SPLIT) {
             self.store(at::COUNT, next);
+        }
+        if self.more.has(MoreMutants::DISCARD_NOT_FROZEN) {
+            // The defect: the open map's discards go to the next cut.
+            self.move_discards(open, clean);
         }
         self.put_newest(state, itself);
         if self.mark().as_ref() == Some(state) {
@@ -2002,6 +2041,14 @@ impl<R: Region> CutState<R> {
                 Some(number) => abandoned.push(number),
                 None => break,
             }
+        }
+        // Every discard bit goes (M4.2): the next cut counts the whole
+        // volume (or every present block) and carries content, also for
+        // a block trimmed before a rewind that the rewound pool needs.
+        // The plane is in memory, so where this falls among the stores
+        // changes nothing a death leaves.
+        if !self.more.has(MoreMutants::REWIND_KEEPS_D) {
+            self.clear_discards();
         }
         if self.held().is_empty() {
             let open = self.open().first;
@@ -2334,11 +2381,20 @@ impl<R: Region> CutState<R> {
     /// error only with the defect that fails the change instead.
     pub fn change(&mut self, first: u64, count: u64, io: &mut dyn Copier) -> io::Result<()> {
         let end = first.saturating_add(count).min(self.blocks);
+        // A write wins over a discard before it in the open epoch: its
+        // blocks' discard bits go before the write begins (M4.2), and
+        // again once each run is recorded, since a cut abandoned at the
+        // bound in the run's plan gives its own to the open map before
+        // the run's changed blocks are noted there (the heir's mask then
+        // does not yet hold them).
+        self.clear_written(first, end);
         let mut from = first;
         while from < end {
             let plan = self.plan(from, end.min(from.saturating_add(RUN_BLOCKS)));
             let made = plan.copy(io);
+            let run = from;
             from = self.record_plan(plan, made)?;
+            self.clear_written(run, from.min(end));
         }
         Ok(())
     }
@@ -2379,6 +2435,12 @@ impl<R: Region> CutState<R> {
                     .iter()
                     .any(|(_, record)| record.hi == plan.epoch);
             if done || self.wanted(&holds, block).is_none() {
+                continue;
+            }
+            if self.more.has(MoreMutants::DISCARD_COPY_SKIPPED)
+                && holds.iter().any(|h| self.discarded_in(h.parts, block))
+            {
+                // The defect: no copy for a block a held cut discarded.
                 continue;
             }
             if self.copied() + BLOCK_SIZE > self.bound() {
@@ -2528,6 +2590,10 @@ impl<R: Region> CutState<R> {
         let holds = self.holds();
         let at = holds.iter().position(|h| h.cut.number == number)?;
         let cut = holds[at];
+        // Discarded in the cut's epochs and not written after (M4.2).
+        if self.discarded_in(cut.parts, block) {
+            return Some(Read::Zero);
+        }
         if !self.in_parts(cut.parts, block) {
             if !self.counts_every_block(&cut.cut) {
                 return Some(Read::Unchanged);
@@ -2564,7 +2630,9 @@ impl<R: Region> CutState<R> {
     /// the map after them (`None`: the map ends with them); `None` if no
     /// such cut is held. The map of the cut being uploaded does not
     /// change while it is held, since it is the oldest: no cut gives it
-    /// a map (M2.4 reads it so, a slice at a time).
+    /// a map (M2.4 reads it so, a slice at a time). The map here is what
+    /// the upload carries: the blocks changed in the cut's epochs and
+    /// those it holds as discarded (`C` union `D`, M4.2).
     pub fn map_from(
         &self,
         number: u64,
@@ -2580,7 +2648,8 @@ impl<R: Region> CutState<R> {
         let maps: Vec<usize> = std::iter::once(cut.parts.first)
             .chain(cut.parts.also)
             .collect();
-        Some(self.maps.blocks_from(&self.region, &maps, from, limit))
+        let changed = self.maps.blocks_from(&self.region, &maps, from, limit);
+        Some(self.with_discarded(&maps, changed, from, limit))
     }
 
     /// A slice of held cut `number` from block `from` on: the blocks to
@@ -2595,15 +2664,25 @@ impl<R: Region> CutState<R> {
     /// a cut reads by it. A slice reads the cut's map and the hole set
     /// over its own blocks and a stretch more, so the slices of a cut
     /// read them once over (F4 of the review of #125).
+    ///
+    /// The blocks the cut holds as discarded (M4.2) are taken out of
+    /// those to read and named as runs of their own
+    /// ([`Slice::discards`]); each counts in `limit` as a block read
+    /// would.
     pub fn slice_from(&self, number: u64, from: u64, limit: usize) -> Option<Slice> {
         let cut = self.hold(number)?;
         if !self.hole_reader(&cut) {
             let (blocks, next) = self.map_from(number, from, limit)?;
-            return Some(Slice {
-                blocks,
-                zeroes: Vec::new(),
+            let mut slice = Slice {
                 next,
-            });
+                ..Slice::default()
+            };
+            for block in blocks {
+                if !self.take_discarded(&cut, block, &mut slice) {
+                    slice.blocks.push(block);
+                }
+            }
+            return Some(slice);
         }
         let maps: Vec<usize> = std::iter::once(cut.parts.first)
             .chain(cut.parts.also)
@@ -2615,6 +2694,10 @@ impl<R: Region> CutState<R> {
             && slice.blocks.len() < limit
             && slice.zeroes.len() < SLICE_ZERO_RUNS
         {
+            if self.take_discarded(&cut, block, &mut slice) {
+                block += 1;
+                continue;
+            }
             if !self.hole_of(&cut.cut, block) || self.in_parts(cut.parts, block) {
                 slice.blocks.push(block);
                 block += 1;
@@ -2649,6 +2732,7 @@ impl<R: Region> CutState<R> {
     }
 }
 
+mod discard;
 mod maps;
 
 #[cfg(test)]

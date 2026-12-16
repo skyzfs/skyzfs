@@ -1047,10 +1047,24 @@ impl<D: Dir> Opened<D> {
     }
 
     /// Plant `mutants` of [`super::MoreMutants`] for the start, for the
-    /// tests.
+    /// tests. The store keeps them ([`InPlace::plant_more`] replaces
+    /// them).
     #[cfg(test)]
     pub(crate) fn plant_more(&mut self, mutants: u32) {
         self.more = super::MoreMutants(mutants);
+    }
+
+    /// Plant `plant` for the start, before it (the test build's `serve
+    /// --plant no-rewind-start-check`, M4.2): its rule is the start's.
+    /// False, and nothing planted, for a plant that is not the start's
+    /// ([`super::Plant::at_start`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn plant_at_start(&mut self, plant: super::Plant) -> bool {
+        if !plant.at_start() {
+            return false;
+        }
+        self.more.0 |= plant.bits().3;
+        true
     }
 
     /// The second phase: sync the home image, drop the kernel's cache of
@@ -1132,6 +1146,7 @@ impl<D: Dir> Opened<D> {
                     taken_over: self.taken_over,
                 }),
                 cache,
+                more: self.more,
             },
             waker.map(Waker::into_call),
             mutants,

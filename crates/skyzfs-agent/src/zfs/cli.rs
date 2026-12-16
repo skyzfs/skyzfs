@@ -1787,6 +1787,21 @@ impl<H: Host> Zfs for ZfsCli<H> {
         Ok(self.status(pool, false)?.scrubbing)
     }
 
+    /// `zpool get -H -p -o value autotrim POOL`: `on` or `off`, any other
+    /// value an error.
+    fn autotrim(&mut self, pool: &str) -> Result<bool, ZfsError> {
+        let args = ["get", "-H", "-p", "-o", "value", "autotrim", pool];
+        let out = self.zpool(&args, self.read_limit(), pool)?;
+        match out.strip_suffix('\n').unwrap_or(&out) {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            other => Err(ZfsError::Other(format!(
+                "{}: `{other}` is neither on nor off",
+                command("zpool", &args)
+            ))),
+        }
+    }
+
     /// `zfs get -H -p -s local -o value NAME POOL`: nothing where the
     /// property is not set locally on the pool's root.
     fn local(&mut self, pool: &str, name: &str) -> Result<Option<String>, ZfsError> {

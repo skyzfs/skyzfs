@@ -56,6 +56,31 @@
 //!
 //! They are in [`Plant::HYDRATION`], apart from [`Plant::ALL`].
 //!
+//! Seven more break a rule of discard tracking (M4.2,
+//! `state/discard.rs`), each on a `complete` volume (a `cache` volume
+//! notes no discard, and they would change nothing there):
+//!
+//! - `discard-keeps-on-write`: a write or a write-zeroes does not clear
+//!   its blocks' discard bits: a cut carries zeros for data written
+//!   after a discard (`MoreMutants::DISCARD_KEEPS_ON_WRITE`).
+//! - `give-no-mask`: a heir takes a donor's discard bits whole, not
+//!   masked by its own changed blocks (`MoreMutants::GIVE_NO_MASK`).
+//! - `d-not-cleared-at-let-go`: a map let go keeps its discard bits,
+//!   and the next freeze's open map carries them
+//!   (`MoreMutants::D_NOT_CLEARED_AT_LET_GO`).
+//! - `d-by-c-summary`: the plane's clearing and moving walk the changed
+//!   blocks' summary (`MoreMutants::D_BY_C_SUMMARY`).
+//! - `rewind-keeps-d`: a rewind keeps every discard bit
+//!   (`MoreMutants::REWIND_KEEPS_D`).
+//! - `rewind-not-whole`: a rewind clears the discard bits and marks
+//!   nothing whole (`MoreMutants::REWIND_NOT_WHOLE`).
+//! - `no-rewind-start-check`: the start does not check whether its
+//!   newest cut follows a rewind (`MoreMutants::NO_REWIND_START_CHECK`).
+//!   The start's: planted before it (`Opened::plant_at_start`),
+//!   and refused by [`InPlace::plant`], which comes after.
+//!
+//! They are in [`Plant::DISCARD`].
+//!
 //! Each plant sets bits of its own, so that plants compose: `serve
 //! --plant` may be given more than once, and each plant then does what
 //! it does alone (`tests/evict.rs`, `the_plants_*_compose`). `skyzfsd`
@@ -67,7 +92,7 @@ use std::time::{Duration, Instant};
 
 use super::evict::EvictMutants;
 use super::hydrate::HydrateMutants;
-use super::{InPlace, Mutants};
+use super::{InPlace, MoreMutants, Mutants};
 use crate::io::Dir;
 
 /// How long the plant `no-wake`'s timer waits after an
@@ -95,6 +120,21 @@ pub enum Plant {
     HydrateEvicts,
     /// `hydrate-overwrites`: the walk's fill goes over a newer write.
     HydrateOverwrites,
+    /// `discard-keeps-on-write`: a write does not clear a discard.
+    DiscardKeepsOnWrite,
+    /// `give-no-mask`: a heir takes a donor's discards whole.
+    GiveNoMask,
+    /// `d-not-cleared-at-let-go`: a map let go keeps its discards.
+    DNotClearedAtLetGo,
+    /// `d-by-c-summary`: the discards walked by the changed blocks'
+    /// summary.
+    DByCSummary,
+    /// `rewind-keeps-d`: a rewind keeps the discards.
+    RewindKeepsD,
+    /// `rewind-not-whole`: a rewind marks nothing whole.
+    RewindNotWhole,
+    /// `no-rewind-start-check`: no rewind check at the start.
+    NoRewindStartCheck,
 }
 
 impl Plant {
@@ -115,6 +155,18 @@ impl Plant {
         Plant::HydrateOverwrites,
     ];
 
+    /// The plants of discard tracking (M4.2), in the order `serve
+    /// --plant` names them.
+    pub const DISCARD: [Plant; 7] = [
+        Plant::DiscardKeepsOnWrite,
+        Plant::GiveNoMask,
+        Plant::DNotClearedAtLetGo,
+        Plant::DByCSummary,
+        Plant::RewindKeepsD,
+        Plant::RewindNotWhole,
+        Plant::NoRewindStartCheck,
+    ];
+
     /// The plant's name, as `serve --plant` takes it.
     pub fn name(self) -> &'static str {
         match self {
@@ -126,6 +178,13 @@ impl Plant {
             Plant::PromoteMapFirst => "promote-map-first",
             Plant::HydrateEvicts => "hydrate-evicts",
             Plant::HydrateOverwrites => "hydrate-overwrites",
+            Plant::DiscardKeepsOnWrite => "discard-keeps-on-write",
+            Plant::GiveNoMask => "give-no-mask",
+            Plant::DNotClearedAtLetGo => "d-not-cleared-at-let-go",
+            Plant::DByCSummary => "d-by-c-summary",
+            Plant::RewindKeepsD => "rewind-keeps-d",
+            Plant::RewindNotWhole => "rewind-not-whole",
+            Plant::NoRewindStartCheck => "no-rewind-start-check",
         }
     }
 
@@ -134,13 +193,27 @@ impl Plant {
         Plant::ALL
             .into_iter()
             .chain(Plant::HYDRATION)
+            .chain(Plant::DISCARD)
             .find(|plant| plant.name() == name)
     }
 
     /// Whether the plant changes only a `cache` volume: it has nothing
     /// to change on a `complete` one.
     pub fn cache_only(self) -> bool {
-        !matches!(self, Plant::HoldError | Plant::NoWake)
+        !matches!(self, Plant::HoldError | Plant::NoWake) && !self.discard()
+    }
+
+    /// Whether the plant is one of discard tracking's
+    /// ([`Plant::DISCARD`]): it changes only a `complete` volume that
+    /// holds cuts.
+    pub fn discard(self) -> bool {
+        Plant::DISCARD.contains(&self)
+    }
+
+    /// Whether the plant's rule is the start's: it is planted before the
+    /// start (`Opened::plant_at_start`).
+    pub fn at_start(self) -> bool {
+        self == Plant::NoRewindStartCheck
     }
 
     /// Whether the plant is one of hydration's ([`Plant::HYDRATION`]):
@@ -149,17 +222,25 @@ impl Plant {
         Plant::HYDRATION.contains(&self)
     }
 
-    /// Its bits: the store's defects, eviction's and hydration's.
-    pub(crate) fn bits(self) -> (u128, u64, u32) {
+    /// Its bits: the store's defects, eviction's, hydration's, and the
+    /// more of [`MoreMutants`] (discard tracking's).
+    pub(crate) fn bits(self) -> (u128, u64, u32, u32) {
         match self {
-            Plant::HoldError => (Mutants::HOLD_FAILS, 0, 0),
-            Plant::NoFallback => (0, EvictMutants::NO_FALLBACK, 0),
-            Plant::NoEvict => (0, EvictMutants::NO_PASS, 0),
-            Plant::NoWake => (Mutants::HELD_WOKEN_BY_TIMER_ONLY, 0, 0),
-            Plant::PunchFirst => (0, EvictMutants::PUNCH_BEFORE_PAGES, 0),
-            Plant::PromoteMapFirst => (0, 0, HydrateMutants::MAP_REMOVED_FIRST),
-            Plant::HydrateEvicts => (0, 0, HydrateMutants::EVICTS),
-            Plant::HydrateOverwrites => (0, 0, HydrateMutants::OVERWRITES),
+            Plant::HoldError => (Mutants::HOLD_FAILS, 0, 0, 0),
+            Plant::NoFallback => (0, EvictMutants::NO_FALLBACK, 0, 0),
+            Plant::NoEvict => (0, EvictMutants::NO_PASS, 0, 0),
+            Plant::NoWake => (Mutants::HELD_WOKEN_BY_TIMER_ONLY, 0, 0, 0),
+            Plant::PunchFirst => (0, EvictMutants::PUNCH_BEFORE_PAGES, 0, 0),
+            Plant::PromoteMapFirst => (0, 0, HydrateMutants::MAP_REMOVED_FIRST, 0),
+            Plant::HydrateEvicts => (0, 0, HydrateMutants::EVICTS, 0),
+            Plant::HydrateOverwrites => (0, 0, HydrateMutants::OVERWRITES, 0),
+            Plant::DiscardKeepsOnWrite => (0, 0, 0, MoreMutants::DISCARD_KEEPS_ON_WRITE),
+            Plant::GiveNoMask => (0, 0, 0, MoreMutants::GIVE_NO_MASK),
+            Plant::DNotClearedAtLetGo => (0, 0, 0, MoreMutants::D_NOT_CLEARED_AT_LET_GO),
+            Plant::DByCSummary => (0, 0, 0, MoreMutants::D_BY_C_SUMMARY),
+            Plant::RewindKeepsD => (0, 0, 0, MoreMutants::REWIND_KEEPS_D),
+            Plant::RewindNotWhole => (0, 0, 0, MoreMutants::REWIND_NOT_WHOLE),
+            Plant::NoRewindStartCheck => (0, 0, 0, MoreMutants::NO_REWIND_START_CHECK),
         }
     }
 }
@@ -167,9 +248,18 @@ impl Plant {
 impl<D: Dir> InPlace<D> {
     /// Plant `plant` (`serve --plant NAME`), from now on until the store
     /// is dropped: see the documentation of `inplace/plant.rs`. False, and nothing planted, where it would
-    /// change nothing: a plant of a `cache` volume on a `complete` one.
+    /// change nothing: a plant of a `cache` volume on a `complete` one,
+    /// one of discard tracking's on a volume that notes no discard (a
+    /// `cache` one, or one that holds no cuts), and the start's
+    /// (`no-rewind-start-check`), which comes too late here.
     pub fn plant(&mut self, plant: Plant) -> bool {
-        let (store, eviction, hydration) = plant.bits();
+        let (store, eviction, hydration, more) = plant.bits();
+        if plant.at_start() {
+            return false;
+        }
+        if plant.discard() && (!self.discards_on || self.state.is_none()) {
+            return false;
+        }
         if eviction != 0 || hydration != 0 {
             let Some(cache) = &mut self.cache else {
                 return false;
@@ -178,6 +268,12 @@ impl<D: Dir> InPlace<D> {
         }
         self.hydrate.mutants.0 |= hydration;
         self.mutants.0 |= store;
+        if more != 0 {
+            self.more.0 |= more;
+            if let Some(state) = &mut self.state {
+                state.plant_more(self.more);
+            }
+        }
         true
     }
 
@@ -201,7 +297,7 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// The plants planted, in [`Plant::ALL`]'s order, then
-    /// [`Plant::HYDRATION`]'s.
+    /// [`Plant::HYDRATION`]'s, then [`Plant::DISCARD`]'s.
     pub fn planted(&self) -> Vec<Plant> {
         let eviction = self
             .cache
@@ -211,11 +307,13 @@ impl<D: Dir> InPlace<D> {
         Plant::ALL
             .into_iter()
             .chain(Plant::HYDRATION)
+            .chain(Plant::DISCARD)
             .filter(|plant| {
-                let (store, evict, hydrate) = plant.bits();
+                let (store, evict, hydrate, more) = plant.bits();
                 (store != 0 && self.mutants.has(store))
                     || (evict != 0 && eviction.has(evict))
                     || (hydrate != 0 && hydration.has(hydrate))
+                    || (more != 0 && self.more.has(more))
             })
             .collect()
     }

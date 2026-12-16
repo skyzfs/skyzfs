@@ -1101,6 +1101,8 @@ impl Store for Recording {
             zeroes: Vec::new(),
             next: Some(from + 1),
             copied: true,
+            discards: vec![(from + 1, 2)],
+            discard_saved: 1,
         })
     }
 
@@ -1202,6 +1204,8 @@ async fn every_call_through_the_desk_reaches_its_method_of_the_store() {
             zeroes: Vec::new(),
             next: Some(12),
             copied: true,
+            discards: vec![(12, 2)],
+            discard_saved: 1,
         }
     );
     assert_eq!(
