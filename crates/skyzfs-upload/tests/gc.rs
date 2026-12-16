@@ -969,6 +969,114 @@ async fn reader_stops(seed: u64, plant: u32) -> bool {
     past_deadline
 }
 
+/// A renewal whose listing of the refs object fails returns the error
+/// and writes no row: as first built it wrote an expiry counted from the
+/// epoch (already past), so a sweep before the next renewal ignored a pin
+/// whose reader still held a valid deadline (non-blocking 1 of the review
+/// of #313).
+#[tokio::test]
+async fn a_renewal_whose_listing_fails_writes_no_expired_row() {
+    let mut fx = Fixture::new(433).await;
+    let store = fx.start();
+    let mut up = fx.driver(store, 8);
+    cut(&mut fx, &mut up, 10, 0x10, 7);
+    cuts_only(&mut up).await;
+    let head = fx.uploaded().await.head;
+    let seen = fx.row_bytes().await;
+    let refs: PinRefs = Arc::new(ObjectRefStore::new(fx.store.clone()));
+    // The pin's own store, for its listings only, failed on purpose.
+    let listing = skynbd_store::FaultStore::new(fx.store.clone());
+    let mut pin = ReaderPin::take(
+        listing.clone(),
+        Arc::clone(&refs),
+        fx.vol,
+        "reader-1",
+        vec![head],
+        (ROW_KEY, seen),
+        Duration::from_secs(30),
+        GcPlants::default(),
+    )
+    .await
+    .expect("the pin");
+    let expiry = |refs: PinRefs, vol: VolumeId| async move {
+        refs.meta_get(vol, &reader_key("reader-1"))
+            .await
+            .expect("the row")
+            .and_then(|bytes| ReaderRow::decode(&bytes))
+            .expect("a reader's row")
+            .expires_ms
+    };
+    let before = expiry(Arc::clone(&refs), fx.vol).await;
+    listing.arm(FaultOp::Any, "refs", 0).await;
+    assert!(
+        matches!(pin.renew().await, Err(PinError::Store(_))),
+        "the listing's failure is the renewal's"
+    );
+    listing.disarm().await;
+    assert!(
+        expiry(Arc::clone(&refs), fx.vol).await >= before,
+        "no expiry below the row's"
+    );
+}
+
+/// The sweep's owner removes reader rows expired past the margin, so that
+/// a reader killed mid-read does not leave its row for good (nor block
+/// `delete --clone`); a row not expired, or within the margin, stays
+/// (non-blocking 2 of the review of #313).
+#[tokio::test]
+async fn a_sweep_removes_reader_rows_expired_past_the_margin() {
+    let mut fx = Fixture::new(434).await;
+    let store = fx.start();
+    let mut up = fx.driver(store, 8);
+    cut(&mut fx, &mut up, 10, 0x10, 7);
+    cuts_only(&mut up).await;
+    let head = fx.uploaded().await.head;
+    let refs = ObjectRefStore::new(fx.store.inner().clone());
+    let row = |expires_ms| {
+        ReaderRow {
+            expires_ms,
+            commits: vec![head],
+        }
+        .encode()
+    };
+    refs.transact(
+        fx.vol,
+        vec![
+            RefOp::MetaPut {
+                key: reader_key("dead"),
+                value: row(1),
+            },
+            RefOp::MetaPut {
+                key: reader_key("live"),
+                value: row(u64::MAX / 2),
+            },
+        ],
+    )
+    .await
+    .expect("the rows");
+    touched(&fx).await;
+    let report = up
+        .sweep(&params(), &Open, 50, GcPlants::default())
+        .await
+        .expect("the sweep")
+        .expect("at rest");
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert_eq!(
+        refs.meta_get(fx.vol, &reader_key("dead"))
+            .await
+            .expect("the row"),
+        None,
+        "an expired reader's row removed"
+    );
+    assert!(
+        refs.meta_get(fx.vol, &reader_key("live"))
+            .await
+            .expect("the row")
+            .is_some(),
+        "a live reader's row kept"
+    );
+}
+
 // ------------------------------------------------------- the lease
 
 /// The refs object's clock, and the wall clock, apart from tokio's.
