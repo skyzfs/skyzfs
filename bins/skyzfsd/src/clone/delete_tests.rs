@@ -241,6 +241,8 @@ fn a_served_clone_is_deleted_and_its_name_cloned_again() {
             objects,
             pins: vec!["t".into()],
             stray: Vec::new(),
+            ages: Default::default(),
+            readers: Vec::new(),
         }
     );
     assert_eq!(
@@ -983,6 +985,8 @@ fn a_conflict_on_the_head_reads_the_row_again() {
                 objects,
                 pins: vec!["t".into()],
                 stray: Vec::new(),
+                ages: Default::default(),
+                readers: Vec::new(),
             },
             "{how:?}"
         );
@@ -1477,5 +1481,107 @@ fn a_cache_clones_base_pin_row_goes_with_its_head() {
     assert!(
         matches!(&refused, NotDeleted::Refused(why) if why.contains(&unknown)),
         "{refused:?}"
+    );
+}
+
+/// Put the reader pin row of `id`, expiring at `expires_ms` (the store's
+/// clock) and holding the snapshot's commit, on the clone `name`.
+fn reader_on(world: &World, name: &str, id: &str, expires_ms: u64) {
+    let outcome = block_on(world.refs().transact(
+        clone_remote(name).id,
+        vec![RefOp::MetaPut {
+            key: skyzfs_upload::gc::reader_key(id),
+            value: skyzfs_upload::gc::ReaderRow {
+                expires_ms,
+                commits: vec![world.commit],
+            }
+            .encode(),
+        }],
+    ))
+    .expect("the reader's row");
+    assert_eq!(outcome, TxnOutcome::Committed);
+}
+
+/// Non-blocking 2 of the delta review of #313: a reader pin row
+/// (`skyzfs/reader/<id>`) left on a clone by a reader killed mid-read no
+/// longer blocks `delete --clone` while sweeps are off (the default):
+/// once past its expiry and the margin on the store's clock (the refs
+/// object's last write), the delete sets it aside, by a compare of the
+/// row as read and its delete in one transaction, and goes on. A row not
+/// yet past its expiry, or past it but not past the margin, still
+/// refuses, with nothing deleted.
+#[test]
+fn an_expired_reader_pin_is_set_aside_and_a_live_one_refuses() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    let key = skyzfs_upload::gc::reader_key("nodeb-1");
+    for expires_ms in [now_ms() + 600_000, now_ms().saturating_sub(1_000)] {
+        reader_on(&world, "pg-clone", "nodeb-1", expires_ms);
+        let before = state(&world, "pg-clone");
+        let refused = deleted(&world, "pg-clone", "pg-data").expect_err("refused");
+        assert!(
+            matches!(&refused, NotDeleted::Refused(why) if why.contains(&key)
+                && why.contains("Nothing was deleted")),
+            "{refused:?}"
+        );
+        assert_eq!(state(&world, "pg-clone"), before, "nothing deleted");
+    }
+    let past = now_ms().saturating_sub(skyzfs_upload::gc::READER_MARGIN_MS + 60_000);
+    reader_on(&world, "pg-clone", "nodeb-1", past);
+    reader_on(&world, "pg-clone", "nodeb-2", 1);
+    let lease = state(&world, "pg-clone").lease;
+    let done = deleted(&world, "pg-clone", "pg-data").expect("deleted");
+    assert_eq!(done.readers, ["nodeb-1", "nodeb-2"], "{done:?}");
+    assert!(done.head && done.row, "{done:?}");
+    assert!(
+        done.said("pg-data").contains("nodeb-1"),
+        "{}",
+        done.said("pg-data")
+    );
+    assert_deleted(&world, "pg-clone", lease);
+}
+
+/// §6: another instance's base pin row left on a deleted clone is said by
+/// its holder and the age of its commit (the refs object's last write
+/// less the commit's listed time), or as gone where its commit is not
+/// there.
+#[test]
+fn another_instances_base_pin_row_is_said_with_its_age() {
+    let world = World::new();
+    world.clone("pg-clone", "t").expect("made");
+    served(&world, "pg-clone");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let vol = clone_remote("pg-clone").id;
+    let outcome = block_on(world.refs().transact(
+        vol,
+        vec![
+            RefOp::MetaPut {
+                key: skyzfs_upload::gc::basepin_key("node-b"),
+                value: skyzfs_upload::gc::encode_basepin(&world.commit),
+            },
+            RefOp::MetaPut {
+                key: skyzfs_upload::gc::basepin_key("node-gone"),
+                value: skyzfs_upload::gc::encode_basepin(&[9; 32]),
+            },
+        ],
+    ))
+    .expect("the rows");
+    assert_eq!(outcome, TxnOutcome::Committed);
+    let done = deleted(&world, "pg-clone", "pg-data").expect("deleted");
+    assert_eq!(done.stray, ["node-b", "node-gone"], "{done:?}");
+    let age = done
+        .ages
+        .get("node-b")
+        .copied()
+        .flatten()
+        .expect("node-b's commit has an age");
+    assert!(age >= 5, "the row written 5 ms after the commit: {age}");
+    assert_eq!(done.ages.get("node-gone"), Some(&None), "{done:?}");
+    let said = done.said("pg-data");
+    assert!(
+        said.contains(&format!("node-b (its commit {age} ms old)"))
+            && said.contains("node-gone (its commit gone)"),
+        "{said}"
     );
 }

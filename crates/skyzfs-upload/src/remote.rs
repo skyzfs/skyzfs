@@ -381,7 +381,7 @@ impl<S, R: RefStore> EngineRemote<S, R> {
             let Some(row) = crate::gc::ReaderRow::decode(&value) else {
                 continue;
             };
-            if reference <= row.expires_ms.saturating_add(roots.margin_ms) {
+            if !row.expired(reference, roots.margin_ms) {
                 continue;
             }
             let ops = vec![

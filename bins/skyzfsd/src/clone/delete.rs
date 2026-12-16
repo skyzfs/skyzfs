@@ -200,6 +200,17 @@ pub struct Deleted {
     /// delete's own (the instance that last held the clone's lease), and
     /// so not taken (B2 of the review of #313); stray, said (Q7).
     pub stray: Vec<String>,
+    /// For each of `stray`, the age of the commit its row names, ms: the
+    /// refs object's `LastModified` less the commit's listed time, both
+    /// of the store's clock; `None` where the commit is gone or listed
+    /// with no time (the design note's §6: "reported by name and age").
+    /// A name not here is said with no age.
+    pub ages: std::collections::BTreeMap<String, Option<u64>>,
+    /// The reader pins (`skyzfs/reader/<id>`, by id) set aside: past
+    /// their expiry and [`skyzfs_upload::gc::READER_MARGIN_MS`] on the
+    /// store's clock, so their readers read no more (non-blocking 2 of
+    /// the delta review of #313).
+    pub readers: Vec<String>,
 }
 
 impl Deleted {
@@ -208,6 +219,7 @@ impl Deleted {
     pub fn nothing(&self) -> bool {
         Deleted {
             stray: Vec::new(),
+            ages: Default::default(),
             ..self.clone()
         } == Deleted::default()
     }

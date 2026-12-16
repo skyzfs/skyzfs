@@ -3443,6 +3443,7 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
         objects: 12,
         pins: vec!["t".into(), "u".into()],
         stray: Vec::new(),
+        ..Deleted::default()
     };
     for (dir, answer, exit, out, err) in [
         (
@@ -3503,6 +3504,7 @@ fn delete_clone_says_what_it_deleted_and_exits_as_the_delete_answers() {
             objects: 12,
             pins: vec!["t".into(), "u".into()],
             stray: vec!["node-b".into()],
+            ..Deleted::default()
         })
     });
     assert!(

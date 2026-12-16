@@ -69,6 +69,13 @@ pub const READER_VERSION: u16 = 1;
 /// The most commits one reader's pin holds.
 pub const READER_COMMITS_MAX: usize = 8;
 
+/// The margin past a reader pin's expiry, ms of the store's clock, after
+/// which a command that runs no sweep (`skyzfsd delete --clone`) sets the
+/// row aside: a sweep's margin with the lease's default time to live
+/// (half of 30 s). A reader's deadline is never later than its expiry, so
+/// any margin is safe; this one matches the sweep's.
+pub const READER_MARGIN_MS: u64 = 15_000;
+
 /// The base pin row of the writer `instance` (the lease's holder that
 /// serves this copy of the volume), in the volume's own refs object: one
 /// per instance, so that another writer of the volume (a second `cache`
@@ -144,6 +151,14 @@ impl ReaderRow {
             expires_ms: u64::from_le_bytes(*expires),
             commits,
         })
+    }
+
+    /// Whether the pin is past its expiry and `margin_ms` at
+    /// `reference_ms`, a time of the store's clock (a sweep's reference,
+    /// the refs object's `LastModified`): its reader reads no more, and
+    /// the row keeps nothing.
+    pub fn expired(&self, reference_ms: u64, margin_ms: u64) -> bool {
+        reference_ms > self.expires_ms.saturating_add(margin_ms)
     }
 }
 
@@ -290,7 +305,7 @@ impl RootPolicy for Roots {
             if key.starts_with(READER_PREFIX) {
                 match ReaderRow::decode(value) {
                     Some(row) => {
-                        let expired = reference_ms > row.expires_ms.saturating_add(self.margin_ms)
+                        let expired = row.expired(reference_ms, self.margin_ms)
                             && !self.plants.has(GcPlants::READER_NEVER_EXPIRES);
                         if !expired {
                             set.commits.extend(row.commits);
@@ -392,7 +407,7 @@ pub struct ReaderPin<S, R> {
 
 /// The `LastModified` of exactly the volume's `refs` object, the store's
 /// clock.
-async fn refs_time<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<u64, PinError> {
+pub async fn refs_time<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<u64, PinError> {
     let key = refs_key(vol);
     let listed = store
         .list_with_mtime(&key)
