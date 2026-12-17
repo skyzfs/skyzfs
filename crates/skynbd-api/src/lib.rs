@@ -1473,8 +1473,14 @@ async fn run_fsck(
     // excluding; a GC-only gate would lift this — the fetch-outside-the-
     // lock follow-up to #97 noted on `Export::engine`.)
     let _guard = h.engine.read().await;
-    let report =
-        skynbd_engine::fsck_with(&h.store, &h.refs, h.vol_id, h.cfg.walk_concurrency).await?;
+    let report = skynbd_engine::fsck_with(
+        &h.store,
+        &h.refs,
+        h.vol_id,
+        &skynbd_engine::Encryption::Plain,
+        h.cfg.walk_concurrency,
+    )
+    .await?;
     Ok(Json(report))
 }
 

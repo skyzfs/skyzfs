@@ -128,7 +128,9 @@ async fn build(size: u64, ios: &[Io]) -> (Arc<MemoryStore>, VolumeId, Vec<Extent
         }
     }
     let hash = e.commit(CommitKind::Checkpoint).await.expect("commit");
-    let extents = commit_extents(&store, vol, &hash).await.expect("extents");
+    let extents = commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, &hash)
+        .await
+        .expect("extents");
     (store, vol, extents)
 }
 

@@ -92,7 +92,10 @@ async fn gc_sweeps_orphans_preserves_live() {
     assert_eq!(eng.gc().await.unwrap().swept_objects, 0);
 
     // fsck clean after GC (S8 postcondition).
-    assert!(fsck(&store, &refs, vol).await.unwrap().ok());
+    assert!(fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap()
+        .ok());
 }
 
 /// Deleting a snapshot releases exactly its private objects (S8 core).
@@ -116,7 +119,10 @@ async fn gc_after_snapshot_delete_reclaims() {
 
     // Head unaffected; volume healthy.
     assert_eq!(eng.read(0, 16384).await.unwrap(), pattern(16384, 2));
-    assert!(fsck(&store, &refs, vol).await.unwrap().ok());
+    assert!(fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap()
+        .ok());
 }
 
 #[tokio::test]
@@ -132,7 +138,10 @@ async fn fsck_detects_missing_objects() {
     let (store, refs, vol, mut eng) = fixture().await;
     eng.write(0, &pattern(4096, 1)).unwrap();
     eng.commit(CommitKind::Flush).await.unwrap();
-    assert!(fsck(&store, &refs, vol).await.unwrap().ok());
+    assert!(fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap()
+        .ok());
 
     // Break the closure: delete one *live* node object (GC first so no
     // unreferenced historical nodes remain to pick by accident).
@@ -142,7 +151,9 @@ async fn fsck_detects_missing_objects() {
     nodes.sort();
     store.delete(&nodes[0]).await.unwrap();
 
-    let report = fsck(&store, &refs, vol).await.unwrap();
+    let report = fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap();
     assert!(!report.ok());
     assert!(report.refs.iter().any(|(n, e)| n == "head" && e.is_some()));
 }

@@ -297,7 +297,15 @@ async fn the_walk_of_a_commits_extents_checks_what_it_reads() {
     let (mem, _refs, vol, first, second) = two_commits().await;
     let walk = |c: CommitHash| {
         let mem = Arc::clone(&mem);
-        async move { skynbd_engine::maintenance::commit_extents(&*mem, vol, &c).await }
+        async move {
+            skynbd_engine::maintenance::commit_extents(
+                &*mem,
+                vol,
+                &skynbd_engine::Encryption::Plain,
+                &c,
+            )
+            .await
+        }
     };
     walk(second).await.unwrap();
     let other = mem.get(&keys::commit(vol, &first), None).await.unwrap();
@@ -312,7 +320,15 @@ async fn the_walk_of_a_commits_extents_checks_what_it_reads() {
     let (mem, _refs, vol, first, second) = two_commits().await;
     let walk = |c: CommitHash| {
         let mem = Arc::clone(&mem);
-        async move { skynbd_engine::maintenance::commit_extents(&*mem, vol, &c).await }
+        async move {
+            skynbd_engine::maintenance::commit_extents(
+                &*mem,
+                vol,
+                &skynbd_engine::Encryption::Plain,
+                &c,
+            )
+            .await
+        }
     };
     let (old, new) = (
         index_of(Arc::clone(&mem), vol, first).await,
@@ -329,10 +345,25 @@ async fn the_walk_of_a_commits_extents_checks_what_it_reads() {
     );
     let other = mem.get(&keys::node(vol, &old), None).await.unwrap();
     mem.put(&keys::node(vol, &new), other).await.unwrap();
-    assert_refused(skynbd_engine::maintenance::commit_extents(&*mem, vol, &second).await);
+    assert_refused(
+        skynbd_engine::maintenance::commit_extents(
+            &*mem,
+            vol,
+            &skynbd_engine::Encryption::Plain,
+            &second,
+        )
+        .await,
+    );
 
     let (mem, _refs, vol, at, leaves) = wide_shard().await;
-    let walk = || skynbd_engine::maintenance::commit_extents(&*mem, vol, &at);
+    let walk = || {
+        skynbd_engine::maintenance::commit_extents(
+            &*mem,
+            vol,
+            &skynbd_engine::Encryption::Plain,
+            &at,
+        )
+    };
     assert_eq!(walk().await.unwrap().len() as u64, EXTENTS);
     let first = mem.get(&keys::node(vol, &leaves[0].1), None).await.unwrap();
     mem.put(&keys::node(vol, &leaves[1].1), first)

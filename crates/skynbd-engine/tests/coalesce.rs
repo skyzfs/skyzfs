@@ -60,7 +60,9 @@ async fn sequential_writes_fold_into_one_extent_and_read_back() {
     let hash = e.commit(CommitKind::Flush).await.expect("commit");
 
     // 64 IOs, one segment (4 MiB < the 8 MiB seal threshold), one extent.
-    let extents = commit_extents(&store, vol, &hash).await.expect("extents");
+    let extents = commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, &hash)
+        .await
+        .expect("extents");
     assert_eq!(extents.len(), 1, "expected one extent, got {extents:?}");
     assert_eq!(extents[0].lba_start, 0);
     assert_eq!(extents[0].len, n * IO);
@@ -110,7 +112,9 @@ async fn lba_adjacent_but_discontiguous_writes_do_not_merge() {
     e.write(0, &payload(0)).expect("write");
     let hash = e.commit(CommitKind::Flush).await.expect("commit");
 
-    let extents = commit_extents(&store, vol, &hash).await.expect("extents");
+    let extents = commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, &hash)
+        .await
+        .expect("extents");
     assert_eq!(extents.len(), 2, "reversed writes are not one run");
     assert_eq!(e.read(0, IO).await.unwrap(), payload(0));
     assert_eq!(e.read(IO, IO).await.unwrap(), payload(1));
@@ -126,7 +130,9 @@ async fn zero_runs_merge_and_holes_separate() {
     e.write_zeroes(4 * IO, 2 * IO).expect("zeroes");
     let hash = e.commit(CommitKind::Flush).await.expect("commit");
 
-    let extents = commit_extents(&store, vol, &hash).await.expect("extents");
+    let extents = commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, &hash)
+        .await
+        .expect("extents");
     // [0], hole, [3] + the two zero runs folded into one.
     assert_eq!(extents.len(), 3, "{extents:?}");
     assert_eq!(extents[2].target, Target::Zero);

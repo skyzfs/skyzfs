@@ -28,13 +28,14 @@ fn caught(which: Plant, check: fn() -> Result<(), String>, expect: &str) {
 }
 
 /// P-E1 `refs-seq-kept`, caught by E-T2: the first write seals the `seq`
-/// it read, 0, which the format refuses to write.
+/// it read, 0, which the format refuses to write: a write that cannot be
+/// made, `RefError::Encode` (not `Format`, since the review of #339).
 #[test]
 fn pe1_refs_seq_kept_is_caught_by_e_t2() {
     caught(
         Plant::SeqKept,
         check_seq_rises_at_every_write,
-        "create head: Format(Field { magic: [83, 82, 69, 70], what: \"seq is 0\" })",
+        "create head: Encode(Field { magic: [83, 82, 69, 70], what: \"seq is 0\" })",
     );
 }
 

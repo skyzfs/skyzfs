@@ -4077,6 +4077,7 @@ dependencies = [
  "skynbd-store",
  "skynbd-tree",
  "skynbd-types",
+ "skyzfs-crypt",
  "tempfile",
  "thiserror 2.0.19",
  "tokio",

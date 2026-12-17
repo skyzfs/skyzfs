@@ -439,7 +439,10 @@ impl Fixture {
         let content = engine.read(0, SIZE).await.expect("the volume");
         let fsck = {
             let refs = ObjectRefStore::new(inner.clone());
-            fsck(&inner, &refs, vol).await.expect("fsck").ok()
+            fsck(&inner, &refs, vol, &skynbd_engine::Encryption::Plain)
+                .await
+                .expect("fsck")
+                .ok()
         };
         Uploaded {
             content,

@@ -180,7 +180,10 @@ async fn s11_prepared_lifecycle_and_idempotency() {
         Err(EngineError::SnapshotExists(_))
     ));
 
-    assert!(fsck(&store, &refs, vol).await.unwrap().ok());
+    assert!(fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap()
+        .ok());
 }
 
 /// S12 core: pins block deletion (I8); GC during backfill preserves the
@@ -279,7 +282,10 @@ async fn s12_pins_and_gc_safety() {
         .await
         .unwrap();
     assert_eq!(ro.read(0, 16 * KIB).await.unwrap(), d1);
-    assert!(fsck(&store, &refs, vol).await.unwrap().ok());
+    assert!(fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap()
+        .ok());
 }
 
 /// S13 core: crash mid-backfill → resume from the durable watermark;
@@ -342,7 +348,10 @@ async fn s13_crash_resume_from_watermark() {
         refs.pins(vol, "snap/g").await.unwrap(),
         vec!["coordinator".to_string()]
     );
-    assert!(fsck(&store, &refs, vol).await.unwrap().ok());
+    assert!(fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap()
+        .ok());
 }
 
 /// Issue #97 follow-up: `apply` stages a mixed batch in order under one

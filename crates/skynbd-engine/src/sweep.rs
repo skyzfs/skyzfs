@@ -1032,15 +1032,21 @@ pub(crate) async fn sweep<S: ObjectStore, R: RefStore>(
 
 /// [`crate::Engine::sweep`] with no engine: the volume's base chain read
 /// from the store. For a tool, or a test, that holds no writes.
+///
+/// `enc` is the volume's expectation (the engine plan's Q7): `refs` must
+/// expect the same, before any request, and the base chain is read as an
+/// open reads it.
 pub async fn sweep_volume<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     vol: VolumeId,
+    enc: &crate::Encryption,
     policy: &dyn RootPolicy,
     params: &SweepParams,
     gate: &dyn Gate,
 ) -> Result<SweepReport> {
-    let resolver = Resolver::for_volume(store, vol).await?;
+    crate::refs_agree(enc, refs)?;
+    let resolver = Resolver::for_volume(store, vol, enc).await?;
     Ok(sweep(store, refs, &resolver, vol, policy, params, gate).await)
 }
 
@@ -1071,13 +1077,17 @@ impl ExactReport {
 /// reached or not, has its whole closure (what an interrupted sweep must
 /// leave, §4). The age rule plays no part: young commits are roots like
 /// any, but nothing young is kept for its age.
+///
+/// `enc` as [`sweep_volume`] takes it.
 pub async fn fsck_exact<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     vol: VolumeId,
+    enc: &crate::Encryption,
     policy: &dyn RootPolicy,
 ) -> Result<ExactReport> {
-    let resolver = Resolver::for_volume(store, vol).await?;
+    crate::refs_agree(enc, refs)?;
+    let resolver = Resolver::for_volume(store, vol, enc).await?;
     let params = SweepParams {
         age_margin_ms: 0,
         ..SweepParams::default()

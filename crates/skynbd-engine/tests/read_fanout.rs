@@ -428,9 +428,10 @@ async fn fsck_and_recovery_walk_at_the_width_they_are_given() {
         let (refs, vol, c1, c2) = many_leaves(&store).await;
 
         store.reset();
-        let report = skynbd_engine::fsck_with(&store, &refs, vol, walk)
-            .await
-            .unwrap();
+        let report =
+            skynbd_engine::fsck_with(&store, &refs, vol, &skynbd_engine::Encryption::Plain, walk)
+                .await
+                .unwrap();
         assert!(report.ok(), "{:?}", report.refs);
         let fsck = store.node_high_water.load(Ordering::SeqCst);
 

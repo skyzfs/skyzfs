@@ -206,7 +206,12 @@ async fn sealed_segments_are_put_before_the_commit_and_leave_memory() {
         "seal order, each once"
     );
     assert_eq!(eng.held_segment_bytes(), 0);
-    assert!(fsck(store.inner(), &refs, v).await.unwrap().ok());
+    assert!(
+        fsck(store.inner(), &refs, v, &skynbd_engine::Encryption::Plain)
+            .await
+            .unwrap()
+            .ok()
+    );
 
     drop(eng);
     let eng = Engine::open(store.clone(), refs.clone(), v, cfg())
@@ -438,7 +443,10 @@ async fn a_death_at_any_operation_of_an_upload_leaves_the_old_head_or_the_new_wh
                 assert_eq!(eng.read(0, 96 * KIB).await.unwrap(), after());
             }
             assert!(
-                fsck(&store, &refs, v).await.unwrap().ok(),
+                fsck(&store, &refs, v, &skynbd_engine::Encryption::Plain)
+                    .await
+                    .unwrap()
+                    .ok(),
                 "{when:?} at op {k}"
             );
         }
@@ -994,7 +1002,10 @@ async fn a_failed_commit_made_again_on_the_same_engine_lists_each_segment_once()
                 "{when:?} at op {k}"
             );
             assert!(
-                fsck(&store, &refs, v).await.unwrap().ok(),
+                fsck(&store, &refs, v, &skynbd_engine::Encryption::Plain)
+                    .await
+                    .unwrap()
+                    .ok(),
                 "{when:?} at op {k}"
             );
             if first.is_ok() {
@@ -1047,7 +1058,12 @@ async fn a_put_sealed_dropped_at_a_put_leaves_each_segment_in_one_place() {
             block(i)
         );
     }
-    assert!(fsck(&store.inner, &refs, v).await.unwrap().ok());
+    assert!(
+        fsck(&store.inner, &refs, v, &skynbd_engine::Encryption::Plain)
+            .await
+            .unwrap()
+            .ok()
+    );
 }
 
 /// A commit's ops made from its own hash (F1 of the review of #122): the

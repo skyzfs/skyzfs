@@ -364,9 +364,15 @@ async fn keys_of(fx: &Fixture) -> Vec<String> {
 async fn exact(fx: &Fixture, roots: &Roots) -> skynbd_engine::sweep::ExactReport {
     let inner = fx.store.inner().clone();
     let refs = ObjectRefStore::new(inner.clone());
-    fsck_exact(&inner, &refs, fx.vol, roots)
-        .await
-        .expect("fsck --exact")
+    fsck_exact(
+        &inner,
+        &refs,
+        fx.vol,
+        &skynbd_engine::Encryption::Plain,
+        roots,
+    )
+    .await
+    .expect("fsck --exact")
 }
 
 /// A sweep at rest (§4) deletes the commits no root holds and what only
@@ -517,7 +523,7 @@ async fn publish_after_a_sweep(seed: u64, plant: u32, ready: bool) -> bool {
     }
     let inner = fx.store.inner().clone();
     let refs = ObjectRefStore::new(inner.clone());
-    let fsck = skynbd_engine::fsck(&inner, &refs, fx.vol)
+    let fsck = skynbd_engine::fsck(&inner, &refs, fx.vol, &skynbd_engine::Encryption::Plain)
         .await
         .expect("fsck");
     if !fsck.ok() {
@@ -585,9 +591,17 @@ async fn base_after_another_sweep(seed: u64, plant: u32) -> bool {
         plants: plants(plant),
         ..Roots::default()
     };
-    let report = sweep_volume(&inner, &refs, fx.vol, &roots, &params(), &Open)
-        .await
-        .expect("another holder's sweep");
+    let report = sweep_volume(
+        &inner,
+        &refs,
+        fx.vol,
+        &skynbd_engine::Encryption::Plain,
+        &roots,
+        &params(),
+        &Open,
+    )
+    .await
+    .expect("another holder's sweep");
     assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
     match Engine::open_at_commit(inner, refs, fx.vol, base, cfg()).await {
         Ok(engine) => engine.read(0, SIZE).await.ok() == Some(base_content),
@@ -813,9 +827,17 @@ async fn a_base_pin_on_a_commit_gone_is_stray() {
     touched(&fx).await;
     let inner = fx.store.inner().clone();
     let refs = ObjectRefStore::new(inner.clone());
-    let report = sweep_volume(&inner, &refs, fx.vol, &Roots::default(), &params(), &Open)
-        .await
-        .expect("the sweep");
+    let report = sweep_volume(
+        &inner,
+        &refs,
+        fx.vol,
+        &skynbd_engine::Encryption::Plain,
+        &Roots::default(),
+        &params(),
+        &Open,
+    )
+    .await
+    .expect("the sweep");
     assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
     assert!(
         report.stray.iter().any(|s| s.contains("node-gone")),
@@ -1013,9 +1035,17 @@ async fn reader_commit_after_a_sweep(seed: u64, plant: u32) -> bool {
         plants: plants(plant),
         ..Roots::default()
     };
-    let report = sweep_volume(&inner, &swept, fx.vol, &roots, &params(), &Open)
-        .await
-        .expect("the sweep");
+    let report = sweep_volume(
+        &inner,
+        &swept,
+        fx.vol,
+        &skynbd_engine::Encryption::Plain,
+        &roots,
+        &params(),
+        &Open,
+    )
+    .await
+    .expect("the sweep");
     assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
     assert!(pin.valid(), "the pin is valid through the sweep");
     let kept = Engine::open_at_commit(inner, swept, fx.vol, held, cfg())

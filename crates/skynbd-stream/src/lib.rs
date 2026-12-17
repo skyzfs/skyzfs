@@ -163,12 +163,12 @@ where
 
     let mut a_map: ExtentMap<(u64, Target)> = ExtentMap::new();
     if let Some(f) = &from {
-        for e in commit_extents(&store, vol, f).await? {
+        for e in commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, f).await? {
             a_map.insert(e.lba_start, e.len, (e.lba_start, e.target));
         }
     }
     let mut b_map: ExtentMap<(u64, Target)> = ExtentMap::new();
-    for e in commit_extents(&store, vol, &to).await? {
+    for e in commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, &to).await? {
         b_map.insert(e.lba_start, e.len, (e.lba_start, e.target));
     }
 

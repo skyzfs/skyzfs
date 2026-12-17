@@ -12,6 +12,11 @@ skynbd-format = { workspace = true }
 skynbd-tree = { workspace = true }
 skynbd-store = { workspace = true }
 skynbd-refs = { workspace = true }
+# The volume key in `EngineConfig` (`Encryption::Sealed`, M4.5e step e2):
+# a direct edge of the kind #330's Q1 recorded for `skynbd-format`, an
+# exception to "new code goes in crates named `skyzfs-*`" (the engine plan
+# `docs/skyzfs-m4-encryption-engine-plan.md` §3, Q2).
+skyzfs-crypt = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 tracing = { workspace = true }

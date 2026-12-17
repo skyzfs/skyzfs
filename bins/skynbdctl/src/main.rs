@@ -185,7 +185,9 @@ async fn main() {
             .expect("rebuild");
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     }
-    let report = skynbd_engine::fsck(&store, &refs, vol).await.expect("fsck");
+    let report = skynbd_engine::fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .expect("fsck");
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     if !report.ok() {
         std::process::exit(1);

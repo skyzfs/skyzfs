@@ -2972,6 +2972,7 @@ mod tests {
             &store,
             refs.as_ref(),
             vol,
+            &skynbd_engine::Encryption::Plain,
             &skyzfs_upload::gc::Roots::default(),
             &skynbd_engine::sweep::SweepParams {
                 age_margin_ms: 0,

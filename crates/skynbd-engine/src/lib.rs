@@ -29,23 +29,31 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use skynbd_format::{
-    CloneBase, Codec, Commit, CommitKind, Node, SnapKind, SnapshotManifest, Superblock,
+    CloneBase, Codec, Commit, CommitKind, FormatError, Node, SnapKind, SnapshotManifest,
+    Superblock, UnverifiedSuperblock,
 };
-use skynbd_refs::{CasOutcome, RefOp, RefStore, RefValue, TxnOutcome};
+use skynbd_refs::{CasOutcome, RefExpectation, RefOp, RefStore, RefValue, TxnOutcome};
 use skynbd_store::ObjectStore;
 use skynbd_tree::ExtentMap;
 use skynbd_types::{
     CommitHash, DataRef, Extent, NodeHash, SegmentId, SnapId, Target, VolumeId, SECTOR,
 };
+use skyzfs_crypt::LineageKey;
+
+use crate::plant::{planted, Plant};
 
 pub mod index;
 pub mod keys;
 pub mod maintenance;
+mod plant;
 pub mod prepared;
 pub mod sweep;
+#[cfg(test)]
+mod tests;
 pub use maintenance::{
     commit_extents, fsck, fsck_with, has_history, rebuild_refs, recover_head, recover_head_with,
     FsckReport, GcReport, RebuildReport,
@@ -121,6 +129,129 @@ pub enum EngineError {
     /// The operating system gave no random bytes ([`new_segment_id`]).
     #[error("no random bytes: {0}")]
     NoRandomness(String),
+    /// Refused on an encrypted volume ([`Encryption::Sealed`]), before
+    /// any request: what was asked, and why.
+    #[error("refused on an encrypted volume: {0}")]
+    Encrypted(&'static str),
+    /// The refs store's expectation is not the config's (the engine
+    /// plan's §1.7, B2 of its vet): a sealed engine over a plain refs
+    /// store would take a head from a plain refs object a bucket writer
+    /// put there. Nothing was read or written.
+    #[error("the refs store expects {refs:?} and the engine {engine:?}")]
+    RefsExpectation {
+        /// The engine's, from its config.
+        engine: RefExpectation,
+        /// The refs store's ([`RefStore::expectation`]).
+        refs: RefExpectation,
+    },
+}
+
+/// What an engine expects of a volume's objects (the engine plan's §1.1;
+/// the encryption note's B1): the plain decoders, which refuse every
+/// sealed object, or a verified volume key with its context, under which
+/// the superblock, the clone bases and (in later steps) the segments and
+/// manifests are checked and which refuses every plain one. The
+/// expectation comes from outside the bucket, never from what `sb/0`
+/// holds.
+#[derive(Debug, Clone, Default)]
+pub enum Encryption {
+    /// A plain volume (the default): SSUP v2, SCLN v1.
+    #[default]
+    Plain,
+    /// An encrypted volume of the key's lineage: SSUP v3 MACed under the
+    /// key, sealed clone bases. Shared, never copied: the key is cleared
+    /// when the last holder drops it.
+    Sealed(Arc<LineageKey>),
+}
+
+impl Encryption {
+    /// Whether the volume is encrypted.
+    pub fn is_sealed(&self) -> bool {
+        matches!(self, Encryption::Sealed(_))
+    }
+
+    /// The expectation a refs store must have to serve an engine of this
+    /// one: plain for plain, the key's lineage and key id for sealed.
+    pub fn refs_expectation(&self) -> RefExpectation {
+        match self {
+            Encryption::Plain => RefExpectation::Plain,
+            Encryption::Sealed(key) => RefExpectation::of_key(key),
+        }
+    }
+}
+
+/// [`EngineError::RefsExpectation`] where `refs` does not expect what
+/// `enc` does. Called before any request at every open and create and in
+/// the free functions that take a refs store, so that one plant (P-E14)
+/// removes it everywhere.
+pub(crate) fn refs_agree<R: RefStore + ?Sized>(enc: &Encryption, refs: &R) -> Result<()> {
+    if planted(Plant::RefsStoreUnchecked) {
+        return Ok(());
+    }
+    let (engine, refs) = (enc.refs_expectation(), refs.expectation());
+    if engine == refs {
+        Ok(())
+    } else {
+        Err(EngineError::RefsExpectation { engine, refs })
+    }
+}
+
+/// `vol`'s superblock, its bytes decoded as `enc` expects (the open's
+/// steps 1 and 2, the engine plan's §1.2): plain by the plain decoder, or
+/// parsed and verified under the key for `vol`, the plain fields read
+/// only from the verified superblock.
+pub(crate) async fn read_superblock<S: ObjectStore>(
+    store: &S,
+    vol: VolumeId,
+    enc: &Encryption,
+) -> Result<Superblock> {
+    let bytes = store.get(&keys::superblock(vol, 0), None).await?;
+    decode_superblock(&bytes, vol, enc)
+}
+
+/// [`read_superblock`]'s decode of `bytes`, the superblock of `vol`.
+fn decode_superblock(bytes: &[u8], vol: VolumeId, enc: &Encryption) -> Result<Superblock> {
+    // The plant: the decoder chosen by the version the bytes hold.
+    let plain_version = bytes.get(4..6) == Some(&2u16.to_le_bytes()[..]);
+    if planted(Plant::TrustBucketScheme) && plain_version {
+        return Ok(Superblock::decode(bytes)?);
+    }
+    match enc {
+        Encryption::Plain => Ok(Superblock::decode(bytes)?),
+        Encryption::Sealed(key) => Ok(UnverifiedSuperblock::parse(bytes)?
+            .verify(key, vol, None)?
+            .plain()
+            .clone()),
+    }
+}
+
+/// The superblock of `base`, a base of a sealed chain (the open's step
+/// 3): there, and verified under the chain's key for `base`. A base with
+/// no `sb/0` is refused.
+async fn base_superblock<S: ObjectStore>(
+    store: &S,
+    base: VolumeId,
+    enc: &Encryption,
+) -> Result<()> {
+    match read_superblock(store, base, enc).await {
+        Ok(_) => Ok(()),
+        Err(EngineError::Store(skynbd_store::StoreError::NotFound(_))) => Err(
+            EngineError::Corrupt(format!("the base {base} of the chain has no superblock")),
+        ),
+        Err(EngineError::Format(FormatError::PlainWhereSealed { .. }))
+            if planted(Plant::MixedChain) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether an open with `cfg` takes its commit's emap: never on an
+/// encrypted volume (the engine plan's §1.8, Q8: an emap is not
+/// authenticated), else as [`EngineConfig::use_emap`] says.
+fn takes_emap(cfg: &EngineConfig) -> bool {
+    cfg.use_emap && !cfg.encryption.is_sealed()
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -177,8 +308,15 @@ pub struct EngineConfig {
     /// walks the tree instead, one GET per node as before D-M7, and each
     /// node is checked. The fetcher of a cache volume opens its base so
     /// (finding 4 of the review of M3.1b: option (a), which the lead
-    /// chose). Default `true`.
+    /// chose). Default `true`. Never taken on an encrypted volume,
+    /// whatever this says ([`Encryption::Sealed`]).
     pub use_emap: bool,
+    /// What the engine expects of the volume's objects: plain (the
+    /// default) or a verified volume key (the engine plan's §1.1). The
+    /// expectation comes from outside the bucket; every open checks the
+    /// volume's superblock against it before any other request, and the
+    /// refs store's expectation against it before any request at all.
+    pub encryption: Encryption,
 }
 
 /// A shared pool of data-GET permits ([`EngineConfig::read_gets`]).
@@ -221,13 +359,21 @@ impl EngineConfig {
     /// any), on defaults: what an auxiliary reader of the volume — a
     /// snapshot-data or diff reader — takes from the volume's config
     /// without inheriting its geometry or fence epoch. (Prepared sessions
-    /// read no data; they take only the walk width.)
+    /// read no data; they take only the walk width.) The encryption is
+    /// carried: it is not geometry, and an auxiliary reader of an
+    /// encrypted volume opened plain would only fail.
     pub fn tuning(&self) -> EngineConfig {
+        let encryption = if planted(Plant::TuningDropsKey) {
+            Encryption::Plain
+        } else {
+            self.encryption.clone()
+        };
         EngineConfig {
             read_fanout: self.read_fanout,
             walk_concurrency: self.walk_concurrency,
             max_read_gets: self.max_read_gets,
             read_gets: self.read_gets.clone(),
+            encryption,
             ..EngineConfig::default()
         }
     }
@@ -259,6 +405,7 @@ impl Default for EngineConfig {
             max_read_gets: MAX_READ_GETS,
             read_gets: None,
             use_emap: true,
+            encryption: Encryption::Plain,
         }
     }
 }
@@ -324,9 +471,20 @@ impl Resolver {
     }
 
     /// Build a resolver for a volume by loading its base chain from the
-    /// store (maintenance entry points that have no engine in hand).
-    pub(crate) async fn for_volume<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<Self> {
-        Ok(Self::new(vol, load_base_chain(store, vol).await?))
+    /// store (maintenance entry points that have no engine in hand), each
+    /// link under `enc`. On a sealed config the volume's own superblock is
+    /// read and verified first, so that nothing but superblocks and bases
+    /// is fetched before every superblock of the chain has passed (the
+    /// engine plan's §1.2). A plain config reads no superblock, as before.
+    pub(crate) async fn for_volume<S: ObjectStore>(
+        store: &S,
+        vol: VolumeId,
+        enc: &Encryption,
+    ) -> Result<Self> {
+        if enc.is_sealed() {
+            read_superblock(store, vol, enc).await?;
+        }
+        Ok(Self::new(vol, load_base_chain(store, vol, enc).await?))
     }
 
     fn is_clone(&self) -> bool {
@@ -471,6 +629,44 @@ pub(crate) async fn fetch_nodes<S: ObjectStore>(
     .await
 }
 
+/// Steps 1 to 3 of every open (the engine plan's §1.2), and nothing
+/// else: the refs store's expectation against the config's before any
+/// request; `vol`'s superblock, checked as the config expects; the base
+/// chain, each link (and on a sealed config each base's superblock)
+/// checked. The caller reads the ref, and the commit, only after.
+async fn opened<S: ObjectStore, R: RefStore>(
+    store: &S,
+    refs: &R,
+    vol: VolumeId,
+    cfg: &EngineConfig,
+) -> Result<(Superblock, Resolver)> {
+    refs_agree(&cfg.encryption, refs)?;
+    if planted(Plant::ActBeforeMac) {
+        let _ = refs.get(vol, "head").await;
+    }
+    let sb = read_superblock(store, vol, &cfg.encryption).await?;
+    let chain = load_base_chain(store, vol, &cfg.encryption).await?;
+    Ok((sb, Resolver::new(vol, chain).walk(cfg.walk_concurrency)))
+}
+
+/// A volume of `size` bytes in shards of `shard_bytes`, each a nonzero
+/// multiple of the sector, or [`EngineError::InvalidIo`].
+fn geometry(size: u64, shard_bytes: u64) -> Result<()> {
+    if size == 0 || !size.is_multiple_of(SECTOR) {
+        return Err(EngineError::InvalidIo(format!("bad volume size {size}")));
+    }
+    if shard_bytes == 0 || !shard_bytes.is_multiple_of(SECTOR) {
+        return Err(EngineError::InvalidIo(format!(
+            "bad shard size {shard_bytes}: a nonzero multiple of {SECTOR}"
+        )));
+    }
+    Ok(())
+}
+
+/// Why an encrypted engine refuses to PUT a segment in this step.
+const SEGMENTS_NOT_BUILT: &str =
+    "an encrypted volume's segments are not sealed yet (M4.5e step e3)";
+
 /// Write `bytes` at `key` only where nothing is there: `None` where this
 /// write made the object, else the bytes there.
 async fn put_where_none<S: ObjectStore>(
@@ -492,9 +688,19 @@ async fn put_where_none<S: ObjectStore>(
 
 /// Load a volume's clone base chain (nearest base first) by following
 /// the per-volume `base` objects. Cycle-guarded.
+///
+/// Each link is read as `enc` expects: a plain `base` by the plain
+/// decoder; a sealed one opened under the key for `cur`, the volume
+/// under whose prefix it was asked for (never a field of the object),
+/// and then the base's own `sb/0`, verified under the key for the base
+/// before the base's own `base` is read. So a sealed chain holds
+/// encrypted volumes of the key's lineage only: a plain base, a base of
+/// another key and a base with no superblock are refused. A plain chain
+/// reads no base's superblock (the engine plan's Q6).
 pub(crate) async fn load_base_chain<S: ObjectStore>(
     store: &S,
     vol: VolumeId,
+    enc: &Encryption,
 ) -> Result<Vec<VolumeId>> {
     let mut chain = Vec::new();
     let mut seen = std::collections::HashSet::from([vol]);
@@ -502,12 +708,18 @@ pub(crate) async fn load_base_chain<S: ObjectStore>(
     loop {
         match store.get(&keys::clone_base(cur), None).await {
             Ok(bytes) => {
-                let cb = CloneBase::decode(&bytes)?;
+                let cb = match enc {
+                    Encryption::Plain => CloneBase::decode(&bytes)?,
+                    Encryption::Sealed(key) => CloneBase::open_sealed(&bytes, key, cur)?,
+                };
                 if !seen.insert(cb.base_vol) {
                     return Err(EngineError::Corrupt(format!(
                         "clone base cycle at {}",
                         cb.base_vol
                     )));
+                }
+                if enc.is_sealed() && !planted(Plant::BaseSbUnread) {
+                    base_superblock(store, cb.base_vol, enc).await?;
                 }
                 chain.push(cb.base_vol);
                 cur = cb.base_vol;
@@ -618,6 +830,12 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     // ---------------------------------------------------------- lifecycle
 
     /// Create a volume: superblock + empty commit + head ref (design §12).
+    ///
+    /// Plain configs only: the superblock is PUT unconditionally, which
+    /// an encrypted volume's never is (the encryption note's B2). On a
+    /// sealed config it is refused before any request,
+    /// [`EngineError::Encrypted`]; [`Engine::create_reserved`] creates an
+    /// encrypted volume on the superblock its create put there.
     pub async fn create_volume(
         store: S,
         refs: R,
@@ -625,15 +843,13 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         size: u64,
         cfg: EngineConfig,
     ) -> Result<Self> {
-        if size == 0 || !size.is_multiple_of(SECTOR) {
-            return Err(EngineError::InvalidIo(format!("bad volume size {size}")));
+        refs_agree(&cfg.encryption, &refs)?;
+        if cfg.encryption.is_sealed() && !planted(Plant::UnconditionalSb) {
+            return Err(EngineError::Encrypted(
+                "create_volume writes its superblock unconditionally: create_reserved takes the one reserved",
+            ));
         }
-        if cfg.shard_bytes == 0 || !cfg.shard_bytes.is_multiple_of(SECTOR) {
-            return Err(EngineError::InvalidIo(format!(
-                "bad shard size {}: a nonzero multiple of {SECTOR}",
-                cfg.shard_bytes
-            )));
-        }
+        geometry(size, cfg.shard_bytes)?;
         let sb = Superblock {
             vol_id,
             size,
@@ -644,8 +860,70 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         store
             .put(&keys::superblock(vol_id, 0), sb.encode()?.into())
             .await?;
+        let shard_bytes = cfg.shard_bytes;
+        Self::created(store, refs, vol_id, size, shard_bytes, cfg).await
+    }
 
-        let shard_count = size.div_ceil(cfg.shard_bytes) as usize;
+    /// Create an encrypted volume on the superblock its create reserved
+    /// (the engine plan's §1.3, B2): `sb/0` must be there and byte for
+    /// byte `reserved`, and pass its parse and its MAC under the config's
+    /// key for `vol_id`. Then the empty shard index, the first commit and
+    /// the head's compare-and-swap from none (into the sealed refs
+    /// object, at `seq` 1), as [`Engine::create_volume`] makes them, on
+    /// the verified superblock's geometry, never the config's. It never
+    /// PUTs `sb/0`, and a refused create writes nothing: no superblock
+    /// reserved, another create's superblock there (another key, or
+    /// another attempt's bytes), or one that does not verify.
+    ///
+    /// Sealed configs only: a plain config is refused
+    /// ([`EngineError::InvalidIo`]) before any request.
+    pub async fn create_reserved(
+        store: S,
+        refs: R,
+        vol_id: VolumeId,
+        reserved: &[u8],
+        cfg: EngineConfig,
+    ) -> Result<Self> {
+        refs_agree(&cfg.encryption, &refs)?;
+        let Encryption::Sealed(key) = &cfg.encryption else {
+            return Err(EngineError::InvalidIo(
+                "create_reserved takes an encrypted volume's superblock; a plain config creates with create_volume".into(),
+            ));
+        };
+        let at = keys::superblock(vol_id, 0);
+        let there = match store.get(&at, None).await {
+            Ok(bytes) => bytes,
+            Err(skynbd_store::StoreError::NotFound(_)) => {
+                return Err(EngineError::InvalidIo(format!(
+                    "no superblock is reserved at {at}"
+                )))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if there[..] != *reserved {
+            return Err(EngineError::VolumeExists(format!(
+                "the superblock at {at} is another create's"
+            )));
+        }
+        let sb = UnverifiedSuperblock::parse(&there)?
+            .verify(key, vol_id, None)?
+            .plain()
+            .clone();
+        geometry(sb.size, sb.shard_bytes)?;
+        Self::created(store, refs, vol_id, sb.size, sb.shard_bytes, cfg).await
+    }
+
+    /// What a create makes after the superblock: the empty shard index,
+    /// the first commit and the head from none.
+    async fn created(
+        store: S,
+        refs: R,
+        vol_id: VolumeId,
+        size: u64,
+        shard_bytes: u64,
+        cfg: EngineConfig,
+    ) -> Result<Self> {
+        let shard_count = size.div_ceil(shard_bytes) as usize;
         let index = Node::ShardIndex(vec![None; shard_count]);
         let index_hash = index.content_hash()?;
         store
@@ -677,7 +955,6 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             CasOutcome::Committed(None) => unreachable!("created a value"),
         };
 
-        let shard_bytes = cfg.shard_bytes;
         let committed = index::CommittedIndex::empty(size, shard_bytes);
         let walk = cfg.walk_concurrency;
         Ok(Self {
@@ -711,6 +988,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// `clone:<name>`) *before* calling this, so the source's GC cannot
     /// sweep the shared closure, and release the pin when the clone is
     /// deleted.
+    ///
+    /// Plain configs only: its superblock and clone base are PUT
+    /// unconditionally, and on a sealed config it is refused before any
+    /// request ([`EngineError::Encrypted`]); [`Engine::clone_volume_new`]
+    /// is the one clone of an encrypted volume.
     pub async fn clone_volume(
         store: S,
         refs: R,
@@ -720,6 +1002,12 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         base_commit_hash: CommitHash,
         cfg: EngineConfig,
     ) -> Result<Self> {
+        refs_agree(&cfg.encryption, &refs)?;
+        if cfg.encryption.is_sealed() {
+            return Err(EngineError::Encrypted(
+                "clone_volume writes its superblock unconditionally: clone_volume_new writes it where there is none",
+            ));
+        }
         Self::clone_with(
             store,
             refs,
@@ -776,8 +1064,21 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         cfg: EngineConfig,
         conditional: bool,
     ) -> Result<Self> {
-        let base_sb_bytes = store.get(&keys::superblock(base_vol, 0), None).await?;
-        let base_sb = Superblock::decode(&base_sb_bytes)?;
+        refs_agree(&cfg.encryption, &refs)?;
+        // The source's superblock first, checked as the config expects:
+        // a plain config refuses an encrypted source here (an SSUP v3 is
+        // `SealedWherePlain`), before anything is written.
+        let base_sb = read_superblock(&store, base_vol, &cfg.encryption).await?;
+        if cfg.encryption.is_sealed() {
+            // The source's chain, each superblock checked under the key,
+            // before the refusal: the clone's own objects (its superblock
+            // for its id with the lineage's slots, its sealed base) are
+            // step e4's (the engine plan's §1.4).
+            load_base_chain(&store, base_vol, &cfg.encryption).await?;
+            return Err(EngineError::Encrypted(
+                "a clone of an encrypted volume is not built yet (M4.5e step e4)",
+            ));
+        }
         if size < base_sb.size {
             return Err(EngineError::InvalidIo(format!(
                 "clone size {size} below source size {}; clones may only grow",
@@ -790,7 +1091,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
 
         // The base may itself be a clone: the new chain is base + its chain.
         let mut base_chain = vec![base_vol];
-        base_chain.extend(load_base_chain(&store, base_vol).await?);
+        base_chain.extend(load_base_chain(&store, base_vol, &cfg.encryption).await?);
         let base_resolver =
             Resolver::new(base_vol, base_chain[1..].to_vec()).walk(cfg.walk_concurrency);
         let base_commit =
@@ -883,7 +1184,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             &commit_hash,
             size,
             shard_bytes,
-            cfg.use_emap,
+            takes_emap(&cfg),
         )
         .await?;
         Ok(Self {
@@ -912,23 +1213,26 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// three reads, no closure walk (D-M8). Reachability is verified by
     /// `fsck`, not re-proven at every open; a broken closure surfaces at
     /// the read that touches it, as the store error it is.
+    ///
+    /// The order (the engine plan's §1.2): the refs store's expectation
+    /// against the config's, before any request; the volume's `sb/0`,
+    /// checked as the config expects (on a sealed config, its MAC);
+    /// the base chain, each link and, on a sealed config, each base's
+    /// superblock; only then the head from the refs store, and its
+    /// commit.
     pub async fn open(store: S, refs: R, vol_id: VolumeId, cfg: EngineConfig) -> Result<Self> {
-        let sb_bytes = store.get(&keys::superblock(vol_id, 0), None).await?;
-        let sb = Superblock::decode(&sb_bytes)?;
-
+        let (sb, resolver) = opened(&store, &refs, vol_id, &cfg).await?;
         let head = refs
             .get(vol_id, "head")
             .await?
             .ok_or_else(|| EngineError::Corrupt("missing head ref".into()))?;
-        let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
-            .walk(cfg.walk_concurrency);
         let (head_commit, committed) = load_commit_state(
             &store,
             &resolver,
             &head.commit,
             sb.size,
             sb.shard_bytes,
-            cfg.use_emap,
+            takes_emap(&cfg),
         )
         .await?;
 
@@ -963,21 +1267,18 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         ref_name: &str,
         cfg: EngineConfig,
     ) -> Result<Self> {
-        let sb_bytes = store.get(&keys::superblock(vol_id, 0), None).await?;
-        let sb = Superblock::decode(&sb_bytes)?;
+        let (sb, resolver) = opened(&store, &refs, vol_id, &cfg).await?;
         let head = refs
             .get(vol_id, ref_name)
             .await?
             .ok_or_else(|| EngineError::Corrupt(format!("missing ref {ref_name}")))?;
-        let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
-            .walk(cfg.walk_concurrency);
         let (head_commit, committed) = load_commit_state(
             &store,
             &resolver,
             &head.commit,
             sb.size,
             sb.shard_bytes,
-            cfg.use_emap,
+            takes_emap(&cfg),
         )
         .await?;
         Ok(Self {
@@ -1013,17 +1314,14 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         commit_hash: CommitHash,
         cfg: EngineConfig,
     ) -> Result<Self> {
-        let sb_bytes = store.get(&keys::superblock(vol_id, 0), None).await?;
-        let sb = Superblock::decode(&sb_bytes)?;
-        let resolver = Resolver::new(vol_id, load_base_chain(&store, vol_id).await?)
-            .walk(cfg.walk_concurrency);
+        let (sb, resolver) = opened(&store, &refs, vol_id, &cfg).await?;
         let (commit, committed) = load_commit_state(
             &store,
             &resolver,
             &commit_hash,
             sb.size,
             sb.shard_bytes,
-            cfg.use_emap,
+            takes_emap(&cfg),
         )
         .await?;
         Ok(Self {
@@ -1123,6 +1421,17 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         &self.refs
     }
 
+    /// [`EngineError::Encrypted`] of `what` on an encrypted volume: a
+    /// path that is plain-only, or whose encrypted form a later step of
+    /// M4.5e builds, refuses rather than run plain.
+    fn plain_only(&self, what: &'static str) -> Result<()> {
+        if self.cfg.encryption.is_sealed() {
+            Err(EngineError::Encrypted(what))
+        } else {
+            Ok(())
+        }
+    }
+
     /// This engine's walk fan-out ([`EngineConfig::walk_concurrency`]).
     pub(crate) fn walk_concurrency(&self) -> usize {
         self.resolver.walk
@@ -1139,6 +1448,9 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// ordering guarantees a ref never dangles (§9.1). O(1) beyond the
     /// forced commit: on a clean volume this writes exactly one object.
     pub async fn snapshot_create(&mut self, name: &str) -> Result<(SnapId, CommitHash)> {
+        self.plain_only(
+            "a snapshot's manifest of an encrypted volume is not built yet (M4.5e step e5)",
+        )?;
         validate_snapshot_name(name)?;
         let ref_name = format!("snap/{name}");
         if self.refs.get(self.vol_id, &ref_name).await?.is_some() {
@@ -1232,6 +1544,9 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// GC. Manifest-before-ref ordering as in [`Self::snapshot_create`].
     /// Idempotent when `to` already points at `from`'s commit.
     pub async fn snapshot_alias(&mut self, from: &str, to: &str) -> Result<CommitHash> {
+        self.plain_only(
+            "a snapshot's manifest of an encrypted volume is not built yet (M4.5e step e5)",
+        )?;
         validate_snapshot_name(to)?;
         let from_ref = format!("snap/{from}");
         let Some(src) = self.refs.get(self.vol_id, &from_ref).await? else {
@@ -1289,7 +1604,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             &snap.commit,
             self.size,
             self.shard_bytes,
-            self.cfg.use_emap,
+            takes_emap(&self.cfg),
         )
         .await?;
         let new_head = match self
@@ -1330,6 +1645,9 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// `ref_name = "rpo"`, replacing the previous manifest's ref. No-ops
     /// when nothing changed since the current rpo commit.
     pub async fn rpo_advance(&mut self) -> Result<Option<CommitHash>> {
+        self.plain_only(
+            "a snapshot's manifest of an encrypted volume is not built yet (M4.5e step e5)",
+        )?;
         let cur = self.refs.get(self.vol_id, "rpo").await?;
         if self.overlay.is_empty() {
             if let Some(rv) = cur {
@@ -1400,6 +1718,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// of the whole map. Requires a clean overlay: the map must state
     /// exactly what the head commit states.
     pub async fn write_emap(&self) -> Result<()> {
+        self.plain_only("write_emap: an emap is not authenticated")?;
         if !self.overlay.is_empty() {
             return Err(EngineError::DirtyEmap);
         }
@@ -1419,6 +1738,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// M6 ingestion — see maintenance module docs). Requires a clean
     /// overlay so the head ref covers all acked state (I6).
     pub async fn gc(&mut self) -> Result<GcReport> {
+        self.plain_only("the old gc would delete every sealed manifest")?;
         if !self.overlay.is_empty() {
             return Err(EngineError::DirtyGc);
         }
@@ -1625,6 +1945,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         hash: [u8; 32],
         obj_offset: u64,
     ) -> Result<()> {
+        self.plain_only("attach_cas: a CAS object is not sealed")?;
         self.check_io(off, len)?;
         self.overlay.insert(
             off,
@@ -1688,6 +2009,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
                     }
                 }
             }
+        }
+        if !cold.is_empty() {
+            self.plain_only(
+                "a read of an encrypted volume's segments is not built yet (M4.5e step e3)",
+            )?;
         }
         let (store, resolver) = (&self.store, &self.resolver);
         let gets = &self.read_gets;
@@ -1836,6 +2162,9 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// must hold the volume's lease or wait for the upload (the review of
     /// #110; for M4's GC).
     pub async fn put_sealed(&mut self) -> Result<()> {
+        if !self.sealed_order.is_empty() {
+            self.plain_only(SEGMENTS_NOT_BUILT)?;
+        }
         while let Some(&id) = self.sealed_order.first() {
             let bytes = self.pending_segments[&id].clone();
             self.store
@@ -1937,6 +2266,12 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     {
         if self.overlay.is_empty() && self.next_group.is_none() && ops.is_none() {
             return Ok(self.head.commit);
+        }
+        let segments = self.open_seg.as_ref().is_some_and(|s| !s.buf.is_empty())
+            || !self.sealed_order.is_empty()
+            || !self.stored_segments.is_empty();
+        if segments {
+            self.plain_only(SEGMENTS_NOT_BUILT)?;
         }
         self.seal_open_segment();
 
