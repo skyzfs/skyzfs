@@ -12,6 +12,9 @@
 //! ([`SealedRefs`], [`SnapshotManifest::seal`], [`CloneBase::seal`],
 //! [`seal_zfs_manifest`]). The caller's expectation picks the plain or
 //! the sealed decoder; each refuses the other's objects by their version.
+//! Its superblock is SSUP v3 ([`NewSuperblock`], [`UnverifiedSuperblock`],
+//! [`VerifiedSuperblock`]): not sealed, of a fixed layout, under a MAC
+//! that only a verified one has been checked against.
 //!
 //! TDD note: every new object kind lands here as (1) a struct, (2) a
 //! `Codec` impl with magic + version, (3) roundtrip + rejection tests.
@@ -96,8 +99,10 @@ pub enum FormatError {
     #[error("a plain {} v{version} object where an encrypted volume's is expected", shown(.magic))]
     PlainWhereSealed { magic: [u8; 4], version: u16 },
     /// An object whose length is not the one its format or its row
-    /// fixes.
-    #[error("an {} object of {got} bytes; it must be {want}", shown(.magic))]
+    /// fixes: `got` bytes of a `magic` object at `version`, which must be
+    /// `want` (the plan's §2.1: "an SSUP v3 object of 1130 bytes; it is
+    /// 1131").
+    #[error("an {} v{version} object of {got} bytes; it is {want}", shown(.magic))]
     Length {
         magic: [u8; 4],
         version: u16,

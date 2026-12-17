@@ -66,8 +66,9 @@ fn pf5_sb_empty_position_loose_is_caught_by_f_t6() {
     );
 }
 
-/// P-F6 `sb-length-loose`, caught by F-T6: 1132 bytes MACed over their
-/// first 1100 parse and unlock.
+/// P-F6 `sb-length-loose`, caught by F-T6: an object of 1132 bytes is
+/// not refused at the parse, and runs a KDF (one MACed over its first
+/// 1100 bytes by the key's holder would unlock).
 #[test]
 fn pf6_sb_length_loose_is_caught_by_f_t6() {
     caught(Plant::SbLengthLoose, check_ssup3_parse_bounds_run_no_kdf);

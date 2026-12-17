@@ -15,21 +15,17 @@ pub(crate) enum Plant {
     VersionAtMost,
     /// P-F3 `sb-mac-short`: SSUP v3's MAC over bytes [0, 99), the fixed
     /// fields, and not the positions. Caught by F-T7.
-    #[allow(dead_code)] // set by step d4's code, not built yet
     SbMacShort,
     /// P-F4 `sb-mac-body-volume`: SSUP v3's MAC key's volume id read from
     /// offset 8 of the object in place of the reader's own. Caught by
     /// F-T8.
-    #[allow(dead_code)] // set by step d4's code, not built yet
     SbMacBodyVolume,
     /// P-F5 `sb-empty-position-loose`: an empty position's 124 bytes
     /// after its kind not checked by the parse. Caught by F-T6.
-    #[allow(dead_code)] // set by step d4's code, not built yet
     SbEmptyPositionLoose,
     /// P-F6 `sb-length-loose`: the parse takes the fixed fields and the
     /// last 32 bytes as the MAC whatever the length (from 1131 up).
     /// Caught by F-T6.
-    #[allow(dead_code)] // set by step d4's code, not built yet
     SbLengthLoose,
     /// P-F7 `sealed-trailing-ok`: a sealed body decoded with
     /// `postcard::from_bytes`, which ignores bytes after it. Caught by
@@ -47,11 +43,9 @@ pub(crate) enum Plant {
     /// P-F12 `slot-change-compacts`: `change_slot` removing position k
     /// moves the later positions down by one (P23 at the format). Caught
     /// by F-T14.
-    #[allow(dead_code)] // set by step d4's code, not built yet
     SlotChangeCompacts,
     /// P-F13 `generation-kept`: `change_slot` keeps the generation.
     /// Caught by F-T14.
-    #[allow(dead_code)] // set by step d4's code, not built yet
     GenerationKept,
     /// P-F14 `seq-wraps`: `next_seq` with `wrapping_add`. Caught by F-T13.
     SeqWraps,
