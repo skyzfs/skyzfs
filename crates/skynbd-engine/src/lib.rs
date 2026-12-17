@@ -144,6 +144,19 @@ pub enum EngineError {
         /// The refs store's ([`RefStore::expectation`]).
         refs: RefExpectation,
     },
+    /// On an encrypted volume, a segment's conditional PUT found another
+    /// object at the segment's key (the engine plan's §1.5): its id was
+    /// drawn twice. The commit failed: the head did not move and the
+    /// engine keeps its writes, as after any failed commit.
+    #[error("segment id {0} reused: another object is at its key")]
+    SegmentIdReused(SegmentId),
+    /// A segment of an encrypted volume that could not be sealed, or whose
+    /// stored bytes did not open: a frame that fails its tag, bytes that
+    /// end before the plaintext asked, or bytes that are not a segment's
+    /// frames (the engine plan's §1.6). Never other bytes; the kind of
+    /// authentication failure is kept.
+    #[error("crypt: {0}")]
+    Crypt(skyzfs_crypt::CryptError),
 }
 
 /// What an engine expects of a volume's objects (the engine plan's §1.1;
@@ -2166,15 +2179,31 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             self.plain_only(SEGMENTS_NOT_BUILT)?;
         }
         while let Some(&id) = self.sealed_order.first() {
-            let bytes = self.pending_segments[&id].clone();
-            self.store
-                .put(&keys::segment(self.vol_id, id), bytes.clone())
-                .await?;
+            let meta = self.put_segment(id, &self.pending_segments[&id]).await?;
             self.sealed_order.remove(0);
             self.pending_segments.remove(&id);
-            self.stored_segments.push(segment_meta(id, &bytes));
+            self.stored_segments.push(meta);
         }
         Ok(())
+    }
+
+    /// PUT segment `id`, whose plaintext is `plain`, and its
+    /// [`skynbd_format::SegmentMeta`], of the bytes stored (the engine
+    /// plan's §1.5): the one place that PUTs a segment, for `put_sealed`
+    /// and the commit alike. Plain: the plaintext, with `put`. Not built
+    /// yet on an encrypted volume.
+    async fn put_segment(
+        &self,
+        id: SegmentId,
+        plain: &Bytes,
+    ) -> Result<skynbd_format::SegmentMeta> {
+        if self.cfg.encryption.is_sealed() {
+            return Err(EngineError::Encrypted(SEGMENTS_NOT_BUILT));
+        }
+        self.store
+            .put(&keys::segment(self.vol_id, id), plain.clone())
+            .await?;
+        Ok(segment_meta(id, plain))
     }
 
     /// Record `group` in the next commit this engine makes (Commit v2's
@@ -2279,11 +2308,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         //    (D9). Those `put_sealed` PUT come first: they sealed first.
         let mut seg_metas = self.stored_segments.clone();
         for id in &self.sealed_order {
-            let bytes = &self.pending_segments[id];
-            self.store
-                .put(&keys::segment(self.vol_id, *id), bytes.clone())
-                .await?;
-            seg_metas.push(segment_meta(*id, bytes));
+            seg_metas.push(self.put_segment(*id, &self.pending_segments[id]).await?);
         }
 
         // 2. Group the overlay by shard, splitting runs that straddle a

@@ -21,4 +21,6 @@ tokio = { workspace = true, features = ["rt"] }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 skynbd-format = { workspace = true }
+# The engine's crypt error, for the test of how a fetch ends on one.
+skyzfs-crypt = { workspace = true }
 ulid = { workspace = true }

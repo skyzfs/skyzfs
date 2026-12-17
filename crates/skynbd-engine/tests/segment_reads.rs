@@ -4,11 +4,14 @@
 //!   the frames of an encrypted segment are opened in one place, called
 //!   from there). Every other path of the engine reads no segment: the
 //!   closure walks of fsck and GC probe segments for existence, and the
-//!   rest reads commits, nodes, refs and emaps. Pinned two ways: every
-//!   public path of the engine but `read` runs over a store that counts
-//!   segment GETs and counts none, and the places in the workspace's code
-//!   that name a segment's key are a list, which a new one must join on
-//!   purpose.
+//!   rest reads commits, nodes, refs and emaps. The one exception is an
+//!   encrypted volume's segment PUT that is answered 412 (M4.5e step e3):
+//!   it reads the object there whole and compares it with the bytes it
+//!   sent, and never opens it. Pinned two ways: every public path of the
+//!   engine but `read` runs over a store that counts segment GETs and
+//!   counts none (but that exception's one), and the places in the
+//!   workspace's code that name a segment's key are a list, which a new
+//!   one must join on purpose.
 //! - A segment cut short in the store reads as an error where the tree
 //!   points past the cut, and never as other bytes: the store clamps a
 //!   range that ends past an object (the one contract of every store,
@@ -23,12 +26,17 @@ use std::sync::Arc;
 use bytes::Bytes;
 use skynbd_engine::maintenance::emap_extents;
 use skynbd_engine::{
-    commit_extents, fsck, has_history, keys, volume_size, Engine, EngineConfig, EngineError,
+    commit_extents, fsck, has_history, keys, volume_size, Encryption, Engine, EngineConfig,
+    EngineError,
 };
-use skynbd_format::CommitKind;
-use skynbd_refs::{MemoryRefStore, RefStore};
-use skynbd_store::{MemoryStore, ObjectStore, Precondition, StoreError};
+use skynbd_format::{CommitKind, NewSuperblock, Superblock};
+use skynbd_refs::{MemoryRefStore, ObjectRefStore, RefStore};
+use skynbd_store::{FaultOp, FaultStore, MemoryStore, ObjectStore, Precondition, StoreError};
 use skynbd_types::VolumeId;
+use skyzfs_crypt::{
+    make_passphrase_slot, CryptError, FrameSize, Kdf, KeyId, LineageKey, Passphrase, Slot,
+    SlotParams, SlotPosition, Suite, VolumeKey, KDF_OUT_LEN, SALT_LEN, SLOT_POSITIONS,
+};
 
 const KIB: u64 = 1024;
 
@@ -97,22 +105,42 @@ async fn a_segment_cut_short_reads_as_an_error_and_never_as_other_bytes() {
     assert_eq!(e.read(0, 8192).await.unwrap(), data);
 }
 
-/// A store that counts the GETs of segments, whole or ranged.
-#[derive(Clone, Default)]
+/// A store that counts the GETs of segments, whole or ranged, and the
+/// whole ones apart; over a fault store, so that a PUT's reply can be
+/// lost.
+#[derive(Clone)]
 struct SegGets {
-    inner: MemoryStore,
+    inner: FaultStore<MemoryStore>,
     gets: Arc<AtomicU64>,
+    whole: Arc<AtomicU64>,
+}
+
+impl Default for SegGets {
+    fn default() -> Self {
+        Self {
+            inner: FaultStore::new(MemoryStore::new()),
+            gets: Arc::default(),
+            whole: Arc::default(),
+        }
+    }
 }
 
 impl SegGets {
-    fn note(&self, key: &str) {
+    fn note(&self, key: &str, whole: bool) {
         if key.contains("/seg/") {
             self.gets.fetch_add(1, Ordering::SeqCst);
+            if whole {
+                self.whole.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 
     fn count(&self) -> u64 {
         self.gets.load(Ordering::SeqCst)
+    }
+
+    fn whole(&self) -> u64 {
+        self.whole.load(Ordering::SeqCst)
     }
 }
 
@@ -122,7 +150,7 @@ impl ObjectStore for SegGets {
         self.inner.put(key, data).await
     }
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> skynbd_store::Result<Bytes> {
-        self.note(key);
+        self.note(key, range.is_none());
         self.inner.get(key, range).await
     }
     async fn exists(&self, key: &str) -> skynbd_store::Result<bool> {
@@ -141,7 +169,7 @@ impl ObjectStore for SegGets {
         self.inner.list_with_mtime(prefix).await
     }
     async fn get_versioned(&self, key: &str) -> skynbd_store::Result<(Bytes, String)> {
-        self.note(key);
+        self.note(key, true);
         self.inner.get_versioned(key).await
     }
     async fn put_if(
@@ -259,6 +287,135 @@ async fn no_path_but_read_gets_a_segment() {
     assert!(store.count() > own, "the clone's read GETs segments");
 }
 
+/// A stand-in KDF (BLAKE3 of the passphrase and the salt): the slot of
+/// an encrypted test volume's superblock is made with it, never opened.
+struct Stand;
+
+impl Kdf for Stand {
+    fn derive(
+        &self,
+        passphrase: &Passphrase,
+        salt: &[u8; SALT_LEN],
+        _: SlotParams,
+        out: &mut [u8; KDF_OUT_LEN],
+    ) -> Result<(), CryptError> {
+        let mut h = blake3::Hasher::new();
+        h.update(passphrase.as_bytes());
+        h.update(salt);
+        h.finalize_xof().fill(out);
+        Ok(())
+    }
+}
+
+/// The paths of [`no_path_but_read_gets_a_segment`] that an encrypted
+/// volume has (M4.5e step e3), on one: no segment GET, but the read-back
+/// of a segment PUT answered 412 after its reply was lost, which GETs
+/// the object whole, once; the read GETs its segments (the control).
+#[tokio::test]
+async fn no_path_but_read_gets_a_segment_of_an_encrypted_volume() {
+    let store = SegGets::default();
+    let key = Arc::new(LineageKey::new(
+        VolumeKey::from_bytes(&core::array::from_fn(|i| i as u8)),
+        core::array::from_fn(|i| 0x40 + i as u8),
+        KeyId(1),
+        Suite::One,
+        FrameSize::K64,
+    ));
+    let refs = Arc::new(ObjectRefStore::sealed(store.clone(), Arc::clone(&key)));
+    let vol = VolumeId(ulid::Ulid::from(0x5e3u128));
+    let size = 256 * KIB;
+    let mut slots: [Option<Slot>; SLOT_POSITIONS] = Default::default();
+    slots[0] = Some(
+        make_passphrase_slot(
+            &Stand,
+            &Passphrase::new(b"a passphrase".to_vec()),
+            &key,
+            SlotPosition::new(0).unwrap(),
+            SlotParams::DEFAULT,
+        )
+        .unwrap(),
+    );
+    let sb = NewSuperblock {
+        plain: Superblock {
+            vol_id: vol,
+            size,
+            format_major: 1,
+            created_at_ms: 1_753_000_000_000,
+            shard_bytes: 64 * KIB,
+        },
+        generation: 1,
+        slots,
+    }
+    .encode(&key, vol)
+    .unwrap();
+    store
+        .put(&keys::superblock(vol, 0), sb.clone().into())
+        .await
+        .unwrap();
+    let enc = Encryption::Sealed(Arc::clone(&key));
+    let cfg = EngineConfig {
+        segment_max_bytes: 4 * KIB,
+        encryption: enc.clone(),
+        ..EngineConfig::default()
+    };
+    let mut e = Engine::create_reserved(store.clone(), refs.clone(), vol, &sb, cfg.clone())
+        .await
+        .unwrap();
+    e.write(0, &pattern(8192, 1)).unwrap();
+    e.write(100 * KIB, &pattern(4096, 2)).unwrap();
+    e.put_sealed().await.unwrap();
+    e.write_zeroes(512, 512).unwrap();
+    let first = e.commit(CommitKind::Flush).await.unwrap();
+    e.write(200 * KIB, &pattern(4096, 3)).unwrap();
+    let head = e.commit_with(CommitKind::Flush, vec![]).await.unwrap();
+    e.block_status(0, size).await.unwrap();
+    e.commit_parent(&head).await.unwrap();
+    e.commit_group(&head).await.unwrap();
+    e.write(0, &pattern(4096, 4)).unwrap();
+    e.discard_uncommitted();
+    let o = Engine::open(store.clone(), refs.clone(), vol, cfg.clone())
+        .await
+        .unwrap();
+    o.block_status(0, size).await.unwrap();
+    Engine::open_ref(store.clone(), refs.clone(), vol, "head", cfg.clone())
+        .await
+        .unwrap()
+        .block_status(0, size)
+        .await
+        .unwrap();
+    Engine::open_at_commit(store.clone(), refs.clone(), vol, first, cfg.clone())
+        .await
+        .unwrap()
+        .block_status(0, size)
+        .await
+        .unwrap();
+    assert!(fsck(&store, &refs, vol, &enc).await.unwrap().ok());
+    assert!(has_history(&store, vol).await.unwrap());
+    commit_extents(&store, vol, &enc, &head).await.unwrap();
+    assert_eq!(store.count(), 0, "a segment GET outside Engine::read");
+
+    // The exception: a segment PUT lands and its reply is lost; the
+    // commit made again is answered 412 and reads the object back whole.
+    e.write(8 * KIB, &pattern(4096, 5)).unwrap();
+    store.inner.arm_after(FaultOp::Put, "/seg/", 0).await;
+    e.commit(CommitKind::Flush).await.unwrap_err();
+    store.inner.disarm().await;
+    e.commit(CommitKind::Flush).await.unwrap();
+    assert_eq!(
+        (store.count(), store.whole()),
+        (1, 1),
+        "the 412's read-back is one whole GET"
+    );
+
+    // The control: a read of data in the store GETs its segments.
+    let o = Engine::open(store.clone(), refs, vol, cfg).await.unwrap();
+    let mut expect = pattern(8192, 1);
+    expect[512..1024].fill(0);
+    assert_eq!(o.read(0, 8192).await.unwrap(), expect);
+    assert_eq!(o.read(8 * KIB, 4096).await.unwrap(), pattern(4096, 5));
+    assert!(store.count() > 1, "the read GETs its segments");
+}
+
 /// The places in the workspace's code (comments and tests aside) that
 /// name a segment's key or the key's `seg/` part, as `(file, the line
 /// trimmed)`. Each one is read for
@@ -289,14 +446,13 @@ const SEGMENT_KEY_SITES: &[(&str, &str)] = &[
         "crates/skynbd-engine/src/lib.rs",
         "(maintenance::DataKey::Seg(segment), offset)",
     ),
-    // The two PUTs: `put_sealed` and the commit.
+    // `Engine::put_segment`, the one PUT of a segment (`put_sealed` and
+    // the commit call it), and on an encrypted volume the read-back of a
+    // PUT answered 412: the object there GET whole and compared with the
+    // bytes sent, never opened (M4.5e step e3).
     (
         "crates/skynbd-engine/src/lib.rs",
-        ".put(&keys::segment(self.vol_id, id), bytes.clone())",
-    ),
-    (
-        "crates/skynbd-engine/src/lib.rs",
-        ".put(&keys::segment(self.vol_id, *id), bytes.clone())",
+        "let key = keys::segment(self.vol_id, id);",
     ),
     // GC's sweep lists `seg/` and deletes what the mark did not reach.
     (

@@ -1,5 +1,6 @@
-//! The encryption's engine, step e2 (the engine plan's §5): E-T5 to E-T9
-//! in `encrypted`, the plants' meta-test in `plants`. Each property a
+//! The encryption's engine, steps e2 and e3 (the engine plan's §5):
+//! E-T5 to E-T9 in `encrypted`, E-T10 to E-T14 in `segments`, the
+//! plants' meta-test in `plants`. Each property a
 //! plant must break is a `check_*` function that says what failed; its
 //! test calls it with no plant set and `plants` calls it with one, where
 //! it must fail with the failure it names. Each check runs on a
@@ -14,6 +15,7 @@
 
 mod encrypted;
 mod plants;
+mod segments;
 
 use std::future::Future;
 use std::ops::Range;
@@ -225,7 +227,7 @@ async fn make_clone<S: ObjectStore, R: RefStore>(
 }
 
 /// A store in memory that records every request it is asked, in order:
-/// `GET key` (whole or ranged), `GETV key` (a versioned GET), `PUT key`,
+/// `GET key` (whole), `GET key a..b` (ranged), `GETV key` (a versioned GET), `PUT key`,
 /// `PUTIF key`, `EXISTS key`, `LIST prefix`, `DELETE key`. The test
 /// writes its setup through `inner`, which records nothing.
 #[derive(Clone)]
@@ -274,7 +276,10 @@ impl ObjectStore for Recording {
         self.inner.put(k, d).await
     }
     async fn get(&self, k: &str, r: Option<Range<u64>>) -> skynbd_store::Result<Bytes> {
-        self.note("GET", k);
+        match &r {
+            None => self.note("GET", k),
+            Some(r) => self.note("GET", &format!("{k} {}..{}", r.start, r.end)),
+        }
         self.inner.get(k, r).await
     }
     async fn exists(&self, k: &str) -> skynbd_store::Result<bool> {
