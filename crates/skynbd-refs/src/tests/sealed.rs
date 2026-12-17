@@ -761,3 +761,66 @@ fn a_refs_tag_failure_is_not_a_store_error() {
         panic!("{why}");
     }
 }
+
+// -------------------------------------------- a write that cannot be made
+
+/// A refs object that cannot be written is `RefError::Encode`, a local
+/// failure, never `RefError::Format`, the refusal of stored bytes (the
+/// review of #339): M4.5f records a sticky refusal of a refs version
+/// only on a decode or a tag that fails, never on its own write. Made
+/// here by an object at `seq` `u64::MAX`, which opens, but whose next
+/// `seq` cannot be sealed: the read is taken, the write is refused as a
+/// local failure, and nothing is PUT.
+pub(super) fn check_a_write_failure_is_not_a_refused_object() -> Result<(), String> {
+    run(async {
+        let k = key();
+        let v = volume();
+        let bucket = Recording::new();
+        let at_end = SealedRefs {
+            rows: RefsObject {
+                refs: vec![("head".into(), [1; 32], 0)],
+                ..RefsObject::default()
+            },
+            seq: u64::MAX,
+        }
+        .seal(&k, v)
+        .map_err(|e| format!("the object at the end: {e:?}"))?;
+        bucket
+            .inner
+            .put(&refs_key(v), at_end.into())
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let s = ObjectRefStore::sealed(bucket.clone(), Arc::clone(&k));
+
+        let head = match s.get(v, "head").await {
+            Ok(Some(head)) if head.commit == [1; 32] => head,
+            other => return Err(format!("the read: {other:?}, want the head")),
+        };
+        match s
+            .compare_and_swap(v, "head", Some(head), Some([2; 32]))
+            .await
+        {
+            Err(RefError::Encode(FormatError::Field { .. })) => {}
+            other => return Err(format!("the write: {other:?}, want Encode(Field)")),
+        }
+        let ops = vec![RefOp::MetaPut {
+            key: "k".into(),
+            value: vec![1],
+        }];
+        match s.transact(v, ops).await {
+            Err(RefError::Encode(FormatError::Field { .. })) => {}
+            other => return Err(format!("the transaction: {other:?}, want Encode(Field)")),
+        }
+        match bucket.puts() {
+            0 => Ok(()),
+            n => Err(format!("{n} PUTs of an object that cannot be written")),
+        }
+    })
+}
+
+#[test]
+fn a_write_failure_is_not_a_refused_object() {
+    if let Err(why) = check_a_write_failure_is_not_a_refused_object() {
+        panic!("{why}");
+    }
+}
