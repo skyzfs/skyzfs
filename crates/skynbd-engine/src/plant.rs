@@ -3,9 +3,7 @@
 //! one, for the thread it runs on (`tests::plants`); in any other build
 //! [`planted`] is `false` and the branches it guards are compiled out.
 
-/// A plant of step e2, by the plan's number and name. Not built: no
-/// branch of the crate looks at one yet.
-#[allow(dead_code)]
+/// A plant of step e2, by the plan's number and name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Plant {
     /// P5 `act-before-mac` (the engine's half): an open reads `head`
@@ -42,14 +40,12 @@ thread_local! {
 
 /// Whether `plant` is set on this thread.
 #[cfg(test)]
-#[allow(dead_code)]
 pub(crate) fn planted(plant: Plant) -> bool {
     PLANTED.with(|p| p.get() == Some(plant))
 }
 
 /// Whether `plant` is set: never, outside this crate's tests.
 #[cfg(not(test))]
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) const fn planted(_: Plant) -> bool {
     false

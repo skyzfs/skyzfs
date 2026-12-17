@@ -33,7 +33,8 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use skynbd_format::{
-    CloneBase, Codec, Commit, CommitKind, Node, SnapKind, SnapshotManifest, Superblock,
+    CloneBase, Codec, Commit, CommitKind, FormatError, Node, SnapKind, SnapshotManifest,
+    Superblock, UnverifiedSuperblock,
 };
 use skynbd_refs::{CasOutcome, RefExpectation, RefOp, RefStore, RefValue, TxnOutcome};
 use skynbd_store::ObjectStore;
@@ -42,6 +43,8 @@ use skynbd_types::{
     CommitHash, DataRef, Extent, NodeHash, SegmentId, SnapId, Target, VolumeId, SECTOR,
 };
 use skyzfs_crypt::LineageKey;
+
+use crate::plant::{planted, Plant};
 
 pub mod index;
 pub mod keys;
@@ -182,9 +185,15 @@ impl Encryption {
 /// the free functions that take a refs store, so that one plant (P-E14)
 /// removes it everywhere.
 pub(crate) fn refs_agree<R: RefStore + ?Sized>(enc: &Encryption, refs: &R) -> Result<()> {
-    // Not built: step e2's code commit compares the two.
-    let _ = (enc, refs);
-    Ok(())
+    if planted(Plant::RefsStoreUnchecked) {
+        return Ok(());
+    }
+    let (engine, refs) = (enc.refs_expectation(), refs.expectation());
+    if engine == refs {
+        Ok(())
+    } else {
+        Err(EngineError::RefsExpectation { engine, refs })
+    }
 }
 
 /// `vol`'s superblock, its bytes decoded as `enc` expects (the open's
@@ -202,16 +211,47 @@ pub(crate) async fn read_superblock<S: ObjectStore>(
 
 /// [`read_superblock`]'s decode of `bytes`, the superblock of `vol`.
 fn decode_superblock(bytes: &[u8], vol: VolumeId, enc: &Encryption) -> Result<Superblock> {
-    // Not built: plain whatever the config.
-    let _ = (vol, enc);
-    Ok(Superblock::decode(bytes)?)
+    // The plant: the decoder chosen by the version the bytes hold.
+    let plain_version = bytes.get(4..6) == Some(&2u16.to_le_bytes()[..]);
+    if planted(Plant::TrustBucketScheme) && plain_version {
+        return Ok(Superblock::decode(bytes)?);
+    }
+    match enc {
+        Encryption::Plain => Ok(Superblock::decode(bytes)?),
+        Encryption::Sealed(key) => Ok(UnverifiedSuperblock::parse(bytes)?
+            .verify(key, vol, None)?
+            .plain()
+            .clone()),
+    }
+}
+
+/// The superblock of `base`, a base of a sealed chain (the open's step
+/// 3): there, and verified under the chain's key for `base`. A base with
+/// no `sb/0` is refused.
+async fn base_superblock<S: ObjectStore>(
+    store: &S,
+    base: VolumeId,
+    enc: &Encryption,
+) -> Result<()> {
+    match read_superblock(store, base, enc).await {
+        Ok(_) => Ok(()),
+        Err(EngineError::Store(skynbd_store::StoreError::NotFound(_))) => Err(
+            EngineError::Corrupt(format!("the base {base} of the chain has no superblock")),
+        ),
+        Err(EngineError::Format(FormatError::PlainWhereSealed { .. }))
+            if planted(Plant::MixedChain) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether an open with `cfg` takes its commit's emap: never on an
 /// encrypted volume (the engine plan's §1.8, Q8: an emap is not
 /// authenticated), else as [`EngineConfig::use_emap`] says.
 fn takes_emap(cfg: &EngineConfig) -> bool {
-    cfg.use_emap
+    cfg.use_emap && !cfg.encryption.is_sealed()
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -323,11 +363,17 @@ impl EngineConfig {
     /// carried: it is not geometry, and an auxiliary reader of an
     /// encrypted volume opened plain would only fail.
     pub fn tuning(&self) -> EngineConfig {
+        let encryption = if planted(Plant::TuningDropsKey) {
+            Encryption::Plain
+        } else {
+            self.encryption.clone()
+        };
         EngineConfig {
             read_fanout: self.read_fanout,
             walk_concurrency: self.walk_concurrency,
             max_read_gets: self.max_read_gets,
             read_gets: self.read_gets.clone(),
+            encryption,
             ..EngineConfig::default()
         }
     }
@@ -435,6 +481,9 @@ impl Resolver {
         vol: VolumeId,
         enc: &Encryption,
     ) -> Result<Self> {
+        if enc.is_sealed() {
+            read_superblock(store, vol, enc).await?;
+        }
         Ok(Self::new(vol, load_base_chain(store, vol, enc).await?))
     }
 
@@ -592,6 +641,9 @@ async fn opened<S: ObjectStore, R: RefStore>(
     cfg: &EngineConfig,
 ) -> Result<(Superblock, Resolver)> {
     refs_agree(&cfg.encryption, refs)?;
+    if planted(Plant::ActBeforeMac) {
+        let _ = refs.get(vol, "head").await;
+    }
     let sb = read_superblock(store, vol, &cfg.encryption).await?;
     let chain = load_base_chain(store, vol, &cfg.encryption).await?;
     Ok((sb, Resolver::new(vol, chain).walk(cfg.walk_concurrency)))
@@ -656,14 +708,18 @@ pub(crate) async fn load_base_chain<S: ObjectStore>(
     loop {
         match store.get(&keys::clone_base(cur), None).await {
             Ok(bytes) => {
-                // Not built: plain whatever the config.
-                let _ = enc;
-                let cb = CloneBase::decode(&bytes)?;
+                let cb = match enc {
+                    Encryption::Plain => CloneBase::decode(&bytes)?,
+                    Encryption::Sealed(key) => CloneBase::open_sealed(&bytes, key, cur)?,
+                };
                 if !seen.insert(cb.base_vol) {
                     return Err(EngineError::Corrupt(format!(
                         "clone base cycle at {}",
                         cb.base_vol
                     )));
+                }
+                if enc.is_sealed() && !planted(Plant::BaseSbUnread) {
+                    base_superblock(store, cb.base_vol, enc).await?;
                 }
                 chain.push(cb.base_vol);
                 cur = cb.base_vol;
@@ -788,6 +844,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         cfg: EngineConfig,
     ) -> Result<Self> {
         refs_agree(&cfg.encryption, &refs)?;
+        if cfg.encryption.is_sealed() && !planted(Plant::UnconditionalSb) {
+            return Err(EngineError::Encrypted(
+                "create_volume writes its superblock unconditionally: create_reserved takes the one reserved",
+            ));
+        }
         geometry(size, cfg.shard_bytes)?;
         let sb = Superblock {
             vol_id,
@@ -823,8 +884,33 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         reserved: &[u8],
         cfg: EngineConfig,
     ) -> Result<Self> {
-        let _ = (store, refs, vol_id, reserved, cfg);
-        Err(EngineError::Encrypted("not built"))
+        refs_agree(&cfg.encryption, &refs)?;
+        let Encryption::Sealed(key) = &cfg.encryption else {
+            return Err(EngineError::InvalidIo(
+                "create_reserved takes an encrypted volume's superblock; a plain config creates with create_volume".into(),
+            ));
+        };
+        let at = keys::superblock(vol_id, 0);
+        let there = match store.get(&at, None).await {
+            Ok(bytes) => bytes,
+            Err(skynbd_store::StoreError::NotFound(_)) => {
+                return Err(EngineError::InvalidIo(format!(
+                    "no superblock is reserved at {at}"
+                )))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if there[..] != *reserved {
+            return Err(EngineError::VolumeExists(format!(
+                "the superblock at {at} is another create's"
+            )));
+        }
+        let sb = UnverifiedSuperblock::parse(&there)?
+            .verify(key, vol_id, None)?
+            .plain()
+            .clone();
+        geometry(sb.size, sb.shard_bytes)?;
+        Self::created(store, refs, vol_id, sb.size, sb.shard_bytes, cfg).await
     }
 
     /// What a create makes after the superblock: the empty shard index,
@@ -917,6 +1003,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         cfg: EngineConfig,
     ) -> Result<Self> {
         refs_agree(&cfg.encryption, &refs)?;
+        if cfg.encryption.is_sealed() {
+            return Err(EngineError::Encrypted(
+                "clone_volume writes its superblock unconditionally: clone_volume_new writes it where there is none",
+            ));
+        }
         Self::clone_with(
             store,
             refs,
@@ -978,6 +1069,16 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         // a plain config refuses an encrypted source here (an SSUP v3 is
         // `SealedWherePlain`), before anything is written.
         let base_sb = read_superblock(&store, base_vol, &cfg.encryption).await?;
+        if cfg.encryption.is_sealed() {
+            // The source's chain, each superblock checked under the key,
+            // before the refusal: the clone's own objects (its superblock
+            // for its id with the lineage's slots, its sealed base) are
+            // step e4's (the engine plan's §1.4).
+            load_base_chain(&store, base_vol, &cfg.encryption).await?;
+            return Err(EngineError::Encrypted(
+                "a clone of an encrypted volume is not built yet (M4.5e step e4)",
+            ));
+        }
         if size < base_sb.size {
             return Err(EngineError::InvalidIo(format!(
                 "clone size {size} below source size {}; clones may only grow",
@@ -1324,9 +1425,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// path that is plain-only, or whose encrypted form a later step of
     /// M4.5e builds, refuses rather than run plain.
     fn plain_only(&self, what: &'static str) -> Result<()> {
-        // Not built: no refusal yet.
-        let _ = what;
-        Ok(())
+        if self.cfg.encryption.is_sealed() {
+            Err(EngineError::Encrypted(what))
+        } else {
+            Ok(())
+        }
     }
 
     /// This engine's walk fan-out ([`EngineConfig::walk_concurrency`]).
