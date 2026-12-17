@@ -49,11 +49,9 @@ pub(crate) enum Plant {
     ReadNotWidened,
     /// P-E9 `namespace-own`: a segment's frames opened under the reader's
     /// own volume, not the namespace it was found in. Caught by E-T15.
-    #[allow(dead_code)]
     NamespaceOwn,
     /// P-E10 `clone-sb-copied`: the clone's `sb/0` the source's bytes,
     /// MAC included. Caught by E-T16.
-    #[allow(dead_code)]
     CloneSbCopied,
 }
 
