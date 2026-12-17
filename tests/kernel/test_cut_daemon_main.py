@@ -1096,9 +1096,10 @@ class Courses(unittest.TestCase):
                 f.write(body)
         return d
 
-    def judge(self, name, files, status):
+    def judge(self, name, files, status, rings=None):
         d = self.files(files)
-        want, bad, notes = cdc.course_wants(name, d, status)
+        want, bad, notes = cdc.course_wants(name, d, status, rings) if rings is not None \
+            else cdc.course_wants(name, d, status)
         wrong = [k for k, v in want.items()
                  if not (status.get(k) == v if isinstance(v, str) else v(status.get(k) or ''))]
         return wrong, bad, notes
@@ -1328,6 +1329,110 @@ class Courses(unittest.TestCase):
         self.assertEqual(self.judge('ufailed', took, dict(delta, uploaded_whole='1'))[0], ['uploaded_whole'])
         self.assertEqual(self.judge('ufailed', took, dict(delta, upload_rule='whole'))[0], ['upload_rule'])
         self.assertEqual(len(self.judge('ufailed', dict(failed, **{'serve-2.log': 'nothing\n'}), st)[1]), 1)
+
+    def test_ukill_where_the_start_rule_fired(self):
+        """ukill (run 50110542883): the kill at the swap of commit 3, with
+        the writer going, can fall between an applied uberblock and its
+        flush. The take-over's start then counts itself in
+        discard_start_whole and abandons the held cuts, the cut under
+        upload among them (M4.2), and the next cut goes up whole: nothing
+        is found committed. That path is taken where status-start-2.txt
+        says discard_start_whole 1 and cuts_abandoned at least 1, and only
+        where the request log agrees: an uberblock applied before the
+        take-over of a group above the newest cut stored before it. Rule
+        (1) is still wanted everywhere else."""
+        st = cdc.read_status(UPLOADED.format(n=5, r=0))
+        hook = ('skyzfsd: test hook --kill-at-upload: killed after the swap of commit 3 (group 30) landed, '
+                'before its cut was let go\n')
+        kill = {'kill.tsv': 'killed_rc\t137\n', 'serve.log': 'serving device 0 (added)\n' + hook}
+        fired = dict(kill, **{'status-start-2.txt': 'discard_start_whole 1\ncuts_abandoned 2\ncuts_held 2\n'})
+        synced = {'top': 31, 'cut': 30}
+        whole = dict(st, upload_found_committed='0', uploaded_whole='1')
+        wrong, bad, notes = self.judge('ukill', fired, whole, synced)
+        self.assertEqual((wrong, bad), ([], []))
+        self.assertTrue(any('start rule' in n and 'group 31' in n and 'group 30' in n for n in notes), notes)
+        # Rule (1)'s figures are wrong there: the held cut was abandoned,
+        # so no row can name a cut the daemon still holds.
+        found = dict(st, upload_found_committed='1', uploaded_whole='0')
+        self.assertEqual(sorted(self.judge('ukill', fired, found, synced)[0]),
+                         ['upload_found_committed', 'uploaded_whole'])
+        self.assertEqual(self.judge('ukill', fired, dict(whole, upload_found_committed='1'), synced)[0],
+                         ['upload_found_committed'])
+        self.assertEqual(self.judge('ukill', fired, dict(whole, uploaded='0'), synced)[0], ['uploaded'])
+        # The start rule not fired: rule (1), as before, whatever the log.
+        for files in (kill,
+                      dict(kill, **{'status-start-2.txt': 'discard_start_whole 0\ncuts_abandoned 2\ncuts_held 2\n'}),
+                      dict(kill, **{'status-start-2.txt': 'discard_start_whole 1\ncuts_abandoned 0\ncuts_held 2\n'}),
+                      dict(kill, **{'status-start-2.txt': 'cuts_abandoned 2\ncuts_held 2\n'})):
+            for rings in (None, synced):
+                self.assertEqual(sorted(self.judge('ukill', files, whole, rings)[0]),
+                                 ['upload_found_committed', 'uploaded_whole'], (files, rings))
+                self.assertEqual(self.judge('ukill', files, found, rings)[:2], ([], []), (files, rings))
+        # A start that counted itself where the request log shows no group
+        # synced and never cut: a false count, whatever else agrees.
+        for rings in ({'top': 30, 'cut': 30}, {'top': 29, 'cut': 30}, {'top': None, 'cut': 30}):
+            wrong, bad, _ = self.judge('ukill', fired, whole, rings)
+            self.assertEqual((wrong, len(bad)), ([], 1), rings)
+            self.assertIn('discard_start_whole 1', bad[0])
+        # No cut stored before the take-over: any uberblock applied is a
+        # group never cut.
+        self.assertEqual(self.judge('ukill', fired, whole, {'top': 5, 'cut': None})[:2], ([], []))
+        # No take-over in the request log to hold the count to: the rig's.
+        with self.assertRaises(cdc.RigError):
+            self.judge('ukill', fired, whole)
+        # ukillput and ckill are not touched: they want what they wanted.
+        put = dict(kill, **{'serve.log': hook.replace('after the swap of commit 3 (group 30) landed, before its cut '
+                                                      'was let go', 'segment PUT 5 landed'),
+                            'status-start-2.txt': fired['status-start-2.txt']})
+        self.assertEqual(self.judge('ukillput', put, whole)[:2], ([], []))
+
+    def test_the_rings_at_the_take_over(self):
+        """rings_at_take_over: from the request log, the newest group of an
+        uberblock applied before the first later instance, and the group
+        of the newest cut stored before it; None with one instance."""
+        records, read, dev = t.fixture('life')
+        cs, at = t.daemon_cuts_of(records, read, dev)
+        # With the cut lines' numbers, as the daemon writes them: they say
+        # whether a cut line's cut was stored (unstored_at_kill).
+        text, marks = t.request_log(records, read, dev, at, hashes=True)
+
+        def rings(log):
+            instances, _ = cdc.unstored_at_kill(cdc.parse_log(log))
+            kinds = cdc.read_kinds(f'{t.PID2}\ttaken-over\n') if len(instances) > 1 else None
+            recs, dcuts = cdc.records_of(cdc.log_lines(instances, kinds), cdc.read_marks(marks))
+            return cdc.rings_at_take_over(recs, dcuts, cut_ref.scan(recs, cdc.read_of(recs, dev), dev))
+        self.assertIsNone(rings(text))
+        k = 3
+        # Killed with cut k's flush received and not cut: its uberblock
+        # was applied, the newest cut stored is k-1's.
+        self.assertEqual(rings(t.split_log(text, k)), {'top': cs[k - 1]['txg'], 'cut': cs[k - 2]['txg']})
+        # Killed once cut k was stored: nothing synced and not cut.
+        self.assertEqual(rings(t.split_log(text, k, shape='stored')),
+                         {'top': cs[k - 1]['txg'], 'cut': cs[k - 1]['txg']})
+        # The cut line written and the cut not stored (the next instance
+        # cuts it again): k-1's is the newest stored.
+        self.assertEqual(rings(t.split_log(text, k, shape='C')), {'top': cs[k - 1]['txg'], 'cut': cs[k - 2]['txg']})
+
+    def test_ukill_through_the_check(self):
+        """main hands the request log's rings at the take-over to ukill's
+        course: a start rule counted where the log shows a group synced
+        and never cut passes, and one where the log shows none fails."""
+        k = 3
+
+        def course(shape):
+            fired = {'kill.tsv': 'killed_rc\t137\n',
+                     'serve.log': ('serving device 0 (added)\nskyzfsd: test hook --kill-at-upload: killed after '
+                                   'the swap of commit 3 (group 30) landed, before its cut was let go\n'),
+                     'status-start-2.txt': 'discard_start_whole 1\ncuts_abandoned 2\ncuts_held 2\n',
+                     'balance-start.txt': STARTED, 'instances.tsv': f'{t.PID2}\ttaken-over\n'}
+            return recording(tamper_log=lambda text: t.split_log(text, k, shape=shape), as_name='ukill',
+                             upload=lambda w, b, st: (w, b, st, fired))
+        rc, lines = course(None)
+        self.assertEqual(lines['upload_course'][0], 'PASS', lines['upload_course'])
+        self.assertIn('start rule', lines['upload_course'][1])
+        rc, lines = course('stored')
+        self.assertEqual((rc, lines['upload_course'][0]), (1, 'FAIL'), lines['upload_course'])
+        self.assertIn('discard_start_whole 1', lines['upload_course'][1])
 
     def test_the_balance_over_one_daemon(self):
         """The balance is of changes from the start's look: a daemon that

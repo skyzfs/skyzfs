@@ -1740,7 +1740,10 @@ other_row() { # state number group expected-row
 # landed and before its cut is let go (--kill-at-upload swap:3, the test
 # hooks' build), with a writer on the pool. The next instance takes the
 # device over and the state up; its uploader finds the row naming the
-# cut it holds (rule 1), lets it go and uploads nothing for it.
+# cut it holds (rule 1), lets it go and uploads nothing for it. Where the
+# kill fell between an applied uberblock and its flush, the start rule
+# (M4.2) abandons the held cuts instead and the next cut goes up whole
+# (cut_daemon_check.py, course_wants).
 rec_ukill() {
     local k
     create_pool
