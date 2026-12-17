@@ -75,7 +75,17 @@ so that the comparison is shown to see each thing it compares:
   nothing that tells a rule from the design's (no group written twice,
   no flush between copies of an uberblock, no stale multihost write)
   the rule gives the design's cuts, and the control says `same`; the
-  table says where each must be caught.
+  table says where each must be caught. `txg-alone` states its
+  premise (`repeated_groups`): a cut of the design's marked by an
+  uberblock write of a group an earlier uberblock write carried (a
+  rewind's new history writing a group the abandoned one used). ZFS
+  writes no uberblock for a group with nothing to sync, so a new
+  history may skip every group the old one wrote (#320's run
+  49923936101: rewound to 37, the old history's groups 38, 42, 51, the
+  new one's 39 to 49 and 52 on). Where the table wants `caught` and
+  the premise is not met, the rule cannot differ from the design's and
+  the line reads INFO "premise not met", which fails nothing; where it
+  is met, `same` still differs from the table.
 
 A `cuts` line that fails where the log holds what the check cannot
 place is the rig's error (ERROR), not a verdict: the daemon's flush
@@ -246,6 +256,8 @@ CONTROLS = LISTS + RULES
 TWO_STARTS = ('ukill', 'ulease', 'ukillput', 'ufailed')     # the upload courses that serve twice
 UNKNOWN = {r: ('same', 'caught') for r in ('umoved', 'urow', 'ukill', 'ulease', 'ulost', 'uv1', 'uv1moved',
                                           'unostore', 'ukillput', 'ufailed')}
+# txg-alone's `caught` holds where its premise is met (repeated_groups;
+# control_lines reads INFO "premise not met" where it is not).
 EXPECTED = dict({c: {r: 'caught' for r in RECS} for c in LISTS + ('early',)}, **{
     'txg-alone': dict({r: 'same' for r in RECS}, rewind='caught', rewindf='caught',
                       rewindsync=('same', 'caught'), multihost=('same', 'caught'), takeover=('same', 'caught'),
@@ -258,6 +270,50 @@ EXPECTED = dict({c: {r: 'caught' for r in RECS} for c in LISTS + ('early',)}, **
                          **{r: ('same', 'caught') for r in TWO_STARTS}),
     'mark-kept': dict({r: 'same' for r in RECS}, takeover='caught', **{r: ('same', 'caught') for r in TWO_STARTS}),
 })
+
+
+def repeated_groups(cs, taken):
+    """The design's cuts and its uberblock writes (cut_ref.cuts) -> [(n, group)]
+    of each cut whose marking write carries a group an earlier uberblock
+    write (group above zero) carried: the cuts the rule txg-alone, which
+    takes such a write for a repeat, cannot give. The premise of
+    ctl_txg-alone: where this is empty, the rule marks what the design
+    marks wherever a cut comes of it, and gives the design's cuts."""
+    marking = {(c['ub_record'], c['txg']): c['n'] for c in cs}
+    seen, out = set(), []
+    for u in taken:
+        n = marking.pop((u['record'], u['txg']), None) if u['taken'] == 'marks' else None
+        if n is not None and u['txg'] in seen:
+            out.append((n, u['txg']))
+        if u['txg']:
+            seen.add(u['txg'])
+    return out
+
+
+def control_lines(got, name, repeats):
+    """got: {control: (verdict, detail)}, as main builds it; repeats:
+    repeated_groups' list -> [(line, verdict, detail, whether it is as the
+    table wants)]."""
+    out = []
+    for ctl in CONTROLS:
+        verdict, detail = got[ctl]
+        want = EXPECTED[ctl][name]
+        good = verdict in want if isinstance(want, tuple) else verdict == want
+        want = ' or '.join(want) if isinstance(want, tuple) else want
+        if ctl == 'txg-alone':
+            if repeats:
+                detail = (f"premise met: {', '.join(f'cut {n} (group {g})' for n, g in repeats)} on a group an earlier "
+                          f'uberblock write carried; {detail}')
+            elif want == 'caught' and verdict == 'same':
+                out.append((f'ctl_{ctl}', 'INFO', 'premise not met: no cut of the design\'s is on a group an '
+                            f'earlier uberblock write carried, so the rule cannot differ here; {detail} '
+                            '(expected: caught where the premise is met)', True))
+                continue
+        out.append((f'ctl_{ctl}', verdict.upper().replace(' ', '_'),
+                    f"{detail} (expected: {want}{'' if good else '; DIFFERS'})", good))
+    return out
+
+
 CLOCK_NS = 10_000_000       # the tick of /proc/uptime, which age_ms is a difference of
 SECTOR = 512
 BLOCK = 4096
@@ -2449,13 +2505,8 @@ def main():
                 continue
             ok, detail = compare(dcuts, rref)
             got[rule] = ('missed' if ok else 'caught', f'the reference by the rule {rule}: {detail}')
-        for ctl in CONTROLS:
-            verdict, detail = got[ctl]
-            want = EXPECTED[ctl][name]
-            good = verdict in want if isinstance(want, tuple) else verdict == want
-            want = ' or '.join(want) if isinstance(want, tuple) else want
-            put(f'ctl_{ctl}', verdict.upper().replace(' ', '_'),
-                f"{detail} (expected: {want}{'' if good else '; DIFFERS'})")
+        for key, verdict, detail, good in control_lines(got, name, repeated_groups(cs, taken)):
+            put(key, verdict, detail)
             if not good:
                 rc = 1
     except RigError as e:

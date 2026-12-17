@@ -82,7 +82,7 @@ fn seal_body(
 /// The frame of a sealed object of `magic`, checked in the order of the
 /// module's docs: its length, magic, version and flags, before any
 /// crypto. Returns the frame's 8 bytes, the associated data's first.
-fn sealed_frame(bytes: &[u8], magic: [u8; 4]) -> Result<&[u8], FormatError> {
+pub(crate) fn sealed_frame(bytes: &[u8], magic: [u8; 4]) -> Result<&[u8], FormatError> {
     let sealed = version_of(magic)?;
     let Some(header) = bytes.get(..FRAME_LEN) else {
         return Err(FormatError::Truncated);
@@ -326,6 +326,7 @@ pub fn open_zfs_manifest(
     if bytes.len() as u64 != want {
         return Err(FormatError::Length {
             magic: m,
+            version: 1,
             got: bytes.len() as u64,
             want,
         });

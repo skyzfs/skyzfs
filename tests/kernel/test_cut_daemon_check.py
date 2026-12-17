@@ -199,6 +199,19 @@ class RoundTrip(unittest.TestCase):
                 want = cdc.EXPECTED[rule][name]
                 self.assertIn(verdict, want if isinstance(want, tuple) else (want,), (name, rule))
 
+    def test_the_premise_of_txg_alone_on_the_fixtures(self):
+        """ctl_txg-alone's premise (repeated_groups) is met exactly where
+        the rule gives other cuts than the design's: rewind's new history
+        cuts group 51 again, multihost's stale writes carry groups seen,
+        life repeats no group."""
+        for name, want in (('life', []), ('rewind', [(29, 51)]), ('multihost', [(10, 11), (27, 27)])):
+            recs, rread, dev, dcuts, ref, ubs = self.run_on(name)
+            cs, taken = cut_ref.cuts(recs, ubs)
+            self.assertEqual(cdc.repeated_groups(cs, taken), want, name)
+            rcs, _ = cut_ref.cuts(recs, ubs, 'txg-alone')
+            same = cdc.compare(cdc.reference(rcs, cut_ref.opens(recs, rread, dev, rcs)), ref)[0]
+            self.assertEqual(same, not want, name)
+
     def test_a_flush_received_before_the_uberblock_was_applied(self):
         """Design §5.2 cuts at the first flush *received* after the mark.
         A stray flush received while an uberblock write was in the store
@@ -380,6 +393,87 @@ def unplaced_log(rewrite=False, rezero=False):
             f'15\t{PID}\trecv\t1\tflush\t0\t0\t-\n16\t{PID}\tbarrier\t1\tflush\t-\t-\t-\n'
             f'17\t{PID}\tcut\t1\tflush\titself\t2\t6\n')
     return cdc.records_of(cdc.parse_log(text)[0]['lines'], [])
+
+
+def ub_write(record, txg, taken='marks'):
+    return {'record': record, 'txg': txg, 'taken': taken}
+
+
+def ref_cut(n, record, txg):
+    return {'n': n, 'ub_record': record, 'txg': txg}
+
+
+class TxgAlonePremise(unittest.TestCase):
+    """ctl_txg-alone states its premise: a cut of the design's on a group an
+    earlier uberblock write carried. #320's run 49923936101 (rewind on
+    ubuntu-26.04): rewound to 37, the old history wrote groups 38, 42 and
+    51, the new one 39, 41, 43, 45, 48, 49 and 52 on, so the rule gave the
+    design's cuts (SAME where the table wants CAUGHT); the green run
+    49902095262 cut 51 again (cut 29) and was CAUGHT."""
+
+    def test_repeated_groups(self):
+        # 5 marks and is cut; its copies repeat; 7 marks and is overridden
+        # by 6 before the flush; 6 is cut; later 5 (a new history) marks
+        # and is cut again; 7 marks again, overridden by 8, which is cut
+        taken = [ub_write(1, 0, 'group 0'), ub_write(2, 5), ub_write(3, 5, 'repeat'), ub_write(4, 7),
+                 ub_write(5, 6), ub_write(6, 5), ub_write(7, 7), ub_write(8, 8)]
+        cs = [ref_cut(1, 2, 5), ref_cut(2, 5, 6), ref_cut(3, 6, 5), ref_cut(4, 8, 8)]
+        # plant: seen taken before the write's own group is looked at
+        # lists every cut; plant: any mark of a group seen, cut or not,
+        # lists the overridden 7 as well
+        self.assertEqual(cdc.repeated_groups(cs, taken), [(3, 5)])
+        self.assertEqual(cdc.repeated_groups(cs[:2] + cs[3:], taken), [])
+        self.assertEqual(cdc.repeated_groups([], taken), [])
+
+    def got(self, txg_alone):
+        got = {c: ('caught', 'a list') for c in cdc.LISTS + ('early',)}
+        got.update({c: ('same', f'the rule {c} gives the design\'s 9 cuts here') for c in cdc.RULES[1:]})
+        got['txg-alone'] = txg_alone
+        return got
+
+    def line(self, name, txg_alone, repeats):
+        return next(x for x in cdc.control_lines(self.got(txg_alone), name, repeats) if x[0] == 'ctl_txg-alone')
+
+    def test_premise_not_met_is_info(self):
+        same = ('same', "the rule txg-alone gives the design's 32 cuts here")
+        key, v, detail, good = self.line('rewind', same, [])
+        self.assertEqual((v, good), ('INFO', True), detail)
+        self.assertTrue(detail.startswith('premise not met: '), detail)
+        self.assertNotIn('DIFFERS', detail)
+        # the other controls of the recording are judged as before
+        lines = cdc.control_lines(self.got(same), 'rewind', [])
+        self.assertEqual([x[0] for x in lines], [f'ctl_{c}' for c in cdc.CONTROLS])
+        self.assertTrue(all(x[3] for x in lines), lines)
+
+    def test_premise_met_and_same_still_differs(self):
+        """The plant: a rule that gives the design's cuts where a cut repeats
+        a group is not hidden by the premise (the guard dropped, or keyed on
+        the table alone, reads this INFO)."""
+        key, v, detail, good = self.line('rewind', ('same', "the rule txg-alone gives the design's 32 cuts here"),
+                                         [(29, 51)])
+        self.assertEqual((v, good), ('SAME', False), detail)
+        self.assertIn('premise met: cut 29 (group 51)', detail)
+        self.assertIn('DIFFERS', detail)
+        key, v, detail, good = self.line('rewindf', ('same', 'x'), [(3, 9)])
+        self.assertEqual((v, good), ('SAME', False), detail)
+
+    def test_premise_met_and_caught(self):
+        key, v, detail, good = self.line('rewind', ('caught', 'cut 29: the daemon\'s is group 51'), [(29, 51)])
+        self.assertEqual((v, good), ('CAUGHT', True), detail)
+        self.assertIn('premise met', detail)
+        self.assertNotIn('DIFFERS', detail)
+
+    def test_only_same_where_caught_is_wanted(self):
+        # a missed rule is a verdict whatever the premise
+        key, v, detail, good = self.line('rewind', ('missed', 'x'), [])
+        self.assertEqual((v, good), ('MISSED', False), detail)
+        # where the table takes same, same is as before, with no premise words
+        for name, want in (('life', 'same'), ('multihost', 'same or caught')):
+            key, v, detail, good = self.line(name, ('same', 'x'), [])
+            self.assertEqual((v, good, detail), ('SAME', True, f'x (expected: {want})'))
+        # a caught rule on a recording whose table wants same still differs
+        key, v, detail, good = self.line('life', ('caught', 'x'), [(1, 2)])
+        self.assertEqual((v, good), ('CAUGHT', False), detail)
 
 
 class HeldFixture(unittest.TestCase):
@@ -806,6 +900,28 @@ class HeldLines(HeldFixture):
         # the third start's own abandonment ((b) kills with a mark held) is not the take-over's
         rc, lines = self.lines(name='takeover', starts=(START_STATUS, calm, fired))
         self.assertNotIn('precondition', lines['held_across_start'][1])
+
+    def test_a_missing_cuts_held_is_not_read_as_0(self):
+        """A rise in cuts_abandoned with no cuts_held at start 2 is missing
+        evidence, not "none is held": the words give it as not said and
+        infer no precondition (the review of #320: the plant `held in ('0',
+        '')` survived every test). The line stays the rig's ERROR."""
+        rose = START_STATUS + 'cuts_abandoned 2\ndiscard_start_whole 0\n'
+        before = START_STATUS + 'cuts_held 2\ncuts_abandoned 0\n'
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, rose), before=before)
+        v, t = lines['held_across_start']
+        self.assertEqual((rc, v), ((0, True), 'ERROR'), t)
+        self.assertNotIn('precondition', t)
+        self.assertNotIn('none is held at start 2', t)
+        self.assertNotIn('no cut could be held', t)
+        self.assertIn("status-start-2.txt: cuts_held None", t)
+        self.assertIn('cuts_held is not said there: a cut may have been held across it', t)
+        # and an empty value is not 0 either
+        rc, lines = self.lines(name='takeover', starts=(START_STATUS, START_STATUS + 'cuts_held \ncuts_abandoned 2\n'
+                                                        'discard_start_whole 0\n'), before=before)
+        v, t = lines['held_across_start']
+        self.assertEqual((rc, v), ((0, True), 'ERROR'), t)
+        self.assertNotIn('precondition', t)
 
     def test_a_cut_held_across_the_take_over_stays_info_whatever_start_2_says(self):
         from unittest import mock
