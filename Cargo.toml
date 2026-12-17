@@ -14,6 +14,7 @@ members = [
     "crates/skyzfs-agent",
     "crates/skyzfs-blk",
     "crates/skyzfs-control",
+    "crates/skyzfs-crypt",
     "crates/skyzfs-fetch",
     "crates/skyzfs-local",
     "crates/skyzfs-mapped",
@@ -86,6 +87,18 @@ tracing = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 redb = "2"
+
+# The encryption's primitives (skyzfs-crypt, M4.5c; the encryption note's
+# §3.2: suite 1 is AES-256-GCM, HKDF-SHA256 and HMAC-SHA256 from `ring`,
+# already in the lock through rustls, and Argon2id from RustCrypto's
+# `argon2`). `argon2` without its password-hash string format and
+# without `alloc`: skyzfs-crypt allocates the KDF's memory itself and
+# clears it before it is freed (0.5.3's `hash_password_into` does not),
+# with the `Zeroize` of argon2's blocks that its `zeroize` feature gives.
+ring = "0.17.14"
+argon2 = { version = "0.5.3", default-features = false, features = ["zeroize"] }
+zeroize = "1.8"
+subtle = "2.6"
 
 # Test dependencies
 flate2 = "1.1"

@@ -304,6 +304,12 @@ const SEGMENT_KEY_SITES: &[(&str, &str)] = &[
         "crates/skynbd-store/src/lib.rs",
         "let key = format!(\"{p}seg/a\");",
     ),
+    // The segment key's HKDF label in the encryption's primitives
+    // (M4.5c): a label, not an object key; the crate does no I/O.
+    (
+        "crates/skyzfs-crypt/src/frames.rs",
+        "const SEGMENT_LABEL: &[u8] = b\"skyzfs/seg/v1\";",
+    ),
     // The daemon's test hooks: a kill at a segment's PUT.
     (
         "bins/skyzfsd/src/kill.rs",
