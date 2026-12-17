@@ -25,8 +25,9 @@ name: skyzfs-eff-rig
 # param_vol_why). With `probe: true` only the probe runs.
 #
 # Runs on a pull request that touches the harness's files or anything
-# skyzfsd and skyzfs-nodeb build with (ubuntu-26.04, autotrim on and off), on a push of the workflow to a testing branch
-# (the probe alone, both 26.04 images), and by dispatch.
+# skyzfsd and skyzfs-nodeb build with (ubuntu-26.04, autotrim on and
+# off), on a push of the workflow to a testing branch (the probe alone,
+# both 26.04 images), and by dispatch.
 on:
   workflow_dispatch:
     inputs:
