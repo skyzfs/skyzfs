@@ -33,24 +33,19 @@ pub(crate) enum Plant {
     RefsStoreUnchecked,
     /// P11 `plaintext-seg-meta`: a segment's `SegmentMeta` over its
     /// plaintext, not the bytes stored. Caught by E-T11.
-    #[allow(dead_code)]
     PlaintextSegMeta,
     /// P15 `seg-put-overwrite`: an encrypted volume's segments PUT with
     /// `put`, not `IfNoneMatch`. Caught by E-T13.
-    #[allow(dead_code)]
     SegPutOverwrite,
     /// P-E6 `seg-412-taken`: a segment's 412 taken as landed, without
     /// reading the object back. Caught by E-T13 (the reused id is
     /// committed).
-    #[allow(dead_code)]
     Seg412Taken,
     /// P-E7 `frames-fetched-twice`: cold ranges of one segment that share
     /// a frame fetched apart. Caught by E-T14.
-    #[allow(dead_code)]
     FramesFetchedTwice,
     /// P-E8 `read-not-widened`: the plaintext range GET as stored offsets.
     /// Caught by E-T10.
-    #[allow(dead_code)]
     ReadNotWidened,
 }
 

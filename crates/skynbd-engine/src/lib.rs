@@ -516,10 +516,23 @@ impl Resolver {
         make_key: &(dyn Fn(VolumeId) -> String + Sync),
         range: Option<Range<u64>>,
     ) -> Result<Bytes> {
+        Ok(self.get_in(store, make_key, range).await?.1)
+    }
+
+    /// [`Resolver::get`], and the namespace the object was found in: the
+    /// volume of the chain under whose prefix it is, which an encrypted
+    /// segment's frames are opened under (the engine plan's §1.6).
+    pub(crate) async fn get_in<S: ObjectStore>(
+        &self,
+        store: &S,
+        make_key: &(dyn Fn(VolumeId) -> String + Sync),
+        range: Option<Range<u64>>,
+    ) -> Result<(VolumeId, Bytes)> {
         let own_key = make_key(self.vols[0]);
         let cached = self.cache.read().expect("lock").get(&own_key).copied();
         if let Some(i) = cached {
-            return Ok(store.get(&make_key(self.vols[i]), range).await?);
+            let vol = self.vols[i];
+            return Ok((vol, store.get(&make_key(vol), range).await?));
         }
         for (i, vol) in self.vols.iter().enumerate() {
             match store.get(&make_key(*vol), range.clone()).await {
@@ -527,7 +540,7 @@ impl Resolver {
                     if self.is_clone() {
                         self.cache.write().expect("lock").insert(own_key, i);
                     }
-                    return Ok(bytes);
+                    return Ok((*vol, bytes));
                 }
                 Err(skynbd_store::StoreError::NotFound(_)) if i + 1 < self.vols.len() => {}
                 Err(e) => return Err(e.into()),
@@ -676,10 +689,6 @@ fn geometry(size: u64, shard_bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// Why an encrypted engine refuses to PUT a segment in this step.
-const SEGMENTS_NOT_BUILT: &str =
-    "an encrypted volume's segments are not sealed yet (M4.5e step e3)";
-
 /// Write `bytes` at `key` only where nothing is there: `None` where this
 /// write made the object, else the bytes there.
 async fn put_where_none<S: ObjectStore>(
@@ -796,6 +805,86 @@ struct ColdRange {
     offset: u64,
     len: u64,
     dst: usize,
+}
+
+/// One GET of a read (see [`Engine::read`]): the pieces of `out` it fills,
+/// all in `obj`'s bytes `[start, end)`, and `get`, the range asked of the
+/// store for them: `[start, end)` itself on a plain volume, the frames
+/// that hold it on an encrypted one.
+struct Fetch {
+    obj: maintenance::DataKey,
+    start: u64,
+    end: u64,
+    get: Range<u64>,
+    pieces: Vec<ColdRange>,
+}
+
+/// The GETs of a read's cold ranges. Plain: one per range, as before. On
+/// an encrypted volume (the engine plan's §1.6) each range is widened to
+/// the frames that hold it, and the ranges of one segment whose frames
+/// share a frame are merged into one GET first, so that a frame is
+/// fetched once per read; ranges in frames that only touch stay apart, as
+/// plain ones do. A CAS piece on an encrypted volume is refused before
+/// any GET.
+fn fetches(cold: Vec<ColdRange>, enc: &Encryption) -> Result<Vec<Fetch>> {
+    let Encryption::Sealed(key) = enc else {
+        return Ok(cold
+            .into_iter()
+            .map(|c| Fetch {
+                obj: c.obj,
+                start: c.offset,
+                end: c.offset + c.len,
+                get: c.offset..c.offset + c.len,
+                pieces: vec![c],
+            })
+            .collect());
+    };
+    let frame = key.frame();
+    let mut widened = Vec::with_capacity(cold.len());
+    for c in cold {
+        let maintenance::DataKey::Seg(segment) = c.obj else {
+            return Err(EngineError::Encrypted("a CAS extent"));
+        };
+        let frames = (frame.widen(c.offset..c.offset + c.len))
+            .map_err(EngineError::Crypt)?
+            .frames;
+        widened.push((segment, frames, c));
+    }
+    widened.sort_by_key(|(segment, frames, _)| (*segment, frames.start));
+    let mut merged: Vec<(SegmentId, u64, Fetch)> = Vec::with_capacity(widened.len());
+    for (segment, frames, c) in widened {
+        if let Some((seg, last_end, f)) = merged.last_mut() {
+            let shares = *seg == segment && frames.start < *last_end;
+            if shares && !planted(Plant::FramesFetchedTwice) {
+                *last_end = (*last_end).max(frames.end);
+                f.start = f.start.min(c.offset);
+                f.end = f.end.max(c.offset + c.len);
+                f.pieces.push(c);
+                continue;
+            }
+        }
+        let f = Fetch {
+            obj: c.obj,
+            start: c.offset,
+            end: c.offset + c.len,
+            get: 0..0,
+            pieces: vec![c],
+        };
+        merged.push((segment, frames.end, f));
+    }
+    merged
+        .into_iter()
+        .map(|(_, _, mut f)| {
+            f.get = if planted(Plant::ReadNotWidened) {
+                f.start..f.end
+            } else {
+                (frame.widen(f.start..f.end))
+                    .map_err(EngineError::Crypt)?
+                    .stored
+            };
+            Ok(f)
+        })
+        .collect()
 }
 
 pub struct Engine<S, R> {
@@ -1996,6 +2085,12 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// one ranged GET — then fetch those up to
     /// [`EngineConfig::read_fanout`] at a time. A large cold read pays
     /// ~N / fan-out round trips, not N chained ones.
+    ///
+    /// On an encrypted volume each GET asks for the frames that hold its
+    /// pieces, pieces that share a frame in one GET, and opens them under
+    /// the namespace the segment was found in; a frame that fails its tag,
+    /// or stored bytes that end before the plaintext asked, are
+    /// [`EngineError::Crypt`], never other bytes (the engine plan's §1.6).
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>> {
         use futures_util::stream::StreamExt;
         self.check_io(off, len)?;
@@ -2023,37 +2118,52 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
                 }
             }
         }
-        if !cold.is_empty() {
-            self.plain_only(
-                "a read of an encrypted volume's segments is not built yet (M4.5e step e3)",
-            )?;
-        }
         let (store, resolver) = (&self.store, &self.resolver);
-        let gets = &self.read_gets;
-        let mut fetches = futures_util::stream::iter(cold.into_iter().map(|c| async move {
-            // `c` moves into the future and the key closure captures a
+        let (gets, enc) = (&self.read_gets, &self.cfg.encryption);
+        let planned = fetches(cold, enc)?;
+        let mut fetched = futures_util::stream::iter(planned.into_iter().map(|f| async move {
+            // `f` moves into the future and the key closure captures a
             // copy: borrowing it would make the `Send` bound higher-ranked
             // (see `fetch_nodes`), and the NBD server services reads
             // inside spawned tasks.
-            let range = Some(c.offset..c.offset + c.len);
-            let obj = c.obj;
+            let obj = f.obj;
             // The engine-wide cap: whatever this read's own fan-out, all
             // reads together hold at most `max_read_gets` GETs.
             let _permit = gets.acquire().await.expect("read_gets is never closed");
-            let bytes = resolver.get(store, &move |v| obj.key(v), range).await?;
-            if bytes.len() as u64 != c.len {
+            let (namespace, bytes) = resolver
+                .get_in(store, &move |v| obj.key(v), Some(f.get))
+                .await?;
+            // An encrypted segment's frames are opened under the namespace
+            // the object was found in: a clone reads its base's segments
+            // under the base's id, which they were sealed for.
+            let data = match (enc, obj) {
+                (Encryption::Sealed(key), maintenance::DataKey::Seg(segment)) => Bytes::from(
+                    key.open_segment_range(
+                        &skynbd_format::crypt_id(namespace),
+                        &segment.0.to_bytes(),
+                        f.start..f.end,
+                        &bytes,
+                    )
+                    .map_err(EngineError::Crypt)?,
+                ),
+                _ => bytes,
+            };
+            if data.len() as u64 != f.end - f.start {
                 return Err(EngineError::Corrupt(format!(
                     "short ranged read: {} of {} bytes",
-                    bytes.len(),
-                    c.len
+                    data.len(),
+                    f.end - f.start
                 )));
             }
-            Ok((c.dst, bytes))
+            Ok((f.pieces, f.start, data))
         }))
         .buffer_unordered(self.cfg.read_fanout.clamp(1, MAX_FANOUT));
-        while let Some(fetched) = fetches.next().await {
-            let (dst, bytes) = fetched?;
-            out[dst..dst + bytes.len()].copy_from_slice(&bytes);
+        while let Some(one) = fetched.next().await {
+            let (pieces, start, data) = one?;
+            for p in pieces {
+                let at = (p.offset - start) as usize;
+                out[p.dst..p.dst + p.len as usize].copy_from_slice(&data[at..at + p.len as usize]);
+            }
         }
         Ok(out)
     }
@@ -2175,9 +2285,6 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// must hold the volume's lease or wait for the upload (the review of
     /// #110; for M4's GC).
     pub async fn put_sealed(&mut self) -> Result<()> {
-        if !self.sealed_order.is_empty() {
-            self.plain_only(SEGMENTS_NOT_BUILT)?;
-        }
         while let Some(&id) = self.sealed_order.first() {
             let meta = self.put_segment(id, &self.pending_segments[&id]).await?;
             self.sealed_order.remove(0);
@@ -2187,23 +2294,59 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         Ok(())
     }
 
-    /// PUT segment `id`, whose plaintext is `plain`, and its
+    /// PUT segment `id`, whose plaintext is `plain`, and return its
     /// [`skynbd_format::SegmentMeta`], of the bytes stored (the engine
-    /// plan's §1.5): the one place that PUTs a segment, for `put_sealed`
-    /// and the commit alike. Plain: the plaintext, with `put`. Not built
-    /// yet on an encrypted volume.
+    /// plan's §1.5; review N4): the one place that PUTs a segment, for
+    /// `put_sealed` and the commit alike.
+    ///
+    /// Plain: the plaintext, with `put`, as always. Encrypted: the
+    /// segment sealed under this volume's namespace (deterministic, so a
+    /// commit made again seals the same bytes) and PUT only where nothing
+    /// is (`IfNoneMatch`, Q10). A 412 is settled by reading the object
+    /// there back whole and comparing it with the bytes sent, never
+    /// opening it: equal, an earlier attempt landed and its reply was
+    /// lost, and the segment counts as PUT; different, the id was drawn
+    /// twice, [`EngineError::SegmentIdReused`], and the commit fails with
+    /// the head unmoved and the writes kept.
     async fn put_segment(
         &self,
         id: SegmentId,
         plain: &Bytes,
     ) -> Result<skynbd_format::SegmentMeta> {
-        if self.cfg.encryption.is_sealed() {
-            return Err(EngineError::Encrypted(SEGMENTS_NOT_BUILT));
+        let key = keys::segment(self.vol_id, id);
+        let Encryption::Sealed(lineage) = &self.cfg.encryption else {
+            self.store.put(&key, plain.clone()).await?;
+            return Ok(segment_meta(id, plain));
+        };
+        let namespace = skynbd_format::crypt_id(self.vol_id);
+        let stored = Bytes::from(
+            (lineage.seal_segment(&namespace, &id.0.to_bytes(), plain))
+                .map_err(EngineError::Crypt)?,
+        );
+        let meta = if planted(Plant::PlaintextSegMeta) {
+            segment_meta(id, plain)
+        } else {
+            segment_meta(id, &stored)
+        };
+        if planted(Plant::SegPutOverwrite) {
+            self.store.put(&key, stored).await?;
+            return Ok(meta);
         }
-        self.store
-            .put(&keys::segment(self.vol_id, id), plain.clone())
-            .await?;
-        Ok(segment_meta(id, plain))
+        let precondition = skynbd_store::Precondition::IfNoneMatch;
+        match self.store.put_if(&key, stored.clone(), precondition).await {
+            Ok(_) => Ok(meta),
+            Err(skynbd_store::StoreError::PreconditionFailed(_)) => {
+                if planted(Plant::Seg412Taken) {
+                    return Ok(meta);
+                }
+                if self.store.get(&key, None).await? == stored {
+                    Ok(meta)
+                } else {
+                    Err(EngineError::SegmentIdReused(id))
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Record `group` in the next commit this engine makes (Commit v2's
@@ -2295,12 +2438,6 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     {
         if self.overlay.is_empty() && self.next_group.is_none() && ops.is_none() {
             return Ok(self.head.commit);
-        }
-        let segments = self.open_seg.as_ref().is_some_and(|s| !s.buf.is_empty())
-            || !self.sealed_order.is_empty()
-            || !self.stored_segments.is_empty();
-        if segments {
-            self.plain_only(SEGMENTS_NOT_BUILT)?;
         }
         self.seal_open_segment();
 

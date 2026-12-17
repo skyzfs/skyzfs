@@ -446,6 +446,17 @@ const SEGMENT_KEY_SITES: &[(&str, &str)] = &[
         "crates/skynbd-engine/src/lib.rs",
         "(maintenance::DataKey::Seg(segment), offset)",
     ),
+    // `Engine::read`'s own (M4.5e step e3): `fetches` widening a cold
+    // piece of a segment to its frames, and the GET's frames opened
+    // under the namespace the segment was found in.
+    (
+        "crates/skynbd-engine/src/lib.rs",
+        "let maintenance::DataKey::Seg(segment) = c.obj else {",
+    ),
+    (
+        "crates/skynbd-engine/src/lib.rs",
+        "(Encryption::Sealed(key), maintenance::DataKey::Seg(segment)) => Bytes::from(",
+    ),
     // `Engine::put_segment`, the one PUT of a segment (`put_sealed` and
     // the commit call it), and on an encrypted volume the read-back of a
     // PUT answered 412: the object there GET whole and compared with the

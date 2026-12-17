@@ -119,7 +119,7 @@ fn p11_plaintext_seg_meta_is_caught_by_e_t11() {
     caught(
         Plant::PlaintextSegMeta,
         check_segments_are_sealed_and_their_meta_is_of_stored_bytes,
-        "is not of the 133136 bytes stored",
+        "its SegmentMeta (len 133120) is not of the 133168 bytes stored",
     );
 }
 
