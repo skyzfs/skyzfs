@@ -179,7 +179,7 @@ fn with_flags(bytes: &[u8], flags: u16) -> Vec<u8> {
     out
 }
 
-fn expect<T: std::fmt::Debug>(
+pub(super) fn expect<T: std::fmt::Debug>(
     what: &str,
     got: Result<T, FormatError>,
     want: &FormatError,
@@ -525,6 +525,7 @@ pub(super) fn check_version_matrix() -> Result<(), String> {
         open_zfs_manifest(&lookalike, &k, v, n, &hash),
         &FormatError::Length {
             magic: m,
+            version: 1,
             got: u64::from(n),
             want: u64::from(n) + 56,
         },
@@ -566,6 +567,48 @@ pub(super) fn check_version_matrix() -> Result<(), String> {
         },
     )?;
     expect("R1 SSUP v4", Superblock::decode(&v4), &unsupported(4, 3))?;
+
+    // SSUP, R2's rows (step d4): the sealed decoder parses a v3, then
+    // `verify` (or `unlock`) takes it; it refuses a v1 or v2 as plain and
+    // a v4 as unsupported, and a flag bit before anything else.
+    let real = super::superblock3::created()?;
+    let real4 = with_version(&real, 4);
+    expect("R0 SSUP v4", unframe(&real4, m, 2), &unsupported(4, 2))?;
+    expect(
+        "R1 SSUP v4, real",
+        Superblock::decode(&real4),
+        &unsupported(4, 3),
+    )?;
+    let sb2 = e(golden::superblock().encode())?;
+    let sb1 = with_version(&sb2, 1);
+    for (name, b, version) in [("R2 SSUP v1", &sb1, 1), ("R2 SSUP v2", &sb2, 2)] {
+        expect(
+            name,
+            UnverifiedSuperblock::parse(b),
+            &FormatError::PlainWhereSealed { magic: m, version },
+        )?;
+    }
+    if UnverifiedSuperblock::parse(&real)
+        .and_then(|u| u.verify(&k, v, None))
+        .is_err()
+    {
+        return Err("R2 SSUP v3 not read".into());
+    }
+    expect(
+        "R2 SSUP v4",
+        UnverifiedSuperblock::parse(&real4),
+        &unsupported(4, 3),
+    )?;
+    expect(
+        "R2 SSUP v3, a flag bit",
+        UnverifiedSuperblock::parse(&with_flags(&real, 4)),
+        &FormatError::Flags { magic: m, flags: 4 },
+    )?;
+    expect(
+        "R2 SSUP v4, a flag bit",
+        UnverifiedSuperblock::parse(&with_flags(&real4, 4)),
+        &unsupported(4, 3),
+    )?;
 
     // A flag bit, R2: `Flags` on each sealed kind (F-T3's sealed half has
     // every bit); and the version comes before the flags.
@@ -780,6 +823,7 @@ pub(super) fn check_szmn_is_held_to_its_row() -> Result<(), String> {
     // well changes nothing).
     let length = FormatError::Length {
         magic: magic::ZFS_MANIFEST,
+        version: 1,
         got: u64::from(len) + 56,
         want: u64::from(len) + 57,
     };

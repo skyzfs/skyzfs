@@ -4091,6 +4091,7 @@ dependencies = [
  "blake3",
  "postcard",
  "proptest",
+ "ring",
  "serde",
  "skynbd-types",
  "skyzfs-crypt",
