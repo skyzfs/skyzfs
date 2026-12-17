@@ -63,15 +63,26 @@ on:
       - tests/kernel/nodeb_check.py
       - tests/kernel/cut_daemon_check.py
       - tests/lib/**
+      # What skyzfs-nodeb and skyzfsd are built from (cargo tree -e
+      # normal); tests/kernel/test_rig_paths.py holds the list to it.
       - bins/skyzfs-nodeb/**
       - bins/skyzfsd/**
       - crates/skyzfs-upload/**
       - crates/skyzfs-control/**
       - crates/skyzfs-local/**
       - crates/skyzfs-fetch/**
+      - crates/skyzfs-ublk/**
+      - crates/skyzfs-ublk-sys/**
+      - crates/skyzfs-blk/**
+      - crates/skyzfs-uberblock/**
+      - crates/skyzfs-mapped/**
       - crates/skynbd-engine/**
       - crates/skynbd-refs/**
       - crates/skynbd-store/**
+      - crates/skynbd-tree/**
+      - crates/skynbd-types/**
+      - crates/skynbd-format/**
+      - crates/skyzfs-crypt/**
       - Cargo.lock
       - Cargo.toml
       - rust-toolchain.toml

@@ -114,6 +114,7 @@ on:
       - crates/skyzfs-blk/**
       - crates/skyzfs-uberblock/**
       - crates/skyzfs-mapped/**
+      - crates/skyzfs-nvlist/**
       - crates/skynbd-engine/**
       - crates/skynbd-refs/**
       - crates/skynbd-store/**
