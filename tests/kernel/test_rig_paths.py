@@ -6,8 +6,9 @@ A rig that builds skyzfsd, skyzfs-nodeb or skyzfs-agent must start on a
 pull request that changes any workspace crate those programs build with:
 until M4.5e a change to crates/skynbd-format alone did not start the
 publish rig, whose list named the engine but not the format it reads.
-Each rig workflow is in one of the tables below, so that a new rig must
-be put in one or the other."""
+Every workflow whose pull request or push paths name a program or a
+crate (bins/ or crates/), and every skyzfs-*-rig.yml, is in one of the
+tables below, so that a new one must be put in one or the other."""
 import glob
 import json
 import os
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,6 +35,12 @@ PINNED = {
     'skyzfs-restore-rig.yml': AGENT_ROOTS,
     'skyzfs-cache-rig.yml': DAEMON_ROOTS,
     'skyzfs-reguid-rig.yml': ('bins/skyzfs-reguid-launch',),
+    # The efficiency harness serves its pool with skyzfsd and reads each
+    # commit back with skyzfs-nodeb; its PUT counts move with the engine
+    # and the uploader even on a volume that is not encrypted.
+    'skyzfs-eff-rig.yml': DAEMON_ROOTS,
+    # The image the smoke installs ships these two programs (Dockerfile).
+    'k3s-smoke.yml': ('bins/skynbd-csi-driver', 'bins/skynbdd'),
 }
 
 # Workflow -> why its list is not held to a closure here.
@@ -43,7 +51,7 @@ NOT_PINNED = {
     'skyzfs-control-rig.yml': 'by subject on purpose: the ublk binding and what drives it (CLAUDE.md, "The control rig")',
     'skyzfs-sweep-rig.yml': 'by subject on purpose: of the engine it names sweep.rs alone',
     'skyzfs-cut-rig.yml': 'builds no crate: it records pools with no daemon (CLAUDE.md, "The cut rig")',
-    'skyzfs-eff-rig.yml': 'a measurement harness that runs on a pull request that changes its own files (its header)',
+    'images.yml': 'k3s-smoke.yml (pinned) builds the same Dockerfile\'s two images on every crate; this one is the image build\'s own smoke',
     'skyzfs-powercut-rig.yml': 'no pull_request trigger: it runs on a push and by dispatch',
 }
 
@@ -51,15 +59,23 @@ NOT_PINNED = {
 ALWAYS = ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')
 
 
-def rig_workflows():
-    """The rig workflows: every skyzfs-*-rig.yml, and every skyzfs-*.yml
-    whose pull request paths name a crate or a program."""
+def rig_workflows(directory=WORKFLOWS):
+    """The workflows to classify, in `directory`: every *.yml whose
+    pull_request or push paths name a crate or a program (an entry that
+    starts bins/ or crates/), and every skyzfs-*-rig.yml."""
     out = set()
-    for f in glob.glob(os.path.join(WORKFLOWS, 'skyzfs-*.yml')):
+    for f in glob.glob(os.path.join(directory, '*.yml')):
         name = os.path.basename(f)
-        if name.endswith('-rig.yml') or any(p.startswith(('crates/', 'bins/')) for p in workflow_paths(name)):
+        paths = workflow_paths(f, 'pull_request') + workflow_paths(f, 'push')
+        if (name.startswith('skyzfs-') and name.endswith('-rig.yml')) or any(
+                p.startswith(('crates/', 'bins/')) for p in paths):
             out.add(name)
     return out
+
+
+def unclassified(directory=WORKFLOWS):
+    """The workflows of rig_workflows(directory) in neither table."""
+    return rig_workflows(directory) - set(PINNED) - set(NOT_PINNED)
 
 
 def missing(workflow, roots, paths):
@@ -92,12 +108,35 @@ class RigPaths(unittest.TestCase):
                 self.assertEqual(missing(w, PINNED[w], [p for p in paths if p != gone]), [gone])
 
     def test_every_rig_is_classified(self):
-        """A rig workflow is pinned or says why not; a new rig fails here
-        until it is put in one table or the other."""
+        """A workflow that names a crate or a program is pinned or says
+        why not; a new one fails here until it is put in one table or the
+        other. Neither table names a workflow that is not one of them."""
         self.assertFalse(set(PINNED) & set(NOT_PINNED))
+        self.assertEqual(unclassified(), set())
         self.assertEqual(rig_workflows(), set(PINNED) | set(NOT_PINNED))
         for reason in NOT_PINNED.values():
-            self.assertTrue(reason)
+            self.assertTrue(reason.strip())
+            self.assertNotIn('\n', reason)
+
+    def test_the_control_a_workflow_in_neither_table(self):
+        """The check catches a workflow in neither table, whether its
+        pull_request or only its push paths name a crate or a program,
+        and passes over one that names neither."""
+        texts = {
+            'fake-pr.yml': 'on:\n  pull_request:\n    paths:\n      - "crates/skynbd-format/**"\n',
+            'fake-push.yml': 'on:\n  push:\n    branches: [main]\n    paths:\n      - bins/skyzfsd/**\n',
+            'fake-docs.yml': 'on:\n  pull_request:\n    paths:\n      - docs/**\n',
+            'skyzfs-fake-rig.yml': 'on:\n  workflow_dispatch: {}\n',
+        }
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in texts.items():
+                with open(os.path.join(d, name), 'w') as f:
+                    f.write(text)
+            self.assertEqual(unclassified(d), {'fake-pr.yml', 'fake-push.yml', 'skyzfs-fake-rig.yml'})
+            # A workflow of the tables in that directory is classified.
+            with open(os.path.join(d, 'k3s-smoke.yml'), 'w') as f:
+                f.write(texts['fake-pr.yml'])
+            self.assertNotIn('k3s-smoke.yml', unclassified(d))
 
     def test_the_roots_are_crates(self):
         for workflow, roots in sorted(PINNED.items()):
