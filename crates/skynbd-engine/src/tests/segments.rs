@@ -25,10 +25,10 @@ const FS: u64 = F + 16;
 
 /// The tests' random numbers (xorshift64*), from a seed: every run of a
 /// check draws the same.
-struct Rng(u64);
+pub(super) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
     }
 
@@ -45,7 +45,7 @@ impl Rng {
         self.next() % n
     }
 
-    fn bytes(&mut self, n: usize) -> Vec<u8> {
+    pub(super) fn bytes(&mut self, n: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(n + 8);
         while out.len() < n {
             out.extend_from_slice(&self.next().to_le_bytes());
@@ -87,7 +87,7 @@ pub(super) async fn reopen<S: ObjectStore + Clone>(
 }
 
 /// The keys of `v`'s segments in `store`.
-async fn segment_keys<S: ObjectStore>(store: &S, v: VolumeId) -> Result<Vec<String>> {
+pub(super) async fn segment_keys<S: ObjectStore>(store: &S, v: VolumeId) -> Result<Vec<String>> {
     let prefix = format!("{}seg/", keys::volume_prefix(v));
     named("a list of segments", store.list(&prefix).await)
 }
@@ -117,7 +117,7 @@ fn differs(got: &[u8], want: &[u8]) -> Option<usize> {
 }
 
 /// A read of `[off, off + len)` checked against `model`.
-async fn read_as_model<S: ObjectStore, R: skynbd_refs::RefStore>(
+pub(super) async fn read_as_model<S: ObjectStore, R: skynbd_refs::RefStore>(
     e: &Engine<S, R>,
     off: u64,
     len: u64,

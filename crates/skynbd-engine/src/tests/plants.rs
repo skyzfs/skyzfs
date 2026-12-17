@@ -1,8 +1,12 @@
-//! The plants of steps e2 and e3 (the engine plan's §5.2): each set in turn, and
+//! The plants of steps e2 to e4 (the engine plan's §5.2): each set in turn, and
 //! the check the plan names must fail under it, with the failure named
 //! here. The same checks pass with no plant set (their own tests), so
 //! each failure here is the plant's.
 
+use super::clones::{
+    check_a_clone_reads_its_bases_segments_in_the_bases_namespace,
+    check_a_clones_superblock_and_base_are_its_own,
+};
 use super::encrypted::{
     check_a_chain_is_one_lineage_all_plain_or_all_encrypted,
     check_an_encrypted_create_takes_the_superblock_there,
@@ -177,5 +181,27 @@ fn pe14_refs_store_unchecked_is_caught_by_the_plain_only_functions() {
         Plant::RefsStoreUnchecked,
         check_the_plain_only_functions_check_the_refs_store,
         "RecoverHead with a sealed refs store: Ok(Some(",
+    );
+}
+
+/// P-E9 `namespace-own`, caught by E-T15: a clone opens its base's
+/// segments under its own id, and their frames fail their tags.
+#[test]
+fn pe9_namespace_own_is_caught_by_e_t15() {
+    caught(
+        Plant::NamespaceOwn,
+        check_a_clone_reads_its_bases_segments_in_the_bases_namespace,
+        "a clone of a written base: a read of 0+1048576: Crypt(Auth(Frame))",
+    );
+}
+
+/// P-E10 `clone-sb-copied`, caught by E-T16: the clone's `sb/0` is its
+/// source's bytes, whose MAC holds for the source's id only.
+#[test]
+fn pe10_clone_sb_copied_is_caught_by_e_t16() {
+    caught(
+        Plant::CloneSbCopied,
+        check_a_clones_superblock_and_base_are_its_own,
+        "the clone's sb/0 under the clone's id: Crypt(Auth(Superblock))",
     );
 }

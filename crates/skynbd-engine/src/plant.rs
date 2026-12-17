@@ -3,7 +3,7 @@
 //! one, for the thread it runs on (`tests::plants`); in any other build
 //! [`planted`] is `false` and the branches it guards are compiled out.
 
-/// A plant of steps e2 and e3, by the plan's number and name.
+/// A plant of steps e2 to e4, by the plan's number and name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Plant {
     /// P5 `act-before-mac` (the engine's half): an open reads `head`
@@ -47,6 +47,14 @@ pub(crate) enum Plant {
     /// P-E8 `read-not-widened`: the plaintext range GET as stored offsets.
     /// Caught by E-T10.
     ReadNotWidened,
+    /// P-E9 `namespace-own`: a segment's frames opened under the reader's
+    /// own volume, not the namespace it was found in. Caught by E-T15.
+    #[allow(dead_code)]
+    NamespaceOwn,
+    /// P-E10 `clone-sb-copied`: the clone's `sb/0` the source's bytes,
+    /// MAC included. Caught by E-T16.
+    #[allow(dead_code)]
+    CloneSbCopied,
 }
 
 #[cfg(test)]
