@@ -1359,6 +1359,9 @@ class Courses(unittest.TestCase):
         self.assertEqual(self.judge('ukill', fired, dict(whole, upload_found_committed='1'), synced)[0],
                          ['upload_found_committed'])
         self.assertEqual(self.judge('ukill', fired, dict(whole, uploaded='0'), synced)[0], ['uploaded'])
+        # Exactly one cut whole, the one after the start: a second is not
+        # what the rule makes (the review of #341).
+        self.assertEqual(self.judge('ukill', fired, dict(whole, uploaded_whole='2'), synced)[0], ['uploaded_whole'])
         # The start rule not fired: rule (1), as before, whatever the log.
         for files in (kill,
                       dict(kill, **{'status-start-2.txt': 'discard_start_whole 0\ncuts_abandoned 2\ncuts_held 2\n'}),
@@ -1368,6 +1371,27 @@ class Courses(unittest.TestCase):
                 self.assertEqual(sorted(self.judge('ukill', files, whole, rings)[0]),
                                  ['upload_found_committed', 'uploaded_whole'], (files, rings))
                 self.assertEqual(self.judge('ukill', files, found, rings)[:2], ([], []), (files, rings))
+                # The converse of the cross-check (the review of #341): the
+                # log shows a group synced and never cut, and the start did
+                # not count the rule. Not a verdict (the log alone does not
+                # make the rule certain there): rule (1) judges, and a note
+                # names both groups. No note where the log shows none.
+                notes = self.judge('ukill', files, found, rings)[2]
+                due = [n for n in notes if 'did not count the rule' in n]
+                if rings is synced:
+                    self.assertEqual(len(due), 1, notes)
+                    self.assertIn('group 31', due[0])
+                    self.assertIn('group 30', due[0])
+                    self.assertIn('the log shows an uberblock group above the newest stored cut and the start did '
+                                  'not count the rule', due[0])
+                else:
+                    self.assertEqual(due, [], (files, rings))
+            for rings in ({'top': 30, 'cut': 30}, {'top': 29, 'cut': 30}, {'top': None, 'cut': 30}):
+                wrong, bad, notes = self.judge('ukill', files, found, rings)
+                self.assertEqual((wrong, bad), ([], []), (files, rings))
+                self.assertEqual([n for n in notes if 'did not count the rule' in n], [], (files, rings))
+                self.assertEqual(sorted(self.judge('ukill', files, whole, rings)[0]),
+                                 ['upload_found_committed', 'uploaded_whole'], (files, rings))
         # A start that counted itself where the request log shows no group
         # synced and never cut: a false count, whatever else agrees.
         for rings in ({'top': 30, 'cut': 30}, {'top': 29, 'cut': 30}, {'top': None, 'cut': 30}):
