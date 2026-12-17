@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Tests of cut_plan.py: the jobs of skyzfs-cut-daemon.yml."""
 import ast
-import fnmatch
 import json
 import os
 import re
@@ -9,11 +8,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cut_plan  # noqa: E402
+import rig_paths  # noqa: E402
+from rig_paths import cargo_closure, closure  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -22,6 +22,10 @@ WORKFLOW = os.path.join(ROOT, '.github', 'workflows', 'skyzfs-cut-daemon.yml')
 # that they run (the judge, the watcher, the summary, the plan).
 UPLOAD_ROOTS = ('crates/skyzfs-upload', 'bins/skyzfsd', 'bins/skyzfs-nodeb')
 UPLOAD_SCRIPTS = ('cut_daemon_check.py', 'cut_watch.py', 'cut_summary.py', 'cut_plan.py')
+
+
+def in_workflow(path):
+    return rig_paths.in_workflow(path, WORKFLOW)
 
 
 def imports(scripts):
@@ -40,49 +44,6 @@ def imports(scripts):
                 [node.module] if isinstance(node, ast.ImportFrom) and node.module else []
             todo += [m + '.py' for m in mods if os.path.exists(os.path.join(HERE, m + '.py'))]
     return {'tests/kernel/' + n for n in seen}
-
-
-def workflow_paths():
-    """The pull request's `paths` of skyzfs-cut-daemon.yml."""
-    with open(WORKFLOW) as f:
-        block = f.read().split('pull_request:', 1)[1].split('push:', 1)[0]
-    return [ln.strip()[2:] for ln in block.splitlines() if ln.strip().startswith('- ')]
-
-
-def in_workflow(path):
-    return any(path.startswith(p[:-2]) if p.endswith('/**') else fnmatch.fnmatch(path, p) for p in workflow_paths())
-
-
-def toml(path):
-    with open(os.path.join(ROOT, path, 'Cargo.toml'), 'rb') as f:
-        return tomllib.load(f)
-
-
-def closure(roots):
-    """The workspace crates the roots build with (their dependencies and
-    build dependencies, on every target, not the dev ones), from the
-    manifests -> their directories, relative to the repository."""
-    ws = {n: d['path'] for n, d in toml('.')['workspace']['dependencies'].items()
-          if isinstance(d, dict) and 'path' in d}
-    seen, todo = set(), list(roots)
-    while todo:
-        crate = todo.pop()
-        if crate in seen:
-            continue
-        seen.add(crate)
-        m = toml(crate)
-        tables = [m.get('dependencies', {}), m.get('build-dependencies', {})]
-        for t in m.get('target', {}).values():
-            tables += [t.get('dependencies', {}), t.get('build-dependencies', {})]
-        for table in tables:
-            for name, spec in table.items():
-                if not isinstance(spec, dict):
-                    continue
-                if spec.get('workspace') and name in ws:
-                    todo.append(ws[name])
-                elif 'path' in spec:
-                    todo.append(os.path.normpath(os.path.join(crate, spec['path'])))
-    return seen
 
 
 def stages(jobs):
@@ -151,18 +112,7 @@ class Plan(unittest.TestCase):
                              capture_output=True, text=True)
         if got.returncode != 0:
             self.skipTest('cargo metadata: ' + got.stderr[-200:])
-        m = json.loads(got.stdout)
-        pk = {p['id']: os.path.relpath(os.path.dirname(p['manifest_path']), ROOT) for p in m['packages']}
-        nodes = {n['id']: n for n in m['resolve']['nodes']}
-        ws = set(m['workspace_members'])
-        seen, todo = set(), [i for i in ws if pk[i] in UPLOAD_ROOTS]
-        while todo:
-            i = todo.pop()
-            if i in seen:
-                continue
-            seen.add(i)
-            todo += [d['pkg'] for d in nodes[i]['deps'] if any(k.get('kind') in (None, 'build') for k in d['dep_kinds'])]
-        self.assertEqual({pk[i] for i in seen if i in ws}, closure(UPLOAD_ROOTS))
+        self.assertEqual(cargo_closure(json.loads(got.stdout), UPLOAD_ROOTS), closure(UPLOAD_ROOTS))
 
     def test_paths_that_only_look_alike(self):
         for path in ('crates/skyzfs-ublk-sysx/src/lib.rs', 'crates/skyzfs-uploader/x', 'bins/skyzfsd-extra/a',
