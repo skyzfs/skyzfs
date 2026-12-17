@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Tests of the channel rig's check (publish_check.py): no kernel, no object store."""
+import hashlib
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cut_daemon_check  # noqa: E402
+import nodeb_check  # noqa: E402
 import publish_check as pc  # noqa: E402
 from cut_check import RigError  # noqa: E402
 
@@ -106,6 +110,12 @@ class Tables(unittest.TestCase):
                 'a2-withdraw': ('withdrawn',),
                 'a2-look': ('absent',),               # withdrawn: never made
             },
+            'ptrim': {                                # a trim, then -T before it (M4.T0)
+                'q1': ('done ',),                     # past the top, after phase a's rewind
+                'q2': ('done ',),                     # and after phase b's
+            },
+            'ptrimnw': {'q1': ('done ',)},            # the plants change the cuts' content, not the answers
+            'ptrimkd': {'q2': ('done ',)},
             'pretire': {                              # retire (M2.7b-1)
                 'e1': ('done ',),
                 'e2': ('done ',),
@@ -139,6 +149,9 @@ class Tables(unittest.TestCase):
             'pkillpub': {'p1': 'p1-look'},
             'pchannel': {},
             'passist': {'a1': 'a1'},
+            'ptrim': {'q1': 'q1', 'q2': 'q2'},
+            'ptrimnw': {'q1': 'q1'},
+            'ptrimkd': {'q2': 'q2'},
             'pretire': {'e2': 'e2'},
             'pkillret': {},
         })
@@ -169,6 +182,19 @@ class Tables(unittest.TestCase):
                          ('e1', 'gone', 'e1', None), ('e9', 'gone', 'e1', None),
                          ('e3', 'refused asked', 'e1', None)]],
             'pkillret': [[], [('k1', 'gone', 'k1', None)]]})
+        # The trim courses (M4.T0): phase a commits the trim's holes before
+        # the rewind, phase b holds its discards through it; each control
+        # runs the phase its plant is caught on.
+        self.assertEqual(pc.TRIM_PHASES, {'ptrim': {'a': 'q1', 'b': 'q2'}, 'ptrimnw': {'a': 'q1'},
+                                          'ptrimkd': {'b': 'q2'}})
+        # rewind-not-whole leaves the holes and makes no whole cut;
+        # rewind-keeps-d makes the whole cut, with the holes in it.
+        self.assertEqual(pc.TRIM_CONTROLS, {
+            'ptrimnw': ('rewind-not-whole', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'CAUGHT'}),
+            'ptrimkd': ('rewind-keeps-d', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'SAME'})})
+        self.assertEqual(pc.TRIM_CAUGHT_AT, ('import', 'mount', 'files', 'copies'))
+        for course, phases in pc.TRIM_PHASES.items():
+            self.assertEqual(set(phases.values()), set(pc.PUBLISHED[course]), course)
 
     def test_killed_by_is_in_the_hook_s_own_words(self):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -770,6 +796,232 @@ class Assist(unittest.TestCase):
         for lo, hi, text in ((39, 43, txgs), (41, 44, txgs), (40, 43, txgs.replace('42 1 C 0 0 0', '42 1 C 0 0 x'))):
             with self.assertRaises(pc.RigError, msg=(lo, hi)):
                 pc.kstat_groups(text, lo, hi)
+
+
+def data_of(k):
+    """Block K's 4 KiB as a trim course's fixture writes it."""
+    return hashlib.sha256(f'block {k}'.encode()).digest() * 128
+
+
+def hash_of(k):
+    """Its hash, as the request log's `applied` line gives it."""
+    return hashlib.sha256(data_of(k)).digest()[:8].hex()
+
+
+def trim_log(events, pid='100'):
+    """A trim course's request log and marks -> (requests.tsv, marks.tsv).
+
+    events, in order: ('w', BLOCK, N) N blocks of data_of written from
+    BLOCK; ('z', BLOCK, N) a write-zeroes; ('t', BYTE, BYTES) a discard;
+    ('c', NUMBER, GROUP[, False]) a flush and the cut counted at its
+    barrier (False: it opens only as a rewind); ('m', NAME) the rig's
+    mark."""
+    log, marks, ns, tag = [f'1000\t{pid}\tstart\t0\t-\t-\t-\t64'], [], 1000, 0
+
+    def line(*f):
+        nonlocal ns
+        ns += 10
+        log.append('\t'.join([str(ns), pid] + [str(x) for x in f]))
+    for ev in events:
+        tag = (tag + 1) % 64
+        if ev[0] == 'm':
+            ns += 10
+            marks.append(f'{ns}\t{ev[1]}')
+        elif ev[0] == 'w':
+            sec, n = ev[1] * 8, ev[2] * 8
+            line('recv', tag, 'write', sec, n, '-')
+            line('applied', tag, 'write', sec, n, n * 512, ','.join(hash_of(k) for k in range(ev[1], ev[1] + ev[2])))
+        elif ev[0] == 'z':
+            line('recv', tag, 'write_zeroes', ev[1] * 8, ev[2] * 8, '-')
+            line('commit', tag, 'write_zeroes', ev[1] * 8, ev[2] * 8, ev[2] * 4096)
+        elif ev[0] == 't':
+            line('recv', tag, 'discard', ev[1] // 512, ev[2] // 512, '-')
+        elif ev[0] == 'c':
+            line('recv', tag, 'flush', 0, 0, '-')
+            line('barrier', tag, 'flush', '-', '-', '-')
+            line('cut', tag, 'flush', 'itself' if len(ev) < 4 or ev[3] else 'rewind', ev[1], ev[2])
+    return ''.join(ln + '\n' for ln in log), ''.join(ln + '\n' for ln in marks)
+
+
+def trim_records(events):
+    log, marks = trim_log(events)
+    return cut_daemon_check.records_of(cut_daemon_check.log_lines(cut_daemon_check.parse_log(log)),
+                                       cut_daemon_check.read_marks(marks))
+
+
+# Phase a as the daemon as built leaves it: blocks 100 to 103 written
+# with the files, cut 2; freed and trimmed, cut 4 after the trim; the
+# rewind, cut 5 opens only as one, cut 6 is past the top, cut 7 is q1's.
+PHASE_A = [('c', 1, 10), ('m', 'a-begin'), ('w', 100, 4), ('c', 2, 11), ('m', 'a-end'), ('m', 'a-freed'),
+           ('c', 3, 12), ('t', 100 * 4096, 4 * 4096), ('m', 'a-trimmed'), ('c', 4, 13), ('m', 'a-rewind'),
+           ('c', 5, 11, False), ('c', 6, 14), ('c', 7, 15)]
+
+
+class Trim(unittest.TestCase):
+    """The trim courses' judges (M4.T0): each pin and premise, and a
+    planted fault that each must catch."""
+
+    def test_the_case_is_the_files_blocks_trimmed_and_left_alone(self):
+        records, dcuts = trim_records(PHASE_A)
+        blocks, trims, cut = pc.trim_case(records, dcuts, 'a', 7)
+        self.assertEqual(blocks, {k: hash_of(k) for k in range(100, 104)})
+        self.assertEqual(set(trims), set(blocks))
+        self.assertEqual(cut['number'], '7')
+
+    def test_a_block_written_again_is_not_the_case_s(self):
+        """Plant: a case that kept a block written after the files (its
+        content is then not the files')."""
+        ev = PHASE_A[:9] + [('w', 101, 1)] + PHASE_A[9:]
+        blocks, _, _ = pc.trim_case(*trim_records(ev), 'a', 7)
+        self.assertEqual(sorted(blocks), [100, 102, 103])
+        # Written after the rewind, before the published cut, as well.
+        ev = PHASE_A[:12] + [('w', 102, 1)] + PHASE_A[12:]
+        self.assertEqual(sorted(pc.trim_case(*trim_records(ev), 'a', 7)[0]), [100, 101, 103])
+        # After the published cut it changes nothing node B reads.
+        ev = PHASE_A + [('w', 102, 1)]
+        self.assertEqual(sorted(pc.trim_case(*trim_records(ev), 'a', 7)[0]), [100, 101, 102, 103])
+
+    def test_a_discard_after_the_rewind_is_not_the_case_s(self):
+        """A block the rewound pool discards may read as a hole."""
+        ev = PHASE_A[:12] + [('t', 103 * 4096, 4096)] + PHASE_A[12:]
+        self.assertEqual(sorted(pc.trim_case(*trim_records(ev), 'a', 7)[0]), [100, 101, 102])
+        # Part of a block too.
+        ev = PHASE_A[:12] + [('t', 103 * 4096 + 512, 512)] + PHASE_A[12:]
+        self.assertEqual(sorted(pc.trim_case(*trim_records(ev), 'a', 7)[0]), [100, 101, 102])
+
+    def test_only_whole_blocks_trimmed_before_the_rewind(self):
+        ev = [e if e[0] != 't' else ('t', 100 * 4096 + 512, 4 * 4096 - 512) for e in PHASE_A]
+        self.assertEqual(sorted(pc.trim_case(*trim_records(ev), 'a', 7)[0]), [101, 102, 103])
+        # A trim of the files' blocks before they were written, or not at all.
+        ev = [e for e in PHASE_A if e[0] != 't']
+        self.assertEqual(pc.trim_case(*trim_records(ev), 'a', 7)[0], {})
+
+    def test_zeros_and_write_zeroes_are_not_the_case_s(self):
+        """A block of zeros reads alike as a hole: no case."""
+        ev = PHASE_A[:3] + [('z', 102, 1)] + PHASE_A[3:]
+        self.assertEqual(sorted(pc.trim_case(*trim_records(ev), 'a', 7)[0]), [100, 101, 103])
+        records, dcuts = trim_records(PHASE_A)
+        for r in records:
+            if r.get('hashes'):
+                r['hashes'][1] = pc.ZERO_BLOCK
+                r['hashes'][2] = None       # covered in part
+        self.assertEqual(sorted(pc.trim_case(records, dcuts, 'a', 7)[0]), [100, 103])
+
+    def test_a_cut_not_counted_after_the_rewind_is_none(self):
+        records, dcuts = trim_records(PHASE_A)
+        blocks, _, cut = pc.trim_case(records, dcuts, 'a', 3)
+        self.assertIsNone(cut)
+        self.assertEqual(len(blocks), 4)
+        self.assertEqual(pc.judge_trimmed(blocks, {k: hash_of(k) for k in blocks}, cut),
+                         ['the published cut was not counted after the rewind'])
+
+    def test_marks_missing_or_out_of_order_are_the_rig_s_error(self):
+        with self.assertRaises(RigError):
+            pc.trim_case(*trim_records([e for e in PHASE_A if e != ('m', 'a-end')]), 'a', 7)
+        with self.assertRaises(RigError):
+            pc.trim_case(*trim_records(PHASE_A), 'b', 7)
+        ev = [('m', 'a-end') if e == ('m', 'a-begin') else ('m', 'a-begin') if e == ('m', 'a-end') else e
+              for e in PHASE_A]
+        with self.assertRaises(RigError):
+            pc.trim_case(*trim_records(ev), 'a', 7)
+
+    def test_trimmed_as_written(self):
+        """Plant: the image's block a hole (rewind-keeps-d,
+        rewind-not-whole)."""
+        want = {k: hash_of(k) for k in range(100, 104)}
+        self.assertEqual(pc.judge_trimmed(want, dict(want), {'number': '7'}), [])
+        got = {**want, 101: pc.ZERO_BLOCK}
+        bad = pc.judge_trimmed(want, got, {'number': '7'})
+        self.assertEqual(len(bad), 1)
+        self.assertIn('1 of 4 blocks are not as written (1 of them zeros, a hole)', bad[0])
+        self.assertIn('block 101 (byte 413696)', bad[0])
+        got = {**want, 103: hash_of(9)}
+        self.assertIn('(0 of them zeros, a hole)', pc.judge_trimmed(want, got, {'number': '7'})[0])
+        self.assertEqual(pc.judge_trimmed(want, None, {'number': '7'}), ['node B fetched no image of the snapshot'])
+
+    def test_the_image_s_hashes(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'img')
+            with open(p, 'wb') as f:
+                f.seek(3 * 4096)
+                f.write(data_of(3))
+            self.assertEqual(pc.image_hashes(p, [3, 1, 9]), {3: hash_of(3), 1: pc.ZERO_BLOCK, 9: pc.ZERO_BLOCK})
+            self.assertIsNone(pc.image_hashes(os.path.join(d, 'none'), [3]))
+
+    def test_the_hole_committed_before_the_rewind(self):
+        """Plant: node B's row before the export still on a cut before
+        the trim's."""
+        records, dcuts = trim_records(PHASE_A)
+        _, trims, _ = pc.trim_case(records, dcuts, 'a', 7)
+        rewind = next(r['i'] for r in records if r.get('mark') == 'a-rewind')
+        last = max(trims.values())
+        self.assertEqual(pc.hole_committed(dcuts, last, rewind, (S, 4, 13)), [])
+        self.assertEqual(pc.hole_committed(dcuts, last, rewind, (S, 5, 11)), [])
+        self.assertIn('not the trim\'s cut 4', pc.hole_committed(dcuts, last, rewind, (S, 3, 12))[0])
+        self.assertEqual(pc.hole_committed(dcuts, last, rewind, None), ["node B's row named no cut before the export"])
+        # The trim's first cut after the rewind: nothing before it held the hole.
+        ev = [e for e in PHASE_A if e != ('c', 4, 13)]
+        records, dcuts = trim_records(ev)
+        _, trims, _ = pc.trim_case(records, dcuts, 'a', 7)
+        rewind = next(r['i'] for r in records if r.get('mark') == 'a-rewind')
+        self.assertIn('was counted after the rewind', pc.hole_committed(dcuts, max(trims.values()), rewind,
+                                                                         (S, 5, 11))[0])
+        self.assertEqual(pc.hole_committed(dcuts[:3], max(trims.values()), rewind, (S, 3, 12)),
+                         ['no cut was counted after the trim'])
+
+    def test_a_block_discarded_again_keeps_its_first_discard(self):
+        """autotrim beside the manual trim: the hole committed after the
+        first discard stays in the chain (plant: the last discard taken,
+        which a later trim of the same blocks moves past the row)."""
+        ev = PHASE_A[:10] + [('t', 100 * 4096, 4 * 4096)] + PHASE_A[10:]
+        records, dcuts = trim_records(ev)
+        blocks, trims, _ = pc.trim_case(records, dcuts, 'a', 7)
+        self.assertEqual(sorted(blocks), [100, 101, 102, 103])
+        rewind = next(r['i'] for r in records if r.get('mark') == 'a-rewind')
+        self.assertEqual(pc.hole_committed(dcuts, max(trims.values()), rewind, (S, 4, 13)), [])
+
+    def test_the_discards_held_through_the_rewind(self):
+        """Plants: a commit during the stall; no cut held; the trim
+        before the store stopped."""
+        st = {'uploaded': '5', 'cuts_held': '3'}
+        self.assertEqual(pc.stall_held(st, st, st, 10, 20), [])
+        self.assertIn('uploaded at the stop, the export and the import: 5, 5, 6',
+                      pc.stall_held(st, st, dict(st, uploaded='6'), 10, 20)[0])
+        self.assertIn('none', pc.stall_held({}, st, st, 10, 20)[0])
+        self.assertEqual(pc.stall_held(st, dict(st, cuts_held='0'), st, 10, 20), ['cuts held at the export: 0'])
+        self.assertEqual(pc.stall_held(st, st, st, 30, 20), ['a discard of the case before the store stopped'])
+        self.assertEqual(pc.stall_held(st, st, st, None, 20), ['a discard of the case before the store stopped'])
+
+    def test_a_whole_cut_after_the_rewind(self):
+        """Plant: no whole cut uploaded after the rewind
+        (rewind-not-whole)."""
+        self.assertEqual(pc.judge_whole({'uploaded_whole': '1'}, {'uploaded_whole': '2'}), [])
+        self.assertIn('no whole cut', pc.judge_whole({'uploaded_whole': '1'}, {'uploaded_whole': '1'})[0])
+        with self.assertRaises(RigError):
+            pc.judge_whole({}, {'uploaded_whole': '2'})
+
+    def test_node_b_s_catch_of_a_control(self):
+        seen = nodeb_check.Seen()
+        for st in nodeb_check.STAGES:
+            seen.put(st, True, '')
+        self.assertEqual(pc.nodeb_control(seen), 'SAME')
+        seen.put('copies', False, 'checksum errors')
+        self.assertEqual(pc.nodeb_control(seen), 'CAUGHT')
+        seen.put('snapshot', False, 'no snapshot')
+        self.assertEqual(pc.nodeb_control(seen), 'CAUGHT_AT_SNAPSHOT')
+
+    def test_planted_is_the_daemon_s_own_line(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, 'bins', 'skyzfsd', 'src', 'serve.rs')) as f:
+            src = f.read()
+        self.assertIn('"skyzfsd: test hook --plant {name}: planted, the store breaks this rule on purpose\\n"', src)
+        with open(os.path.join(root, 'bins', 'skyzfsd', 'src', 'cli.rs')) as f:
+            cli = f.read()
+        for plant, _ in pc.TRIM_CONTROLS.values():
+            self.assertIn(f'=> "{plant}",', cli)
+        text = ('skyzfsd: test hook --plant rewind-keeps-d: planted, the store breaks this rule on purpose\n'
+                'skyzfsd: test hook --plant x: not planted\n')
+        self.assertEqual(pc.PLANTED.findall(text), ['rewind-keeps-d'])
 
 
 if __name__ == '__main__':

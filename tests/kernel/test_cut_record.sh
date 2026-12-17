@@ -1303,5 +1303,58 @@ is "takeover: writer stopped, waited, synced and quiet before the kill" \
 is "takeover: no writer runs across the take-over" \
     "$(printf '%s\n' "$fn" | awk '/^    kill_serve$/ { k = 1 } k && /writer/ { n++ } END { print n + 0 }' | head -1)" "0"
 
+# ptrim (M4.T0) and its controls: a trim, then -T before it, then a
+# publish node B imports. Phase a commits the trim's holes before the
+# rewind, phase b holds its discards through it with the store down; each
+# control is its own serve with its plant.
+is "ptrim and its controls are publish courses by name, before pretire" \
+    "$(grep -cE '^PUBLISH_NAMED=".* passist ptrim ptrimnw ptrimkd pretire pkillret"$' "$SCRIPT")" 1
+is "the trim courses serve with a long lease, the controls each with its plant" \
+    "$(grep -cE '^        (ptrim\) SERVE_ARGS=\(--lease-ttl-s 900\)|ptrimnw\) SERVE_ARGS=\(--lease-ttl-s 900 --plant rewind-not-whole\)|ptrimkd\) SERVE_ARGS=\(--lease-ttl-s 900 --plant rewind-keeps-d\)) ;;$' "$SCRIPT")" 3
+is "ptrim: both phases; ptrimnw phase a; ptrimkd phase b; autotrim on with a batch of one group" \
+    "$(for c in rec_ptrim rec_ptrimnw rec_ptrimkd; do order_of "$c" '^    (zfs_tune|create_pool|ptrim_hole|ptrim_stall|export_pool|zfs_untune)'; echo "|"; done | tr -d '\n')" \
+    "zfs_tune create_pool ptrim_hole ptrim_stall export_pool zfs_untune |zfs_tune create_pool ptrim_hole export_pool zfs_untune |zfs_tune create_pool ptrim_stall export_pool zfs_untune |"
+is "the trim courses' pool and tunable" \
+    "$(sed -n '/^rec_ptrim\(nw\|kd\)\?() {$/,/^}$/p' "$SCRIPT" | grep -cE '^    (zfs_tune zfs_trim_txg_batch 1|create_pool -o autotrim=on)$')" 6
+is "ptrim_hole: written, freed and trimmed, the hole's commit awaited, the ring, the status, the rewind, q1" \
+    "$(order_of ptrim_hole '^    (ptrim_write|ptrim_free|out=|c=|row_past|ptrim_ring|ustatus|ptrim_rewind|ptrim_publish)')" \
+    "ptrim_write ptrim_free out=\$(pagent c=\$(sed row_past ptrim_ring ustatus ptrim_rewind ptrim_publish "
+is "ptrim_hole's commit awaited past the cut count after the trim" \
+    "$(sed -n '/^ptrim_hole() {$/,/^}$/p' "$SCRIPT" | grep -c '^    row_past a-holed-row.txt "\$c" 0 180 nudge || true$')" 1
+is "ptrim_stall: the store down before the files, held through the import, then back, then q2" \
+    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_ring|ptrim_rewind|rm -f|ptrim_publish)')" \
+    "touch bash mark ustatus ptrim_write ptrim_free ptrim_ring ustatus ptrim_rewind ustatus bash rm ptrim_publish "
+is "ptrim_stall's statuses: at the stop, at the export, after the import" \
+    "$(steps_of ptrim_stall '^    ustatus ')" 'ustatus b-down-status.txt
+ustatus b-status.txt
+ustatus b-rewound-status.txt'
+is "ptrim_rewind: exports, reads the top, marks, imports at T" \
+    "$(order_of ptrim_rewind '^    (export_pool|out=|top=|echo|mark|import_pool)')" \
+    "export_pool out=\$(pagent top=\$(sed echo mark import_pool "
+is "ptrim_publish: past the top, then the publish with a sync at each look, then uploaded_whole" \
+    "$(steps_of ptrim_publish '^    (past_top|pflow|status_until)')" 'past_top 600
+pflow "$2" "$2" --sync --limit-s 900
+status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true'
+is "ptrim_write marks around the files and their sync" \
+    "$(order_of ptrim_write '^    (mark|rfiles|z 60)')" "mark rfiles z mark "
+is "ptrim_free: marked, deleted, four groups, a manual trim waited for, marked" \
+    "$(order_of ptrim_free '^    (mark|rm|for|z 300)')" "mark rm for z mark "
+is "no trim course sweeps (sweeps are opt-in, #313)" \
+    "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -c -- '--sweep')" 0
+# ptrim_ring: more than 24 groups that wrote after T is the rig's error.
+fn=$(sed -n '/^ptrim_ring() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_ring is in the script" "$([ -n "$fn" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+ring_trace() { ( # T, the groups that wrote
+    RDIR=$(mktemp -d); echo "$1" > "$RDIR/a-txg"; LO=$2; HI=$3
+    groups_written() { seq "$LO" "$HI"; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$fn"
+    ptrim_ring a; echo "rc=$? $(cat "$RDIR/a-groups-after.txt")"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_ring: 24 groups after T" "$(ring_trace 10 5 34)" "rc=0 24"
+is "ptrim_ring: 25 groups after T is the rig's error" "$(ring_trace 10 5 35)" \
+    "rig_error 25 groups wrote after group 10, a's T: it may have left the labels' rings"
+
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))
