@@ -50,7 +50,21 @@ is "another course is not refused" \
          . "$SCRIPT" 2>/dev/null; echo ran))" "ran"
 
 # The wait for a status word, against a fake daemon whose status says
-# `upload_eviction allowed` from its Nth read on.
+# `upload_eviction allowed` from its Nth read on. The clock is a fake:
+# SECONDS unset is a plain variable, set to 1000 (so that a count not
+# taken from the wait's start shows), and each sleep moves it on by TICK
+# s; it moves nowhere else. Bash's own SECONDS counts whole seconds of the
+# wall clock, so a wait that read the word at once could still say 1 s
+# where a second began between its start and its read (run 50002639803).
+# Past the 100th sleep the clock jumps on by 10^6 s, past any limit: a
+# wait that would never end ends there, and fails, instead of hanging.
+fake_clock() { # TICK
+    unset SECONDS; SECONDS=1000; FAKE_SLEEPS=0
+    eval "sleep() {
+        FAKE_SLEEPS=\$((FAKE_SLEEPS + 1))
+        if [ \"\$FAKE_SLEEPS\" -gt 100 ]; then SECONDS=\$((SECONDS + 1000000)); else SECONDS=\$((SECONDS + $1)); fi
+    }"
+}
 mkdir -p "$T/w"
 cat > "$T/w/skyzfsd" <<EOF
 #!/bin/bash
@@ -61,13 +75,19 @@ EOF
 chmod +x "$T/w/skyzfsd"
 wait_with() { # at limit
     rm -f "$T/w/n"; echo "$1" > "$T/w/at"
-    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; cs_wait x upload_eviction allowed "$2" )
-    echo "$(tr '\n' ' ' < "$T/w/x-wait.tsv")|$(head -n 1 "$T/w/x-status.txt")"
+    ( src; CDIR=$T/w; SKYZFSD=$T/w/skyzfsd; fake_clock 1; cs_wait x upload_eviction allowed "$2" )
+    echo "$(tr '\n' ' ' < "$T/w/x-wait.tsv")|$(head -n 1 "$T/w/x-status.txt")|reads $(cat "$T/w/n")"
 }
 is "the wait: the word come at the first read, the seconds it took, the status kept" "$(wait_with 1 10)" \
-    "seconds	0 limit	10 |upload_eviction allowed"
+    "seconds	0 limit	10 |upload_eviction allowed|reads 1"
+is "... come at the third read, two sleeps of 1 s from the wait's start" "$(wait_with 3 10)" \
+    "seconds	2 limit	10 |upload_eviction allowed|reads 3"
+is "... come at the limit's last read, in time" "$(wait_with 11 10)" \
+    "seconds	10 limit	10 |upload_eviction allowed|reads 11"
 is "the wait: the word not come in its limit, none, the last status kept" "$(wait_with 100000 1)" \
-    "seconds	none limit	1 |upload_eviction not_told"
+    "seconds	none limit	1 |upload_eviction not_told|reads 3"
+is "... a word read past the limit is not taken" "$(wait_with 12 10)" \
+    "seconds	none limit	10 |upload_eviction allowed|reads 12"
 
 # The reads with the store down.
 mkdir -p "$T/p"
