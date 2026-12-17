@@ -245,10 +245,11 @@ fn the_new_refusals_say_what_they_refuse() {
         (
             FormatError::Length {
                 magic: magic::SUPERBLOCK,
+                version: 3,
                 got: 1130,
                 want: 1131,
             },
-            "an SSUP object of 1130 bytes; it must be 1131",
+            "an SSUP v3 object of 1130 bytes; it is 1131",
         ),
         (
             FormatError::Trailing {
