@@ -2,7 +2,8 @@
 //!
 //! All metadata objects are postcard-serialized structs wrapped in an
 //! 8-byte frame: `magic (4B ASCII) | version (u16 LE) | flags (u16 LE)`.
-//! Unknown major versions are rejected. CAS data objects are **unframed**
+//! Unknown major versions are rejected, and so is any flag: no build
+//! writes one ([`unframe_strict`]). CAS data objects are **unframed**
 //! raw payloads (their S3 key is `blake3(payload)`); segments carry the
 //! `SSEG` magic but a raw-bytes body.
 //!
@@ -12,7 +13,20 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use skynbd_types::{CommitHash, Extent, NodeHash, ObjectHash, SegmentId, SnapId, Target, VolumeId};
 
+mod plant;
+
+use plant::{planted, Plant};
+
 pub const FRAME_LEN: usize = 8;
+
+/// The bytes a sealed small object (SREF v2, SSNP v2, SCLN v2, `SZMN`
+/// v1) stores beyond its plaintext body: the frame, the salt and the
+/// GCM tag (the formats plan's §1.1). 56.
+pub const SEALED_OVERHEAD: usize = FRAME_LEN + skyzfs_crypt::OBJECT_OVERHEAD;
+
+/// The length of every SSUP v3 (the encrypted superblock, the formats
+/// plan's §1.2): fixed, so that a parse compares one number.
+pub const SSUP_V3_LEN: usize = 1131;
 
 /// Object kinds and their magics (design §5.2).
 pub mod magic {
@@ -25,6 +39,14 @@ pub mod magic {
     pub const CLONE_BASE: [u8; 4] = *b"SCLN";
     pub const REFS: [u8; 4] = *b"SREF";
     pub const EMAP: [u8; 4] = *b"SEMP";
+    /// The sealed ZFS manifest (M4.5d), `skyzfs/manifest/<SnapId>` of an
+    /// encrypted volume.
+    pub const ZFS_MANIFEST: [u8; 4] = *b"SZMN";
+}
+
+/// A magic's four bytes as text, for an error's words.
+fn shown(magic: &[u8; 4]) -> String {
+    String::from_utf8_lossy(magic).into_owned()
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -39,6 +61,34 @@ pub enum FormatError {
     Body(String),
     #[error("body encode failed: {0}")]
     Encode(String),
+    /// A frame whose flags are not 0. No build writes a flag, so a bit
+    /// set is damage or a writer this build does not know, and is
+    /// refused rather than ignored (the formats plan's §2.3).
+    #[error("unknown flags {flags:#06x} in an {} object", shown(.magic))]
+    Flags { magic: [u8; 4], flags: u16 },
+    /// An encrypted object given to a plain decoder (§2.1: the caller's
+    /// expectation picks the decoder; the version only refuses).
+    #[error("an encrypted {} v{version} object where a plain volume's is expected", shown(.magic))]
+    SealedWherePlain { magic: [u8; 4], version: u16 },
+    /// A plain object given to a sealed decoder.
+    #[error("a plain {} v{version} object where an encrypted volume's is expected", shown(.magic))]
+    PlainWhereSealed { magic: [u8; 4], version: u16 },
+    /// An object whose length is not the one its format or its row
+    /// fixes.
+    #[error("an {} object of {got} bytes; it must be {want}", shown(.magic))]
+    Length { magic: [u8; 4], got: u64, want: u64 },
+    /// Bytes after a sealed object's body.
+    #[error("{extra} bytes after an {} object's body", shown(.magic))]
+    Trailing { magic: [u8; 4], extra: u64 },
+    /// A field outside what its format allows.
+    #[error("an {} object's {what}", shown(.magic))]
+    Field { magic: [u8; 4], what: &'static str },
+    /// A field that differs from what the reader asked or derived.
+    #[error("an {} object's {what}", shown(.magic))]
+    Mismatch { magic: [u8; 4], what: &'static str },
+    /// The encryption refused: an authentication, a slot, the KDF.
+    #[error(transparent)]
+    Crypt(#[from] skyzfs_crypt::CryptError),
 }
 
 /// Write `magic | version | flags | body` into one buffer.
@@ -78,6 +128,28 @@ pub fn unframe(
     Ok((flags, &bytes[FRAME_LEN..]))
 }
 
+/// Parse a frame as [`unframe`] does and refuse any flag: `Truncated`,
+/// then `BadMagic`, then `UnsupportedVersion` above `max_version`, then
+/// [`FormatError::Flags`]. Returns `(version, body)`. Every decoder of
+/// this crate reads its frame with this (the formats plan's §2.3);
+/// [`unframe`] stays for a caller that has flags of its own.
+pub fn unframe_strict(
+    bytes: &[u8],
+    expected_magic: [u8; 4],
+    max_version: u16,
+) -> Result<(u16, &[u8]), FormatError> {
+    let (flags, body) = unframe(bytes, expected_magic, max_version)?;
+    if flags != 0 && !planted(Plant::FlagsIgnored) {
+        return Err(FormatError::Flags {
+            magic: expected_magic,
+            flags,
+        });
+    }
+    // `unframe` has checked that the frame's 8 bytes are there.
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    Ok((version, body))
+}
+
 /// A framed, postcard-encoded object kind.
 pub trait Codec: Serialize + DeserializeOwned {
     const MAGIC: [u8; 4];
@@ -89,7 +161,7 @@ pub trait Codec: Serialize + DeserializeOwned {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (_flags, body) = unframe(bytes, Self::MAGIC, Self::VERSION)?;
+        let (_version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
         postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()))
     }
 
@@ -151,8 +223,7 @@ impl Codec for Commit {
     /// ownership, so 0 is a fact about them, not a guess (the same
     /// argument as [`V1_SHARD_BYTES`]).
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (_flags, body) = unframe(bytes, Self::MAGIC, Self::VERSION)?;
-        let version = u16::from_le_bytes(bytes[4..6].try_into().expect("unframed"));
+        let (version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
         if version >= 2 {
             return postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()));
         }
@@ -292,8 +363,7 @@ impl Codec for Superblock {
     /// v1 bodies lack the trailing `shard_bytes`, and postcard is not
     /// self-describing, so the version selects the shape to decode.
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (_flags, body) = unframe(bytes, Self::MAGIC, Self::VERSION)?;
-        let version = u16::from_le_bytes(bytes[4..6].try_into().expect("unframed"));
+        let (version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
         if version >= 2 {
             return postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()));
         }
@@ -498,7 +568,7 @@ pub fn encode_emap(
 /// `Truncated` when even the length word is missing. The body starts at
 /// exactly this offset.
 pub fn emap_header_end(prefix: &[u8]) -> Result<usize, FormatError> {
-    let (_flags, rest) = unframe(prefix, magic::EMAP, 1)?;
+    let (_version, rest) = unframe_strict(prefix, magic::EMAP, 1)?;
     if rest.len() < 4 {
         return Err(FormatError::Truncated);
     }
@@ -535,6 +605,10 @@ pub fn decode_emap_shard(blob: &[u8]) -> Result<EmapShard, FormatError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod flags;
+    mod golden;
+    mod plants;
 
     /// A v1 superblock predates the recorded geometry; it must still open,
     /// with the only value it could have had.

@@ -81,6 +81,7 @@ on:
       - crates/skynbd-refs/**
       - crates/skynbd-store/**
       - crates/skynbd-format/**
+      - crates/skyzfs-crypt/**
       - crates/skynbd-tree/**
       - crates/skynbd-types/**
       - crates/skyzfs-mapped/**

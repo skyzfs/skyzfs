@@ -740,3 +740,17 @@ pub(super) fn check_empty_passphrase_makes_no_slot() -> Result<(), String> {
 fn an_empty_passphrase_makes_no_slot() {
     check_empty_passphrase_makes_no_slot().expect("an empty passphrase makes no slot");
 }
+
+/// The empty check comes before the bounds check: an empty passphrase
+/// with parameters out of bounds is `EmptyPassphrase`, not `Params`.
+#[test]
+fn the_empty_check_comes_before_the_bounds_check() {
+    let kdf = Counting::default();
+    let params = SlotParams {
+        m_kib: 1,
+        ..SlotParams::GENERATED
+    };
+    let got = make_passphrase_slot(&kdf, &pass(b""), &key(), at(0), params);
+    assert!(matches!(got, Err(CryptError::EmptyPassphrase)), "{got:?}");
+    assert_eq!(kdf.runs.get(), 0);
+}
