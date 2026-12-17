@@ -274,12 +274,14 @@ is "planted: a description that still names them by name only is caught" \
     "$([ "$(in_default "$T/wf-desc.yml")" != 1111 ] && echo caught || echo missed)" caught
 
 # The description names every course of the cache rig: every list that
-# cut-record.sh's KNOWN takes with the uploads, but the other rigs'.
+# cut-record.sh's KNOWN takes with the uploads, but the other rigs' (the
+# sweep rig's SWEEP_NAMED among them: the cache rigs never sweep, plan
+# docs/skyzfs-sweep-courses-plan.md §1).
 cache_courses() { # CUT -> the cache rig's courses, one per line
     local vars v
     vars=$(sed -n 's/^\[ "\$UPLOAD" != 1 \] || { ALL=.*; KNOWN="\$ALL \(.*\)"; }$/\1/p' "$1" | tr -d '$')
     for v in $vars; do
-        case $v in UPLOAD_NAMED|PUBLISH_NAMED|AGENT_NAMED|RESTORE_NAMED|BOUND_NAMED|BUSY_NAMED) continue ;; esac
+        case $v in UPLOAD_NAMED|PUBLISH_NAMED|AGENT_NAMED|RESTORE_NAMED|BOUND_NAMED|BUSY_NAMED|SWEEP_NAMED) continue ;; esac
         sed -n "s/^$v=\"\(.*\)\"\$/\1/p" "$1"
     done | tr ' ' '\n' | sed '/^$/d'
 }
@@ -292,6 +294,15 @@ unnamed() { # WORKFLOW CUT -> the cache rig's courses its description does not n
 }
 is "the cache rig's courses: every list of them read" "$(cache_courses "$CUT" | wc -l)" 40
 is "the description names every course of the cache rig" "$(unnamed "$WF" "$CUT")" ""
+is "no sweep course is a cache course" \
+    "$(sed -n 's/^SWEEP_NAMED="\(.*\)"$/\1/p' "$CUT" | tr ' ' '\n' | grep -cxF -f <(cache_courses "$CUT"))" 0
+# Planted: a sweep course put into a cache rig's list is caught, by the
+# count and by the description.
+sed 's/^CACHE_NAMED="\(.*\)"$/CACHE_NAMED="\1 srestart"/' "$CUT" > "$T/cut-sweep.sh"
+is "planted: srestart in CACHE_NAMED is counted" "$(cache_courses "$T/cut-sweep.sh" | wc -l)" 41
+is "planted: srestart in CACHE_NAMED is not named by the description" "$(unnamed "$WF" "$T/cut-sweep.sh")" "srestart "
+is "planted: srestart in CACHE_NAMED is caught as a sweep course" \
+    "$(sed -n 's/^SWEEP_NAMED="\(.*\)"$/\1/p' "$T/cut-sweep.sh" | tr ' ' '\n' | grep -cxF -f <(cache_courses "$T/cut-sweep.sh"))" 1
 for c in kkeep-blocks chold cfloornf chtagsc chydu; do
     sed "/description: \"courses separated by spaces/s/ $c\([ \".]\)/\1/" "$WF" > "$T/wf-no-$c.yml"
     is "planted: $c dropped from the description is caught" "$(unnamed "$T/wf-no-$c.yml" "$CUT")" "$c "
