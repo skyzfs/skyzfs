@@ -2,7 +2,8 @@
 //!
 //! All metadata objects are postcard-serialized structs wrapped in an
 //! 8-byte frame: `magic (4B ASCII) | version (u16 LE) | flags (u16 LE)`.
-//! Unknown major versions are rejected. CAS data objects are **unframed**
+//! Unknown major versions are rejected, and so is any flag: no build
+//! writes one ([`unframe_strict`]). CAS data objects are **unframed**
 //! raw payloads (their S3 key is `blake3(payload)`); segments carry the
 //! `SSEG` magic but a raw-bytes body.
 //!
@@ -137,13 +138,16 @@ pub fn unframe_strict(
     expected_magic: [u8; 4],
     max_version: u16,
 ) -> Result<(u16, &[u8]), FormatError> {
-    let _ = (
-        bytes,
-        expected_magic,
-        max_version,
-        planted(Plant::FlagsIgnored),
-    );
-    Err(FormatError::Encode("not built".into()))
+    let (flags, body) = unframe(bytes, expected_magic, max_version)?;
+    if flags != 0 && !planted(Plant::FlagsIgnored) {
+        return Err(FormatError::Flags {
+            magic: expected_magic,
+            flags,
+        });
+    }
+    // `unframe` has checked that the frame's 8 bytes are there.
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    Ok((version, body))
 }
 
 /// A framed, postcard-encoded object kind.
@@ -157,7 +161,7 @@ pub trait Codec: Serialize + DeserializeOwned {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (_flags, body) = unframe(bytes, Self::MAGIC, Self::VERSION)?;
+        let (_version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
         postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()))
     }
 
@@ -219,8 +223,7 @@ impl Codec for Commit {
     /// ownership, so 0 is a fact about them, not a guess (the same
     /// argument as [`V1_SHARD_BYTES`]).
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (_flags, body) = unframe(bytes, Self::MAGIC, Self::VERSION)?;
-        let version = u16::from_le_bytes(bytes[4..6].try_into().expect("unframed"));
+        let (version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
         if version >= 2 {
             return postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()));
         }
@@ -360,8 +363,7 @@ impl Codec for Superblock {
     /// v1 bodies lack the trailing `shard_bytes`, and postcard is not
     /// self-describing, so the version selects the shape to decode.
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (_flags, body) = unframe(bytes, Self::MAGIC, Self::VERSION)?;
-        let version = u16::from_le_bytes(bytes[4..6].try_into().expect("unframed"));
+        let (version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
         if version >= 2 {
             return postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()));
         }
@@ -566,7 +568,7 @@ pub fn encode_emap(
 /// `Truncated` when even the length word is missing. The body starts at
 /// exactly this offset.
 pub fn emap_header_end(prefix: &[u8]) -> Result<usize, FormatError> {
-    let (_flags, rest) = unframe(prefix, magic::EMAP, 1)?;
+    let (_version, rest) = unframe_strict(prefix, magic::EMAP, 1)?;
     if rest.len() < 4 {
         return Err(FormatError::Truncated);
     }
