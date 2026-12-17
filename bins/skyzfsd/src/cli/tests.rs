@@ -1078,6 +1078,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             kill_at_promote: None,
             kill_at_freeze: false,
             kill_at_sweep: None,
+            sweep_plants: SweepPlants::default(),
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -1339,7 +1340,11 @@ fn the_plants_are_parsed() {
                 "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, \
                  punch-first, promote-map-first, hydrate-evicts, hydrate-overwrites, \
                  discard-keeps-on-write, give-no-mask, d-not-cleared-at-let-go, \
-                 d-by-c-summary, rewind-keeps-d, rewind-not-whole or no-rewind-start-check"
+                 d-by-c-summary, rewind-keeps-d, rewind-not-whole, no-rewind-start-check, or \
+                 with --sweep a sweep's: sweep-parent-not-rooted, sweep-pins-not-rooted, \
+                 sweep-reader-not-rooted, sweep-reader-never-expires, sweep-bottom-up, \
+                 sweep-lost-ignored, sweep-unsure-ignored, sweep-basepin-not-rooted, \
+                 sweep-known-not-rooted, sweep-ready-not-rooted or sweep-per-round"
             )),
             "{bad:?}"
         );
@@ -2584,6 +2589,191 @@ fn the_kill_points_of_a_sweep_are_parsed() {
         ))
     );
     assert!(HOOKS_USAGE.contains("[--kill-at-sweep manifest:N|commit:N|node:N|seg:N]"));
+}
+
+/// The sweep's plants (M4.4 test tooling, D1 of the sweep courses plan):
+/// each name and the one bit it sets, written from the plan's table and
+/// not from [`SweepPlant`]'s own.
+fn the_sweep_plants() -> [(&'static str, SweepPlant, SweepBit); 11] {
+    use skynbd_engine::sweep::Plants;
+    use skyzfs_upload::gc::GcPlants;
+    [
+        (
+            "sweep-parent-not-rooted",
+            SweepPlant::ParentNotRooted,
+            SweepBit::Engine(Plants::PARENT_NOT_ROOTED),
+        ),
+        (
+            "sweep-pins-not-rooted",
+            SweepPlant::PinsNotRooted,
+            SweepBit::Uploader(GcPlants::PINS_NOT_ROOTED),
+        ),
+        (
+            "sweep-reader-not-rooted",
+            SweepPlant::ReaderNotRooted,
+            SweepBit::Uploader(GcPlants::READER_NOT_ROOTED),
+        ),
+        (
+            "sweep-reader-never-expires",
+            SweepPlant::ReaderNeverExpires,
+            SweepBit::Uploader(GcPlants::READER_NEVER_EXPIRES),
+        ),
+        (
+            "sweep-bottom-up",
+            SweepPlant::BottomUp,
+            SweepBit::Engine(Plants::BOTTOM_UP),
+        ),
+        (
+            "sweep-lost-ignored",
+            SweepPlant::LostIgnored,
+            SweepBit::Uploader(GcPlants::LOST_IGNORED),
+        ),
+        (
+            "sweep-unsure-ignored",
+            SweepPlant::UnsureIgnored,
+            SweepBit::Uploader(GcPlants::UNSURE_IGNORED),
+        ),
+        (
+            "sweep-basepin-not-rooted",
+            SweepPlant::BasepinNotRooted,
+            SweepBit::Uploader(GcPlants::BASEPIN_NOT_ROOTED),
+        ),
+        (
+            "sweep-known-not-rooted",
+            SweepPlant::KnownNotRooted,
+            SweepBit::Uploader(GcPlants::KNOWN_NOT_ROOTED),
+        ),
+        (
+            "sweep-ready-not-rooted",
+            SweepPlant::ReadyNotRooted,
+            SweepBit::Uploader(GcPlants::READY_NOT_ROOTED),
+        ),
+        (
+            "sweep-per-round",
+            SweepPlant::PerRound,
+            SweepBit::Uploader(GcPlants::SWEEP_PER_ROUND),
+        ),
+    ]
+}
+
+/// M4.4 test tooling: `--plant sweep-NAME` is a test hook taken only with
+/// `--sweep`: each name parsed as its plant (and not as a store's), with
+/// the one bit the plan's table gives it; every plant once in
+/// [`SweepPlant::ALL`], each on the usage; without `--sweep` each is
+/// refused (a usage error, exit 2) naming it; a default build refuses
+/// the option; a name twice is refused; with a store's plant each goes
+/// to its own list.
+/// Mutants: a name parsed as another plant; a plant setting another bit;
+/// a plant taken without `--sweep`; a sweep plant put among the store's
+/// plants (which would refuse it, or plant nothing).
+#[test]
+fn the_plants_of_the_sweep_are_parsed_only_with_sweep() {
+    let planted = |extra: &str| hooked(&format!("serve --dir /v/a {extra}"));
+    let all = the_sweep_plants();
+    for (name, want, bit) in all {
+        let Ok(Command::Serve(serve)) = planted(&format!("--sweep --plant {name}")) else {
+            panic!(
+                "{name:?}: {:?}",
+                planted(&format!("--sweep --plant {name}"))
+            );
+        };
+        assert_eq!(
+            serve.hooks.sweep_plants.iter().collect::<Vec<_>>(),
+            [want],
+            "{name:?}"
+        );
+        assert_eq!(serve.hooks.plants, [], "{name:?}");
+        assert_eq!(want.name(), name);
+        assert_eq!(SweepPlant::named(name), Some(want));
+        assert_eq!(want.bit(), bit, "{name:?}");
+        assert!(HOOKS_USAGE.contains(name), "{name:?}");
+        assert_eq!(
+            planted(&format!("--plant {name}")),
+            Err(UsageError::Refused(format!(
+                "--plant {name} without --sweep: it breaks a rule of the sweep, which only \
+                 --sweep turns on, so it would change nothing"
+            ))),
+            "{name:?}"
+        );
+        assert_eq!(
+            plain(&format!("serve --dir /v/a --sweep --plant {name}")),
+            Err(UsageError::TestOnly("--plant".into())),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        SweepPlant::ALL.to_vec(),
+        all.iter().map(|(_, plant, _)| *plant).collect::<Vec<_>>()
+    );
+    for (i, (one, _, bit)) in all.iter().enumerate() {
+        for (other, _, again) in &all[i + 1..] {
+            assert_ne!(bit, again, "{one} and {other} set the same bit");
+        }
+    }
+    let every: String = all
+        .iter()
+        .rev()
+        .map(|(name, _, _)| format!(" --plant {name}"))
+        .collect();
+    let Ok(Command::Serve(serve)) = planted(&format!("--sweep{every}")) else {
+        panic!("{every:?}");
+    };
+    assert_eq!(
+        serve.hooks.sweep_plants.iter().collect::<Vec<_>>(),
+        SweepPlant::ALL,
+        "every one, whatever the order given"
+    );
+    for plant in SweepPlant::ALL {
+        let only = SweepPlants::default().with(plant);
+        assert!(only.contains(plant) && !only.is_empty(), "{plant:?}");
+        let others: Vec<SweepPlant> = SweepPlant::ALL
+            .into_iter()
+            .filter(|other| *other != plant && only.contains(*other))
+            .collect();
+        assert_eq!(others, [], "{plant:?}");
+    }
+    assert_eq!(
+        planted("--sweep --plant sweep-bottom-up --plant sweep-bottom-up"),
+        Err(UsageError::TwiceWith(
+            "--plant".into(),
+            "sweep-bottom-up".into()
+        ))
+    );
+    let Ok(Command::Serve(serve)) =
+        planted("--sweep --plant no-wake --plant sweep-bottom-up --plant no-start-check")
+    else {
+        panic!("a store's plants and a sweep's");
+    };
+    assert_eq!(serve.hooks.plants, [Plant::NoWake, Plant::NoStartCheck]);
+    assert_eq!(
+        serve.hooks.sweep_plants,
+        SweepPlants::default().with(SweepPlant::BottomUp)
+    );
+    assert!(self::serve("serve --dir /v/a --sweep")
+        .hooks
+        .sweep_plants
+        .is_empty());
+    for bad in [
+        "sweep-",
+        "sweep-bottom",
+        "Sweep-bottom-up",
+        "bottom-up",
+        "sweep",
+    ] {
+        assert_eq!(SweepPlant::named(bad), None, "{bad:?}");
+        assert!(
+            matches!(
+                planted(&format!("--sweep --plant {bad}")),
+                Err(UsageError::Value(ref option, why))
+                    if option == "--plant" && why.contains("sweep-per-round")
+            ),
+            "{bad:?}"
+        );
+    }
+    // The rigs' edit of the store's plants' usage still holds.
+    assert_eq!(HOOKS_USAGE.matches("|punch-first]").count(), 1);
+    assert!(HOOKS_USAGE
+        .contains("[--plant sweep-ready-not-rooted|sweep-per-round]... (with --sweep, M4.4)"));
 }
 
 /// M4.4: `sweep --dir DIR [--force]` asks the daemon for a sweep, forced

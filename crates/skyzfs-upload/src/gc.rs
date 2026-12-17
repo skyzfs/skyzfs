@@ -219,6 +219,9 @@ impl GcPlants {
     pub const LEASE_BY_WALL_CLOCK: u32 = 1 << 12;
     /// A sweep after each retire round, whatever the cadence.
     pub const SWEEP_PER_ROUND: u32 = 1 << 13;
+    /// Reader pin rows not rooted, expired or not: a reader's commits
+    /// are swept under its valid pin (the sweep rig's S4).
+    pub const READER_NOT_ROOTED: u32 = 1 << 14;
 
     /// Whether `flag` is planted.
     pub fn has(self, flag: u32) -> bool {
@@ -307,7 +310,7 @@ impl RootPolicy for Roots {
                     Some(row) => {
                         let expired = row.expired(reference_ms, self.margin_ms)
                             && !self.plants.has(GcPlants::READER_NEVER_EXPIRES);
-                        if !expired {
+                        if !expired && !self.plants.has(GcPlants::READER_NOT_ROOTED) {
                             set.commits.extend(row.commits);
                         }
                     }

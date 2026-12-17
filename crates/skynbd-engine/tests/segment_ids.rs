@@ -6,11 +6,15 @@
 //! from the same state and so draws the same ids again.
 //!
 //! In a file of its own: the test forks, and the fewer threads the test
-//! binary runs beside it the better.
+//! binary runs beside it the better. The fork test is Unix's alone
+//! (fork(2), pipe(2)), and so is `libc` as a dev-dependency; the rest
+//! builds and runs on every target, Windows included (a client target,
+//! design goal; the first non-blocking item of #321's review).
 
 use skynbd_engine::new_segment_id;
 
 /// Reads `buf.len()` bytes from `fd`, or panics.
+#[cfg(unix)]
 fn read_exact(fd: i32, buf: &mut [u8]) {
     let mut at = 0;
     while at < buf.len() {
@@ -24,6 +28,7 @@ fn read_exact(fd: i32, buf: &mut [u8]) {
 /// A forked child is a copy of this process at the fork, generators
 /// included: its next segment id and this process's next must still
 /// differ in their random part.
+#[cfg(unix)]
 #[test]
 fn a_copy_of_the_process_draws_other_segment_ids() {
     // Whatever generator the ids come from is set going in this thread,
