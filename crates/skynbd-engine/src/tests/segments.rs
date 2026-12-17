@@ -60,7 +60,7 @@ type Sealed<S> = Engine<S, ObjectRefStore<S>>;
 
 /// An encrypted volume `v` of `k` made by its create: its superblock PUT
 /// as M4.5f's create will, then `create_reserved`.
-async fn create_sealed<S: ObjectStore + Clone>(
+pub(super) async fn create_sealed<S: ObjectStore + Clone>(
     store: &S,
     v: VolumeId,
     k: &Arc<LineageKey>,
@@ -76,7 +76,7 @@ async fn create_sealed<S: ObjectStore + Clone>(
 }
 
 /// `v` opened again with `k`.
-async fn reopen<S: ObjectStore + Clone>(
+pub(super) async fn reopen<S: ObjectStore + Clone>(
     store: &S,
     v: VolumeId,
     k: &Arc<LineageKey>,

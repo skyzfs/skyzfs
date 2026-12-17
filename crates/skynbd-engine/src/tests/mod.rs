@@ -1,6 +1,6 @@
 //! The encryption's engine, steps e2 and e3 (the engine plan's §5):
 //! E-T5 to E-T9 in `encrypted`, E-T10 to E-T14 in `segments`, the
-//! plants' meta-test in `plants`. Each property a
+//! review of e2's items in `refusals`, the plants' meta-test in `plants`. Each property a
 //! plant must break is a `check_*` function that says what failed; its
 //! test calls it with no plant set and `plants` calls it with one, where
 //! it must fail with the failure it names. Each check runs on a
@@ -15,6 +15,7 @@
 
 mod encrypted;
 mod plants;
+mod refusals;
 mod segments;
 
 use std::future::Future;

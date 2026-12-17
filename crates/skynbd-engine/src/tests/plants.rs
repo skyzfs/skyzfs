@@ -8,6 +8,7 @@ use super::encrypted::{
     check_an_encrypted_create_takes_the_superblock_there,
     check_an_encrypted_open_reads_nothing_before_the_mac, check_the_expectation_is_the_configs,
 };
+use super::refusals::check_the_plain_only_functions_check_the_refs_store;
 use super::segments::{
     check_a_frame_is_fetched_once_per_read, check_encrypted_reads_equal_the_model,
     check_segment_puts_are_conditional,
@@ -164,5 +165,17 @@ fn pe8_read_not_widened_is_caught_by_e_t10() {
         Plant::ReadNotWidened,
         check_encrypted_reads_equal_the_model,
         ": Crypt(Auth(Frame))",
+    );
+}
+
+/// P-E14 `refs-store-unchecked`, caught too by the check of the plain-only
+/// functions (the review of #340): `recover_head` over an encrypted
+/// volume's sealed refs store moves its head.
+#[test]
+fn pe14_refs_store_unchecked_is_caught_by_the_plain_only_functions() {
+    caught(
+        Plant::RefsStoreUnchecked,
+        check_the_plain_only_functions_check_the_refs_store,
+        "RecoverHead with a sealed refs store: Ok(Some(",
     );
 }
