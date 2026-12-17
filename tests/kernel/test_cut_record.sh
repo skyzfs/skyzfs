@@ -1280,26 +1280,70 @@ is "the workflow installs zinject for busy alone" \
 # the held cuts after a kill between an applied uberblock and its flush).
 fn=$(sed -n '/^txg_state() {/,/}$/p' "$SCRIPT")
 T=$(mktemp -d)
-hdr='12 0 0 kstat
-txg      birth            state ndirty       nread        nwritten     reads    writes   otime        qtime        wtime        stime'
-printf '%s\n%s\n%s\n' "$hdr" '40 100 C 0 0 4096 0 1 1 1 1 1' '41 200 O 0 0 0 0 0 0 0 0 0' > "$T/idle"
-printf '%s\n%s\n%s\n' "$hdr" '40 100 S 8192 0 0 0 0 1 1 1 0' '41 200 O 0 0 0 0 0 0 0 0 0' > "$T/sync"
-printf '%s\n%s\n%s\n' "$hdr" '40 100 C 0 0 4096 0 1 1 1 1 1' '41 200 O 8192 0 0 0 0 0 0 0 0' > "$T/dirty"
-printf '%s\n%s\n%s\n' "$hdr" '40 100 Q 0 0 0 0 0 1 0 0 0' '41 200 O 0 0 0 0 0 0 0 0 0' > "$T/quiescing"
-is "txg_state: all committed, the open group clean" "$(eval "$fn"; txg_state "$T/idle")" "41 quiet"
-is "txg_state: a group syncing" "$(eval "$fn"; txg_state "$T/sync")" "41 busy"
-is "txg_state: the open group dirty" "$(eval "$fn"; txg_state "$T/dirty")" "41 busy"
-is "txg_state: a group quiescing" "$(eval "$fn"; txg_state "$T/quiescing")" "41 busy"
-fn=$(sed -n '/^pool_quiet() {$/,/^}$/p' "$SCRIPT")
-is "pool_quiet reads the pool's txgs twice a second apart, at most 60 times" \
-    "$(printf '%s\n' "$fn" | grep -c -e 'for k in \$(seq 1 60); do' -e 'sleep 1$' -e '\[ "\$a" = "\$b" \] && \[ "\${a##\* }" = quiet \] && return 0$')" 3
-is "pool_quiet says when it never was" "$(printf '%s\n' "$fn" | tail -2 | head -1 | sed 's/^ *//')" "return 1"
+# Real lines: the tail of takeover/txgs-1.txt from run 49836437796
+# (ubuntu-26.04-arm), with its one header line. Its O row reads ndirty 0,
+# as every O row the rig has kept.
+cat > "$T/real" <<'KSTAT'
+txg      birth            state ndirty       nread        nwritten     reads    writes   otime        qtime        wtime        stime       
+208      191214742296     C     1872896      0            1548288      0        54       3076054344   1488         13152        65607472    
+209      194290796640     C     0            0            0            0        0        65638848     2480         12392        46632       
+210      194356435488     C     0            0            0            0        0        70664        976          9528         36848       
+211      194356506152     O     0            0            0            0        0        0            0            0            0           
+KSTAT
+as() { sed "s/^\\($1 *[0-9]* *\\)C /\\1$2 /" "$T/real" > "$T/$3"; }
+as 210 S sync; as 210 Q quiescing; as 210 W waiting
+# Only the header and two rows: a reader that skips two header lines
+# would miss the syncing group.
+sed -n '1p; 4,5p' "$T/sync" > "$T/short"
+is "txg_state: a real kstat, every group committed but the open one" "$(eval "$fn"; txg_state "$T/real")" "211 quiet"
+is "txg_state: a group syncing" "$(eval "$fn"; txg_state "$T/sync")" "211 busy"
+is "txg_state: a group quiescing" "$(eval "$fn"; txg_state "$T/quiescing")" "211 busy"
+is "txg_state: a group waiting to sync" "$(eval "$fn"; txg_state "$T/waiting")" "211 busy"
+is "txg_state: the first row after the one header line counts" "$(eval "$fn"; txg_state "$T/short")" "211 busy"
+# pool_quiet with sleep replaced: each call counts and may change the kstat.
+quiet_run() { # FILE STEP -> "STATUS SLEEPS"; STEP FILE is copied over FILE at the first sleep
+    (
+        eval "$(sed -n '/^txg_state() {/,/}$/p' "$SCRIPT")"
+        eval "$(sed -n '/^pool_quiet() {$/,/^}$/p' "$SCRIPT")"
+        n=0 step=$2
+        # shellcheck disable=SC2317,SC2329  # called by pool_quiet, eval'd above
+        sleep() { n=$((n + 1)); [ "$n" = 1 ] && [ -n "$step" ] && cp "$step" "$T/now"; [ "$n" -gt 200 ] && { echo "unbounded"; exit 0; }; :; }
+        cp "$1" "$T/now"
+        pool_quiet "$T/now"; echo "$? $n"
+    )
+}
+cp "$T/real" "$T/next"; printf '%s\n' '212      194356506999     O     0            0            0            0        0        0            0            0            0' >> "$T/next"
+sed -i 's/^\(211 *[0-9]* *\)O /\1C /' "$T/next"
+is "pool_quiet: quiet and unchanged at once" "$(quiet_run "$T/real" "")" "0 1"
+is "pool_quiet: a new newest group in the second is read again" "$(quiet_run "$T/real" "$T/next")" "0 2"
+is "pool_quiet: syncing, then committed" "$(quiet_run "$T/sync" "$T/real")" "0 2"
+is "pool_quiet: never quiet ends at 60 reads with status 1" "$(quiet_run "$T/sync" "")" "1 60"
+# A kstat with its header and no group (Codex on #320): no group seen is
+# not quiet, so two such reads never let the kill go.
+head -n 1 "$T/real" > "$T/empty"
+is "txg_state: a header and no group is not quiet" "$(eval "$(sed -n '/^txg_state() {/,/}$/p' "$SCRIPT")"; txg_state "$T/empty")" "none busy"
+is "pool_quiet: a kstat with no group is never quiet" "$(quiet_run "$T/empty" "")" "1 60"
+# The other readers of the kstat take its rows by group number too: with
+# one header line, NR > 2 skipped the oldest group (the review of #320).
+fn=$(sed -n '/^committed() { .* }$/p' "$SCRIPT")
+is "committed: every committed group of a real kstat, the oldest included" \
+    "$(eval "$fn"; committed "$T/real" | tr '\n' ' ')" "208 209 210 "
+fn=$(sed -n '/^groups_written() { .* }$/p' "$SCRIPT")
+is "groups_written: the committed groups that wrote, the oldest included" \
+    "$(eval "$fn"; groups_written "$T/real" | tr '\n' ' ')" "208 "
+fn=$(sed -n '/^open_txg() {$/,/^}$/p' "$KDIR/bound-record.sh")
+sed -n '1p; 5p' "$T/real" > "$T/open-only"
+is "open_txg: the open group of a kstat whose only row it is" "$(eval "$fn"; open_txg "$T/open-only")" "211"
+is "open_txg: a real kstat" "$(eval "$fn"; open_txg "$T/real")" "211"
+is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "status $?")" "status 1"
 rm -rf "$T"
 fn=$(sed -n '/^rec_takeover() {$/,/^}$/p' "$SCRIPT")
 is "takeover: writer stopped, waited, synced and quiet before the kill" \
     "$(printf '%s\n' "$fn" | grep -e 'touch "\$WORK/writer.stop"' -e 'wait "\$w" ||' -e '^    z 60 zpool sync "\$POOL"$' \
-    -e '^    pool_quiet || rig_error' -e '^    kill_serve$' -e '^    serve_start 2$' | head -6 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    "touch wait z pool_quiet kill_serve serve_start "
+    -e '^    pool_quiet "/proc/spl/kstat/zfs/\$POOL/txgs" || rig_error' -e '^    kill_serve$' -e '^    serve_start 2$' \
+    -e '^    timeout 30 "\$SKYZFSD" status --dir "\$VOL" --run-dir "\$RUN" > "\$RDIR/status-take-over-before.txt"' \
+    | head -7 | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "touch wait z pool_quiet timeout kill_serve serve_start "
 is "takeover: no writer runs across the take-over" \
     "$(printf '%s\n' "$fn" | awk '/^    kill_serve$/ { k = 1 } k && /writer/ { n++ } END { print n + 0 }' | head -1)" "0"
 

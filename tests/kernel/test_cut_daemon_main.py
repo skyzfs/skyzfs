@@ -460,6 +460,17 @@ class Main(unittest.TestCase):
                               tamper_split=same_group)
         self.assertTrue(lines['obs_unstored_at_kill'][1].startswith('0 flushes'), lines['obs_unstored_at_kill'])
 
+    def test_takeover_says_its_unstored_count_is_0_by_construction(self):
+        """takeover kills with no flush in flight: its take-over kill comes
+        after the writer stopped, a sync and a quiet pool, and its second
+        kill under zfs_nocacheflush. obs_unstored_at_kill says so there and
+        only there (the review of #317)."""
+        rc, lines = recording(holder=lambda written, blocks, final: None, split=(1, 'taken-over'),
+                              as_name='takeover')
+        self.assertIn('0 by construction in takeover', lines['obs_unstored_at_kill'][1])
+        rc, lines = recording(holder=lambda written, blocks, final: None, split=(1, 'taken-over'))
+        self.assertNotIn('by construction', lines['obs_unstored_at_kill'][1])
+
     def test_a_group_synced_with_no_flush(self):
         """A group the pool committed with no flush (zfs_nocacheflush,
         between the marks noflush-begin and noflush-end) is cut by neither

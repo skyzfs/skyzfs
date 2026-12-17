@@ -252,6 +252,7 @@ fn the_tests_notice_each_defect_of_the_roots() {
         GcPlants::PINS_NOT_ROOTED,
         GcPlants::BASEPIN_NOT_ROOTED,
         GcPlants::READER_NEVER_EXPIRES,
+        GcPlants::READER_NOT_ROOTED,
         GcPlants::MANIFESTS_BY_NAME,
     ] {
         let set = the_roots(plant).roots(vol, &the_rows(vol), 1_040);
@@ -964,6 +965,64 @@ async fn next_commit_after_a_pin(seed: u64, plant: u32) -> bool {
     let landed = up.run().await.is_ok() && fx.uploaded().await.group == Some(8);
     pin.release().await.expect("the release");
     landed
+}
+
+/// Root 5 (§5): a reader's valid pin keeps the commit it holds through a
+/// sweep in which no other root keeps it (two cuts later, neither head
+/// nor head's parent, and no uploader's own roots). Plant: reader rows
+/// not rooted, so the commit is swept under the valid pin (the sweep
+/// rig's S4, `serve --plant sweep-reader-not-rooted`).
+#[tokio::test]
+async fn a_readers_commit_is_kept_while_its_pin_is_valid() {
+    for plant in [0, GcPlants::READER_NOT_ROOTED] {
+        let kept = reader_commit_after_a_sweep(435, plant).await;
+        assert_eq!(kept, plant == 0, "plant {plant:#x}");
+    }
+}
+
+async fn reader_commit_after_a_sweep(seed: u64, plant: u32) -> bool {
+    let mut fx = Fixture::new(seed).await;
+    let store = fx.start();
+    let mut up = fx.driver(store, 8);
+    cut(&mut fx, &mut up, 10, 0x10, 7);
+    cuts_only(&mut up).await;
+    let held = fx.uploaded().await.head;
+    let seen = fx.row_bytes().await;
+    let refs: PinRefs = Arc::new(ObjectRefStore::new(fx.store.clone()));
+    let pin = ReaderPin::take(
+        fx.store.clone(),
+        Arc::clone(&refs),
+        fx.vol,
+        "reader-1",
+        vec![held],
+        (ROW_KEY, seen),
+        Duration::from_secs(30),
+        GcPlants::default(),
+    )
+    .await
+    .expect("the pin");
+    for (block, byte, txg) in [(11, 0x11, 8), (12, 0x12, 9)] {
+        cut(&mut fx, &mut up, block, byte, txg);
+        cuts_only(&mut up).await;
+    }
+    assert_ne!(fx.uploaded().await.head, held, "head moved on");
+    touched(&fx).await;
+    let inner = fx.store.inner().clone();
+    let swept = ObjectRefStore::new(inner.clone());
+    let roots = Roots {
+        plants: plants(plant),
+        ..Roots::default()
+    };
+    let report = sweep_volume(&inner, &swept, fx.vol, &roots, &params(), &Open)
+        .await
+        .expect("the sweep");
+    assert_eq!(report.ended, Some(SweepEnd::Done), "{report:?}");
+    assert!(pin.valid(), "the pin is valid through the sweep");
+    let kept = Engine::open_at_commit(inner, swept, fx.vol, held, cfg())
+        .await
+        .is_ok();
+    pin.release().await.expect("the release");
+    kept
 }
 
 /// A pin whose row moved since the lookup is not taken (the compare
