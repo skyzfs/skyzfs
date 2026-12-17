@@ -1191,7 +1191,9 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
 /// the cadence's defaults and `serve`'s options, with a lease margin of
 /// half the lease's time; `None` without `--sweep` (sweeps are off by
 /// default: D1 of the review of #313). A test-hooks build puts
-/// `--kill-at-sweep` on each DELETE answered.
+/// `--kill-at-sweep` on each DELETE answered, and sets the bit of each
+/// `--plant sweep-NAME` (`crate::cli::SweepPlant`), saying so on
+/// standard error, a line for each.
 fn sweeps_of(serve: &Serve) -> Option<skyzfs_upload::Sweeps> {
     if !serve.sweep.on {
         return None;
@@ -1213,6 +1215,17 @@ fn sweeps_of(serve: &Serve) -> Option<skyzfs_upload::Sweeps> {
     #[cfg(feature = "test-hooks")]
     if let Some(at) = serve.hooks.kill_at_sweep {
         sweeps.answered = Some(crate::kill::at_sweep(at.phase, at.n));
+    }
+    #[cfg(feature = "test-hooks")]
+    for plant in serve.hooks.sweep_plants.iter() {
+        match plant.bit() {
+            crate::cli::SweepBit::Uploader(bit) => sweeps.plants.0 |= bit,
+            crate::cli::SweepBit::Engine(bit) => sweeps.params.plants.0 |= bit,
+        }
+        crate::to_stderr(&format!(
+            "skyzfsd: test hook --plant {}: planted, the sweep breaks this rule on purpose\n",
+            plant.name()
+        ));
     }
     Some(sweeps)
 }
@@ -3269,6 +3282,41 @@ mod tests {
         assert!(sweeps_of(&serving(keep.path(), "")).is_none());
         let on = sweeps_of(&serving(keep.path(), "--sweep --sweep-limit-s 7")).expect("sweeps");
         assert_eq!(on.params.limit, Duration::from_secs(7));
+    }
+
+    /// M4.4 test tooling: each `--plant sweep-NAME` sets its one bit in
+    /// the sweeps the uploader is handed, and no other; with none, none is
+    /// set; with every one, every bit.
+    /// Mutants: a plant's bit not set; set in the other set of bits; a
+    /// bit set with no plant.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn each_plant_of_the_sweep_sets_its_one_bit() {
+        use crate::cli::{SweepBit, SweepPlant};
+        let keep = tempfile::tempdir().expect("a directory");
+        let bits = |extra: &str| {
+            let sweeps =
+                sweeps_of(&serving(keep.path(), &format!("--sweep {extra}"))).expect("sweeps");
+            (sweeps.plants.0, sweeps.params.plants.0)
+        };
+        assert_eq!(bits(""), (0, 0));
+        let mut all = (0, 0);
+        let mut every = String::new();
+        for plant in SweepPlant::ALL {
+            let want = match plant.bit() {
+                SweepBit::Uploader(b) => (b, 0),
+                SweepBit::Engine(b) => (0, b),
+            };
+            assert_ne!(want, (0, 0), "{plant:?}");
+            assert_eq!(
+                bits(&format!("--plant {}", plant.name())),
+                want,
+                "{plant:?}"
+            );
+            all = (all.0 | want.0, all.1 | want.1);
+            every.push_str(&format!(" --plant {}", plant.name()));
+        }
+        assert_eq!(bits(&every), all);
     }
 
     /// The place is the file `remote` in the volume's directory (M2.4c):
