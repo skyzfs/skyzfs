@@ -277,7 +277,9 @@ fn unwrap_key(
 
 /// A new passphrase slot at `position` that wraps `key`'s volume key,
 /// with a fresh salt and `params` (never a replaced slot's, review N6),
-/// which must be within the bounds. Before it is returned, the new slot
+/// which must be within the bounds. An empty passphrase makes no slot
+/// ([`CryptError::EmptyPassphrase`]), checked first, before the bounds,
+/// the salt and the KDF. Before it is returned, the new slot
 /// is unwrapped with its own KEK and the key it holds is checked against
 /// `key`'s KCV (§3.5).
 pub fn make_passphrase_slot(
@@ -287,6 +289,9 @@ pub fn make_passphrase_slot(
     position: SlotPosition,
     params: SlotParams,
 ) -> Result<Slot, CryptError> {
+    if passphrase.as_bytes().is_empty() && !planted(Plant::EmptyPassphraseSlot) {
+        return Err(CryptError::EmptyPassphrase);
+    }
     params.check()?;
     let mut salt = [0u8; SALT_LEN];
     getrandom::fill(&mut salt).map_err(|e| CryptError::NoRandomness(e.to_string()))?;

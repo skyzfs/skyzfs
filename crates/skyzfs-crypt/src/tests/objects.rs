@@ -15,7 +15,9 @@ const KINDS: [ObjectKind; 4] = [
     ObjectKind::CloneBase,
 ];
 
-/// A stand-in frame header: magic, version, flags (M4.5d's are real).
+/// A stand-in frame header, not SREF v2's real one (`SREF` 02 00 00 00:
+/// the version is little-endian). It is an opaque input to the
+/// associated data here; the real headers' vectors are in `skynbd-format`.
 const HEADER: &[u8] = b"SREF\x00\x02\x00\x00";
 
 fn refused(case: &str, got: Result<Vec<u8>, CryptError>) -> Result<(), String> {
