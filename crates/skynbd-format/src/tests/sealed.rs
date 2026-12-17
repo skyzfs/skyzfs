@@ -186,7 +186,14 @@ fn expect<T: std::fmt::Debug>(
 ) -> Result<(), String> {
     match got {
         Err(e) if &e == want => Ok(()),
-        other => Err(format!("{what}: {other:?}, not {want:?}")),
+        other => {
+            // A value opened by mistake can be a manifest of kilobytes.
+            let mut got = format!("{other:?}");
+            if got.len() > 300 {
+                got = format!("{}...", got.chars().take(300).collect::<String>());
+            }
+            Err(format!("{what}: {got}, not {want:?}"))
+        }
     }
 }
 

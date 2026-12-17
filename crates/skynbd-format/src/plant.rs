@@ -12,27 +12,21 @@ pub(crate) enum Plant {
     FlagsIgnored,
     /// P-F2 `version-at-most`: a sealed decoder takes any version up to
     /// its own, as `unframe` does. Caught by F-T5.
-    #[cfg_attr(not(test), allow(dead_code))]
     VersionAtMost,
     /// P-F7 `sealed-trailing-ok`: a sealed body decoded with
     /// `postcard::from_bytes`, which ignores bytes after it. Caught by
     /// F-T9.
-    #[cfg_attr(not(test), allow(dead_code))]
     SealedTrailingOk,
     /// P-F8 `manifest-snap-unchecked`: SSNP v2's `snap_id` not compared
     /// with the one asked. Caught by F-T10.
-    #[cfg_attr(not(test), allow(dead_code))]
     ManifestSnapUnchecked,
     /// P-F9 `zfs-manifest-row-unchecked`: `SZMN`'s hash not compared with
     /// its row's. Caught by F-T11.
-    #[cfg_attr(not(test), allow(dead_code))]
     ZfsManifestRowUnchecked,
     /// P-F11 `sealed-under-lineage`: sealed objects keyed and bound to the
     /// lineage id in place of the reader's volume id. Caught by F-T12.
-    #[cfg_attr(not(test), allow(dead_code))]
     SealedUnderLineage,
     /// P-F14 `seq-wraps`: `next_seq` with `wrapping_add`. Caught by F-T13.
-    #[cfg_attr(not(test), allow(dead_code))]
     SeqWraps,
 }
 
