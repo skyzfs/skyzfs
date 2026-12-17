@@ -1288,6 +1288,35 @@ def nodeb_control(seen):
     return 'CAUGHT' if st in TRIM_CAUGHT_AT else f'CAUGHT_AT_{st.upper()}'
 
 
+LABEL_TXG = re.compile(r'^\s*txg = (\d+)\s*$', re.M)
+
+
+def label_txgs(text):
+    """zdb -lu's output -> the group (`txg = N`, dump_uberblock) of each
+    uberblock it printed, in its order. zdb prints each valid uberblock
+    once, in the first label that holds it; the label's config has
+    `txg: N`, which is not an uberblock's."""
+    return [int(m) for m in LABEL_TXG.findall(text)]
+
+
+def landed_at(text, t):
+    """zdb -lu's output read after the export and before `import -T T`
+    -> what keeps the import from loading T itself, [] when nothing.
+    -T loads the best uberblock at or below T that the labels hold
+    (vdev_uberblock_load_done skips ub_txg > spa_load_max_txg) and says
+    so only in the debug log: with T's slot (T mod 32 at ashift 12)
+    overwritten by a later group, the pool imported is an older one."""
+    if not text.strip():
+        return ['zdb -lu read nothing before the import']
+    txgs = label_txgs(text)
+    if not txgs:
+        return [f'no uberblock in the labels before the import: {text.strip().splitlines()[-1]}']
+    if t not in txgs:
+        return [f'no uberblock of group {t} among the {len(txgs)} in the labels before the import (groups '
+                f'{min(txgs)} to {max(txgs)}): -T {t} loads the best one below it']
+    return []
+
+
 def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise):
     """The trim courses' lines (M4.T0), through main's PUT, HOLDS and
     PREMISE -> the exit their controls ask for (0, or 1 where a control
@@ -1309,8 +1338,10 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
     And, pins on both: snap/T's cut is of a group above the abandoned
     history's top (pin_T_above_top; with pin_T_row and pin_T_cut,
     nothing of the abandoned history is published).
-    The premises: the plant serve.log names (none on ptrim); the case's
-    blocks are there; phase a committed their holes before the rewind
+    The premises: the plant serve.log names (none on ptrim); `-T` loaded
+    T itself (imported_at_t: T's uberblock in zdb -lu's labels after the
+    export, PHASE-labels.txt; else a control would differ on an older
+    pool, exit 1 for the rig's fault); the case's blocks are there; phase a committed their holes before the rewind
     (hole_committed), phase b held their discards through it (stall_held).
     Lines first, then the premises, so that a premise that fails leaves
     the lines in the table."""
@@ -1364,6 +1395,12 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
     premise('premise_plant', planted == ([plant] if plant else []),
             f"serve.log plants {', '.join(planted) or 'nothing'}"
             + (f': the control of {plant}' if plant else ': the daemon as built'))
+    for phase, t in trim.items():
+        g = text_of(f'{phase}-txg', need=False).strip()
+        bad = landed_at(text_of(f'{phase}-labels.txt', need=False), int(g)) if g.isdigit() else \
+            [f'{phase}-txg: not a group: {g!r}']
+        premise(f'premise_{t}_imported_at_t', not bad, '; '.join(bad) or
+                f"group {g}'s uberblock in the labels before `import -T {g}`: the pool imported is {phase}'s T")
     for phase, t, blocks, trims, cut in checks:
         upto = f"cut {cut['number']}" if cut else "the log's end"
         premise(f'premise_{t}_trimmed_blocks', bool(blocks),

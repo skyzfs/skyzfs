@@ -1408,7 +1408,7 @@ is "ptrim_free: the status, marked, deleted, groups until the discards, marked" 
     "$(order_of ptrim_free '^    (ustatus|mark|rm|for|echo|z )')" "ustatus mark rm for echo mark "
 is "ptrim_free: no manual trim (it writes a group a metaslab, run 49938682463)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -cE '^ +(z [0-9]+ )?zpool trim')" 0
-is "PTRIM_NUDGES is 20: the metaslab walk's 16 groups and the defer's, under the ring's guard of 24" \
+is "PTRIM_NUDGES is 20: the metaslab walk's 16 groups and the defer's" \
     "$(grep -c '^PTRIM_NUDGES=20$' "$SCRIPT")" 1
 # ptrim_free: a group at a time until discard_blocks has grown by the
 # files' blocks, at most PTRIM_NUDGES groups.
@@ -1437,20 +1437,31 @@ is "ptrim_free: a status with no discard_blocks before the frees is the rig's er
     "$(free_trace "x")" "rig_error no discard_blocks in a-free-status.txt"
 is "no trim course sweeps (sweeps are opt-in, #313)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -c -- '--sweep')" 0
-# ptrim_ring: more than 24 groups that wrote after T is the rig's error.
+# ptrim_ring: a group that wrote at T + 32k is the rig's error: T's
+# uberblock slot (txg mod 32 at ashift 12, vdev_uberblock_sync) is then
+# overwritten, whatever the count of groups that wrote (#327's review).
 fn=$(sed -n '/^ptrim_ring() {$/,/^}$/p' "$SCRIPT")
 is "ptrim_ring is in the script" "$([ -n "$fn" ] && echo yes)" yes
 # shellcheck disable=SC2034,SC2317,SC2329  # run through eval
 ring_trace() { ( # T, the groups that wrote
-    RDIR=$(mktemp -d); echo "$1" > "$RDIR/a-txg"; LO=$2; HI=$3
-    groups_written() { seq "$LO" "$HI"; }
+    RDIR=$(mktemp -d); echo "$1" > "$RDIR/a-txg"; shift; GW=("$@")
+    groups_written() { printf '%s\n' "${GW[@]}"; }
     rig_error() { echo "rig_error $*"; exit 2; }
     eval "$fn"
     ptrim_ring a; echo "rc=$? $(cat "$RDIR/a-groups-after.txt")"; rm -rf "${RDIR:?}"
 ) 2>&1; }
-is "ptrim_ring: 24 groups after T" "$(ring_trace 10 5 34)" "rc=0 24"
-is "ptrim_ring: 25 groups after T is the rig's error" "$(ring_trace 10 5 35)" \
-    "rig_error 25 groups wrote after group 10, a's T: it may have left the labels' rings"
+# shellcheck disable=SC2046  # one group a word
+is "ptrim_ring: 31 groups after T, none at T+32: no error" "$(ring_trace 10 $(seq 5 41))" "rc=0 31"
+is "ptrim_ring: three groups after T, the third at T+32, is the rig's error" "$(ring_trace 10 9 11 20 42)" \
+    "rig_error groups that wrote into the slot of group 10's uberblock (txg mod 32): 42: -T 10 would load an older one"
+# shellcheck disable=SC2046  # one group a word
+is "ptrim_ring: groups at T+64 and T+96 are both named" "$(ring_trace 10 $(seq 11 3 50) 74 106)" \
+    "rig_error groups that wrote into the slot of group 10's uberblock (txg mod 32): 74 106: -T 10 would load an older one"
+is "ptrim_ring: T itself is not after T" "$(ring_trace 10 10 11)" "rc=0 1"
+is "ptrim_rewind: zdb -lu reads the labels after the export, before the import" \
+    "$(steps_of ptrim_rewind '^    (export_pool|z 60 zdb|import_pool)')" 'export_pool
+z 60 zdb -lu "$DEV" > "$RDIR/$1-labels.txt"
+import_pool -T "$t"'
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))

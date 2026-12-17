@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import nodeb_check  # noqa: E402
 import publish_check as pc  # noqa: E402
-from test_publish_check import PHASE_A, data_of, trim_log  # noqa: E402
+from test_publish_check import PHASE_A, data_of, trim_log, zdb_labels  # noqa: E402
 
 A = 'a' * 32
 S = 'b' * 32
@@ -314,11 +314,13 @@ PHASE_B = [('m', 'b-down'), ('m', 'b-begin'), ('w', 200, 4), ('c', 8, 16), ('m',
            ('c', 9, 17), ('t', 200 * 4096, 4 * 4096), ('m', 'b-trimmed'), ('c', 10, 18), ('m', 'b-rewind'),
            ('c', 11, 16, False), ('c', 12, 19), ('c', 13, 20)]
 PLANT_LINE = 'skyzfsd: test hook --plant {}: planted, the store breaks this rule on purpose\n'
-TRIM_A = {'a-holed-row.txt': node_b_row(4, 13), 'a-top.txt': '13\n',
+TRIM_A = {'a-holed-row.txt': node_b_row(4, 13), 'a-top.txt': '13\n', 'a-txg': '9\n',
+          'a-labels.txt': zdb_labels(8, 9, 12, 13),
           'a-status.txt': 'uploaded 3\nuploaded_whole 1\ncuts_held 1\ndiscard_ops 2\ndiscard_blocks 4\n'
                           'upload_discard_holes 4\n',
           'a-after-status.txt': 'uploaded_whole 2\n'}
-TRIM_B = {'b-top.txt': '18\n', 'b-down-status.txt': 'uploaded 6\n',
+TRIM_B = {'b-top.txt': '18\n', 'b-down-status.txt': 'uploaded 6\n', 'b-txg': '16\n',
+          'b-labels.txt': zdb_labels(16, 17, 18),
           'b-status.txt': 'uploaded 6\nuploaded_whole 2\ncuts_held 3\n', 'b-rewound-status.txt': 'uploaded 6\n',
           'b-after-status.txt': 'uploaded_whole 3\n'}
 
@@ -1246,7 +1248,9 @@ class Trim(unittest.TestCase):
             self.assertEqual(verdicts(lines, f'pin_{t}_row', f'pin_{t}_cut', f'premise_{t}_trimmed_blocks'),
                              ['ok'] * 3, t)
         self.assertEqual(verdicts(lines, 'premise_plant', 'premise_q1_hole_committed',
-                                  'premise_q2_held_through_the_rewind'), ['ok'] * 3)
+                                  'premise_q2_held_through_the_rewind', 'premise_q1_imported_at_t',
+                                  'premise_q2_imported_at_t'), ['ok'] * 5)
+        self.assertIn("group 9's uberblock in the labels", lines['premise_q1_imported_at_t'][1])
         self.assertIn('4 blocks of a', lines['pin_q1_trimmed_as_written'][1])
         self.assertIn('uploaded_whole 2 before the rewind, 3 once q2', lines['pin_q2_whole_after_rewind'][1])
         self.assertIn('upload_discard_holes 4', lines['obs_a_discards'][1])
@@ -1307,6 +1311,16 @@ class Trim(unittest.TestCase):
             self.assertEqual(rc, 1, kw)
             self.assertEqual(sum('DIFFERS' in v[1] for k, v in lines.items() if k.startswith('ctl_')), 1, kw)
 
+    def test_a_control_on_an_import_below_t_ends_2_not_1(self):
+        """T's uberblock gone from the labels: -T loads an older pool, the
+        control reads SAME and differs, and the premise makes it the
+        rig's error (exit 2), not a verdict."""
+        rc, lines = run_course('ptrimnw', fail=(), images=AS_WRITTEN,
+                               change=write('a-labels.txt', zdb_labels(8, 12, 41)))
+        self.assertIn('DIFFERS', lines['ctl_rewind-not-whole_nodeb'][1])
+        self.assertEqual((rc, lines['premise_q1_imported_at_t'][0]), (2, 'ERROR'))
+        self.assertIn('-T 9 loads the best one below it', lines['premise_q1_imported_at_t'][1])
+
     def test_each_premise_that_does_not_hold_ends_2(self):
         notrim = trim_log([e for e in PHASE_A + PHASE_B if e[0] != 't'], PID)[0]
         for course, key, change in (
@@ -1317,7 +1331,10 @@ class Trim(unittest.TestCase):
                 ('ptrim', 'premise_q1_hole_committed', write('a-holed-row.txt', node_b_row(3, 12))),
                 ('ptrim', 'premise_q2_held_through_the_rewind', write('b-rewound-status.txt', 'uploaded 7\n')),
                 ('ptrimkd', 'premise_q2_held_through_the_rewind',
-                 write('b-status.txt', 'uploaded 6\nuploaded_whole 2\ncuts_held 0\n'))):
+                 write('b-status.txt', 'uploaded 6\nuploaded_whole 2\ncuts_held 0\n')),
+                ('ptrim', 'premise_q1_imported_at_t', write('a-labels.txt', zdb_labels(8, 12, 41))),
+                ('ptrimkd', 'premise_q2_imported_at_t', write('b-labels.txt', zdb_labels(17))),
+                ('ptrimkd', 'premise_q2_imported_at_t', write('b-txg', '15\n'))):
             rc, lines = run_course(course, change)
             self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
             # The lines judged before it stay in the table.

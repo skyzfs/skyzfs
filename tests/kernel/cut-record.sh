@@ -2216,9 +2216,9 @@ rec_prewindc() {
 # `serve --plant rewind-not-whole`, ptrimkd runs b with `--plant
 # rewind-keeps-d`, each its own setup and serve (the plan's controls):
 # node B must fail them, and the check's table TRIM_CONTROLS says which
-# of its lines each must change. Groups that wrote after T are counted
-# before each export (DIR/PHASE-groups-after.txt); more than 24 is the
-# rig's error, as T might have left the rings.
+# of its lines each must change. Before each export a group that wrote
+# into T's uberblock slot is the rig's error (ptrim_ring), and after it
+# the labels are read for the check's premise that -T loads T.
 PTRIM_MB=8
 # PHASE: PTRIM_MB files of 1 MiB, PHASE-1 and on, between the marks
 # PHASE-begin and PHASE-end, synced; the newest group that wrote, which
@@ -2248,8 +2248,9 @@ ptrim_write() {
 # that wrote, resuming where it stopped: after the frees leave the defer,
 # up to 16 more groups. Run 49951186779 took 2 and 4 groups in phase a,
 # 12 and 16 in phase b after the -T import (the 16 a status read just too
-# soon: the discards were in the request log), so the bound is 20, which
-# the ring's guard of 24 still holds.
+# soon: the discards were in the request log), so the bound is 20. A
+# wait that runs out is the rig's error, and so is a group that reaches
+# T's uberblock slot (ptrim_ring).
 PTRIM_NUDGES=20
 ptrim_free() {
     local k d0 d="" want
@@ -2272,21 +2273,33 @@ ptrim_free() {
         || rig_error "discard_blocks ${d:-none}, not ${want} ($d0 and $1's $((PTRIM_MB * 256)) blocks), $PTRIM_NUDGES groups after $1's files were deleted: autotrim did not discard them"
     mark "$1-trimmed"
 }
-# PHASE: the groups that wrote after PHASE's T, in
-# DIR/PHASE-groups-after.txt; more than 24 is the rig's error.
+# PHASE: the groups that wrote after PHASE's T, counted in
+# DIR/PHASE-groups-after.txt; one at T + 32k is the rig's error. A
+# label's uberblock ring has 32 slots at ashift 12 (128 KiB of 4 KiB),
+# and a group's uberblock goes to the slot of its txg mod 32
+# (vdev_uberblock_sync; no slot is kept for MMP on a pool without
+# multihost), so T's is overwritten by the first group that writes at
+# T + 32k, however few wrote before it; a group that wrote nothing
+# writes no uberblock (vdev_config_sync returns early). The export after
+# this can still write one: the check's premise_T_imported_at_t reads
+# the labels (DIR/PHASE-labels.txt).
 ptrim_ring() {
-    local t n
+    local t n hit
     t=$(cat "$RDIR/$1-txg")
     n=$(groups_written | awk -v t="$t" '$1 > t { n++ } END { print n + 0 }')
     echo "$n" > "$RDIR/$1-groups-after.txt"
-    [ "$n" -le 24 ] || rig_error "$n groups wrote after group $t, $1's T: it may have left the labels' rings"
+    hit=$(groups_written | awk -v t="$t" '$1 > t && ($1 - t) % 32 == 0 { printf "%s%s", s, $1; s = " " }')
+    [ -z "$hit" ] || rig_error "groups that wrote into the slot of group $t's uberblock (txg mod 32): $hit: -T $t would load an older one"
 }
-# PHASE: the export, the abandoned history's top from `cuts`
+# PHASE: the export, the labels' uberblocks (zdb -lu, in
+# DIR/PHASE-labels.txt), the abandoned history's top from `cuts`
 # (DIR/PHASE-top.txt), the mark PHASE-rewind, and the import at T.
 ptrim_rewind() {
     local t out top
     t=$(cat "$RDIR/$1-txg")
     export_pool
+    # The labels' uberblocks, for the check's premise that -T loads T.
+    z 60 zdb -lu "$DEV" > "$RDIR/$1-labels.txt"
     out=$(pagent ask cuts 2>> "$RDIR/agent.err") || rig_error "the agent's cuts before $1's rewind ended $?: $out"
     top=$(sed -n 's/.* group=\([0-9]*\) .*/\1/p' <<< "$out")
     [ -n "$top" ] || rig_error "a cuts answer with no group before $1's rewind: $out"

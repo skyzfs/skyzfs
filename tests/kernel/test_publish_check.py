@@ -1023,6 +1023,32 @@ class Trim(unittest.TestCase):
                 'skyzfsd: test hook --plant x: not planted\n')
         self.assertEqual(pc.PLANTED.findall(text), ['rewind-keeps-d'])
 
+    def test_the_labels_uberblock_groups(self):
+        """zdb -lu's `txg = N` of each uberblock (dump_uberblock, the same
+        in zdb 2.2.2 and 2.4.1), not the label's config `txg: N`."""
+        self.assertEqual(pc.label_txgs(zdb_labels(9, 12, 40, config=41)), [9, 12, 40])
+        self.assertEqual(pc.label_txgs('failed to unpack label 0\n'), [])
+
+    def test_the_import_at_t_needs_t_s_uberblock(self):
+        """-T T loads the best uberblock at or below T, whatever is there
+        (vdev_uberblock_load_done skips ub_txg > spa_load_max_txg): T's
+        own only while its slot holds it."""
+        self.assertEqual(pc.landed_at(zdb_labels(8, 9, 12, 40), 9), [])
+        self.assertEqual(pc.landed_at(zdb_labels(8, 12, 41, config=9), 9),
+                         ['no uberblock of group 9 among the 3 in the labels before the import (groups 8 to 41): '
+                          '-T 9 loads the best one below it'])
+        self.assertEqual(pc.landed_at('', 9), ['zdb -lu read nothing before the import'])
+        self.assertEqual(pc.landed_at('no label\n', 9), ['no uberblock in the labels before the import: no label'])
+
+
+def zdb_labels(*txgs, config=50):
+    """zdb -lu's output for one label with an uberblock of each group."""
+    out = ['-' * 36, 'LABEL 0', '-' * 36, '    version: 5000', "    name: 'skzcut'", f'    txg: {config}']
+    for k, t in enumerate(txgs):
+        out += [f'    Uberblock[{t % 32}]', '\tmagic = 0000000000bab10c', '\tversion = 5000', f'\ttxg = {t}',
+                '\tguid_sum = 1', '        labels = 0 1 2 3 ']
+    return '\n'.join(out) + '\n'
+
 
 if __name__ == '__main__':
     unittest.main()
