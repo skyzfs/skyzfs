@@ -34,8 +34,8 @@ use tokio::sync::Mutex;
 
 use crate::object_store::VolumeRows;
 use crate::{
-    CasOutcome, Lease, LeaseOutcome, MemoryRefStore, ObjectRefStore, RefEvent, RefOp, RefStore,
-    RefValue, RenewOutcome, Result, TxnOutcome,
+    CasOutcome, Lease, LeaseOutcome, MemoryRefStore, ObjectRefStore, RefEvent, RefExpectation,
+    RefOp, RefStore, RefValue, RenewOutcome, Result, TxnOutcome,
 };
 
 /// Ref names that defer to the cadence rather than exporting on every
@@ -194,6 +194,12 @@ impl<S: ObjectStore> CadencedRefStore<S> {
 
 #[async_trait::async_trait]
 impl<S: ObjectStore> RefStore for CadencedRefStore<S> {
+    /// The authority's: the rows are hydrated from and exported to its
+    /// refs object.
+    fn expectation(&self) -> RefExpectation {
+        self.authority.expectation()
+    }
+
     async fn get(&self, vol: VolumeId, name: &str) -> Result<Option<RefValue>> {
         self.ensure_loaded(vol).await?;
         self.cache.get(vol, name).await

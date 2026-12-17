@@ -4129,11 +4129,14 @@ name = "skynbd-refs"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "blake3",
  "bytes",
+ "postcard",
  "redb",
  "skynbd-format",
  "skynbd-store",
  "skynbd-types",
+ "skyzfs-crypt",
  "tempfile",
  "thiserror 2.0.19",
  "tokio",

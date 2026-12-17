@@ -690,6 +690,10 @@ async fn rows_in_pieces_refused(plants: u32) -> Result<(), String> {
     struct Pieces(Refs);
     #[async_trait::async_trait]
     impl RefStore for Pieces {
+        fn expectation(&self) -> skynbd_refs::RefExpectation {
+            self.0.expectation()
+        }
+
         async fn get(
             &self,
             v: VolumeId,
@@ -1184,6 +1188,10 @@ struct RenewedAfterRows {
 
 #[async_trait::async_trait]
 impl RefStore for RenewedAfterRows {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.refs.expectation()
+    }
+
     async fn get(
         &self,
         v: VolumeId,

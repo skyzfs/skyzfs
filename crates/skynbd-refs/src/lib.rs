@@ -18,10 +18,11 @@ use tokio::sync::RwLock;
 mod acting;
 mod cadence;
 mod object_store;
+mod plant;
 mod redb_store;
 pub use acting::ActingRefStore;
 pub use cadence::CadencedRefStore;
-pub use object_store::{refs_key, ObjectRefStore};
+pub use object_store::{refs_key, ObjectRefStore, RefsVersion};
 pub use redb_store::RedbRefStore;
 
 /// A ref value: commit pointer + CAS generation (design §6.1).
@@ -215,8 +216,17 @@ pub enum CasOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RefError {
+    /// The store did not answer as asked: a request failed, or the refs
+    /// object stayed contended. Reaches no verdict on the object.
     #[error("backend error: {0}")]
     Backend(String),
+    /// The refs object's bytes were refused, plain or sealed: a decode
+    /// that failed, an object of the other expectation
+    /// (`SealedWherePlain`, `PlainWhereSealed`), or a sealed one that
+    /// fails its tag (M4.5e, the engine plan's §1.7, Q4). Never a store
+    /// error: an object refused here is not retried as one.
+    #[error("refs object refused: {0}")]
+    Format(skynbd_format::FormatError),
     /// A fenced write: this store's holder no longer owns the volume
     /// (design D-M3). The engine maps this to `Conflict` — drop the
     /// overlay, `NBD_ESHUTDOWN` — the I2 self-fence.
@@ -230,11 +240,49 @@ pub enum RefError {
 
 pub type Result<T> = std::result::Result<T, RefError>;
 
+/// What a refs store reads and writes (M4.5e, the engine plan's §1.7):
+/// plain refs objects (SREF v1) or sealed ones (SREF v2) under the key of
+/// one lineage. An engine compares its own expectation with its refs
+/// store's before any request, so that a sealed engine never takes a head
+/// from a plain object a bucket writer put there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RefExpectation {
+    /// Plain refs objects only; a sealed one is refused.
+    #[default]
+    Plain,
+    /// Sealed refs objects of the lineage `lineage` under the key
+    /// `key_id`; a plain one is refused.
+    Sealed {
+        /// The lineage's id (its first volume's).
+        lineage: VolumeId,
+        /// The key's id within the lineage.
+        key_id: skyzfs_crypt::KeyId,
+    },
+}
+
+impl RefExpectation {
+    /// The expectation of a store sealed under `key`.
+    pub fn of_key(key: &skyzfs_crypt::LineageKey) -> Self {
+        RefExpectation::Sealed {
+            lineage: VolumeId(ulid::Ulid::from_bytes(*key.lineage())),
+            key_id: key.key_id(),
+        }
+    }
+}
+
 /// Ref names are plain strings: `head`, `rpo`, `snap/<name>`, `prepared/<id>`.
 /// Hidden refs (`prepared/*`) are excluded from the export registry by
 /// prefix — TODO(M2) in the registry, not here.
 #[async_trait::async_trait]
 pub trait RefStore: Send + Sync {
+    /// What this store reads and writes. Plain unless the store seals
+    /// (`ObjectRefStore::sealed`); a wrapper answers its inner store's,
+    /// and one that does not forward answers plain, which a sealed engine
+    /// refuses (fails closed).
+    fn expectation(&self) -> RefExpectation {
+        RefExpectation::Plain
+    }
+
     async fn get(&self, vol: VolumeId, name: &str) -> Result<Option<RefValue>>;
 
     /// Compare-and-swap. `expected: None` = create-if-absent;
@@ -432,6 +480,9 @@ pub struct RefEvent {
 /// Delegation through `Arc`, enabling type-erased `Arc<dyn RefStore>`.
 #[async_trait::async_trait]
 impl<T: RefStore + ?Sized> RefStore for Arc<T> {
+    fn expectation(&self) -> RefExpectation {
+        (**self).expectation()
+    }
     async fn get(&self, vol: VolumeId, name: &str) -> Result<Option<RefValue>> {
         (**self).get(vol, name).await
     }
@@ -1559,6 +1610,11 @@ pub mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Step e1's plants, each caught by its named test.
+    mod plants;
+    /// Sealed refs (M4.5e step e1): E-T1 to E-T4, in `src/tests/`.
+    mod sealed;
 
     #[tokio::test]
     async fn memory_store_passes_conformance() {
