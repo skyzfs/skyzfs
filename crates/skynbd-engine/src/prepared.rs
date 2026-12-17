@@ -82,7 +82,9 @@ pub struct PreparedSession<S, R> {
 impl<S: ObjectStore + Clone, R: RefStore + Clone> PreparedSession<S, R> {
     /// `PrepareSnapshotFromBase` (design §9A.2): create the hidden ref at
     /// the base commit (or a fresh empty commit for bootstrap), pin the
-    /// base, and persist the meta row — one transaction (I8).
+    /// base, and persist the meta row — one transaction (I8). Plain
+    /// volumes only: a refs store whose expectation is not plain is
+    /// refused before any request ([`EngineError::RefsExpectation`]).
     pub async fn create(
         store: S,
         refs: R,
@@ -90,6 +92,9 @@ impl<S: ObjectStore + Clone, R: RefStore + Clone> PreparedSession<S, R> {
         snap_id: SnapId,
         base: Option<(String, CommitHash)>, // (snap ref name, commit)
     ) -> Result<Self> {
+        // Plain volumes only: a refs store that expects a key is refused
+        // before any request.
+        crate::refs_agree(&crate::Encryption::Plain, &refs)?;
         let ref_name = format!("prepared/{snap_id}");
         if refs.get(vol, &ref_name).await?.is_some() {
             return Err(EngineError::SnapshotExists(format!("prepared/{snap_id}")));
@@ -174,7 +179,9 @@ impl<S: ObjectStore + Clone, R: RefStore + Clone> PreparedSession<S, R> {
     }
 
     /// Reopen after a restart (S13 resume): ref + meta row are the truth.
+    /// A refs store that expects a key is refused as by [`Self::create`].
     pub async fn open_existing(store: S, refs: R, vol: VolumeId, snap_id: SnapId) -> Result<Self> {
+        crate::refs_agree(&crate::Encryption::Plain, &refs)?;
         let Some(bytes) = refs.meta_get(vol, &meta_key(snap_id)).await? else {
             return Err(EngineError::PreparedNotFound(snap_id.to_string()));
         };
