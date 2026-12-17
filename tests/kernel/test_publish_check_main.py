@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import nodeb_check  # noqa: E402
 import publish_check as pc  # noqa: E402
+from test_publish_check import PHASE_A, data_of, trim_log, zdb_labels  # noqa: E402
 
 A = 'a' * 32
 S = 'b' * 32
@@ -46,10 +47,15 @@ class FakeNodeB:
     FAIL = set()
     MISS_FILES = False
     ROW_ONLY = set()
+    # The trim courses: T -> {block: bytes} of the image node B fetches
+    # of snap/T (the rest zeros); USERLAND, the names verified zdb first.
+    IMAGES = {}
+    USERLAND = []
 
     def __init__(self, rdir, logdev):
         self.dir = os.path.join(rdir, 'nodeb')
         os.makedirs(self.dir, exist_ok=True)
+        self.image = os.path.join(self.dir, 'img', 'nodeb.img')
 
     def tool_run(self, args, timeout=600):
         assert args[0] == 'snap-row', args
@@ -67,7 +73,14 @@ class FakeNodeB:
             text += f'manifest\t{len(m)}\t{hashlib.sha256(m).hexdigest()}\tmatches\n'
         return 0, text
 
-    def verify(self, volume, ref, snap, want, damaged):
+    def verify(self, volume, ref, snap, want, damaged, userland_first=False):
+        if userland_first:
+            self.USERLAND.append((snap, damaged))
+        os.makedirs(os.path.dirname(self.image), exist_ok=True)
+        with open(self.image, 'wb') as f:
+            for k, b in sorted(self.IMAGES.get(snap, {}).items()):
+                f.seek(k * 4096)
+                f.write(b)
         seen = nodeb_check.Seen()
         right = nodeb_check.read_sums(manifest_of(snap).decode())
         for st in nodeb_check.STAGES:
@@ -291,10 +304,54 @@ COURSES = {
     },
 }
 
+# The trim courses (M4.T0), as the daemon as built leaves them: phase a
+# (test_publish_check's PHASE_A: blocks 100 to 103 of the files, trimmed,
+# cut 4 committed before the rewind, q1 by cut 7 of group 15 above the
+# top 13) and phase b (blocks 200 to 203, the store down from b-down; q2
+# by cut 13 of group 20 above the top 18). Node B's image holds the files'
+# blocks as written; uploaded_whole passes its value before the rewind.
+PHASE_B = [('m', 'b-down'), ('m', 'b-begin'), ('w', 200, 4), ('c', 8, 16), ('m', 'b-end'), ('m', 'b-freed'),
+           ('c', 9, 17), ('t', 200 * 4096, 4 * 4096), ('m', 'b-trimmed'), ('c', 10, 18), ('m', 'b-rewind'),
+           ('c', 11, 16, False), ('c', 12, 19), ('c', 13, 20)]
+PLANT_LINE = 'skyzfsd: test hook --plant {}: planted, the store breaks this rule on purpose\n'
+TRIM_A = {'a-holed-row.txt': node_b_row(4, 13), 'a-top.txt': '13\n', 'a-txg': '9\n',
+          'a-labels.txt': zdb_labels(8, 9, 12, 13),
+          'a-status.txt': 'uploaded 3\nuploaded_whole 1\ncuts_held 1\ndiscard_ops 2\ndiscard_blocks 4\n'
+                          'upload_discard_holes 4\n',
+          'a-after-status.txt': 'uploaded_whole 2\n'}
+TRIM_B = {'b-top.txt': '18\n', 'b-down-status.txt': 'uploaded 6\n', 'b-txg': '16\n',
+          'b-labels.txt': zdb_labels(16, 17, 18),
+          'b-status.txt': 'uploaded 6\nuploaded_whole 2\ncuts_held 3\n', 'b-rewound-status.txt': 'uploaded 6\n',
+          'b-after-status.txt': 'uploaded_whole 3\n'}
 
-def run_course(name, change=None, rows=None, fail=(), miss_files=False, row_only=(), patch=None):
+
+def trim_course(events, files, ends, requests, rows, images, fail=()):
+    log, marks = trim_log(events, PID)
+    return {'ends': ends, 'requests': requests, 'rows': rows, 'log_text': log, 'images': images, 'fail': fail,
+            'files': dict(files, **{'marks.tsv': marks})}
+
+
+AS_WRITTEN = {'q1': {k: data_of(k) for k in range(100, 104)}, 'q2': {k: data_of(k) for k in range(200, 204)}}
+COURSES['ptrim'] = trim_course(PHASE_A + PHASE_B, dict(TRIM_A, **TRIM_B, **{'serve.log': 'serving\n'}),
+                               {'q1': 'done commit=' + commit_of('q1'), 'q2': 'done commit=' + commit_of('q2')},
+                               {'q1': (6, 14, 14), 'q2': (12, 19, 19)}, {'q1': (7, 15), 'q2': (13, 20)}, AS_WRITTEN)
+# The controls as their plants leave them: node B fails the pool (here its
+# import), the files' blocks read as zeros; rewind-not-whole uploads no
+# whole cut after the rewind, rewind-keeps-d does.
+COURSES['ptrimnw'] = trim_course(PHASE_A, dict(TRIM_A, **{'a-after-status.txt': 'uploaded_whole 1\n',
+                                                          'serve.log': PLANT_LINE.format('rewind-not-whole')}),
+                                 {'q1': 'done commit=' + commit_of('q1')}, {'q1': (6, 14, 14)}, {'q1': (7, 15)}, {},
+                                 fail=('q1',))
+COURSES['ptrimkd'] = trim_course(PHASE_B, dict(TRIM_B, **{'serve.log': PLANT_LINE.format('rewind-keeps-d')}),
+                                 {'q2': 'done commit=' + commit_of('q2')}, {'q2': (12, 19, 19)}, {'q2': (13, 20)}, {},
+                                 fail=('q2',))
+
+
+def run_course(name, change=None, rows=None, fail=None, miss_files=False, row_only=(), patch=None, images=None,
+               calls=None):
     """A course's directory, changed by change(d) where given -> (exit
-    code, {key: (verdict, detail)})."""
+    code, {key: (verdict, detail)}). fail and images default to the
+    course's; calls, where given, gets node B's zdb-first verifies."""
     c = COURSES[name]
     d = tempfile.mkdtemp(prefix='pc-main-')
     try:
@@ -308,7 +365,7 @@ def run_course(name, change=None, rows=None, fail=(), miss_files=False, row_only
                 for after, group, txg in (reqs if isinstance(reqs, list) else [reqs]):
                     f.write(f'{t}\t{group}\t{A}\t{S}\t{after}\t{m}\t{txg}\n')
         with open(os.path.join(d, 'requests.tsv'), 'w') as f:
-            f.write(log_text(c['log']))
+            f.write(c['log_text'] if 'log_text' in c else log_text(c['log']))
         for fn, text in c['files'].items():
             with open(os.path.join(d, fn), 'w') as f:
                 f.write(text)
@@ -323,7 +380,9 @@ def run_course(name, change=None, rows=None, fail=(), miss_files=False, row_only
             change(d)
         fake = type('Fake', (FakeNodeB,), {
             'ROWS': {t: (n, g, commit_of(t)) for t, (n, g) in (rows or c['rows']).items()},
-            'FAIL': set(fail), 'MISS_FILES': miss_files, 'ROW_ONLY': set(row_only)})
+            'FAIL': set(c.get('fail', ()) if fail is None else fail), 'MISS_FILES': miss_files,
+            'ROW_ONLY': set(row_only), 'IMAGES': c.get('images', {}) if images is None else images,
+            'USERLAND': [] if calls is None else calls})
         argv = ['publish_check.py', name, d, os.path.join(d, 'requests.tsv'), '-', '1048576']
         out = io.StringIO()
         with mock.patch.object(nodeb_check, 'NodeB', fake), mock.patch.object(sys, 'argv', argv), \
@@ -1170,6 +1229,116 @@ class Watch(unittest.TestCase):
         rc, lines = run_course('pplain', write('watch.log', ''))
         self.assertEqual((rc, lines['rig_error'][0]), (2, 'ERROR'))
         self.assertIn('no line', lines['rig_error'][1])
+
+
+TRIM_PINS = ('nodeb', 'trimmed_as_written', 'whole_after_rewind', 'above_top')
+
+
+class Trim(unittest.TestCase):
+    """The trim courses (M4.T0): a planted fault per pin ends 1, a
+    control that differs from TRIM_CONTROLS ends 1, a premise that does
+    not hold ends 2."""
+
+    def test_ptrim_as_the_daemon_as_built_leaves_it(self):
+        calls = []
+        rc, lines = run_course('ptrim', calls=calls)
+        self.assertEqual(rc, 0, lines)
+        for t in ('q1', 'q2'):
+            self.assertEqual(verdicts(lines, *(f'pin_{t}_{k}' for k in TRIM_PINS)), ['ok'] * 4, t)
+            self.assertEqual(verdicts(lines, f'pin_{t}_row', f'pin_{t}_cut', f'premise_{t}_trimmed_blocks'),
+                             ['ok'] * 3, t)
+        self.assertEqual(verdicts(lines, 'premise_plant', 'premise_q1_hole_committed',
+                                  'premise_q2_held_through_the_rewind', 'premise_q1_imported_at_t',
+                                  'premise_q2_imported_at_t'), ['ok'] * 5)
+        self.assertIn("group 9's uberblock in the labels", lines['premise_q1_imported_at_t'][1])
+        self.assertIn('4 blocks of a', lines['pin_q1_trimmed_as_written'][1])
+        self.assertIn('uploaded_whole 2 before the rewind, 3 once q2', lines['pin_q2_whole_after_rewind'][1])
+        self.assertIn('upload_discard_holes 4', lines['obs_a_discards'][1])
+        self.assertFalse([k for k in lines if k.startswith('ctl_')])
+        # zdb first, as a published cut and not a damaged control.
+        self.assertEqual(calls, [('q1', False), ('q2', False)])
+
+    def test_a_fault_per_pin_ends_1(self):
+        for pin, kw in (('pin_q2_nodeb', {'fail': ('q2',)}),
+                        ('pin_q1_trimmed_as_written',
+                         {'images': dict(AS_WRITTEN, q1={**AS_WRITTEN['q1'], 101: bytes(4096)})}),
+                        ('pin_q2_trimmed_as_written', {'images': dict(AS_WRITTEN, q2={})}),
+                        ('pin_q1_whole_after_rewind', {'change': write('a-after-status.txt', 'uploaded_whole 1\n')}),
+                        ('pin_q2_whole_after_rewind', {'change': write('b-after-status.txt', 'uploaded_whole 2\n')}),
+                        ('pin_q1_above_top', {'change': write('a-top.txt', '15\n')})):
+            rc, lines = run_course('ptrim', **kw)
+            self.assertEqual((rc, lines[pin][0]), (1, 'FAILED'), (pin, lines[pin]))
+            self.assertNotIn('rig_error', lines, pin)
+        rc, lines = run_course('ptrim', images=dict(AS_WRITTEN, q1={**AS_WRITTEN['q1'], 101: bytes(4096)}))
+        self.assertIn('1 of 4 blocks are not as written (1 of them zeros, a hole)',
+                      lines['pin_q1_trimmed_as_written'][1])
+
+    def test_a_publish_from_the_abandoned_history_ends_1(self):
+        """q1 made by cut 4 of group 13, before the rewind: its row, its
+        trimmed blocks and the top all say so."""
+        rc, lines = run_course('ptrim', rows={'q1': (4, 13), 'q2': (13, 20)})
+        self.assertEqual(rc, 1)
+        self.assertEqual(verdicts(lines, 'pin_q1_row', 'pin_q1_trimmed_as_written', 'pin_q1_above_top'),
+                         ['FAILED'] * 3)
+        self.assertIn('not counted after the rewind', lines['pin_q1_trimmed_as_written'][1])
+
+    def test_the_controls_as_their_plants_leave_them(self):
+        calls = []
+        rc, lines = run_course('ptrimnw', calls=calls)
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(verdicts(lines, 'ctl_rewind-not-whole_nodeb', 'ctl_rewind-not-whole_trimmed',
+                                  'ctl_rewind-not-whole_whole'), ['CAUGHT'] * 3)
+        self.assertEqual(calls, [('q1', True)])
+        self.assertFalse([k for k in lines if k.startswith(('pin_q1_nodeb', 'pin_q1_trimmed', 'pin_q1_whole'))])
+        self.assertEqual(verdicts(lines, 'pin_q1_row', 'pin_q1_cut', 'pin_q1_above_top', 'premise_plant',
+                                  'premise_q1_hole_committed'), ['ok'] * 5)
+        rc, lines = run_course('ptrimkd')
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(verdicts(lines, 'ctl_rewind-keeps-d_nodeb', 'ctl_rewind-keeps-d_trimmed',
+                                  'ctl_rewind-keeps-d_whole'), ['CAUGHT', 'CAUGHT', 'SAME'])
+        self.assertIn('expected: SAME)', lines['ctl_rewind-keeps-d_whole'][1])
+
+    def test_a_control_that_differs_ends_1(self):
+        """A plant missed, or caught where it must not be."""
+        rc, lines = run_course('ptrimnw', fail=(), images=AS_WRITTEN,
+                               change=write('a-after-status.txt', 'uploaded_whole 2\n'))
+        self.assertEqual(rc, 1)
+        self.assertEqual(verdicts(lines, 'ctl_rewind-not-whole_nodeb', 'ctl_rewind-not-whole_trimmed',
+                                  'ctl_rewind-not-whole_whole'), ['SAME'] * 3)
+        self.assertIn('expected: CAUGHT; DIFFERS', lines['ctl_rewind-not-whole_nodeb'][1])
+        for kw in ({'fail': ()}, {'images': AS_WRITTEN}, {'change': write('b-after-status.txt', 'uploaded_whole 2\n')}):
+            rc, lines = run_course('ptrimkd', **kw)
+            self.assertEqual(rc, 1, kw)
+            self.assertEqual(sum('DIFFERS' in v[1] for k, v in lines.items() if k.startswith('ctl_')), 1, kw)
+
+    def test_a_control_on_an_import_below_t_ends_2_not_1(self):
+        """T's uberblock gone from the labels: -T loads an older pool, the
+        control reads SAME and differs, and the premise makes it the
+        rig's error (exit 2), not a verdict."""
+        rc, lines = run_course('ptrimnw', fail=(), images=AS_WRITTEN,
+                               change=write('a-labels.txt', zdb_labels(8, 12, 41)))
+        self.assertIn('DIFFERS', lines['ctl_rewind-not-whole_nodeb'][1])
+        self.assertEqual((rc, lines['premise_q1_imported_at_t'][0]), (2, 'ERROR'))
+        self.assertIn('-T 9 loads the best one below it', lines['premise_q1_imported_at_t'][1])
+
+    def test_each_premise_that_does_not_hold_ends_2(self):
+        notrim = trim_log([e for e in PHASE_A + PHASE_B if e[0] != 't'], PID)[0]
+        for course, key, change in (
+                ('ptrim', 'premise_plant', write('serve.log', PLANT_LINE.format('rewind-keeps-d'))),
+                ('ptrimnw', 'premise_plant', write('serve.log', 'serving\n')),
+                ('ptrimkd', 'premise_plant', write('serve.log', PLANT_LINE.format('rewind-not-whole'))),
+                ('ptrim', 'premise_q1_trimmed_blocks', write('requests.tsv', notrim)),
+                ('ptrim', 'premise_q1_hole_committed', write('a-holed-row.txt', node_b_row(3, 12))),
+                ('ptrim', 'premise_q2_held_through_the_rewind', write('b-rewound-status.txt', 'uploaded 7\n')),
+                ('ptrimkd', 'premise_q2_held_through_the_rewind',
+                 write('b-status.txt', 'uploaded 6\nuploaded_whole 2\ncuts_held 0\n')),
+                ('ptrim', 'premise_q1_imported_at_t', write('a-labels.txt', zdb_labels(8, 12, 41))),
+                ('ptrimkd', 'premise_q2_imported_at_t', write('b-labels.txt', zdb_labels(17))),
+                ('ptrimkd', 'premise_q2_imported_at_t', write('b-txg', '15\n'))):
+            rc, lines = run_course(course, change)
+            self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
+            # The lines judged before it stay in the table.
+            self.assertTrue([k for k in lines if k.startswith(('pin_', 'ctl_'))], (course, key))
 
 
 if __name__ == '__main__':

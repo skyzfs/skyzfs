@@ -103,7 +103,8 @@
 # The publish courses (the channel rig, skyzfs-publish-rig.yml; below
 # rec_ufailed) are made then too, by name only: pplain, prewind,
 # prewindf, prewindc, pkill, pkillman, pkillpub, pchannel, passist,
-# pretire and pkillret. An agent (publish_agent.py) asks the daemon through its channel to publish
+# ptrim, ptrimnw, ptrimkd, pretire and pkillret. An agent
+# (publish_agent.py) asks the daemon through its channel to publish
 # snapshots of the pool, and
 # DIR/ends.tsv gets each answer under the course's label for it, for
 # publish_check.py (their CUT_CHECK).
@@ -198,7 +199,7 @@ UPLOAD_ONLY="umoved urow ukill ulease ulost uv1 uv1moved"
 # start, a kill inside an upload, a failed volume.
 UPLOAD_NAMED="unostore ukillput ufailed"
 # The channel rig's (skyzfs-publish-rig.yml), by name only.
-PUBLISH_NAMED="pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist pretire pkillret"
+PUBLISH_NAMED="pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist ptrim ptrimnw ptrimkd pretire pkillret"
 # The agent rig's (skyzfs-agent-rig.yml; agent-record.sh), by name only.
 AGENT_NAMED="aplain adaemon arare arun afail aretain"
 # The restore rig's (skyzfs-restore-rig.yml; restore-record.sh), by name only.
@@ -1956,16 +1957,26 @@ panew() {
     [ "${3:-}" != record ] || printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$g" "$a" "$s" "$c" "$m" "$x" >> "$RDIR/published.tsv"
     pask "$1" publish "$2" "$a" "$s" "$c" "$g" "$m"
 }
-# SECONDS: a group written and synced at a time until the daemon's
-# newest cut opens as itself: past every group a rewind abandoned, so
-# that rule (R) marks no cut after it (design §5.2).
+# SECONDS [above]: a group written and synced at a time until the
+# daemon's newest cut opens as itself: past every group a rewind
+# abandoned, so that rule (R) marks no cut after it (design §5.2). With
+# above, also until its count C is above the rewind mark R (protocol 3):
+# a cut can open as itself below the abandoned top, and while the
+# groups are under the highest the daemon has seen each cut moves R, so
+# a publish asked after C is refused `rewound` (run 49938682463, ptrimkd:
+# count 54, rewound=54, group 75 under the top 91).
 past_top() {
-    local t0=$SECONDS out
+    local t0=$SECONDS out c r
     while :; do
         out=$(pagent ask cuts 2>> "$RDIR/agent.err") || rig_error "the agent's cuts ended $?: $out"
         # Protocol 2 ends the line with opens=; 3 adds rewound=R after it.
-        [[ $out == *" opens=itself" || $out == *" opens=itself rewound="* ]] \
-            && { log "$NAME: the newest cut opens as itself: $out"; return 0; }
+        if [[ $out == *" opens=itself" || $out == *" opens=itself rewound="* ]]; then
+            c=$(sed -n 's/.* count=\([0-9]*\) .*/\1/p' <<< "$out")
+            r=$(sed -n 's/.* rewound=\([0-9]*\)$/\1/p' <<< "$out")
+            if [ "${2:-}" != above ] || { [[ $c =~ ^[0-9]+$ && $r =~ ^[0-9]+$ ]] && [ "$c" -gt "$r" ]; }; then
+                log "$NAME: the newest cut opens as itself: $out"; return 0
+            fi
+        fi
         [ $((SECONDS - t0)) -lt "$1" ] || rig_error "no cut opened as itself $1 s on: $out"
         dd if=/dev/urandom of="$MNT/publish-nudge" bs=4K count=1 status=none
         z 60 zpool sync "$POOL"
@@ -2178,6 +2189,209 @@ rec_prewindc() {
     pask c1-look look c1
     load 1
     export_pool
+}
+
+# ptrim (M4.T0; docs/skyzfs-m4-discard-plan.md, "A rewind makes the next
+# cut whole", and its item 4 under Rigs): a trim, then a `zpool import
+# -T` back to a group before it, then a publish that node B imports from
+# the bucket. The rewound pool needs blocks that were trimmed: a discard
+# changes nothing in the store (R6), so their content is still on the
+# volume, and the first cut after the rewind must be whole and carry it
+# (M4.2). The pool has autotrim=on and a trim batch of one group, and
+# each phase syncs a group at a time until the daemon counts the files'
+# blocks discarded (ptrim_free), so that the trim reaches the volume well
+# inside the 32 uberblocks of a label's ring at ashift 12 that -T can go
+# back to. No sweep: sweeps are opt-in
+# (`serve --sweep`, #313), and this course does not exercise them. Two
+# phases, each on its own setup:
+#
+# - a (ptrim_hole): files A written (marks a-begin and a-end around them
+#   and their sync; their group, the rewind's T, in DIR/a-txg), deleted
+#   (a-freed), trimmed (a-trimmed), and node B's row read until it names
+#   a cut counted after the trim (DIR/a-holed-row.txt): the trim's holes
+#   committed before the rewind (the check's premise_q1_hole_committed).
+#   Then the status (DIR/a-status.txt), the export, the abandoned top
+#   (DIR/a-top.txt, as prewind's), the mark a-rewind, `-T`, past the top
+#   (past_top, with the count above the rewind mark), and q1 published
+#   with a sync at each look; the status
+#   once uploaded_whole has passed a-status's (DIR/a-after-status.txt).
+#   `rewind-not-whole` is caught here: the holes stay in the chain.
+# - b (ptrim_stall): object storage down (mark b-down; the status a
+#   second later in DIR/b-down-status.txt), files B written, deleted and
+#   trimmed as A were, one more group synced so that a cut holds the
+#   trim's discards, the status (DIR/b-status.txt), the export, `-T`
+#   with the store still down (DIR/b-rewound-status.txt: nothing was
+#   committed since b-down, so the discards were never let go, the
+#   check's premise_q2_held_through_the_rewind), then the store back and
+#   q2 published as q1. `rewind-keeps-d` is caught here: the whole cut
+#   keeps the discards as holes.
+#
+# ptrim runs both phases on the daemon as built; ptrimnw runs a with
+# `serve --plant rewind-not-whole`, ptrimkd runs b with `--plant
+# rewind-keeps-d`, each its own setup and serve (the plan's controls):
+# node B must fail them, and the check's table TRIM_CONTROLS says which
+# of its lines each must change. Before each export a group that wrote
+# into T's uberblock slot is the rig's error (ptrim_ring), and after it
+# the labels are read for the check's premise that -T loads T.
+PTRIM_MB=8
+# PHASE: PTRIM_MB files of 1 MiB, PHASE-1 and on, between the marks
+# PHASE-begin and PHASE-end, synced; the newest group that wrote, which
+# holds them, in DIR/PHASE-txg.
+ptrim_write() {
+    local t
+    mark "$1-begin"
+    # shellcheck disable=SC2046  # one name a word
+    rfiles "$MNT" $(seq -f "$1-%g" 1 "$PTRIM_MB")
+    z 60 zpool sync "$POOL"
+    mark "$1-end"
+    t=$(groups_written | tail -n 1)
+    [[ $t =~ ^[0-9]+$ ]] || rig_error "no group that wrote once $1's files were synced"
+    echo "$t" > "$RDIR/$1-txg"
+}
+# PHASE: PHASE's files deleted (the mark PHASE-freed before; the status
+# before it in DIR/PHASE-free-status.txt), then 4 KiB written and the
+# pool synced, a group at a time, until the daemon's discard_blocks has
+# grown by the files' blocks (PTRIM_MB MiB): the frees left ZFS's defer
+# (two groups) and autotrim, with its batch of one group, discarded them.
+# At most PTRIM_NUDGES groups, else the rig's error. The groups taken in
+# DIR/PHASE-trim-nudges.txt, the last status in DIR/PHASE-trim-status.txt,
+# and the mark PHASE-trimmed. No manual trim (`zpool trim`): it trims the
+# whole free space and persists its progress in a group a metaslab, about
+# 25 groups on a 512 MiB pool, which pushes T out of the labels' rings
+# (run 49938682463). Autotrim walks the pool's 16 metaslabs one per group
+# that wrote, resuming where it stopped: after the frees leave the defer,
+# up to 16 more groups. Run 49951186779 took 2 and 4 groups in phase a,
+# 12 and 16 in phase b after the -T import (the 16 a status read just too
+# soon: the discards were in the request log), so the bound is 20. A
+# wait that runs out is the rig's error, and so is a group that reaches
+# T's uberblock slot (ptrim_ring).
+PTRIM_NUDGES=20
+ptrim_free() {
+    local k d0 d="" want
+    ustatus "$1-free-status.txt"
+    d0=$(skey "$1-free-status.txt" discard_blocks)
+    [[ $d0 =~ ^[0-9]+$ ]] || rig_error "no discard_blocks in $1-free-status.txt"
+    want=$((d0 + PTRIM_MB * 256))
+    mark "$1-freed"
+    rm -f "$MNT/$1"-*
+    for k in $(seq 1 "$PTRIM_NUDGES"); do
+        dd if=/dev/urandom of="$MNT/ptrim-nudge" bs=4K count=1 status=none
+        z 60 zpool sync "$POOL"
+        sleep 0.5
+        ustatus "$1-trim-status.txt"
+        d=$(skey "$1-trim-status.txt" discard_blocks)
+        [[ $d =~ ^[0-9]+$ ]] && [ "$d" -ge "$want" ] && break
+    done
+    echo "$k" > "$RDIR/$1-trim-nudges.txt"
+    [[ $d =~ ^[0-9]+$ ]] && [ "$d" -ge "$want" ] \
+        || rig_error "discard_blocks ${d:-none}, not ${want} ($d0 and $1's $((PTRIM_MB * 256)) blocks), $PTRIM_NUDGES groups after $1's files were deleted: autotrim did not discard them"
+    mark "$1-trimmed"
+}
+# PHASE: the groups that wrote after PHASE's T, counted in
+# DIR/PHASE-groups-after.txt; one at T + 32k is the rig's error. A
+# label's uberblock ring has 32 slots at ashift 12 (128 KiB of 4 KiB),
+# and a group's uberblock goes to the slot of its txg mod 32
+# (vdev_uberblock_sync; no slot is kept for MMP on a pool without
+# multihost), so T's is overwritten by the first group that writes at
+# T + 32k, however few wrote before it; a group that wrote nothing
+# writes no uberblock (vdev_config_sync returns early). The export after
+# this can still write one: the check's premise_T_imported_at_t reads
+# the labels (DIR/PHASE-labels.txt).
+ptrim_ring() {
+    local t n hit
+    t=$(cat "$RDIR/$1-txg")
+    n=$(groups_written | awk -v t="$t" '$1 > t { n++ } END { print n + 0 }')
+    echo "$n" > "$RDIR/$1-groups-after.txt"
+    hit=$(groups_written | awk -v t="$t" '$1 > t && ($1 - t) % 32 == 0 { printf "%s%s", s, $1; s = " " }')
+    [ -z "$hit" ] || rig_error "groups that wrote into the slot of group $t's uberblock (txg mod 32): $hit: -T $t would load an older one"
+}
+# PHASE: the export, the labels' uberblocks (zdb -lu, in
+# DIR/PHASE-labels.txt), the abandoned history's top from `cuts`
+# (DIR/PHASE-top.txt), the mark PHASE-rewind, and the import at T.
+ptrim_rewind() {
+    local t out top
+    t=$(cat "$RDIR/$1-txg")
+    export_pool
+    # The labels' uberblocks, for the check's premise that -T loads T.
+    z 60 zdb -lu "$DEV" > "$RDIR/$1-labels.txt"
+    out=$(pagent ask cuts 2>> "$RDIR/agent.err") || rig_error "the agent's cuts before $1's rewind ended $?: $out"
+    top=$(sed -n 's/.* group=\([0-9]*\) .*/\1/p' <<< "$out")
+    [ -n "$top" ] || rig_error "a cuts answer with no group before $1's rewind: $out"
+    echo "$top" > "$RDIR/$1-top.txt"
+    mark "$1-rewind"
+    log "$NAME: importing at group $t, below the top $top"
+    import_pool -T "$t"
+}
+# PHASE T: past the abandoned top, T published with a sync at each look;
+# then the status until uploaded_whole has passed PHASE-status.txt's,
+# for up to 30 s, in DIR/PHASE-after-status.txt (the check judges it).
+ptrim_publish() {
+    local w
+    past_top 600 above
+    pflow "$2" "$2" --sync --limit-s 900
+    w=$(skey "$1-status.txt" uploaded_whole)
+    [[ $w =~ ^[0-9]+$ ]] || rig_error "no uploaded_whole in $1-status.txt"
+    status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true
+}
+ptrim_hole() {
+    local out c
+    ptrim_write a
+    ptrim_free a
+    out=$(pagent ask cuts 2>> "$RDIR/agent.err") || rig_error "the agent's cuts after a's trim ended $?: $out"
+    c=$(sed -n 's/.* count=\([0-9]*\) .*/\1/p' <<< "$out")
+    [ -n "$c" ] || rig_error "a cuts answer with no count after a's trim: $out"
+    row_past a-holed-row.txt "$c" 0 180 nudge || true
+    ptrim_ring a
+    ustatus a-status.txt
+    ptrim_rewind a
+    ptrim_publish a q1
+}
+ptrim_stall() {
+    local _i
+    [ -n "$S3_DOWN" ] && [ -n "$S3_UP" ] || rig_error "$NAME needs CUT_S3_DOWN and CUT_S3_UP"
+    touch "$WORK/watch.pause"
+    S3_IS_DOWN=1
+    bash -c "$S3_DOWN" > "$RDIR/s3-down.log" 2>&1 || rig_error "CUT_S3_DOWN failed: $(tail -n 2 "$RDIR/s3-down.log")"
+    mark b-down
+    # The daemon writes its status at most every 100 ms: a commit that
+    # landed before the stop shows by then.
+    sleep 1
+    ustatus b-down-status.txt
+    ptrim_write b
+    ptrim_free b
+    dd if=/dev/urandom of="$MNT/ptrim-nudge" bs=4K count=1 status=none
+    z 60 zpool sync "$POOL"
+    ptrim_ring b
+    ustatus b-status.txt
+    ptrim_rewind b
+    ustatus b-rewound-status.txt
+    bash -c "$S3_UP" > "$RDIR/s3-up.log" 2>&1 || rig_error "CUT_S3_UP failed: $(tail -n 2 "$RDIR/s3-up.log")"
+    S3_IS_DOWN=""
+    for _i in $(seq 1 60); do nodeb row > /dev/null 2>&1 && break; sleep 1; done
+    rm -f "$WORK/watch.pause"
+    ptrim_publish b q2
+}
+rec_ptrim() {
+    zfs_tune zfs_trim_txg_batch 1
+    create_pool -o autotrim=on
+    ptrim_hole
+    ptrim_stall
+    export_pool
+    zfs_untune
+}
+rec_ptrimnw() {
+    zfs_tune zfs_trim_txg_batch 1
+    create_pool -o autotrim=on
+    ptrim_hole
+    export_pool
+    zfs_untune
+}
+rec_ptrimkd() {
+    zfs_tune zfs_trim_txg_batch 1
+    create_pool -o autotrim=on
+    ptrim_stall
+    export_pool
+    zfs_untune
 }
 
 # pkill (P3): tw pends with G 30 above its snapshot's and is withdrawn.
@@ -2663,6 +2877,10 @@ record() {
         ukillput) SERVE_ARGS=(--kill-at-upload put:5) ;;
         unostore) PRE_SERVE=unostore_down ;;
         prewind) SERVE_ARGS=(--lease-ttl-s 900) ;;
+        # The store down through a rewind (ptrim_stall), as prewind's.
+        ptrim) SERVE_ARGS=(--lease-ttl-s 900) ;;
+        ptrimnw) SERVE_ARGS=(--lease-ttl-s 900 --plant rewind-not-whole) ;;
+        ptrimkd) SERVE_ARGS=(--lease-ttl-s 900 --plant rewind-keeps-d) ;;
         pkillman) SERVE_ARGS=(--kill-at-upload manifest:1) ;;
         pkillpub) SERVE_ARGS=(--kill-at-upload publish:1) ;;
         pkillret) SERVE_ARGS=(--kill-at-upload retire:1) ;;
