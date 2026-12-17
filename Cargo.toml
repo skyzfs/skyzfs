@@ -53,6 +53,7 @@ skynbd-api = { path = "crates/skynbd-api" }
 skyzfs-blk = { path = "crates/skyzfs-blk" }
 skyzfs-agent = { path = "crates/skyzfs-agent" }
 skyzfs-control = { path = "crates/skyzfs-control" }
+skyzfs-crypt = { path = "crates/skyzfs-crypt" }
 skyzfs-fetch = { path = "crates/skyzfs-fetch" }
 skyzfs-local = { path = "crates/skyzfs-local" }
 skyzfs-mapped = { path = "crates/skyzfs-mapped" }

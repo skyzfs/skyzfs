@@ -4093,6 +4093,7 @@ dependencies = [
  "proptest",
  "serde",
  "skynbd-types",
+ "skyzfs-crypt",
  "thiserror 2.0.19",
  "ulid",
 ]
