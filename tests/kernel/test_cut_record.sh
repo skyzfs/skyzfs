@@ -469,6 +469,29 @@ is "past_top: protocol 3's rewind, then itself with rewound=: one sync, then don
 rc=0 syncs=1"
 is "past_top: protocol 3's rewind alone is never itself" \
     "$(past_top_trace "rewind:rewound=95" 0)" "rig_error no cut opened as itself 0 s on: cuts count=1 opens=rewind rewound=95"
+# With above, a cut that opens as itself counts only with C above R
+# (run 49938682463, ptrimkd: count 54, rewound=54).
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+pt_above_trace() { ( # the answers' count:rewound in turn, the limit
+    RDIR=$(mktemp -d); MNT=$RDIR; NAME=course
+    # shellcheck disable=SC2086  # one answer a word
+    printf '%s\n' $1 > "$RDIR/a"
+    pagent() { local o; o=$(head -n 1 "$RDIR/a"); sed -i 1d "$RDIR/a"; echo "cuts count=${o%:*} group=7 opens=itself rewound=${o#*:}"; }
+    z() { echo sync >> "$RDIR/syncs"; }
+    dd() { :; }; sleep() { :; }
+    log() { echo "log $*"; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$pt_fn"
+    past_top "$2" above; echo "rc=$? syncs=$(wc -l < "$RDIR/syncs" 2>/dev/null || echo 0)"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "past_top above: itself at C = R twice, then C above R: two syncs" \
+    "$(pt_above_trace "54:54 55:55 56:55" 60)" "log course: the newest cut opens as itself: cuts count=56 group=7 opens=itself rewound=55
+rc=0 syncs=2"
+is "past_top above: C never above R is the rig's error" \
+    "$(pt_above_trace "54:54" 0)" "rig_error no cut opened as itself 0 s on: cuts count=54 group=7 opens=itself rewound=54"
+is "past_top without above: itself at C = R is done" \
+    "$(past_top_trace "rewind:rewound=1 itself:rewound=1" 60)" "log course: the newest cut opens as itself: cuts count=1 opens=itself rewound=1
+rc=0 syncs=1"
 is "past_top: opens=itselfx is not itself" \
     "$(past_top_trace "itselfx" 0)" "rig_error no cut opened as itself 0 s on: cuts count=1 opens=itselfx"
 
@@ -1332,13 +1355,40 @@ is "ptrim_rewind: exports, reads the top, marks, imports at T" \
     "$(order_of ptrim_rewind '^    (export_pool|out=|top=|echo|mark|import_pool)')" \
     "export_pool out=\$(pagent top=\$(sed echo mark import_pool "
 is "ptrim_publish: past the top, then the publish with a sync at each look, then uploaded_whole" \
-    "$(steps_of ptrim_publish '^    (past_top|pflow|status_until)')" 'past_top 600
+    "$(steps_of ptrim_publish '^    (past_top|pflow|status_until)')" 'past_top 600 above
 pflow "$2" "$2" --sync --limit-s 900
 status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true'
 is "ptrim_write marks around the files and their sync" \
     "$(order_of ptrim_write '^    (mark|rfiles|z 60)')" "mark rfiles z mark "
-is "ptrim_free: marked, deleted, four groups, a manual trim waited for, marked" \
-    "$(order_of ptrim_free '^    (mark|rm|for|z 300)')" "mark rm for z mark "
+is "ptrim_free: the status, marked, deleted, groups until the discards, marked" \
+    "$(order_of ptrim_free '^    (ustatus|mark|rm|for|echo|z )')" "ustatus mark rm for echo mark "
+is "ptrim_free: no manual trim (it writes a group a metaslab, run 49938682463)" \
+    "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -cE '^ +(z [0-9]+ )?zpool trim')" 0
+# ptrim_free: a group at a time until discard_blocks has grown by the
+# files' blocks, at most PTRIM_NUDGES groups.
+ff=$(sed -n '/^ptrim_free() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_free is in the script" "$([ -n "$ff" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+free_trace() { ( # discard_blocks of each status in turn
+    RDIR=$(mktemp -d); MNT=$RDIR; POOL=p; PTRIM_MB=8; PTRIM_NUDGES=4
+    # shellcheck disable=SC2086  # one value a word
+    printf '%s\n' $1 > "$RDIR/d"
+    ustatus() { echo "discard_blocks $(head -n 1 "$RDIR/d")" > "$RDIR/$1"; sed -i 1d "$RDIR/d"; }
+    skey() { sed -n "s/^$2 //p" "$RDIR/$1" | head -n 1; }
+    mark() { echo "mark $1" >> "$RDIR/trace"; }
+    z() { echo "sync" >> "$RDIR/trace"; }
+    dd() { :; }; sleep() { :; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$ff"
+    ptrim_free a; echo "rc=$? nudges=$(cat "$RDIR/a-trim-nudges.txt") $(tr '\n' ' ' < "$RDIR/trace")"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_free: the files' 2048 blocks discarded at the third group" \
+    "$(free_trace "100 100 1000 2148")" "rc=0 nudges=3 mark a-freed sync sync sync mark a-trimmed "
+is "ptrim_free: one block short after the last group is the rig's error" \
+    "$(free_trace "100 100 1000 2000 2147")" \
+    "rig_error discard_blocks 2147, not 2148 (100 and a's 2048 blocks), 4 groups after a's files were deleted: autotrim did not discard them"
+is "ptrim_free: a status with no discard_blocks before the frees is the rig's error" \
+    "$(free_trace "x")" "rig_error no discard_blocks in a-free-status.txt"
 is "no trim course sweeps (sweeps are opt-in, #313)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -c -- '--sweep')" 0
 # ptrim_ring: more than 24 groups that wrote after T is the rig's error.

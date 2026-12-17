@@ -1150,7 +1150,7 @@ def trim_case(records, dcuts, phase, number):
     discard changes nothing in the store; M4.2's whole cut).
     trims: {block: the index of its first discard after PHASE-end}: a
     hole a cut after it took stays in the chain whatever discards the
-    block again (autotrim beside the manual trim).
+    block again (autotrim can discard a block twice).
     cut: that cut (a record of records_of's cuts), or None where no cut
     of that number was counted after the rewind; the blocks are then
     read to the log's end."""

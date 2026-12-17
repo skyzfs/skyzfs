@@ -970,7 +970,7 @@ class Trim(unittest.TestCase):
                          ['no cut was counted after the trim'])
 
     def test_a_block_discarded_again_keeps_its_first_discard(self):
-        """autotrim beside the manual trim: the hole committed after the
+        """autotrim can discard a block twice: the hole committed after the
         first discard stays in the chain (plant: the last discard taken,
         which a later trim of the same blocks moves past the row)."""
         ev = PHASE_A[:10] + [('t', 100 * 4096, 4 * 4096)] + PHASE_A[10:]
