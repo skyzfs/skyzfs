@@ -209,10 +209,11 @@ zfs_untune() {
     ZFS_TUNED=""
 }
 # KSTAT: the pool's open group (KSTAT, its txgs kstat: the line in state
-# O); 1 when there is none or the kstat cannot be read.
+# O); 1 when there is none or the kstat cannot be read. Its rows are
+# taken by group number: the kstat has one header line.
 open_txg() {
     local g
-    g=$(awk 'NR > 2 && $3 == "O" { print $1 }' "$1" | tail -n 1)
+    g=$(awk '$1 ~ /^[0-9]+$/ && $3 == "O" { print $1 }' "$1" | tail -n 1)
     [[ $g =~ ^[0-9]+$ ]] || return 1
     echo "$g"
 }
