@@ -310,7 +310,7 @@ impl RootPolicy for Roots {
                     Some(row) => {
                         let expired = row.expired(reference_ms, self.margin_ms)
                             && !self.plants.has(GcPlants::READER_NEVER_EXPIRES);
-                        if !expired {
+                        if !expired && !self.plants.has(GcPlants::READER_NOT_ROOTED) {
                             set.commits.extend(row.commits);
                         }
                     }
