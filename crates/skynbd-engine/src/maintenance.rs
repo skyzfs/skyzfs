@@ -364,11 +364,16 @@ pub struct RebuildReport {
 /// highest epoch present is the last legitimate owner. When a lease row
 /// survives, it also caps the scan: commits claiming an epoch the lease
 /// history never granted are ignored outright.
+///
+/// Plain volumes only: a refs store whose expectation is not plain is
+/// refused before any request ([`EngineError::RefsExpectation`]).
 pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     vol: VolumeId,
 ) -> Result<RebuildReport> {
+    // No key: a refs store that expects one is refused before any request.
+    crate::refs_agree(&Encryption::Plain, refs)?;
     // Plain volumes only, as ever: M4.5e step e5 makes it read `sb/0`
     // first and refuse an encrypted volume.
     let resolver = crate::Resolver::for_volume(store, vol, &Encryption::Plain).await?;
@@ -450,6 +455,9 @@ pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
 /// The scan is bounded by the cadence, not by history: the listing's
 /// mtimes (where the backend provides them) skip every commit at or
 /// before the exported head's write time.
+///
+/// Plain volumes only: a refs store whose expectation is not plain is
+/// refused before any request ([`EngineError::RefsExpectation`]).
 pub async fn recover_head<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
@@ -461,6 +469,9 @@ pub async fn recover_head<S: ObjectStore, R: RefStore>(
 
 /// [`recover_head`] with the closure walks' fan-out chosen
 /// ([`crate::EngineConfig::walk_concurrency`]).
+///
+/// Plain volumes only: a refs store whose expectation is not plain is
+/// refused before any request ([`EngineError::RefsExpectation`]).
 pub async fn recover_head_with<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
@@ -468,6 +479,9 @@ pub async fn recover_head_with<S: ObjectStore, R: RefStore>(
     owner_epoch: u64,
     walk: usize,
 ) -> Result<Option<CommitHash>> {
+    // No key: a refs store that expects one is refused before any request,
+    // or the head of an encrypted volume would move on plaintext commits.
+    crate::refs_agree(&Encryption::Plain, refs)?;
     let Some(head) = refs.get(vol, "head").await? else {
         // Nothing to roll forward from; total loss is rebuild_refs' job.
         return Ok(None);
