@@ -67,6 +67,10 @@ pub enum CryptError {
     /// on a passphrase or a header.
     #[error("the KDF could not run: {0}")]
     Kdf(String),
+    /// An empty passphrase given to make a slot: no slot is made from
+    /// one (M4.5d, the note's §10).
+    #[error("an empty passphrase makes no slot")]
+    EmptyPassphrase,
     /// A primitive refused what this crate gave it, which this crate's
     /// own lengths rule out.
     #[error("a primitive refused its input: {0}")]
