@@ -21,9 +21,11 @@ use skynbd_types::{CommitHash, Extent, NodeHash, ObjectHash, SegmentId, SnapId, 
 
 mod plant;
 mod sealed;
+mod superblock3;
 
 use plant::{planted, Plant};
 pub use sealed::*;
+pub use superblock3::*;
 
 pub const FRAME_LEN: usize = 8;
 
@@ -96,7 +98,12 @@ pub enum FormatError {
     /// An object whose length is not the one its format or its row
     /// fixes.
     #[error("an {} object of {got} bytes; it must be {want}", shown(.magic))]
-    Length { magic: [u8; 4], got: u64, want: u64 },
+    Length {
+        magic: [u8; 4],
+        version: u16,
+        got: u64,
+        want: u64,
+    },
     /// Bytes after a sealed object's body.
     #[error("{extra} bytes after an {} object's body", shown(.magic))]
     Trailing { magic: [u8; 4], extra: u64 },
@@ -662,6 +669,7 @@ mod tests {
     mod kat;
     mod plants;
     mod sealed;
+    mod superblock3;
 
     /// A v1 superblock predates the recorded geometry; it must still open,
     /// with the only value it could have had.

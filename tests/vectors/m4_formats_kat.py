@@ -12,10 +12,16 @@ installed and the vectors are pinned by code that shares nothing with
 the crates. Each primitive is checked against its standard's vector
 before any vector is made.
 
-This half covers the sealed small objects (step d3): SREF v2, SSNP v2,
-SCLN v2 and `SZMN` v1, each sealed with a fixed salt under the test key
-the crates' tests use (VK = 00..1f, lineage 40..4f, volume 60..6f, key
-id 1). SSUP v3 is step d4's.
+The sealed small objects (step d3): SREF v2, SSNP v2, SCLN v2 and `SZMN`
+v1, each sealed with a fixed salt under the test key the crates' tests
+use (VK = 00..1f, lineage 40..4f, volume 60..6f, key id 1).
+
+SSUP v3, the encrypted superblock (step d4, formats plan §1.2): its
+1131 bytes as made from given plain fields and two passphrase slots with
+fixed salts, under a stand-in KDF (SHA-512 of the passphrase, the salt
+and m, t, p four bytes big-endian each: the crates' test KDF `Counting`),
+so that the Rust tests can also unlock it; the same superblock for a
+clone (volume 70..7f), and with its slot at position 1 removed.
 
     python3 tests/vectors/m4_formats_kat.py            # print the vectors
     python3 tests/vectors/m4_formats_kat.py --write    # write the file
@@ -327,6 +333,103 @@ def zfs_manifest():
     return b"a ZFS manifest\n" + bytes(range(256))
 
 
+# -------------------------------------------------------------- SSUP v3
+#
+# The fixed layout of the formats plan §1.2: the frame, then big-endian
+# fields at fixed offsets, eight positions of 125 bytes, and the MAC over
+# every byte before it. Design §3.1 and §3.2 give the slot's wrap, the KCV
+# and the MAC key.
+
+KID = KEY_ID.to_bytes(4, "big")
+SUITE = 1
+F = 65536
+OPERATOR = b"the operator's passphrase"
+RECOVERY = b"the recovery passphrase"
+DEFAULT = (256 * 1024, 3, 4)
+GENERATED = (64 * 1024, 3, 4)
+OTHER_VOLUME = ids(0x70)
+
+
+def be(n, width):
+    return n.to_bytes(width, "big")
+
+
+def stand_in_kdf(passphrase, salt, params):
+    """The crates' test KDF `Counting` in place of Argon2id: SHA-512 of the
+    passphrase, the salt, and m, t, p four bytes big-endian each; the KEK
+    is the first 32 bytes, the check the last 32 (design §3.1)."""
+    m, t, p = params
+    return hashlib.sha512(passphrase + salt + be(m, 4) + be(t, 4) + be(p, 4)).digest()
+
+
+def passphrase_slot(passphrase, salt, position, params):
+    """A passphrase slot as a position holds it (formats plan §1.2): kind
+    1, m, t, p, the salt, the check, VK wrapped. The wrap is AES-256-GCM
+    under the KEK with nonce 0 and associated data "skyzfs/slot/v1" ‖
+    lineage ‖ position ‖ kind ‖ m t p ‖ key id (design §3.1, §3.2)."""
+    m, t, p = params
+    mtp = be(m, 4) + be(t, 4) + be(p, 4)
+    out = stand_in_kdf(passphrase, salt, params)
+    kek, check = out[:32], out[32:]
+    aad = b"skyzfs/slot/v1" + LINEAGE + bytes([position, 1]) + mtp + KID
+    assert len(aad) == 48
+    wrapped = aes256_gcm_seal(kek, bytes(12), aad, VK)
+    assert len(wrapped) == 48
+    slot = bytes([1]) + mtp + salt + check + wrapped
+    assert len(slot) == 125
+    return slot
+
+
+def kcv():
+    """The first 16 bytes of HMAC-SHA256(HKDF(VK, lineage, "skyzfs/kcv/v1"),
+    lineage ‖ key id) (design §3.1)."""
+    key = hkdf_sha256(LINEAGE, VK, b"skyzfs/kcv/v1", 32)
+    return hmac.new(key, LINEAGE + KID, hashlib.sha256).digest()[:16]
+
+
+def ssup3(volume, plain, generation, positions):
+    """An SSUP v3 of `volume`: plain = (size, format_major, created_at_ms,
+    shard_bytes); positions, eight, each None or a slot's 125 bytes. The
+    MAC is HMAC-SHA256 under HKDF(VK, lineage, "skyzfs/sb/v1" ‖ volume ‖
+    key id) over bytes [0, 1099)."""
+    size, major, created, shard = plain
+    out = frame(b"SSUP", 3)
+    out += volume + be(size, 8) + be(major, 2) + be(created, 8) + be(shard, 8)
+    out += bytes([SUITE]) + be(F, 4) + LINEAGE + KID + kcv() + be(generation, 8)
+    assert len(out) == 99
+    assert len(positions) == 8
+    for slot in positions:
+        out += bytes(125) if slot is None else slot
+    assert len(out) == 1099
+    key = hkdf_sha256(LINEAGE, VK, b"skyzfs/sb/v1" + volume + KID, 32)
+    out += hmac.new(key, out, hashlib.sha256).digest()
+    assert len(out) == 1131
+    return out
+
+
+def ssup3_vectors():
+    slot0 = passphrase_slot(OPERATOR, bytes(range(0x80, 0xA0)), 0, DEFAULT)
+    slot1 = passphrase_slot(RECOVERY, bytes(range(0xA0, 0xC0)), 1, GENERATED)
+    plain = (1 << 40, 1, 1_753_000_000_000, 64 << 20)
+    clone_plain = (1 << 41, 1, 1_753_000_100_000, 64 << 20)
+    both = [slot0, slot1] + [None] * 6
+    stored = ssup3(VOLUME, plain, 1, both)
+    clone = ssup3(OTHER_VOLUME, clone_plain, 1, both)
+    removed = ssup3(VOLUME, plain, 2, [slot0] + [None] * 7)
+    return [
+        "# SSUP v3: the stand-in KDF is SHA-512(passphrase, salt, m, t, p).",
+        f"ssup3.passphrase0 {OPERATOR.hex()}",
+        f"ssup3.passphrase1 {RECOVERY.hex()}",
+        f"ssup3.slot0 {slot0.hex()}",
+        f"ssup3.slot1 {slot1.hex()}",
+        f"ssup3.kcv {kcv().hex()}",
+        f"ssup3.stored {stored.hex()}",
+        f"ssup3.mac {stored[1099:].hex()}",
+        f"ssup3_clone.stored {clone.hex()}",
+        f"ssup3_removed1.stored {removed.hex()}",
+    ]
+
+
 def vectors():
     objects = [
         ("sref2", b"SREF", 2, 1, refs_body()),
@@ -349,6 +452,7 @@ def vectors():
             f"{name}.body {body.hex()}",
             f"{name}.stored {stored.hex()}",
         ]
+    lines += ssup3_vectors()
     return "\n".join(lines) + "\n"
 
 

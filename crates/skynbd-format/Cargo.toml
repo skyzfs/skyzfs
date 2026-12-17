@@ -18,4 +18,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The tests' stand-in KDF (SHA-512, as `skyzfs-crypt`'s own tests have it).
+ring = { workspace = true }
 ulid = { workspace = true }
