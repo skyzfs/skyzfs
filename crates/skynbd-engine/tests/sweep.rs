@@ -303,15 +303,29 @@ impl World {
         params: &SweepParams,
         gate: &dyn Gate,
     ) -> SweepReport {
-        sweep_volume(&self.store, &self.refs, self.vol, policy, params, gate)
-            .await
-            .expect("sweep")
+        sweep_volume(
+            &self.store,
+            &self.refs,
+            self.vol,
+            &skynbd_engine::Encryption::Plain,
+            policy,
+            params,
+            gate,
+        )
+        .await
+        .expect("sweep")
     }
 
     async fn exact(&self, policy: &Policy) -> skynbd_engine::sweep::ExactReport {
-        fsck_exact(&self.store, &self.refs, self.vol, policy)
-            .await
-            .expect("fsck")
+        fsck_exact(
+            &self.store,
+            &self.refs,
+            self.vol,
+            &skynbd_engine::Encryption::Plain,
+            policy,
+        )
+        .await
+        .expect("fsck")
     }
 
     /// Every block of head reads as written.
@@ -779,6 +793,7 @@ async fn rows_in_pieces_refused(plants: u32) -> Result<(), String> {
         &w.store,
         &Pieces(w.refs.clone()),
         w.vol,
+        &skynbd_engine::Encryption::Plain,
         &Policy::default(),
         &params(plants),
         &Open,
@@ -1316,6 +1331,7 @@ async fn a_reader_that_renews_while_the_sweep_reads_keeps_its_commit() {
         &w.store,
         &refs,
         w.vol,
+        &skynbd_engine::Encryption::Plain,
         &Policy::default(),
         &params(0),
         &Open,

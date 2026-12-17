@@ -1,0 +1,108 @@
+//! The plants of step e2 (the engine plan's §5.2): each set in turn, and
+//! the check the plan names must fail under it, with the failure named
+//! here. The same checks pass with no plant set (their own tests), so
+//! each failure here is the plant's.
+
+use super::encrypted::{
+    check_a_chain_is_one_lineage_all_plain_or_all_encrypted,
+    check_an_encrypted_create_takes_the_superblock_there,
+    check_an_encrypted_open_reads_nothing_before_the_mac, check_the_expectation_is_the_configs,
+};
+use crate::plant::{plant, Plant};
+
+/// Run `check` with `which` planted: it must fail, and with the failure
+/// named by `expect` (a part of its message), so that each plant's reason
+/// stays pinned and not any failure will do.
+fn caught(which: Plant, check: fn() -> Result<(), String>, expect: &str) {
+    let planted = plant(which);
+    let got = check();
+    drop(planted);
+    match got {
+        Err(why) => {
+            assert!(
+                why.contains(expect),
+                "{which:?} failed, but not as expected ({expect:?}): {why}"
+            );
+            eprintln!("{which:?} caught: {why}");
+        }
+        Ok(()) => panic!("{which:?} was not caught"),
+    }
+}
+
+/// P5 `act-before-mac`, caught by E-T5: an open of a superblock with a
+/// flipped bit reads `head` from the refs store before the MAC fails.
+#[test]
+fn p5_act_before_mac_is_caught_by_e_t5() {
+    caught(
+        Plant::ActBeforeMac,
+        check_an_encrypted_open_reads_nothing_before_the_mac,
+        "a flipped bit: Open: Err(Format(Crypt(Auth(Superblock)))); requests [\"GETV ",
+    );
+}
+
+/// P8 `trust-bucket-scheme`, caught by E-T6: a sealed config takes the
+/// SSUP v2 it finds and opens the volume plain.
+#[test]
+fn p8_trust_bucket_scheme_is_caught_by_e_t6() {
+    caught(
+        Plant::TrustBucketScheme,
+        check_the_expectation_is_the_configs,
+        "a sealed config on SSUP v2: Ok(",
+    );
+}
+
+/// P9 `unconditional-sb`, caught by E-T7: `create_volume` with a key
+/// PUTs `sb/0`.
+#[test]
+fn p9_unconditional_sb_is_caught_by_e_t7() {
+    caught(
+        Plant::UnconditionalSb,
+        check_an_encrypted_create_takes_the_superblock_there,
+        "create_volume with a key: requests [\"PUT skynbd/v1/30C5H66S35CSKPGTBADDP6TVKF/sb/0\"",
+    );
+}
+
+/// P21 `mixed-chain`, caught by E-T8: an encrypted clone of a plain base
+/// opens.
+#[test]
+fn p21_mixed_chain_is_caught_by_e_t8() {
+    caught(
+        Plant::MixedChain,
+        check_a_chain_is_one_lineage_all_plain_or_all_encrypted,
+        "a plain base under an encrypted clone: Open: opened",
+    );
+}
+
+/// P-E4 `base-sb-unread`, caught by E-T8: a clone whose base is of
+/// another VK opens, its base's superblock never read.
+#[test]
+fn pe4_base_sb_unread_is_caught_by_e_t8() {
+    caught(
+        Plant::BaseSbUnread,
+        check_a_chain_is_one_lineage_all_plain_or_all_encrypted,
+        "a base of another VK: Open: opened",
+    );
+}
+
+/// P-E5 `tuning-drops-key`, caught by E-T6: the tuned config is plain,
+/// and its refs store's expectation is not.
+#[test]
+fn pe5_tuning_drops_key_is_caught_by_e_t6() {
+    caught(
+        Plant::TuningDropsKey,
+        check_the_expectation_is_the_configs,
+        "tuning() of a sealed config: Err(RefsExpectation { engine: Plain",
+    );
+}
+
+/// P-E14 `refs-store-unchecked`, caught by E-T6: a sealed engine over a
+/// plain refs store opens at the head of the SREF v1 a bucket writer
+/// put there.
+#[test]
+fn pe14_refs_store_unchecked_is_caught_by_e_t6() {
+    caught(
+        Plant::RefsStoreUnchecked,
+        check_the_expectation_is_the_configs,
+        "a sealed engine over a plain refs store: Open: opened at the SREF v1's head",
+    );
+}

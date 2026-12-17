@@ -367,7 +367,7 @@ async fn tree<S: ObjectStore>(
     vol: VolumeId,
     hash: &[u8; 32],
 ) -> Result<Result<Vec<Extent>, String>, String> {
-    match skynbd_engine::commit_extents(store, vol, hash).await {
+    match skynbd_engine::commit_extents(store, vol, &skynbd_engine::Encryption::Plain, hash).await {
         Ok(e) => Ok(Ok(e)),
         Err(e) if about_content(&e) => Ok(Err(format!("the tree of {}: {e}", hex(hash)))),
         Err(e) => Err(format!("the tree of {}: {e}", hex(hash))),
@@ -519,7 +519,7 @@ mod tests {
     }
 
     async fn extents<S: ObjectStore>(store: &S, vol: VolumeId, c: &[u8; 32]) -> Vec<Extent> {
-        skynbd_engine::commit_extents(store, vol, c)
+        skynbd_engine::commit_extents(store, vol, &skynbd_engine::Encryption::Plain, c)
             .await
             .expect("extents")
     }

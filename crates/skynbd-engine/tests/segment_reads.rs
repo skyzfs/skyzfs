@@ -230,11 +230,16 @@ async fn no_path_but_read_gets_a_segment() {
     c.commit(CommitKind::Flush).await.unwrap();
     c.block_status(0, size).await.unwrap();
     for v in [vol, clone] {
-        assert!(fsck(&store, &refs, v).await.unwrap().ok());
+        assert!(fsck(&store, &refs, v, &skynbd_engine::Encryption::Plain)
+            .await
+            .unwrap()
+            .ok());
         assert!(has_history(&store, v).await.unwrap());
         volume_size(&store, v).await.unwrap();
     }
-    commit_extents(&store, vol, &head).await.unwrap();
+    commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, &head)
+        .await
+        .unwrap();
     emap_extents(&store, vol, &snap).await.unwrap();
     assert_eq!(store.count(), 0, "a segment GET outside Engine::read");
 

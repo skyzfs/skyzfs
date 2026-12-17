@@ -22,7 +22,7 @@ use skynbd_refs::{CasOutcome, RefStore};
 use skynbd_store::ObjectStore;
 use skynbd_types::{CommitHash, NodeHash, VolumeId};
 
-use crate::{keys, EngineError, Result};
+use crate::{keys, Encryption, EngineError, Result};
 
 /// A closure's worth of data-object key, as a value: which object a leaf
 /// extent points at, independent of the namespace it is looked up in.
@@ -283,12 +283,19 @@ impl FsckReport {
 
 /// Verify every ref's closure (existence + content addresses + decode).
 /// Clone volumes verify across their base chain.
+///
+/// `enc` is the volume's expectation, as an engine's config holds it
+/// (the engine plan's Q7): `refs` must expect the same
+/// ([`crate::EngineError::RefsExpectation`] before any request), and the
+/// base chain is read as an open reads it, on a sealed config with every
+/// superblock of the chain checked first.
 pub async fn fsck<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     vol: VolumeId,
+    enc: &Encryption,
 ) -> Result<FsckReport> {
-    fsck_with(store, refs, vol, crate::WALK_CONCURRENCY).await
+    fsck_with(store, refs, vol, enc, crate::WALK_CONCURRENCY).await
 }
 
 /// [`fsck`] with the walk fan-out chosen
@@ -297,9 +304,13 @@ pub async fn fsck_with<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     vol: VolumeId,
+    enc: &Encryption,
     walk: usize,
 ) -> Result<FsckReport> {
-    let resolver = crate::Resolver::for_volume(store, vol).await?.walk(walk);
+    crate::refs_agree(enc, refs)?;
+    let resolver = crate::Resolver::for_volume(store, vol, enc)
+        .await?
+        .walk(walk);
     let mut report = FsckReport { refs: Vec::new() };
     for (name, rv) in refs.list(vol).await? {
         let mut err = closure_keys(store, &resolver, &rv.commit, true)
@@ -313,7 +324,7 @@ pub async fn fsck_with<S: ObjectStore, R: RefStore>(
             err = match emap_extents(store, vol, &rv.commit).await {
                 Ok(None) => None,
                 Ok(Some(from_emap)) => {
-                    let walked = commit_extents(store, vol, &rv.commit).await?;
+                    let walked = commit_extents(store, vol, enc, &rv.commit).await?;
                     (from_emap != walked).then(|| {
                         format!(
                             "emap disagrees with the tree: {} vs {} extents — \
@@ -358,7 +369,9 @@ pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
     refs: &R,
     vol: VolumeId,
 ) -> Result<RebuildReport> {
-    let resolver = crate::Resolver::for_volume(store, vol).await?;
+    // Plain volumes only, as ever: M4.5e step e5 makes it read `sb/0`
+    // first and refuse an encrypted volume.
+    let resolver = crate::Resolver::for_volume(store, vol, &Encryption::Plain).await?;
     let existing: HashSet<String> = refs.list(vol).await?.into_iter().map(|(n, _)| n).collect();
     let mut report = RebuildReport {
         head_rebuilt: false,
@@ -491,7 +504,10 @@ pub async fn recover_head_with<S: ObjectStore, R: RefStore>(
     }
     candidates.sort_unstable_by(|a, b| b.cmp(a));
 
-    let resolver = crate::Resolver::for_volume(store, vol).await?.walk(walk);
+    // Plain volumes only, as `rebuild_refs` (M4.5e step e5).
+    let resolver = crate::Resolver::for_volume(store, vol, &Encryption::Plain)
+        .await?
+        .walk(walk);
     for (_, _, hash) in candidates {
         if closure_keys(store, &resolver, &hash, false).await.is_ok() {
             return match refs
@@ -565,12 +581,16 @@ pub async fn emap_extents<S: ObjectStore>(
     Ok(Some(out))
 }
 
+/// The extents of commit `commit_hash` of `vol`, walked from its tree,
+/// the base chain read under `enc` as an open reads it (on a sealed
+/// config, every superblock of the chain checked first).
 pub async fn commit_extents<S: ObjectStore>(
     store: &S,
     vol: VolumeId,
+    enc: &Encryption,
     commit_hash: &CommitHash,
 ) -> Result<Vec<skynbd_types::Extent>> {
-    let resolver = crate::Resolver::for_volume(store, vol).await?;
+    let resolver = crate::Resolver::for_volume(store, vol, enc).await?;
     let commit = Commit::decode(&resolver.get_commit(store, commit_hash).await?)?;
     let ibytes = resolver.get_node(store, &commit.shard_index).await?;
     let Node::ShardIndex(shards) = Node::decode(&ibytes)? else {

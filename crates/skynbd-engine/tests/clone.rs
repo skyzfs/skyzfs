@@ -191,9 +191,23 @@ async fn gc_and_fsck_on_both_sides_preserve_shared_objects() {
     );
 
     // Both fscks verify their full closures, across namespaces.
-    let src_report = fsck(&rig.store, &rig.refs, rig.src).await.unwrap();
+    let src_report = fsck(
+        &rig.store,
+        &rig.refs,
+        rig.src,
+        &skynbd_engine::Encryption::Plain,
+    )
+    .await
+    .unwrap();
     assert!(src_report.ok(), "{src_report:?}");
-    let clone_report = fsck(&rig.store, &rig.refs, clone_id).await.unwrap();
+    let clone_report = fsck(
+        &rig.store,
+        &rig.refs,
+        clone_id,
+        &skynbd_engine::Encryption::Plain,
+    )
+    .await
+    .unwrap();
     assert!(clone_report.ok(), "{clone_report:?}");
 
     // A reopened clone still reads correctly after both GCs.
@@ -231,7 +245,14 @@ async fn unpinned_source_gc_breaks_the_clone_and_fsck_says_so() {
     rig.src_engine.commit(CommitKind::Flush).await.unwrap();
     rig.src_engine.gc().await.unwrap();
 
-    let report = fsck(&rig.store, &rig.refs, clone_id).await.unwrap();
+    let report = fsck(
+        &rig.store,
+        &rig.refs,
+        clone_id,
+        &skynbd_engine::Encryption::Plain,
+    )
+    .await
+    .unwrap();
     assert!(!report.ok(), "clone fsck should report the swept base");
 }
 
@@ -302,7 +323,14 @@ async fn chained_clones_resolve_through_the_full_chain() {
     b.gc().await.unwrap();
     c.gc().await.unwrap();
     for vol in [rig.src, b_id, c_id] {
-        let report = fsck(&rig.store, &rig.refs, vol).await.unwrap();
+        let report = fsck(
+            &rig.store,
+            &rig.refs,
+            vol,
+            &skynbd_engine::Encryption::Plain,
+        )
+        .await
+        .unwrap();
         assert!(report.ok(), "vol {vol}: {report:?}");
     }
     assert_eq!(c.read(0, 4096).await.unwrap(), pattern(4096, 1));

@@ -126,9 +126,10 @@ async fn snapshots_write_their_emap() {
         .await
         .unwrap()
         .expect("emap present");
-    let walked = skynbd_engine::commit_extents(&store, vol, &snap_commit)
-        .await
-        .unwrap();
+    let walked =
+        skynbd_engine::commit_extents(&store, vol, &skynbd_engine::Encryption::Plain, &snap_commit)
+            .await
+            .unwrap();
     assert_eq!(from_emap, walked);
 }
 
@@ -165,7 +166,9 @@ async fn gc_sweeps_the_emap_with_its_commit() {
 #[tokio::test]
 async fn fsck_reports_an_emap_that_disagrees() {
     let (store, refs, vol) = fixture().await;
-    let report = fsck(&store, &refs, vol).await.unwrap();
+    let report = fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap();
     assert!(
         report.refs.iter().all(|(_, e)| e.is_none()),
         "matching emap must pass: {report:?}"
@@ -191,7 +194,9 @@ async fn fsck_reports_an_emap_that_disagrees() {
         .await
         .unwrap();
 
-    let report = fsck(&store, &refs, vol).await.unwrap();
+    let report = fsck(&store, &refs, vol, &skynbd_engine::Encryption::Plain)
+        .await
+        .unwrap();
     let head_err = report
         .refs
         .iter()
