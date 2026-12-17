@@ -77,6 +77,14 @@ fn refused(e: FormatError) -> RefError {
     RefError::Format(e)
 }
 
+/// A refs object that could not be written: `RefError::Encode`, a local
+/// failure (the rows' encode, the seal and its salt's randomness, a `seq`
+/// at its end), never `RefError::Format`, which is a verdict on stored
+/// bytes (the review of #339).
+fn unwritten(e: FormatError) -> RefError {
+    RefError::Encode(e)
+}
+
 /// `bytes` opened as `vol`'s refs object under the expectation `key`
 /// (plain where `None`): its rows and its `seq`, 0 for a plain object.
 /// Each decoder refuses the other's objects by their version
@@ -145,7 +153,7 @@ impl VolumeState {
         } else if planted(Plant::SeqRestarts) || read.seq == 0 {
             1
         } else {
-            read.next_seq().map_err(refused)?
+            read.next_seq().map_err(unwritten)?
         };
         Ok(SealedRefs { seq, ..read })
     }
@@ -155,8 +163,8 @@ impl VolumeState {
     fn encode(&self, key: Option<&LineageKey>, vol: VolumeId) -> Result<bytes::Bytes> {
         let rows = self.rows();
         let bytes = match key {
-            None => rows.encode().map_err(refused)?,
-            Some(key) => self.to_seal(rows)?.seal(key, vol).map_err(refused)?,
+            None => rows.encode().map_err(unwritten)?,
+            Some(key) => self.to_seal(rows)?.seal(key, vol).map_err(unwritten)?,
         };
         Ok(bytes.into())
     }

@@ -227,6 +227,15 @@ pub enum RefError {
     /// error: an object refused here is not retried as one.
     #[error("refs object refused: {0}")]
     Format(skynbd_format::FormatError),
+    /// The refs object could not be written, and nothing was PUT: a
+    /// local failure of this process (the rows' encode, the seal, the
+    /// randomness of its salt, a `seq` at its end), never a verdict on
+    /// the bytes stored. Kept apart from [`RefError::Format`] (the review
+    /// of #339), so that a caller that records refusals of stored refs
+    /// objects (M4.5f's sticky refusal) never records its own write's
+    /// failure.
+    #[error("refs object not written: {0}")]
+    Encode(skynbd_format::FormatError),
     /// A fenced write: this store's holder no longer owns the volume
     /// (design D-M3). The engine maps this to `Conflict` — drop the
     /// overlay, `NBD_ESHUTDOWN` — the I2 self-fence.

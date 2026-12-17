@@ -395,6 +395,7 @@ mod tests {
                 &self.store,
                 self.refs.as_ref(),
                 self.vol,
+                &skynbd_engine::Encryption::Plain,
                 &Roots::default(),
                 &SweepParams {
                     age_margin_ms: 0,

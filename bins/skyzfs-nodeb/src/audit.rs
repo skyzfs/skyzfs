@@ -108,9 +108,10 @@ pub(crate) async fn fsck_on<S: ObjectStore, R: RefStore>(
     refs: &R,
     vol: VolumeId,
 ) -> Result<Said, String> {
-    let report = skynbd_engine::maintenance::fsck(store, refs, vol)
-        .await
-        .map_err(|e| format!("fsck: {e}"))?;
+    let report =
+        skynbd_engine::maintenance::fsck(store, refs, vol, &skynbd_engine::Encryption::Plain)
+            .await
+            .map_err(|e| format!("fsck: {e}"))?;
     let mut missing = BTreeSet::new();
     let mut bad = Vec::new();
     for (name, why) in &report.refs {
@@ -149,9 +150,15 @@ pub(crate) async fn fsck_exact_on<S: ObjectStore, R: RefStore>(
     vol: VolumeId,
 ) -> Result<Said, String> {
     let roots = skyzfs_upload::gc::Roots::default();
-    let report = skynbd_engine::sweep::fsck_exact(store, refs, vol, &roots)
-        .await
-        .map_err(|e| format!("fsck --exact: {e}"))?;
+    let report = skynbd_engine::sweep::fsck_exact(
+        store,
+        refs,
+        vol,
+        &skynbd_engine::Encryption::Plain,
+        &roots,
+    )
+    .await
+    .map_err(|e| format!("fsck --exact: {e}"))?;
     if let Some(why) = &report.refused {
         // The mark gives up on a store that does not answer, and
         // `fsck_exact` says so as a refusal: that is not a finding.
@@ -332,6 +339,7 @@ mod tests {
             store,
             refs.as_ref(),
             vol,
+            &skynbd_engine::Encryption::Plain,
             &skyzfs_upload::gc::Roots::default(),
             &skynbd_engine::sweep::SweepParams {
                 age_margin_ms: 0,
