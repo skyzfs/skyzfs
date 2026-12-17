@@ -1355,18 +1355,43 @@ impl SweepPlant {
 
     /// The plant's name, as `--plant` takes it.
     pub fn name(self) -> &'static str {
-        "sweep-"
+        match self {
+            SweepPlant::ParentNotRooted => "sweep-parent-not-rooted",
+            SweepPlant::PinsNotRooted => "sweep-pins-not-rooted",
+            SweepPlant::ReaderNotRooted => "sweep-reader-not-rooted",
+            SweepPlant::ReaderNeverExpires => "sweep-reader-never-expires",
+            SweepPlant::BottomUp => "sweep-bottom-up",
+            SweepPlant::LostIgnored => "sweep-lost-ignored",
+            SweepPlant::UnsureIgnored => "sweep-unsure-ignored",
+            SweepPlant::BasepinNotRooted => "sweep-basepin-not-rooted",
+            SweepPlant::KnownNotRooted => "sweep-known-not-rooted",
+            SweepPlant::ReadyNotRooted => "sweep-ready-not-rooted",
+            SweepPlant::PerRound => "sweep-per-round",
+        }
     }
 
     /// The plant `--plant NAME` names, if NAME is a sweep's.
     pub fn named(text: &str) -> Option<Self> {
-        let _ = text;
-        None
+        Self::ALL.into_iter().find(|plant| plant.name() == text)
     }
 
     /// The one bit the plant sets.
     pub fn bit(self) -> SweepBit {
-        SweepBit::Uploader(0)
+        use skynbd_engine::sweep::Plants;
+        use skyzfs_upload::gc::GcPlants;
+        match self {
+            SweepPlant::ParentNotRooted => SweepBit::Engine(Plants::PARENT_NOT_ROOTED),
+            SweepPlant::PinsNotRooted => SweepBit::Uploader(GcPlants::PINS_NOT_ROOTED),
+            SweepPlant::ReaderNotRooted => SweepBit::Uploader(GcPlants::READER_NOT_ROOTED),
+            SweepPlant::ReaderNeverExpires => SweepBit::Uploader(GcPlants::READER_NEVER_EXPIRES),
+            SweepPlant::BottomUp => SweepBit::Engine(Plants::BOTTOM_UP),
+            SweepPlant::LostIgnored => SweepBit::Uploader(GcPlants::LOST_IGNORED),
+            SweepPlant::UnsureIgnored => SweepBit::Uploader(GcPlants::UNSURE_IGNORED),
+            SweepPlant::BasepinNotRooted => SweepBit::Uploader(GcPlants::BASEPIN_NOT_ROOTED),
+            SweepPlant::KnownNotRooted => SweepBit::Uploader(GcPlants::KNOWN_NOT_ROOTED),
+            SweepPlant::ReadyNotRooted => SweepBit::Uploader(GcPlants::READY_NOT_ROOTED),
+            SweepPlant::PerRound => SweepBit::Uploader(GcPlants::SWEEP_PER_ROUND),
+        }
     }
 }
 
@@ -2280,7 +2305,11 @@ fn plant(text: &str) -> Result<Plant, UsageError> {
             "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, punch-first, \
              promote-map-first, hydrate-evicts, hydrate-overwrites, discard-keeps-on-write, \
              give-no-mask, d-not-cleared-at-let-go, d-by-c-summary, rewind-keeps-d, \
-             rewind-not-whole or no-rewind-start-check",
+             rewind-not-whole, no-rewind-start-check, or with --sweep a sweep's: \
+             sweep-parent-not-rooted, sweep-pins-not-rooted, sweep-reader-not-rooted, \
+             sweep-reader-never-expires, sweep-bottom-up, sweep-lost-ignored, \
+             sweep-unsure-ignored, sweep-basepin-not-rooted, sweep-known-not-rooted, \
+             sweep-ready-not-rooted or sweep-per-round",
         )),
     }
 }
@@ -2292,6 +2321,7 @@ fn plant(text: &str) -> Result<Plant, UsageError> {
 fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
     let plants = given
         .all("--plant")
+        .filter(|name| SweepPlant::named(name).is_none())
         .map(plant)
         .collect::<Result<Vec<_>, _>>()?;
     let hydrate = given.get("--hydrate").is_some();
@@ -2310,6 +2340,21 @@ fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
                 other.name()
             )));
         }
+    }
+    Ok(plants)
+}
+
+/// Each `--plant sweep-NAME`, in the order given, each once (the parse
+/// refuses a name given twice); refused without `--sweep` (`on`), with
+/// which alone a sweep runs.
+fn sweep_plants(given: &Given, on: bool) -> Result<Vec<SweepPlant>, UsageError> {
+    let plants: Vec<SweepPlant> = given.all("--plant").filter_map(SweepPlant::named).collect();
+    if let Some(one) = plants.first().filter(|_| !on) {
+        return Err(UsageError::Refused(format!(
+            "--plant {} without --sweep: it breaks a rule of the sweep, which only --sweep \
+             turns on, so it would change nothing",
+            one.name()
+        )));
     }
     Ok(plants)
 }
@@ -2677,7 +2722,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     plants: plants(&given)?,
                     kill_at_promote: kill_at_promote(&given)?,
                     kill_at_freeze: kill_at_freeze(&given)?,
-                    sweep_plants: Vec::new(),
+                    sweep_plants: sweep_plants(&given, sweep.on)?,
                     kill_at_sweep: match given.get("--kill-at-sweep") {
                         Some(_) if !sweep.on => {
                             return Err(UsageError::Value(

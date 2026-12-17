@@ -1340,7 +1340,11 @@ fn the_plants_are_parsed() {
                 "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, \
                  punch-first, promote-map-first, hydrate-evicts, hydrate-overwrites, \
                  discard-keeps-on-write, give-no-mask, d-not-cleared-at-let-go, \
-                 d-by-c-summary, rewind-keeps-d, rewind-not-whole or no-rewind-start-check"
+                 d-by-c-summary, rewind-keeps-d, rewind-not-whole, no-rewind-start-check, or \
+                 with --sweep a sweep's: sweep-parent-not-rooted, sweep-pins-not-rooted, \
+                 sweep-reader-not-rooted, sweep-reader-never-expires, sweep-bottom-up, \
+                 sweep-lost-ignored, sweep-unsure-ignored, sweep-basepin-not-rooted, \
+                 sweep-known-not-rooted, sweep-ready-not-rooted or sweep-per-round"
             )),
             "{bad:?}"
         );
@@ -2723,11 +2727,11 @@ fn the_plants_of_the_sweep_are_parsed_only_with_sweep() {
         ))
     );
     let Ok(Command::Serve(serve)) =
-        planted("--sweep --plant no-wake --plant sweep-bottom-up --plant hold-error")
+        planted("--sweep --plant no-wake --plant sweep-bottom-up --plant no-start-check")
     else {
         panic!("a store's plants and a sweep's");
     };
-    assert_eq!(serve.hooks.plants, [Plant::NoWake, Plant::HoldError]);
+    assert_eq!(serve.hooks.plants, [Plant::NoWake, Plant::NoStartCheck]);
     assert_eq!(serve.hooks.sweep_plants, [SweepPlant::BottomUp]);
     assert_eq!(
         self::serve("serve --dir /v/a --sweep").hooks.sweep_plants,

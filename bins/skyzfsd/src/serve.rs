@@ -1191,7 +1191,9 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
 /// the cadence's defaults and `serve`'s options, with a lease margin of
 /// half the lease's time; `None` without `--sweep` (sweeps are off by
 /// default: D1 of the review of #313). A test-hooks build puts
-/// `--kill-at-sweep` on each DELETE answered.
+/// `--kill-at-sweep` on each DELETE answered, and sets the bit of each
+/// `--plant sweep-NAME` (`crate::cli::SweepPlant`), saying so on
+/// standard error, a line for each.
 fn sweeps_of(serve: &Serve) -> Option<skyzfs_upload::Sweeps> {
     if !serve.sweep.on {
         return None;
@@ -1213,6 +1215,17 @@ fn sweeps_of(serve: &Serve) -> Option<skyzfs_upload::Sweeps> {
     #[cfg(feature = "test-hooks")]
     if let Some(at) = serve.hooks.kill_at_sweep {
         sweeps.answered = Some(crate::kill::at_sweep(at.phase, at.n));
+    }
+    #[cfg(feature = "test-hooks")]
+    for plant in &serve.hooks.sweep_plants {
+        match plant.bit() {
+            crate::cli::SweepBit::Uploader(bit) => sweeps.plants.0 |= bit,
+            crate::cli::SweepBit::Engine(bit) => sweeps.params.plants.0 |= bit,
+        }
+        crate::to_stderr(&format!(
+            "skyzfsd: test hook --plant {}: planted, the sweep breaks this rule on purpose\n",
+            plant.name()
+        ));
     }
     Some(sweeps)
 }
