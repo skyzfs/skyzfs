@@ -107,6 +107,10 @@
 # snapshots of the pool, and
 # DIR/ends.tsv gets each answer under the course's label for it, for
 # publish_check.py (their CUT_CHECK).
+# The sweep rig's courses (skyzfs-sweep-rig.yml, M4.T0's sweep courses;
+# in sweep-record.sh, which says what they do) are made then too, by name
+# only: srestart, with sweep_check.py as their CUT_CHECK. They alone
+# serve with --sweep.
 # The agent rig's courses (skyzfs-agent-rig.yml, M2.T5 stage 1; in
 # agent-record.sh, which says what they do) are made then too, by name
 # only: aplain, adaemon, arare, arun, afail and aretain, with
@@ -256,8 +260,11 @@ CHYD_NAMED="chyd chydk chydc"
 CHYDB_NAMED="chydm chydl chydu"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
+# The sweep rig's courses (skyzfs-sweep-rig.yml; sweep-record.sh), by
+# name only: the only courses that serve with --sweep.
+SWEEP_NAMED="srestart"
 KNOWN="$ALL $BUSY_NAMED"
-[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CKEEP_NAMED $CHYD_NAMED $CHYDB_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
+[ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CKEEP_NAMED $CHYD_NAMED $CHYDB_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED $SWEEP_NAMED"; }
 RECS=${*:-$ALL}
 case $SERVER in
     log-writes) ;;
@@ -319,6 +326,8 @@ fi
 . "$HERE/cache-hydl-record.sh"
 # shellcheck source=tests/kernel/cache-hydu-record.sh
 . "$HERE/cache-hydu-record.sh"
+# shellcheck source=tests/kernel/sweep-record.sh
+. "$HERE/sweep-record.sh"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 # A kill -9 cuts a line of the request log on a page of the file
@@ -330,6 +339,10 @@ VOL=$WORK/vol; RUN=$WORK/run; SERVE_RC=""; SERVE_LOG=""; HOLD_PID=""; WATCH_PID=
 # between the create and the first serve, the uploader's rest (drain), a
 # writer in the background.
 SERVE_ARGS=(); CREATE_ARGS=(); PRE_SERVE=""; DRAIN_STATE=idle; DRAIN_HELD=1; WRITER=""; AGENT_PID=""
+# A function run before the create, once the bucket is there, and the
+# endpoint the daemon is made with where it is not SKZ_S3_ENDPOINT (the
+# sweep courses': their counting proxy, sweep-record.sh).
+PRE_CREATE=""; DAEMON_ENDPOINT=""
 # Set while a course has taken object storage down (CUT_S3_DOWN): the
 # cleanup brings it back.
 S3_IS_DOWN=""
@@ -810,7 +823,8 @@ begin_daemon() {
     rm -rf "${VOL:?}" "$VOL.ready"; mkdir -p "$RUN"
     if [ "$UPLOAD" = 1 ]; then
         nodeb bucket > "$RDIR/bucket.log" 2>&1 || rig_error "node B could not make the bucket: $(tail -n 2 "$RDIR/bucket.log")"
-        place=(--endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME")
+        [ -z "${PRE_CREATE:-}" ] || "$PRE_CREATE"
+        place=(--endpoint "${DAEMON_ENDPOINT:-$S3_ENDPOINT}" --bucket "$S3_BUCKET" --volume "cut-$NAME")
     fi
     echo "${CREATE_ARGS[*]}" > "$RDIR/create-args.txt"
     timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" "${CREATE_ARGS[@]}" "${place[@]}" > "$RDIR/create.log" 2>&1 \
@@ -899,7 +913,7 @@ end() {
     local record=$WORK/log.img base=$WORK/base.img
     if [ "$SERVER" = daemon ]; then
         if [ -n "$DAEMON_GONE" ]; then
-            log "$NAME: no daemon to stop: the course failed its volume"
+            log "$NAME: no daemon to stop: the course failed its volume or stopped it itself"
         else
             end_daemon
         fi
@@ -2652,6 +2666,7 @@ record() {
         pkillman) SERVE_ARGS=(--kill-at-upload manifest:1) ;;
         pkillpub) SERVE_ARGS=(--kill-at-upload publish:1) ;;
         pkillret) SERVE_ARGS=(--kill-at-upload retire:1) ;;
+        srestart) PRE_CREATE=sweep_proxy_start ;;
         pchannel) PRE_SERVE=ulease_other ;;
         aplain|adaemon|arare|arun|afail|aretain|rlater) SERVE_ARGS=("${AGENT_SERVE[@]}") ;;
         abound) SERVE_ARGS=("${AGENT_SERVE[@]}"); CREATE_ARGS=(--zero-fill) ;;
