@@ -42,6 +42,7 @@ on:
       - crates/skynbd-refs/**
       - crates/skynbd-store/**
       - crates/skynbd-format/**
+      - crates/skyzfs-crypt/**
       - Cargo.lock
       - .github/workflows/skyzfs-nodeb-rig.yml
   push:
