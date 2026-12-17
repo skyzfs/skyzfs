@@ -9,7 +9,7 @@ use std::sync::Arc;
 use skynbd_format::{Codec, Commit, CommitKind, SegmentMeta};
 use skynbd_refs::{MemoryRefStore, ObjectRefStore};
 use skynbd_store::{FaultOp, FaultStore, KeyKind, MemoryStore, Meter, ObjectStore, View};
-use skynbd_types::{SegmentId, VolumeId, SECTOR};
+use skynbd_types::{DataRef, SegmentId, Target, VolumeId, SECTOR};
 use skyzfs_crypt::{FrameSize, LineageKey};
 
 use super::*;
@@ -154,7 +154,7 @@ fn note_lengths<S, R>(e: &Engine<S, R>, open: bool, lengths: &mut BTreeMap<Segme
 }
 
 /// A random I/O of the volume: half of them start within a sector or two
-/// of a frame's edge k·F, and they run up to two frames.
+/// of a volume offset k·F, and they run up to two frames.
 fn io(rng: &mut Rng) -> (u64, u64) {
     let sectors = SIZE / SECTOR;
     let start = if rng.below(2) == 0 {
@@ -167,8 +167,33 @@ fn io(rng: &mut Rng) -> (u64, u64) {
     (start * SECTOR, len * SECTOR)
 }
 
-/// One run of E-T10's property from `seed`.
-async fn model_run(seed: u64, k: &Arc<LineageKey>) -> Result<()> {
+/// The volume offsets of `e`'s committed map at which a segment's frame
+/// begins: for each run that reads a segment from offset o for l bytes,
+/// run.start + k·F − o for every k·F in [o, o + l). Each is a sector's
+/// multiple, since runs and segment offsets are.
+pub(super) async fn frame_edges<S: ObjectStore, R: skynbd_refs::RefStore>(
+    e: &Engine<S, R>,
+) -> Result<Vec<u64>> {
+    let runs = named(
+        "the committed map",
+        e.committed.query(&e.store, &e.resolver, 0, SIZE).await,
+    )?;
+    let mut edges = std::collections::BTreeSet::new();
+    for run in runs {
+        if let Some(Target::Data(DataRef::Seg { offset, .. })) = run.value {
+            let mut k = offset.div_ceil(F);
+            while k * F < offset + run.len {
+                edges.insert(run.start + k * F - offset);
+                k += 1;
+            }
+        }
+    }
+    Ok(edges.into_iter().collect())
+}
+
+/// One run of E-T10's property from `seed`; the count of frame edges
+/// read at its end.
+async fn model_run(seed: u64, k: &Arc<LineageKey>) -> Result<usize> {
     let mut rng = Rng::new(seed);
     let store = MemoryStore::new();
     let v = vol(0x60);
@@ -223,8 +248,15 @@ async fn model_run(seed: u64, k: &Arc<LineageKey>) -> Result<()> {
     note_lengths(&e, true, &mut lengths);
     named("the last commit", e.commit(CommitKind::Flush).await)?;
     let e = reopen(&store, v, k, cfg).await?;
-    // Every frame's edge, from a sector before it to a sector after.
-    for edge in (0..=SIZE / F).map(|n| n * F) {
+    // Every frame's edge in every segment the volume reads from, at the
+    // volume offset that reads it, from a sector before it to a sector
+    // after (the edges are segment offsets k·F, not volume offsets).
+    let edges = frame_edges(&e).await?;
+    let count = edges.len();
+    if count == 0 {
+        return Err(format!("seed {seed}: no frame's edge is read"));
+    }
+    for edge in edges {
         for off in [edge.saturating_sub(SECTOR), edge, edge + SECTOR] {
             let len = (2 * SECTOR).min(SIZE.saturating_sub(off));
             if len > 0 {
@@ -257,19 +289,26 @@ async fn model_run(seed: u64, k: &Arc<LineageKey>) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    Ok(count)
 }
 
 /// E-T10 (the note's test 1, the engine's half): random writes, zeroes,
-/// `put_sealed`, commits, reopenings and reads, many of them about the
-/// frames' edges k·F (to the sector, the engine's unit), on an encrypted
-/// engine read as a model of the volume says; each stored segment is
-/// n + 16·⌈n/F⌉ bytes.
+/// `put_sealed`, commits, reopenings and reads, on an encrypted engine
+/// read as a model of the volume says, and at the end reads about every
+/// frame's edge of every segment the volume reads (segment offsets k·F,
+/// found through the committed map; to the sector, the engine's unit);
+/// each stored segment is n + 16·⌈n/F⌉ bytes.
 pub(super) fn check_encrypted_reads_equal_the_model() -> Result<()> {
     run(async {
         let k = key();
+        let mut edges = Vec::new();
         for seed in 0..6 {
-            model_run(seed, &k).await?;
+            edges.push(model_run(seed, &k).await?);
+        }
+        eprintln!("E-T10: frame edges read at the end, by seed: {edges:?}");
+        let total: usize = edges.iter().sum();
+        if total < 40 {
+            return Err(format!("only {total} frame edges were read: {edges:?}"));
         }
         Ok(())
     })
