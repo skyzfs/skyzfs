@@ -469,6 +469,29 @@ is "past_top: protocol 3's rewind, then itself with rewound=: one sync, then don
 rc=0 syncs=1"
 is "past_top: protocol 3's rewind alone is never itself" \
     "$(past_top_trace "rewind:rewound=95" 0)" "rig_error no cut opened as itself 0 s on: cuts count=1 opens=rewind rewound=95"
+# With above, a cut that opens as itself counts only with C above R
+# (run 49938682463, ptrimkd: count 54, rewound=54).
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+pt_above_trace() { ( # the answers' count:rewound in turn, the limit
+    RDIR=$(mktemp -d); MNT=$RDIR; NAME=course
+    # shellcheck disable=SC2086  # one answer a word
+    printf '%s\n' $1 > "$RDIR/a"
+    pagent() { local o; o=$(head -n 1 "$RDIR/a"); sed -i 1d "$RDIR/a"; echo "cuts count=${o%:*} group=7 opens=itself rewound=${o#*:}"; }
+    z() { echo sync >> "$RDIR/syncs"; }
+    dd() { :; }; sleep() { :; }
+    log() { echo "log $*"; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$pt_fn"
+    past_top "$2" above; echo "rc=$? syncs=$(wc -l < "$RDIR/syncs" 2>/dev/null || echo 0)"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "past_top above: itself at C = R twice, then C above R: two syncs" \
+    "$(pt_above_trace "54:54 55:55 56:55" 60)" "log course: the newest cut opens as itself: cuts count=56 group=7 opens=itself rewound=55
+rc=0 syncs=2"
+is "past_top above: C never above R is the rig's error" \
+    "$(pt_above_trace "54:54" 0)" "rig_error no cut opened as itself 0 s on: cuts count=54 group=7 opens=itself rewound=54"
+is "past_top without above: itself at C = R is done" \
+    "$(past_top_trace "rewind:rewound=1 itself:rewound=1" 60)" "log course: the newest cut opens as itself: cuts count=1 opens=itself rewound=1
+rc=0 syncs=1"
 is "past_top: opens=itselfx is not itself" \
     "$(past_top_trace "itselfx" 0)" "rig_error no cut opened as itself 0 s on: cuts count=1 opens=itselfx"
 
@@ -1394,6 +1417,99 @@ is "takeover: writer stopped, waited, synced and quiet before the kill" \
     "touch wait z pool_quiet timeout kill_serve serve_start "
 is "takeover: no writer runs across the take-over" \
     "$(printf '%s\n' "$fn" | awk '/^    kill_serve$/ { k = 1 } k && /writer/ { n++ } END { print n + 0 }' | head -1)" "0"
+
+# ptrim (M4.T0) and its controls: a trim, then -T before it, then a
+# publish node B imports. Phase a commits the trim's holes before the
+# rewind, phase b holds its discards through it with the store down; each
+# control is its own serve with its plant.
+is "ptrim and its controls are publish courses by name, before pretire" \
+    "$(grep -cE '^PUBLISH_NAMED=".* passist ptrim ptrimnw ptrimkd pretire pkillret"$' "$SCRIPT")" 1
+is "the trim courses serve with a long lease, the controls each with its plant" \
+    "$(grep -cE '^        (ptrim\) SERVE_ARGS=\(--lease-ttl-s 900\)|ptrimnw\) SERVE_ARGS=\(--lease-ttl-s 900 --plant rewind-not-whole\)|ptrimkd\) SERVE_ARGS=\(--lease-ttl-s 900 --plant rewind-keeps-d\)) ;;$' "$SCRIPT")" 3
+is "ptrim: both phases; ptrimnw phase a; ptrimkd phase b; autotrim on with a batch of one group" \
+    "$(for c in rec_ptrim rec_ptrimnw rec_ptrimkd; do order_of "$c" '^    (zfs_tune|create_pool|ptrim_hole|ptrim_stall|export_pool|zfs_untune)'; echo "|"; done | tr -d '\n')" \
+    "zfs_tune create_pool ptrim_hole ptrim_stall export_pool zfs_untune |zfs_tune create_pool ptrim_hole export_pool zfs_untune |zfs_tune create_pool ptrim_stall export_pool zfs_untune |"
+is "the trim courses' pool and tunable" \
+    "$(sed -n '/^rec_ptrim\(nw\|kd\)\?() {$/,/^}$/p' "$SCRIPT" | grep -cE '^    (zfs_tune zfs_trim_txg_batch 1|create_pool -o autotrim=on)$')" 6
+is "ptrim_hole: written, freed and trimmed, the hole's commit awaited, the ring, the status, the rewind, q1" \
+    "$(order_of ptrim_hole '^    (ptrim_write|ptrim_free|out=|c=|row_past|ptrim_ring|ustatus|ptrim_rewind|ptrim_publish)')" \
+    "ptrim_write ptrim_free out=\$(pagent c=\$(sed row_past ptrim_ring ustatus ptrim_rewind ptrim_publish "
+is "ptrim_hole's commit awaited past the cut count after the trim" \
+    "$(sed -n '/^ptrim_hole() {$/,/^}$/p' "$SCRIPT" | grep -c '^    row_past a-holed-row.txt "\$c" 0 180 nudge || true$')" 1
+is "ptrim_stall: the store down before the files, held through the import, then back, then q2" \
+    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_ring|ptrim_rewind|rm -f|ptrim_publish)')" \
+    "touch bash mark ustatus ptrim_write ptrim_free ptrim_ring ustatus ptrim_rewind ustatus bash rm ptrim_publish "
+is "ptrim_stall's statuses: at the stop, at the export, after the import" \
+    "$(steps_of ptrim_stall '^    ustatus ')" 'ustatus b-down-status.txt
+ustatus b-status.txt
+ustatus b-rewound-status.txt'
+is "ptrim_rewind: exports, reads the top, marks, imports at T" \
+    "$(order_of ptrim_rewind '^    (export_pool|out=|top=|echo|mark|import_pool)')" \
+    "export_pool out=\$(pagent top=\$(sed echo mark import_pool "
+is "ptrim_publish: past the top, then the publish with a sync at each look, then uploaded_whole" \
+    "$(steps_of ptrim_publish '^    (past_top|pflow|status_until)')" 'past_top 600 above
+pflow "$2" "$2" --sync --limit-s 900
+status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true'
+is "ptrim_write marks around the files and their sync" \
+    "$(order_of ptrim_write '^    (mark|rfiles|z 60)')" "mark rfiles z mark "
+is "ptrim_free: the status, marked, deleted, groups until the discards, marked" \
+    "$(order_of ptrim_free '^    (ustatus|mark|rm|for|echo|z )')" "ustatus mark rm for echo mark "
+is "ptrim_free: no manual trim (it writes a group a metaslab, run 49938682463)" \
+    "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -cE '^ +(z [0-9]+ )?zpool trim')" 0
+is "PTRIM_NUDGES is 20: the metaslab walk's 16 groups and the defer's" \
+    "$(grep -c '^PTRIM_NUDGES=20$' "$SCRIPT")" 1
+# ptrim_free: a group at a time until discard_blocks has grown by the
+# files' blocks, at most PTRIM_NUDGES groups.
+ff=$(sed -n '/^ptrim_free() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_free is in the script" "$([ -n "$ff" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+free_trace() { ( # discard_blocks of each status in turn
+    RDIR=$(mktemp -d); MNT=$RDIR; POOL=p; PTRIM_MB=8; PTRIM_NUDGES=4
+    # shellcheck disable=SC2086  # one value a word
+    printf '%s\n' $1 > "$RDIR/d"
+    ustatus() { echo "discard_blocks $(head -n 1 "$RDIR/d")" > "$RDIR/$1"; sed -i 1d "$RDIR/d"; }
+    skey() { sed -n "s/^$2 //p" "$RDIR/$1" | head -n 1; }
+    mark() { echo "mark $1" >> "$RDIR/trace"; }
+    z() { echo "sync" >> "$RDIR/trace"; }
+    dd() { :; }; sleep() { :; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$ff"
+    ptrim_free a; echo "rc=$? nudges=$(cat "$RDIR/a-trim-nudges.txt") $(tr '\n' ' ' < "$RDIR/trace")"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_free: the files' 2048 blocks discarded at the third group" \
+    "$(free_trace "100 100 1000 2148")" "rc=0 nudges=3 mark a-freed sync sync sync mark a-trimmed "
+is "ptrim_free: one block short after the last group is the rig's error" \
+    "$(free_trace "100 100 1000 2000 2147")" \
+    "rig_error discard_blocks 2147, not 2148 (100 and a's 2048 blocks), 4 groups after a's files were deleted: autotrim did not discard them"
+is "ptrim_free: a status with no discard_blocks before the frees is the rig's error" \
+    "$(free_trace "x")" "rig_error no discard_blocks in a-free-status.txt"
+is "no trim course sweeps (sweeps are opt-in, #313)" \
+    "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -c -- '--sweep')" 0
+# ptrim_ring: a group that wrote at T + 32k is the rig's error: T's
+# uberblock slot (txg mod 32 at ashift 12, vdev_uberblock_sync) is then
+# overwritten, whatever the count of groups that wrote (#327's review).
+fn=$(sed -n '/^ptrim_ring() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_ring is in the script" "$([ -n "$fn" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+ring_trace() { ( # T, the groups that wrote
+    RDIR=$(mktemp -d); echo "$1" > "$RDIR/a-txg"; shift; GW=("$@")
+    groups_written() { printf '%s\n' "${GW[@]}"; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$fn"
+    ptrim_ring a; echo "rc=$? $(cat "$RDIR/a-groups-after.txt")"; rm -rf "${RDIR:?}"
+) 2>&1; }
+# shellcheck disable=SC2046  # one group a word
+is "ptrim_ring: 31 groups after T, none at T+32: no error" "$(ring_trace 10 $(seq 5 41))" "rc=0 31"
+is "ptrim_ring: three groups after T, the third at T+32, is the rig's error" "$(ring_trace 10 9 11 20 42)" \
+    "rig_error groups that wrote into the slot of group 10's uberblock (txg mod 32): 42: -T 10 would load an older one"
+# shellcheck disable=SC2046  # one group a word
+is "ptrim_ring: groups at T+64 and T+96 are both named" "$(ring_trace 10 $(seq 11 3 50) 74 106)" \
+    "rig_error groups that wrote into the slot of group 10's uberblock (txg mod 32): 74 106: -T 10 would load an older one"
+is "ptrim_ring: T itself is not after T" "$(ring_trace 10 10 11)" "rc=0 1"
+is "ptrim_rewind: zdb -lu reads the labels after the export, before the import" \
+    "$(steps_of ptrim_rewind '^    (export_pool|z 60 zdb|import_pool)')" 'export_pool
+z 60 zdb -lu "$DEV" > "$RDIR/$1-labels.txt"
+import_pool -T "$t"'
 
 [ "$fails" = 0 ] && echo "all passed"
 exit $((fails > 0))

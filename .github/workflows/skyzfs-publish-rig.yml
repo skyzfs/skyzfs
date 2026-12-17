@@ -29,7 +29,13 @@ name: skyzfs-publish-rig
 # user's peer, the channel's counts), passist (M2.T5's stage 0: on an
 # idle pool, publishes carried only by the agent's assist, a `zfs set`
 # and a sync, at the pace decided on #144; the groups, cuts and uploads
-# a minute it makes), pretire (M2.7b-1, control protocol 3: a published
+# a minute it makes), ptrim (M4.T0: a trim, then `zpool import -T` back
+# before it, then a publish node B imports and zdb walks; a trim's holes
+# committed before the rewind, and a trim's discards held through it
+# with object storage down; M4.2 makes the first cut after the rewind
+# whole), ptrimnw and ptrimkd (its controls, `serve --plant
+# rewind-not-whole` and `--plant rewind-keeps-d`: node B must fail
+# them), pretire (M2.7b-1, control protocol 3: a published
 # snapshot retired, refused `other` with another commit, `gone` when
 # asked again or never published; node B no longer lists it), pkillret
 # (the daemon killed once a retire's transaction landed; the next
@@ -48,7 +54,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-24.04"]'
       courses:
-        description: "courses, separated by spaces (pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist pretire pkillret); empty: all"
+        description: "courses, separated by spaces (pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist ptrim ptrimnw ptrimkd pretire pkillret); empty: all"
         default: ""
       daemon_ref:
         description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -197,7 +203,7 @@ jobs:
         env:
           COURSES: ${{ inputs.courses || '' }}
         run: |
-          read -r -a recs <<< "${COURSES:-pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist pretire pkillret}"
+          read -r -a recs <<< "${COURSES:-pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist ptrim ptrimnw ptrimkd pretire pkillret}"
           for r in "${recs[@]}"; do [[ $r =~ ^p[a-z]+$ ]] || { echo "::error::not a publish course: $r"; exit 64; }; done
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
