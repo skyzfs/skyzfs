@@ -14,8 +14,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use skynbd_types::{CommitHash, Extent, NodeHash, ObjectHash, SegmentId, SnapId, Target, VolumeId};
 
 mod plant;
+mod sealed;
 
 use plant::{planted, Plant};
+pub use sealed::*;
 
 pub const FRAME_LEN: usize = 8;
 
@@ -42,6 +44,19 @@ pub mod magic {
     /// The sealed ZFS manifest (M4.5d), `skyzfs/manifest/<SnapId>` of an
     /// encrypted volume.
     pub const ZFS_MANIFEST: [u8; 4] = *b"SZMN";
+}
+
+/// The version of `magic`'s sealed (encrypted) form, for a kind that has
+/// one (the formats plan's §2.2): what a plain decoder refuses as
+/// [`FormatError::SealedWherePlain`], and what a sealed decoder reads.
+#[allow(dead_code)]
+pub(crate) const fn sealed_version(magic: [u8; 4]) -> Option<u16> {
+    match &magic {
+        b"SSUP" => Some(3),
+        b"SREF" | b"SSNP" | b"SCLN" => Some(2),
+        b"SZMN" => Some(1),
+        _ => None,
+    }
 }
 
 /// A magic's four bytes as text, for an error's words.
@@ -608,7 +623,9 @@ mod tests {
 
     mod flags;
     mod golden;
+    mod kat;
     mod plants;
+    mod sealed;
 
     /// A v1 superblock predates the recorded geometry; it must still open,
     /// with the only value it could have had.

@@ -129,6 +129,9 @@ jobs:
       - run: python3 tests/bench/test_embedded_python.py
       - run: python3 tests/bench/test_agent_noise.py
       - run: python3 tests/bench/test_store_delay_check.py
+      # The encryption formats' known answers (M4.5d, Q8): the independent
+      # generator's output must be the vectors the Rust tests read.
+      - run: python3 tests/vectors/m4_formats_kat.py --check
       - name: shellcheck
         run: git ls-files '*.sh' | xargs -r shellcheck
       - uses: dtolnay/rust-toolchain@stable
