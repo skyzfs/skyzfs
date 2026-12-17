@@ -1193,7 +1193,7 @@ is "busy_failed: refused and then another failure is the rig's error" \
     "$(busy_hook "zpool export skzcut failed (status 124, after 4 busy refusals and then another failure)" yes)" "2|"
 # By name only: in KNOWN with and without uploads, never in ALL; its own check.
 is "busy: by name only, with its own check" \
-    "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'CTAGS_NAMED \$BUSY_NAMED \$SWEEP_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
+    "$(grep -c '^BUSY_NAMED="busy"$' "$SCRIPT") $(grep -c '^KNOWN="\$ALL \$BUSY_NAMED"$' "$SCRIPT") $(grep -c 'CTAGS_NAMED \$BUSY_NAMED"; }$' "$SCRIPT") $(grep -cE '^ALL=.*busy' "$SCRIPT") $(grep -c '^        busy) \[ "\$CHECK" = none \] || CHECK=busy_check ;;$' "$SCRIPT")" \
     "1 1 1 0 1"
 # Codex on f5a21bc and D10: the successful try's start and return as
 # export_pool sampled them, not a clock read after it, are what
@@ -1341,7 +1341,7 @@ is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "
 # table was fixed on a daemon that never deletes).
 SWEEP=$KDIR/sweep-record.sh
 is "srestart is a sweep course by name, known where the daemon uploads" \
-    "$(grep -c '^SWEEP_NAMED="srestart"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL .* \$SWEEP_NAMED"; }$' "$SCRIPT")" 11
+    "$(grep -c '^SWEEP_NAMED="srestart"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
 is "cut-record.sh sources sweep-record.sh" "$(grep -c '^\. "\$HERE/sweep-record.sh"$' "$SCRIPT")" 1
 # Every line of the rig's scripts that names --sweep, by file and the
 # function it is in.
