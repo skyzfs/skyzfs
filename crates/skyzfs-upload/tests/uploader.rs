@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use skynbd_engine::EngineError;
 use skynbd_refs::{ActingRefStore, LeaseOutcome, ObjectRefStore, RefStore, RefValue, RenewOutcome};
 use skynbd_store::FaultOp;
 use skynbd_types::{CommitHash, VolumeId};
@@ -1514,6 +1515,123 @@ async fn a_cut_kept_at_its_release_stops_the_uploader_which_rests() {
         assert_eq!(up.shown().state, stopped, "not stepped again");
     }
     assert_eq!(up.shown().figures.kept, 1);
+}
+
+/// A remote whose every write fails as the engine's does where the
+/// operating system gives no random bytes for a segment id (M4.5b,
+/// `EngineError::NoRandomness`), having changed nothing.
+struct NoRandomness<R> {
+    inner: R,
+    writes: Arc<AtomicU64>,
+}
+
+impl<R: Remote> Remote for NoRandomness<R> {
+    async fn observe(&mut self) -> Result<Observed, RemoteError> {
+        self.inner.observe().await
+    }
+
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), RemoteError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Err(RemoteError::from(EngineError::NoRandomness(
+            "a segment id: the kernel gave none".into(),
+        )))
+    }
+
+    fn write_zeroes(&mut self, offset: u64, len: u64) -> Result<(), RemoteError> {
+        self.inner.write_zeroes(offset, len)
+    }
+
+    async fn put_sealed(&mut self) -> Result<(), RemoteError> {
+        self.inner.put_sealed().await
+    }
+
+    async fn commit(
+        &mut self,
+        cut: CommittedCut,
+        expected: Option<Vec<u8>>,
+        token: Option<Token>,
+    ) -> Result<Landed, RemoteError> {
+        self.inner.commit(cut, expected, token).await
+    }
+
+    async fn snapshot(&mut self, name: &str) -> Result<Option<Found>, RemoteError> {
+        self.inner.snapshot(name).await
+    }
+
+    async fn publish(
+        &mut self,
+        commit: CommitHash,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<(), RemoteError> {
+        self.inner.publish(commit, snapshot).await
+    }
+
+    async fn retire(&mut self, name: &str, commit: CommitHash) -> Result<Retired, RemoteError> {
+        self.inner.retire(name, commit).await
+    }
+
+    fn discard(&mut self) {
+        self.inner.discard()
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset()
+    }
+}
+
+/// No random bytes for a segment id is not a store that did not answer
+/// (the second non-blocking item of #321's review): a call made again
+/// cannot be expected to succeed, so the uploader does not try again for
+/// ever. It stops for the rest of the instance, says why, rests, and
+/// tries no write again; the pool is still served (the store's own
+/// state is untouched), and a restart tries afresh.
+#[tokio::test(start_paused = true)]
+async fn no_random_bytes_for_a_segment_id_stops_the_uploader_which_rests() {
+    let mapped = RemoteError::from(EngineError::NoRandomness("none".into()));
+    assert!(
+        !matches!(mapped, RemoteError::Store(_)),
+        "a store error, which is tried again: {mapped:?}"
+    );
+    let mut fx = Fixture::new(70).await;
+    let store = one_cut(&mut fx);
+    let clock = Clock::new();
+    let writes = Arc::new(AtomicU64::new(0));
+    let make = {
+        let (mut fenced, writes) = (fenced(&fx, &clock), writes.clone());
+        move |epoch| NoRandomness {
+            inner: fenced(epoch),
+            writes: writes.clone(),
+        }
+    };
+    let mut up = Uploader::with_slices(store, keeper(&fx, &clock), make, 16);
+    let mut states = Vec::new();
+    for _ in 0..100 {
+        let wait = up.turn().await;
+        let state = up.shown().state;
+        states.push(state.clone());
+        if matches!(state, State::Stopped(_)) {
+            assert_eq!(wait, AT_REST);
+            break;
+        }
+        tokio::time::advance(wait.max(Duration::from_millis(1))).await;
+    }
+    let State::Stopped(why) = up.shown().state else {
+        panic!("not stopped: {states:?}");
+    };
+    assert!(why.contains("random"), "{why}");
+    assert!(
+        !states.iter().any(|s| matches!(s, State::Backoff { .. })),
+        "waited to try again: {states:?}"
+    );
+    let tried = writes.load(Ordering::SeqCst);
+    assert!(tried >= 1, "no write tried");
+    for _ in 0..3 {
+        tokio::time::advance(AT_REST).await;
+        assert_eq!(up.turn().await, AT_REST);
+        assert_eq!(up.shown().state, State::Stopped(why.clone()));
+    }
+    assert_eq!(writes.load(Ordering::SeqCst), tried, "a write tried again");
+    assert_eq!(up.shown().figures.uploaded, 0);
 }
 
 /// A `cache` volume whose head another writer moved, so that head does

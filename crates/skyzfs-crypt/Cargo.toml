@@ -1,0 +1,18 @@
+[package]
+name = "skyzfs-crypt"
+description = "The encryption's primitives (M4.5c): key derivations, a segment's frames, the sealed small object, key slots and their bounds. No I/O."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+ring = { workspace = true }
+argon2 = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+getrandom = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
