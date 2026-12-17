@@ -7,7 +7,9 @@ use super::frames::{
     check_boundaries, check_frames_differ, check_moved, check_namespaces_differ, check_swap,
 };
 use super::objects::check_two_seals;
-use super::slots::{check_bounds_before_kdf, check_slot_check_first};
+use super::slots::{
+    check_bounds_before_kdf, check_empty_passphrase_makes_no_slot, check_slot_check_first,
+};
 use crate::plant::{plant, Plant};
 
 /// Run `check` with `which` planted: it must fail.
@@ -76,4 +78,14 @@ fn p20_trial_key_ids_is_caught_by_test_2() {
 #[test]
 fn p22_obj_fixed_salt_is_caught_by_test_5() {
     caught(Plant::ObjFixedSalt, check_two_seals);
+}
+
+/// P-F10 `empty-passphrase-slot`, caught by
+/// `an_empty_passphrase_makes_no_slot`.
+#[test]
+fn p_f10_empty_passphrase_slot_is_caught() {
+    caught(
+        Plant::EmptyPassphraseSlot,
+        check_empty_passphrase_makes_no_slot,
+    );
 }

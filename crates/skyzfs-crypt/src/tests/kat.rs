@@ -176,6 +176,7 @@ fn a_sealed_object_is_an_independent_implementations() {
         .seal_object_with_salt(
             ObjectKind::Refs,
             &NS,
+            // A stand-in header, not SREF v2's real one (`SREF` 02 00 00 00).
             b"SREF\x00\x02\x00\x00",
             b"refs body",
             &salt,
