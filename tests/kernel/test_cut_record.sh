@@ -1364,6 +1364,8 @@ is "ptrim_free: the status, marked, deleted, groups until the discards, marked" 
     "$(order_of ptrim_free '^    (ustatus|mark|rm|for|echo|z )')" "ustatus mark rm for echo mark "
 is "ptrim_free: no manual trim (it writes a group a metaslab, run 49938682463)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -cE '^ +(z [0-9]+ )?zpool trim')" 0
+is "PTRIM_NUDGES is 20: the metaslab walk's 16 groups and the defer's, under the ring's guard of 24" \
+    "$(grep -c '^PTRIM_NUDGES=20$' "$SCRIPT")" 1
 # ptrim_free: a group at a time until discard_blocks has grown by the
 # files' blocks, at most PTRIM_NUDGES groups.
 ff=$(sed -n '/^ptrim_free() {$/,/^}$/p' "$SCRIPT")

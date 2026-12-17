@@ -2225,8 +2225,13 @@ ptrim_write() {
 # and the mark PHASE-trimmed. No manual trim (`zpool trim`): it trims the
 # whole free space and persists its progress in a group a metaslab, about
 # 25 groups on a 512 MiB pool, which pushes T out of the labels' rings
-# (run 49938682463).
-PTRIM_NUDGES=16
+# (run 49938682463). Autotrim walks the pool's 16 metaslabs one per group
+# that wrote, resuming where it stopped: after the frees leave the defer,
+# up to 16 more groups. Run 49951186779 took 2 and 4 groups in phase a,
+# 12 and 16 in phase b after the -T import (the 16 a status read just too
+# soon: the discards were in the request log), so the bound is 20, which
+# the ring's guard of 24 still holds.
+PTRIM_NUDGES=20
 ptrim_free() {
     local k d0 d="" want
     ustatus "$1-free-status.txt"
