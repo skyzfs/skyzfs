@@ -1,6 +1,8 @@
 //! The encryption's engine, steps e2 and e3 (the engine plan's §5):
 //! E-T5 to E-T9 in `encrypted`, E-T10 to E-T14 in `segments`, the
-//! review of e2's items in `refusals`, the plants' meta-test in `plants`. Each property a
+//! review of e2's items in `refusals`, the widened read at every byte
+//! about a frame's edge and a segment's end in `byte_edges` (the review
+//! of e3), the plants' meta-test in `plants`. Each property a
 //! plant must break is a `check_*` function that says what failed; its
 //! test calls it with no plant set and `plants` calls it with one, where
 //! it must fail with the failure it names. Each check runs on a
@@ -13,6 +15,7 @@
 //! object, as M4.5f's create and e4's clone will make them: this step
 //! has no engine path that writes one but `create_reserved`.
 
+mod byte_edges;
 mod encrypted;
 mod plants;
 mod refusals;

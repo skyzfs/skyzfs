@@ -2092,7 +2092,6 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// or stored bytes that end before the plaintext asked, are
     /// [`EngineError::Crypt`], never other bytes (the engine plan's §1.6).
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>> {
-        use futures_util::stream::StreamExt;
         self.check_io(off, len)?;
         let mut out = vec![0u8; len as usize];
         let mut cold: Vec<ColdRange> = Vec::new();
@@ -2118,6 +2117,19 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
                 }
             }
         }
+        self.read_cold(cold, &mut out).await?;
+        Ok(out)
+    }
+
+    /// The second pass of [`Engine::read`]: the store-resident pieces
+    /// `cold` fetched (on an encrypted volume, widened to their frames,
+    /// merged where they share one, and opened, [`fetches`]) and each
+    /// copied into `out[dst..]`. On byte ranges: a piece's offset and
+    /// length are any bytes of its object, which is how the widened read
+    /// is tested at every byte about a frame's edge and a segment's end
+    /// (the engine's own I/O is in sectors).
+    async fn read_cold(&self, cold: Vec<ColdRange>, out: &mut [u8]) -> Result<()> {
+        use futures_util::stream::StreamExt;
         let (store, resolver) = (&self.store, &self.resolver);
         let (gets, enc) = (&self.read_gets, &self.cfg.encryption);
         let planned = fetches(cold, enc)?;
@@ -2165,7 +2177,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
                 out[p.dst..p.dst + p.len as usize].copy_from_slice(&data[at..at + p.len as usize]);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// First pass of [`Engine::read`] for one already-rebased target:
