@@ -29,6 +29,9 @@ pub(crate) enum Plant {
     /// P22 `obj-fixed-salt`: a sealed object's salt fixed. Caught by
     /// test 5.
     ObjFixedSalt,
+    /// P-F10 `empty-passphrase-slot`: `make_passphrase_slot` without its
+    /// empty check. Caught by `an_empty_passphrase_makes_no_slot`.
+    EmptyPassphraseSlot,
 }
 
 #[cfg(test)]
