@@ -1,7 +1,7 @@
 //! F-T3 `each_flag_bit_is_refused_by_every_decoder` (the formats plan's
 //! §2.3 and §4.1), `unframe_strict`'s order of refusals, and the words
-//! and constants M4.5d adds. The sealed kinds join F-T3 with their
-//! decoders (d3, d4).
+//! and constants M4.5d adds. The sealed kinds' half of F-T3 is in
+//! `sealed` (d3) and, for SSUP v3, with its decoder (d4).
 
 use super::golden;
 use crate::*;

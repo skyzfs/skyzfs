@@ -7,6 +7,12 @@
 //! raw payloads (their S3 key is `blake3(payload)`); segments carry the
 //! `SSEG` magic but a raw-bytes body.
 //!
+//! An encrypted volume's small objects (SREF v2, SSNP v2, SCLN v2 and
+//! `SZMN` v1) are sealed: their frame, then `skyzfs_crypt`'s envelope
+//! ([`SealedRefs`], [`SnapshotManifest::seal`], [`CloneBase::seal`],
+//! [`seal_zfs_manifest`]). The caller's expectation picks the plain or
+//! the sealed decoder; each refuses the other's objects by their version.
+//!
 //! TDD note: every new object kind lands here as (1) a struct, (2) a
 //! `Codec` impl with magic + version, (3) roundtrip + rejection tests.
 
@@ -14,8 +20,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use skynbd_types::{CommitHash, Extent, NodeHash, ObjectHash, SegmentId, SnapId, Target, VolumeId};
 
 mod plant;
+mod sealed;
 
 use plant::{planted, Plant};
+pub use sealed::*;
 
 pub const FRAME_LEN: usize = 8;
 
@@ -42,6 +50,18 @@ pub mod magic {
     /// The sealed ZFS manifest (M4.5d), `skyzfs/manifest/<SnapId>` of an
     /// encrypted volume.
     pub const ZFS_MANIFEST: [u8; 4] = *b"SZMN";
+}
+
+/// The version of `magic`'s sealed (encrypted) form, for a kind that has
+/// one (the formats plan's §2.2): what a plain decoder refuses as
+/// [`FormatError::SealedWherePlain`], and what a sealed decoder reads.
+pub(crate) const fn sealed_version(magic: [u8; 4]) -> Option<u16> {
+    match &magic {
+        b"SSUP" => Some(3),
+        b"SREF" | b"SSNP" | b"SCLN" => Some(2),
+        b"SZMN" => Some(1),
+        _ => None,
+    }
 }
 
 /// A magic's four bytes as text, for an error's words.
@@ -150,6 +170,37 @@ pub fn unframe_strict(
     Ok((version, body))
 }
 
+/// [`unframe_strict`] for a plain decoder: an object of `expected_magic`
+/// at its sealed version is [`FormatError::SealedWherePlain`], and one
+/// above every version this build knows for the magic is
+/// [`FormatError::UnsupportedVersion`] naming the highest (the formats
+/// plan's §2.2, R1). The version only refuses: nothing here decodes a
+/// sealed object (§2.1).
+fn unframe_plain(
+    bytes: &[u8],
+    expected_magic: [u8; 4],
+    max_version: u16,
+) -> Result<(u16, &[u8]), FormatError> {
+    if let Some(sealed) = sealed_version(expected_magic) {
+        // Truncated and BadMagic as `unframe_strict` says them.
+        unframe(bytes, expected_magic, u16::MAX)?;
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version == sealed {
+            return Err(FormatError::SealedWherePlain {
+                magic: expected_magic,
+                version,
+            });
+        }
+        if version > max_version {
+            return Err(FormatError::UnsupportedVersion {
+                got: version,
+                supported: sealed.max(max_version),
+            });
+        }
+    }
+    unframe_strict(bytes, expected_magic, max_version)
+}
+
 /// A framed, postcard-encoded object kind.
 pub trait Codec: Serialize + DeserializeOwned {
     const MAGIC: [u8; 4];
@@ -161,7 +212,7 @@ pub trait Codec: Serialize + DeserializeOwned {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (_version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
+        let (_version, body) = unframe_plain(bytes, Self::MAGIC, Self::VERSION)?;
         postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()))
     }
 
@@ -363,7 +414,7 @@ impl Codec for Superblock {
     /// v1 bodies lack the trailing `shard_bytes`, and postcard is not
     /// self-describing, so the version selects the shape to decode.
     fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let (version, body) = unframe_strict(bytes, Self::MAGIC, Self::VERSION)?;
+        let (version, body) = unframe_plain(bytes, Self::MAGIC, Self::VERSION)?;
         if version >= 2 {
             return postcard::from_bytes(body).map_err(|e| FormatError::Body(e.to_string()));
         }
@@ -608,7 +659,9 @@ mod tests {
 
     mod flags;
     mod golden;
+    mod kat;
     mod plants;
+    mod sealed;
 
     /// A v1 superblock predates the recorded geometry; it must still open,
     /// with the only value it could have had.

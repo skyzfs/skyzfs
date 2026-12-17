@@ -10,6 +10,24 @@ pub(crate) enum Plant {
     /// P-F1 `flags-ignored`: the plain decoders ignore the frame's flags
     /// again, as before M4.5d. Caught by F-T3.
     FlagsIgnored,
+    /// P-F2 `version-at-most`: a sealed decoder takes any version up to
+    /// its own, as `unframe` does. Caught by F-T5.
+    VersionAtMost,
+    /// P-F7 `sealed-trailing-ok`: a sealed body decoded with
+    /// `postcard::from_bytes`, which ignores bytes after it. Caught by
+    /// F-T9.
+    SealedTrailingOk,
+    /// P-F8 `manifest-snap-unchecked`: SSNP v2's `snap_id` not compared
+    /// with the one asked. Caught by F-T10.
+    ManifestSnapUnchecked,
+    /// P-F9 `zfs-manifest-row-unchecked`: `SZMN`'s hash not compared with
+    /// its row's. Caught by F-T11.
+    ZfsManifestRowUnchecked,
+    /// P-F11 `sealed-under-lineage`: sealed objects keyed and bound to the
+    /// lineage id in place of the reader's volume id. Caught by F-T12.
+    SealedUnderLineage,
+    /// P-F14 `seq-wraps`: `next_seq` with `wrapping_add`. Caught by F-T13.
+    SeqWraps,
 }
 
 #[cfg(test)]
