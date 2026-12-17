@@ -10,6 +10,14 @@ repository.workspace = true
 skynbd-types = { workspace = true }
 skynbd-format = { workspace = true }
 skynbd-store = { workspace = true }
+# The sealed refs object's key (`ObjectRefStore::sealed`, M4.5e step e1):
+# a direct edge of the kind #330's Q1 recorded for `skynbd-format`, an
+# exception to "new code goes in crates named `skyzfs-*`" (the engine plan
+# `docs/skyzfs-m4-encryption-engine-plan.md` §3, Q2).
+skyzfs-crypt = { workspace = true }
+# `ObjectRefStore::version`'s digest of the plaintext body.
+blake3 = { workspace = true }
+postcard = { workspace = true }
 bytes = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
