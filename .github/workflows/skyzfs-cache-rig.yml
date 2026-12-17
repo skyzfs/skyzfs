@@ -324,6 +324,7 @@ on:
       - crates/skynbd-tree/**
       - crates/skynbd-types/**
       - crates/skynbd-format/**
+      - crates/skyzfs-crypt/**
       - Cargo.lock
       - Cargo.toml
       - rust-toolchain.toml

@@ -50,6 +50,8 @@ UPLOAD_PATHS = (
     'crates/skynbd-refs/',
     'crates/skynbd-store/',
     'crates/skynbd-format/',
+    # The sealed formats' crypto (M4.5d): skynbd-format depends on it.
+    'crates/skyzfs-crypt/',
     'crates/skynbd-tree/',
     'crates/skynbd-types/',
     'Cargo.toml',
