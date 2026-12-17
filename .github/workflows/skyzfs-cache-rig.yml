@@ -306,9 +306,13 @@ on:
       - tests/kernel/cut_summary.py
       - tests/kernel/cut_watch.py
       - tests/lib/**
-      # What skyzfs-nodeb and skyzfsd are built from (cargo tree -e normal).
+      # What skyzfs-nodeb, skyzfsd and skyzfs-agent (cfull and the rebase
+      # courses run it) are built from (cargo tree -e normal).
       - bins/skyzfs-nodeb/**
       - bins/skyzfsd/**
+      - bins/skyzfs-agent/**
+      - crates/skyzfs-agent/**
+      - crates/skyzfs-nvlist/**
       - crates/skyzfs-upload/**
       - crates/skyzfs-control/**
       - crates/skyzfs-local/**
@@ -324,6 +328,7 @@ on:
       - crates/skynbd-tree/**
       - crates/skynbd-types/**
       - crates/skynbd-format/**
+      - crates/skyzfs-crypt/**
       - Cargo.lock
       - Cargo.toml
       - rust-toolchain.toml

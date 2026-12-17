@@ -1359,6 +1359,54 @@ sed -n '1p; 5p' "$T/real" > "$T/open-only"
 is "open_txg: the open group of a kstat whose only row it is" "$(eval "$fn"; open_txg "$T/open-only")" "211"
 is "open_txg: a real kstat" "$(eval "$fn"; open_txg "$T/real")" "211"
 is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "status $?")" "status 1"
+# The sweep courses (sweep-record.sh, the sweep rig): only they serve with
+# --sweep (docs/skyzfs-sweep-courses-plan.md §1: every existing course's
+# table was fixed on a daemon that never deletes).
+SWEEP=$KDIR/sweep-record.sh
+is "srestart is a sweep course by name, known where the daemon uploads" \
+    "$(grep -c '^SWEEP_NAMED="srestart"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
+is "cut-record.sh sources sweep-record.sh" "$(grep -c '^\. "\$HERE/sweep-record.sh"$' "$SCRIPT")" 1
+# Every line of the rig's scripts that names --sweep, by file and the
+# function it is in.
+sweep_users() {
+    local f
+    for f in "$KDIR"/*.sh; do
+        [[ ${f##*/} != test_* ]] || continue
+        awk -v f="${f##*/}" '/^[a-z_0-9]+\(\) *\{/ { fn = $1 } /^}/ { fn = "" }
+            /--sweep([ )"]|$)/ && !/^ *#/ { print f ":" (fn == "" ? "top" : fn) }' "$f"
+    done | sort -u | tr '\n' ' '
+}
+is "only the s* courses of sweep-record.sh put --sweep on a serve" "$(sweep_users)" "sweep-record.sh:rec_srestart() "
+is "record() gives no course --sweep" \
+    "$(sed -n '/^record() {$/,/^}$/p' "$SCRIPT" | grep -c -e '--sweep')" 0
+is "srestart: the proxy before the create, and nothing else from record()" \
+    "$(grep -cx '        srestart) PRE_CREATE=sweep_proxy_start ;;' "$SCRIPT")" 1
+bd=$(sed -n '/^begin_daemon() {$/,/^}$/p' "$SCRIPT")
+is "begin_daemon: the bucket, the course's PRE_CREATE, then the create with DAEMON_ENDPOINT where set" \
+    "$(grep -oE '^        nodeb bucket|^        \[ -z "\$\{PRE_CREATE:-\}" \] \|\| "\$PRE_CREATE"$|--endpoint "\$\{DAEMON_ENDPOINT:-\$S3_ENDPOINT\}"|"\$SKYZFSD" create' <<< "$bd" | sed 's/^ *//' | tr '\n' '|')" \
+    'nodeb bucket|[ -z "${PRE_CREATE:-}" ] || "$PRE_CREATE"|--endpoint "${DAEMON_ENDPOINT:-$S3_ENDPOINT}"|"$SKYZFSD" create|'
+is "srestart: load, export, rest, instance 1 stopped, instance 2 with --sweep, the tries, head, instance 2 stopped, detached, the proxy stopped, the store at rest" \
+    "$(sed -n '/^rec_srestart() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (create_pool|    load 1|    drain "load-\$k-drain.txt"|export_pool|end_row|watcher_stop|sw_stop [12]|sw_now > "\$RDIR/serve2-begin-ns.txt"|SERVE_ARGS=\(--sweep --sweep-first-s 86400\)|serve_start 2|    sw_quiet_wait|    sw_sweep "\$k" \|\| break|nbrow row-after-sweep.txt|timeout 60 "\$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|sw_at_rest)' \
+        | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "create_pool load drain export_pool end_row watcher_stop sw_stop sw_now SERVE_ARGS=(--sweep serve_start sw_quiet_wait sw_sweep nbrow sw_stop timeout DAEMON_GONE=1 sweep_proxy_stop sw_at_rest "
+is "srestart: at most three tries of the quiet premise's wait and a forced sweep, 35 s each" \
+    "$(grep -cE '^SW_QUIET_S=35$|^SW_TRIES=3$' "$SWEEP")$(grep -c -e '"\$SKYZFSD" sweep --dir "\$VOL" --run-dir "\$RUN" --force' "$SWEEP")" 21
+is "sw_at_rest: objects, fsck --exact, fsck, the reader rows, head, the plant, fsck --exact again" \
+    "$(sed -n '/^sw_at_rest() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (nodeb [a-z]+|sw_fsck [a-z-]+( --exact)?|nbrow|sw_plant)' | sed 's/^ *//' | tr '\n' '|')" \
+    'nodeb objects|sw_fsck fsck-exact --exact|sw_fsck fsck|nodeb rows|nbrow|sw_plant|sw_fsck fsck-exact-planted --exact|'
+is "sw_plant: straight to MinIO, the keys from a config on a pipe, not the command line" \
+    "$(sed -n '/^sw_plant() {$/,/^}$/p' "$SWEEP" | grep -cE '\-K <\(printf .user = |"\$\{S3_ENDPOINT%/\}/\$S3_BUCKET/\$key"')" 2
+fn=$(sed -n '/^sw_ended() {$/,/^}$/p' "$SWEEP")
+is "sw_ended is in sweep-record.sh" "$([ -n "$fn" ] && echo yes)" yes
+# shellcheck disable=SC2034  # RDIR is sw_ended's, run through eval
+sw_ended_of() { (
+    RDIR=$T; printf '%b' "$1" > "$T/st"
+    eval "$fn"; sw_ended st
+); }
+is "sw_ended: the four ended counts summed, not sweeps begun" \
+    "$(sw_ended_of 'sweeps 9\nsweeps_done 2\nsweeps_given_up 1\nsweeps_refused 0\nsweeps_failed 4\nsweeps_given_up_in_a_row 7\n')" 7
+is "sw_ended: nothing where a count is missing" \
+    "$(sw_ended_of 'sweeps 9\nsweeps_done 2\nsweeps_given_up 1\nsweeps_refused 0\n')" ""
 rm -rf "$T"
 fn=$(sed -n '/^rec_takeover() {$/,/^}$/p' "$SCRIPT")
 is "takeover: writer stopped, waited, synced and quiet before the kill" \

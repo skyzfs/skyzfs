@@ -8,6 +8,9 @@ repository.workspace = true
 
 [dependencies]
 skynbd-types = { workspace = true }
+# The encryption's errors (`FormatError::Crypt`) and, from M4.5d's later
+# steps, its sealed objects and key slots (the formats plan's Q1).
+skyzfs-crypt = { workspace = true }
 serde = { workspace = true }
 postcard = { workspace = true }
 blake3 = { workspace = true }
@@ -15,4 +18,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The tests' stand-in KDF (SHA-512, as `skyzfs-crypt`'s own tests have it).
+ring = { workspace = true }
 ulid = { workspace = true }

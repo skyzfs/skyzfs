@@ -845,6 +845,10 @@ impl Leasing {
 
 #[async_trait::async_trait]
 impl RefStore for Leasing {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.refs.expectation()
+    }
+
     async fn get(&self, vol: VolumeId, name: &str) -> skynbd_refs::Result<Option<RefValue>> {
         self.refs.get(vol, name).await
     }

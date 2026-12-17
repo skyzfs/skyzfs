@@ -37,12 +37,25 @@ on:
       - tests/kernel/logwrites.py
       - tests/kernel/replay_check.py
       - tests/lib/**
+      # What skyzfs-nodeb is built from (cargo tree -e normal);
+      # tests/kernel/test_rig_paths.py holds the list to it.
       - bins/skyzfs-nodeb/**
+      - crates/skyzfs-upload/**
+      - crates/skyzfs-control/**
+      - crates/skyzfs-local/**
+      - crates/skyzfs-blk/**
+      - crates/skyzfs-uberblock/**
+      - crates/skyzfs-mapped/**
       - crates/skynbd-engine/**
       - crates/skynbd-refs/**
       - crates/skynbd-store/**
+      - crates/skynbd-tree/**
+      - crates/skynbd-types/**
       - crates/skynbd-format/**
+      - crates/skyzfs-crypt/**
       - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
       - .github/workflows/skyzfs-nodeb-rig.yml
   push:
     branches: ['skyzfs-testing*']

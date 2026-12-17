@@ -717,3 +717,40 @@ fn debug_shows_no_secret() {
     assert_eq!(format!("{:?}", pass(OPERATOR)), "Passphrase(..)");
     assert_eq!(format!("{:?}", fx.key.vk), "VolumeKey(..)");
 }
+
+/// An empty passphrase makes no slot, at any position and for any
+/// parameters, and the KDF never runs (M4.5d, P-F10).
+pub(super) fn check_empty_passphrase_makes_no_slot() -> Result<(), String> {
+    let key = key();
+    let kdf = Counting::default();
+    for n in 0..SLOT_POSITIONS as u8 {
+        for params in [SlotParams::DEFAULT, SlotParams::GENERATED] {
+            let got = make_passphrase_slot(&kdf, &pass(b""), &key, at(n), params);
+            ensure(matches!(got, Err(CryptError::EmptyPassphrase)), || {
+                format!("position {n}, {params:?}: {got:?}")
+            })?;
+        }
+    }
+    ensure(kdf.runs.get() == 0, || {
+        format!("{} KDF runs for an empty passphrase", kdf.runs.get())
+    })
+}
+
+#[test]
+fn an_empty_passphrase_makes_no_slot() {
+    check_empty_passphrase_makes_no_slot().expect("an empty passphrase makes no slot");
+}
+
+/// The empty check comes before the bounds check: an empty passphrase
+/// with parameters out of bounds is `EmptyPassphrase`, not `Params`.
+#[test]
+fn the_empty_check_comes_before_the_bounds_check() {
+    let kdf = Counting::default();
+    let params = SlotParams {
+        m_kib: 1,
+        ..SlotParams::GENERATED
+    };
+    let got = make_passphrase_slot(&kdf, &pass(b""), &key(), at(0), params);
+    assert!(matches!(got, Err(CryptError::EmptyPassphrase)), "{got:?}");
+    assert_eq!(kdf.runs.get(), 0);
+}

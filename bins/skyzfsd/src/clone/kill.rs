@@ -161,6 +161,11 @@ impl<R> StepRefs<R> {
 
 #[async_trait::async_trait]
 impl<R: RefStore> RefStore for StepRefs<R> {
+    /// The inner store's (the engine plan's §1.7): a wrapper forwards it.
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.inner.expectation()
+    }
+
     async fn get(&self, vol: VolumeId, name: &str) -> Result<Option<RefValue>> {
         self.inner.get(vol, name).await
     }

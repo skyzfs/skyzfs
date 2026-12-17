@@ -393,15 +393,30 @@ class Main(unittest.TestCase):
         self.assertEqual(rc, 2)
 
     def test_a_control_that_differs_from_its_table(self):
-        """life judged as rewind: the rule txg-alone gives life's own cuts
-        (same), where the table says rewind's must be caught. A control
-        that differs from its table, in either direction, fails the check
-        (the review of #99, its next look)."""
+        """life judged as multihost: the rule count-repeats gives life's own
+        cuts (same), where the table says multihost's must be caught. A
+        control that differs from its table, in either direction, fails the
+        check (the review of #99, its next look). This test judged life as
+        rewind with txg-alone until ctl_txg-alone stated its premise
+        (repeated_groups), which life does not meet."""
+        rc, lines = recording(as_name='multihost')
+        self.assertEqual(lines['cuts'][0], 'PASS', lines['cuts'])
+        self.assertEqual(lines['ctl_count-repeats'][0], 'SAME', lines['ctl_count-repeats'])
+        self.assertIn('DIFFERS', lines['ctl_count-repeats'][1])
+        self.assertEqual(rc, 1)
+
+    def test_txg_alone_without_its_premise(self):
+        """life judged as rewind: no cut of life's is on a group an earlier
+        uberblock write carried, so txg-alone cannot differ from the
+        design's rule there: INFO "premise not met", and the check ends 0
+        (#320's run 49923936101, rewind on ubuntu-26.04). Where the premise
+        is met, SAME still differs (test_cut_daemon_check.TxgAlonePremise)."""
         rc, lines = recording(as_name='rewind')
         self.assertEqual(lines['cuts'][0], 'PASS', lines['cuts'])
-        self.assertEqual(lines['ctl_txg-alone'][0], 'SAME', lines['ctl_txg-alone'])
-        self.assertIn('DIFFERS', lines['ctl_txg-alone'][1])
-        self.assertEqual(rc, 1)
+        self.assertEqual(lines['ctl_txg-alone'][0], 'INFO', lines['ctl_txg-alone'])
+        self.assertIn('premise not met', lines['ctl_txg-alone'][1])
+        self.assertNotIn('DIFFERS', lines['ctl_txg-alone'][1])
+        self.assertEqual(rc, 0, {k: v for k, v in lines.items() if 'DIFFERS' in v[1] or v[0] in ('FAIL', 'ERROR')})
 
     def test_the_second_stage(self):
         """The holder's files make main judge the held cuts; a block held

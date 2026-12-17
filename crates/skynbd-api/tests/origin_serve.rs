@@ -69,6 +69,10 @@ impl FlakyRefs {
 
 #[async_trait::async_trait]
 impl RefStore for FlakyRefs {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.inner.expectation()
+    }
+
     async fn get(&self, vol: VolumeId, name: &str) -> skynbd_refs::Result<Option<RefValue>> {
         self.inner.get(vol, name).await
     }

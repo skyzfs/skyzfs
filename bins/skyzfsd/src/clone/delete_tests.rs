@@ -870,6 +870,10 @@ impl<R: RefStore> Meddle<R> {
 
 #[async_trait::async_trait]
 impl<R: RefStore> RefStore for Meddle<R> {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.inner.expectation()
+    }
+
     async fn get(
         &self,
         vol: skynbd_types::VolumeId,

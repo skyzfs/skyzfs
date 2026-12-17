@@ -17,8 +17,8 @@
 use skynbd_types::{CommitHash, VolumeId};
 
 use crate::{
-    CasOutcome, Lease, LeaseOutcome, RefEvent, RefOp, RefStore, RefValue, RenewOutcome, Result,
-    TxnOutcome,
+    CasOutcome, Lease, LeaseOutcome, RefEvent, RefExpectation, RefOp, RefStore, RefValue,
+    RenewOutcome, Result, TxnOutcome,
 };
 
 pub struct ActingRefStore<R> {
@@ -47,6 +47,10 @@ impl<R> ActingRefStore<R> {
 
 #[async_trait::async_trait]
 impl<R: RefStore> RefStore for ActingRefStore<R> {
+    fn expectation(&self) -> RefExpectation {
+        self.inner.expectation()
+    }
+
     async fn get(&self, vol: VolumeId, name: &str) -> Result<Option<RefValue>> {
         self.inner.get(vol, name).await
     }

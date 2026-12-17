@@ -553,6 +553,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RefStore for Racing {
+        fn expectation(&self) -> skynbd_refs::RefExpectation {
+            self.inner.expectation()
+        }
+
         async fn get(
             &self,
             vol: VolumeId,

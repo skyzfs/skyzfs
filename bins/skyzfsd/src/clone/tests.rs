@@ -759,6 +759,10 @@ struct Headless {
 
 #[async_trait::async_trait]
 impl RefStore for Headless {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.inner.expectation()
+    }
+
     async fn get(
         &self,
         vol: VolumeId,
@@ -1229,6 +1233,10 @@ impl AfterPin {
 
 #[async_trait::async_trait]
 impl RefStore for AfterPin {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.inner.expectation()
+    }
+
     async fn get(
         &self,
         vol: VolumeId,
