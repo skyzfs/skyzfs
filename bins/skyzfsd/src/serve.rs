@@ -3271,6 +3271,41 @@ mod tests {
         assert_eq!(on.params.limit, Duration::from_secs(7));
     }
 
+    /// M4.4 test tooling: each `--plant sweep-NAME` sets its one bit in
+    /// the sweeps the uploader is handed, and no other; with none, none is
+    /// set; with every one, every bit.
+    /// Mutants: a plant's bit not set; set in the other set of bits; a
+    /// bit set with no plant.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn each_plant_of_the_sweep_sets_its_one_bit() {
+        use crate::cli::{SweepBit, SweepPlant};
+        let keep = tempfile::tempdir().expect("a directory");
+        let bits = |extra: &str| {
+            let sweeps =
+                sweeps_of(&serving(keep.path(), &format!("--sweep {extra}"))).expect("sweeps");
+            (sweeps.plants.0, sweeps.params.plants.0)
+        };
+        assert_eq!(bits(""), (0, 0));
+        let mut all = (0, 0);
+        let mut every = String::new();
+        for plant in SweepPlant::ALL {
+            let want = match plant.bit() {
+                SweepBit::Uploader(b) => (b, 0),
+                SweepBit::Engine(b) => (0, b),
+            };
+            assert_ne!(want, (0, 0), "{plant:?}");
+            assert_eq!(
+                bits(&format!("--plant {}", plant.name())),
+                want,
+                "{plant:?}"
+            );
+            all = (all.0 | want.0, all.1 | want.1);
+            every.push_str(&format!(" --plant {}", plant.name()));
+        }
+        assert_eq!(bits(&every), all);
+    }
+
     /// The place is the file `remote` in the volume's directory (M2.4c):
     /// with none, nothing is uploaded and the options of a lease are
     /// refused; a file that cannot be read refuses the serve, naming it;

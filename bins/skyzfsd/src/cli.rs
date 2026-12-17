@@ -222,6 +222,11 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--plant no-rewind-start-check]... [--kill-at-freeze mark]
                  (discard tracking's, M4.2: on a complete volume that holds cuts)
                  [--kill-at-sweep manifest:N|commit:N|node:N|seg:N] (M4.4)
+                 [--plant sweep-parent-not-rooted|sweep-pins-not-rooted]...
+                 [--plant sweep-reader-not-rooted|sweep-reader-never-expires]...
+                 [--plant sweep-bottom-up|sweep-lost-ignored|sweep-unsure-ignored]...
+                 [--plant sweep-basepin-not-rooted|sweep-known-not-rooted]...
+                 [--plant sweep-ready-not-rooted|sweep-per-round]... (with --sweep, M4.4)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]
                  (with --discard-local)
   skyzfsd rebase ... [--kill-at-rebase record|begun|fetch:N|firm|batch:N|copies|token]
@@ -1229,6 +1234,10 @@ pub struct Hooks {
     pub kill_at_freeze: bool,
     /// `--kill-at-sweep PREFIX:N` (M4.4).
     pub kill_at_sweep: Option<KillAtSweep>,
+    /// The rules of the sweep broken on purpose (M4.4 test tooling,
+    /// `crate::serve`'s `sweeps_of`): each `--plant sweep-NAME` given, in
+    /// the order given, each once; only with `--sweep`. Empty with none.
+    pub sweep_plants: Vec<SweepPlant>,
 }
 
 /// How the uploader sweeps the volume's objects (M4.4,
@@ -1268,6 +1277,97 @@ pub struct KillAtSweep {
     pub phase: skynbd_engine::sweep::Phase,
     /// The DELETE's count in it, from 1, over the serve.
     pub n: u64,
+}
+
+/// `--plant sweep-NAME` (M4.4 test tooling, D1 of
+/// `docs/skyzfs-sweep-courses-plan.md`): a rule of the sweep broken on
+/// purpose, so that a course of the sweep rig shows its check catches it.
+/// Each sets one plant bit of the uploader's sweeps
+/// (`skyzfs_upload::gc::GcPlants`, which the root policy, the publishes'
+/// own roots, the lease's gate and the uploader read) or of the engine's
+/// sweep (`skynbd_engine::sweep::Plants`), and nothing else. Taken only
+/// with `--sweep`: without it no sweep runs, and the plant would change
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepPlant {
+    /// `sweep-parent-not-rooted`: head's parent is no root
+    /// (`Plants::PARENT_NOT_ROOTED`).
+    ParentNotRooted,
+    /// `sweep-pins-not-rooted`: a clone pin row's commit is no root
+    /// (`GcPlants::PINS_NOT_ROOTED`).
+    PinsNotRooted,
+    /// `sweep-reader-not-rooted`: no reader pin row's commits are roots,
+    /// expired or not (`GcPlants::READER_NOT_ROOTED`).
+    ReaderNotRooted,
+    /// `sweep-reader-never-expires`: an expired reader pin row keeps its
+    /// commits and is never removed (`GcPlants::READER_NEVER_EXPIRES`).
+    ReaderNeverExpires,
+    /// `sweep-bottom-up`: the DELETEs go `seg/` first and manifests last
+    /// (`Plants::BOTTOM_UP`).
+    BottomUp,
+    /// `sweep-lost-ignored`: the gate lets a sweep begin and send
+    /// DELETEs with the lease lost (`GcPlants::LOST_IGNORED`).
+    LostIgnored,
+    /// `sweep-unsure-ignored`: the gate counts the lease's time left
+    /// while a renewal has failed (`GcPlants::UNSURE_IGNORED`).
+    UnsureIgnored,
+    /// `sweep-basepin-not-rooted`: no base pin row's commit is a root,
+    /// nor the base this daemon's own fetcher reads
+    /// (`GcPlants::BASEPIN_NOT_ROOTED`).
+    BasepinNotRooted,
+    /// `sweep-known-not-rooted`: the publishes' known window is no root
+    /// (`GcPlants::KNOWN_NOT_ROOTED`).
+    KnownNotRooted,
+    /// `sweep-ready-not-rooted`: a `Ready` or `Recheck` publish's commit
+    /// is no root (`GcPlants::READY_NOT_ROOTED`).
+    ReadyNotRooted,
+    /// `sweep-per-round`: a sweep is asked after every retire round,
+    /// whatever the cadence (`GcPlants::SWEEP_PER_ROUND`).
+    PerRound,
+}
+
+/// Where a [`SweepPlant`] sets its bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepBit {
+    /// A bit of the uploader's `skyzfs_upload::gc::GcPlants`
+    /// (`Sweeps::plants`).
+    Uploader(u32),
+    /// A bit of the engine's `skynbd_engine::sweep::Plants`
+    /// (`Sweeps::params.plants`).
+    Engine(u32),
+}
+
+impl SweepPlant {
+    /// Every sweep plant, in the order of the usage.
+    pub const ALL: [SweepPlant; 11] = [
+        SweepPlant::ParentNotRooted,
+        SweepPlant::PinsNotRooted,
+        SweepPlant::ReaderNotRooted,
+        SweepPlant::ReaderNeverExpires,
+        SweepPlant::BottomUp,
+        SweepPlant::LostIgnored,
+        SweepPlant::UnsureIgnored,
+        SweepPlant::BasepinNotRooted,
+        SweepPlant::KnownNotRooted,
+        SweepPlant::ReadyNotRooted,
+        SweepPlant::PerRound,
+    ];
+
+    /// The plant's name, as `--plant` takes it.
+    pub fn name(self) -> &'static str {
+        "sweep-"
+    }
+
+    /// The plant `--plant NAME` names, if NAME is a sweep's.
+    pub fn named(text: &str) -> Option<Self> {
+        let _ = text;
+        None
+    }
+
+    /// The one bit the plant sets.
+    pub fn bit(self) -> SweepBit {
+        SweepBit::Uploader(0)
+    }
 }
 
 /// `--hold-read-in-store SECONDS:OFFSET`: the first read that covers
@@ -2577,6 +2677,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                     plants: plants(&given)?,
                     kill_at_promote: kill_at_promote(&given)?,
                     kill_at_freeze: kill_at_freeze(&given)?,
+                    sweep_plants: Vec::new(),
                     kill_at_sweep: match given.get("--kill-at-sweep") {
                         Some(_) if !sweep.on => {
                             return Err(UsageError::Value(
