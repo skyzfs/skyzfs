@@ -13,7 +13,11 @@
 #             exported and the uploader comes to rest (end_row), and
 #             instance 1 ends on SIGTERM. Instance 2 serves the volume
 #             with --sweep and --sweep-first-s 86400 (no sweep runs but
-#             the ones asked, so the forced one is its first) and nothing
+#             the ones asked, so the forced one is its first; a departure
+#             from the plan's §2 setup line, which says 1: with 1 the
+#             cadence's own first sweep would run about 1 s after the
+#             lease is held, outside the quiet premise and before the
+#             judged sweep, and S0 asks about the forced one) and nothing
 #             writes to the device. After 35 s with no PUT but of refs
 #             (E1), a forced sweep; then node B's listing (E2) must show
 #             every key but refs older than the sweep's reference less

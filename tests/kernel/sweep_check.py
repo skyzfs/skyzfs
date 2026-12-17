@@ -241,7 +241,14 @@ def quiet_after(objects, reference_ms, refs_key):
 
 
 def window(e1, serve2, ask):
-    """-> the second instance's commits before the ask, where more than WINDOW_MAX."""
+    """-> the second instance's commits before the ask, where more than WINDOW_MAX.
+
+    E1 shows only the commits the instance PUT. A held cut that its start
+    check finds committed already (`driver.rs`, `upload_found_committed`)
+    enters the known window too, with no PUT. In this course none can be
+    held: instance 1 is stopped by SIGTERM after a drain to `cuts_held 0`
+    (end_row), and nothing writes to the device after.
+    """
     c = commits(e1, serve2, ask)
     if len(c) <= WINDOW_MAX:
         return []
