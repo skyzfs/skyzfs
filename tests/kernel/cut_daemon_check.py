@@ -1145,8 +1145,13 @@ def unstored_at_kill(instances, acked=frozenset()):
     return out, notes
 
 
-def unstored_detail(notes):
-    """unstored_at_kill's notes -> the line obs_unstored_at_kill's detail."""
+def unstored_detail(notes, name=''):
+    """unstored_at_kill's notes, the recording's name -> the line
+    obs_unstored_at_kill's detail. takeover's count is 0 by construction
+    (the review of #317): its take-over kill waits for the writer to stop,
+    a sync and a quiet pool (cut-record.sh, pool_quiet), and its second
+    kill comes under zfs_nocacheflush (noflush), so no flush is in flight
+    at either; the line says so there, where it shows nothing."""
     # Most flushes carry no cut, and every flush writes its barrier and
     # then syncs: a kill on a barrier line says a cut was not stored only
     # where the flush carried one (the review of #115, F1).
@@ -1163,7 +1168,10 @@ def unstored_detail(notes):
                       'applied (the next instance applied it again)'
                       if n['shape'] == 'M' else
                       f"; line {n['line']}: pid {n['pid']}'s cut {n['number']} (group {n['group']}), cut again "
-                      'by the next instance: no cut' for n in notes))
+                      'by the next instance: no cut' for n in notes)
+            + ('; 0 by construction in takeover: its take-over kill comes after the writer stopped, a sync and a '
+               'quiet pool, and its second kill under zfs_nocacheflush, so no flush is in flight at either'
+               if name == 'takeover' else ''))
 
 
 def cut_line_missing(dcuts, ref, records):
@@ -1527,28 +1535,60 @@ def bound_lines(put, rdir, name, rc, errored):
     return (rc if ok else 1), errored
 
 
+TAKE_OVER_NONE = ('no cut was written by a later instance than the one that counted it with a block from an '
+                  "earlier instance's copy: the recording is there to show copies surviving a start")
+
+
 def start_rule_at_take_over(rdir):
-    """takeover's take-over (the second start): the words for a start that
-    fired M4.2's start rule and abandoned the held cuts, read from its
-    status once it was ready (status-start-2.txt), or ''. After a kill
-    between an applied uberblock and its flush the start abandons every
-    held cut and makes the next cut whole (docs/skyzfs-m4-discard-plan.md,
-    "A rewind makes the next cut whole": "It also fires at ordinary
-    stops"), so no cut is held across it: held_across_start's precondition
-    is not reached, which is the rig's error, not a verdict. The
-    recording syncs the pool and waits for it to be quiet before the kill
-    so that this does not happen; these words say it did."""
-    path = os.path.join(rdir, 'status-start-2.txt')
-    if not os.path.exists(path):
+    """takeover's take-over (the second start) -> held_across_start's words
+    when no cut was held across it, read from the status at that start
+    (status-start-2.txt), or '' without one. After a kill between an
+    applied uberblock and its flush the start abandons every held cut and
+    makes the next cut whole (docs/skyzfs-m4-discard-plan.md, "A rewind
+    makes the next cut whole": "It also fires at ordinary stops"), so no
+    cut is held across it: held_across_start's precondition is not
+    reached, which is the rig's error, not a verdict. The recording syncs
+    the pool and waits for it to be quiet before the kill so that this
+    does not happen; these words say it did.
+
+    discard_start_whole is that start's own (0 or 1), but cuts_abandoned
+    counts since the state began, across starts (status.rs). It says the
+    take-over abandoned a cut only where it rose from the rig's look just
+    before the kill (status-take-over-before.txt), and that no cut could be
+    held across it only where none is held at start 2 (a rise with a cut
+    still held is a partial abandonment); otherwise the words give the
+    counters and infer no cause (Codex on #320)."""
+    if not os.path.exists(os.path.join(rdir, 'status-start-2.txt')):
         return ''
     st = read_status(read_file(rdir, 'status-start-2.txt'))
     fired, ab = st.get('discard_start_whole', ''), st.get('cuts_abandoned', '')
-    if not ((fired.isdigit() and int(fired) >= 1) or (ab.isdigit() and int(ab) >= 1)):
-        return ''
-    return (f'precondition not reached: the start rule (M4.2, discard_start_whole {fired or "not said"}) '
-            f'abandoned the held cuts at the take-over (status-start-2.txt: cuts_held {st.get("cuts_held")!r}, '
-            f'cuts_abandoned {ab or "not said"}), so no cut could be held across it; the recording is there to '
-            'show copies surviving a start')
+    counters = (f'status-start-2.txt: cuts_held {st.get("cuts_held")!r}, cuts_abandoned {ab or "not said"}, '
+                f'discard_start_whole {fired or "not said"}')
+    tail = f' ({counters}), so no cut could be held across it; the recording is there to show copies surviving a start'
+    if fired.isdigit() and int(fired) >= 1:
+        return (f'precondition not reached: the start rule (M4.2, discard_start_whole {fired}) abandoned the held '
+                'cuts at the take-over' + tail)
+    if os.path.exists(os.path.join(rdir, 'status-take-over-before.txt')):
+        was = read_status(read_file(rdir, 'status-take-over-before.txt')).get('cuts_abandoned', '')
+        if was.isdigit() and ab.isdigit() and int(ab) > int(was):
+            held = st.get('cuts_held', '')
+            if held == '0':
+                return (f'precondition not reached: cuts were abandoned at the take-over (cuts_abandoned {was} '
+                        f"before the kill, {ab} at start 2) with the start rule's own counter at {fired or 'not said'} "
+                        '(discard_start_whole), and none is held at start 2' + tail)
+            # A rise with a cut still held is a partial abandonment: the
+            # bound can drop the oldest held cut and pass its map on
+            # (state.rs::abandon), so a cut may have been held across the
+            # take-over (Codex on #320).
+            return (f'{TAKE_OVER_NONE} ({counters}; cuts_abandoned rose from {was} before the kill to {ab} at start 2 '
+                    f"({int(ab) - int(was)} abandoned at the take-over, the start rule's own counter at "
+                    f'{fired or "not said"}) and cuts_held is {held or "not said"} there: a cut may have been held '
+                    "across it, and none was written with a block from an earlier instance's copy)")
+        seen = f'cuts_abandoned {was or "not said"} before the kill'
+    else:
+        seen = 'no status before the kill to compare with'
+    return (f'{TAKE_OVER_NONE} ({counters}; {seen}: no cause inferred, since cuts_abandoned counts since the state '
+            'began)')
 
 
 def held_lines(put, rdir, instances, records, dcuts, status, dev, name='', begun=None):
@@ -1680,9 +1720,7 @@ def held_lines(put, rdir, instances, records, dcuts, status, dev, name='', begun
             f"the write-zeroes: {', '.join(f'cut {n} ({z} blocks)' for n, z in held_over)}")
     if name == 'takeover':
         across = [x for x in held_across_start(records, dcuts, written, blocks) if x[3]]
-        none = (start_rule_at_take_over(rdir) or 'no cut was written by a later instance than the one that '
-                "counted it with a block from an earlier instance's copy: the recording is there to show copies "
-                'surviving a start')
+        none = start_rule_at_take_over(rdir) or TAKE_OVER_NONE
         put('held_across_start', 'INFO' if across else 'ERROR', '; '.join(
             f'cut {n}, counted by instance {c} and written by instance {w}: {b} blocks from copies instance {c} '
             'made' for n, c, w, b in across) if across else none)
@@ -2296,7 +2334,7 @@ def main():
         with open(marks_path) as f:
             marks = read_marks(f.read())
         instances, unstored = unstored_at_kill(instances, acked)
-        put('obs_unstored_at_kill', 'INFO', unstored_detail(unstored))
+        put('obs_unstored_at_kill', 'INFO', unstored_detail(unstored, name))
         records, dcuts = records_of(log_lines(instances, kinds, acked), marks)
         starts = epochs(dcuts, records)
         begun = [True] + [r['begun'] for r in records if 'instance' in r['flags']]
