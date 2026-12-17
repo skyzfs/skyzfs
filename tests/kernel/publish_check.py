@@ -6,7 +6,8 @@ Usage: publish_check.py NAME DIR LOG BASE DEV_BYTES [LOG_DEVICE_IMAGE]
 
 Called by tests/kernel/cut-record.sh as its CUT_CHECK after each of the
 publish courses (pplain, prewind, prewindf, prewindc, pkill, pkillman,
-pkillpub, pchannel, passist, pretire, pkillret), recorded through the
+pkillpub, pchannel, passist, ptrim, ptrimnw, ptrimkd, pretire,
+pkillret), recorded through the
 daemon with its uploads (CUT_UPLOAD=1). LOG is the daemon's request log;
 BASE is `-`. Environment: as nodeb_check.py's
 (SKZ_NODEB, SKZ_S3_ENDPOINT, SKZ_S3_BUCKET and the keys). The volume in
@@ -33,6 +34,11 @@ What the course left in DIR:
   B's `row` and the daemon's status at the course's premise;
 - rewind-top.txt (prewind): the group of the daemon's newest cut before
   the rewind, from `cuts` (the abandoned history's top);
+- marks.tsv (ptrim, ptrimnw, ptrimkd): the rig's marks on the request
+  log's clock; PHASE-txg, PHASE-top.txt, PHASE-status.txt,
+  PHASE-after-status.txt, a-holed-row.txt, b-down-status.txt and
+  b-rewound-status.txt (cut-record.sh's ptrim_* say when each is read);
+  serve.log, which names a plant;
 - rewind-f.txt (prewindf): what was zeroed of the newest group's root
   block, and `imported with -F` or `-FX` (on the daemon -F alone is
   refused: the labels' config is of the damaged group);
@@ -106,6 +112,33 @@ torn or whole, is a verdict and not the rig's error. The request log's
 none for k1. Each line must name the commit asked (` commit=H`, since
 M2.7b-2) and, after `refused other`, the one snap/T named (` found=H2`);
 a line that names no commit, a daemon's from before M2.7b-2, is wrong.
+
+A trim, then `zpool import -T` back to a group before it (ptrim, M4.T0;
+docs/skyzfs-m4-discard-plan.md, "A rewind makes the next cut whole"):
+the rewound pool may need blocks the trim discarded, whose content is
+still on the volume (a discard changes nothing in the store), so the
+first cut after the rewind must be whole and carry them. Phase a commits
+the trim's holes before the rewind (premise_q1_hole_committed: node B's
+row, read before the export, at or past the first cut after the trim);
+phase b holds the trim's discards through it, object storage down from
+before the trim through the import (premise_q2_held_through_the_rewind:
+`uploaded` the same in the three statuses, a cut held). The case's
+blocks (trim_case, premise_T_trimmed_blocks) are those the request log
+shows written while the phase's files were (marks PHASE-begin and
+PHASE-end, the `applied` lines' hashes), discarded whole before the
+rewind (PHASE-rewind) and not written or discarded again up to the
+published cut. For each name T published after a rewind: node B's
+stages with zdb first (pin_T_nodeb), the case's blocks as written in
+node B's image (pin_T_trimmed_as_written), a whole cut uploaded after
+the rewind (pin_T_whole_after_rewind, `uploaded_whole` in PHASE-status.txt
+and PHASE-after-status.txt), and snap/T's cut above the abandoned top
+(pin_T_above_top, PHASE-top.txt). Its controls, each a plant of
+`serve --plant` on its own setup and serve (premise_plant, serve.log):
+ptrimnw runs phase a with `rewind-not-whole` and ptrimkd phase b with
+`rewind-keeps-d`; their three lines are `ctl_PLANT_nodeb`, `_trimmed`
+and `_whole`, CAUGHT or SAME as TRIM_CONTROLS says, and a line that
+differs fails the run. No sweep runs: sweeps are opt-in (`serve
+--sweep`, #313).
 
 A publish waiting for its cut across a rewind import (prewindf: the
 newest group's root block zeroed, then `zpool import -F`, which on this
@@ -246,6 +279,7 @@ results.tsv gets the lines (KEY, VERDICT, DETAIL), which cut_summary.py
 prints. Exit 0: every line holds. Exit 1: a verdict. Exit 2: the rig's
 own error, which is also what any exception ends in.
 """
+import hashlib
 import os
 import re
 import shutil
@@ -260,7 +294,7 @@ import publish_agent  # noqa: E402
 from cut_check import RigError  # noqa: E402
 
 COURSES = ('pplain', 'prewind', 'prewindf', 'prewindc', 'pkill', 'pkillman', 'pkillpub', 'pchannel', 'passist',
-           'pretire', 'pkillret')
+           'ptrim', 'ptrimnw', 'ptrimkd', 'pretire', 'pkillret')
 
 # label -> the answers allowed, each a prefix of the answer line.
 EXPECTED = {
@@ -374,6 +408,16 @@ EXPECTED = {
         'k1-again': ('gone',),
         'k1-look': ('absent',),
     },
+    # A trim, then `zpool import -T` before it (M4.T0): past the abandoned
+    # top, each name is published by the present history. The controls
+    # publish as the daemon as built does: their plants change what the
+    # cuts hold, not the channel's answers.
+    'ptrim': {
+        'q1': ('done ',),                     # after phase a's rewind (the trim's holes committed)
+        'q2': ('done ',),                     # after phase b's (its discards held, the store down)
+    },
+    'ptrimnw': {'q1': ('done ',)},
+    'ptrimkd': {'q2': ('done ',)},
     'pchannel': {
         'nu': ('refused no-upload',),
         'version': ('refused version',),
@@ -396,6 +440,9 @@ PUBLISHED = {
     'pkillpub': {'p1': 'p1-look'},
     'pchannel': {},
     'passist': {'a1': 'a1'},
+    'ptrim': {'q1': 'q1', 'q2': 'q2'},
+    'ptrimnw': {'q1': 'q1'},
+    'ptrimkd': {'q2': 'q2'},
     'pretire': {'e2': 'e2'},                  # e1 is retired, and e2 kept
     'pkillret': {},
 }
@@ -442,6 +489,32 @@ RETIRES = {'pretire': [[('e1', 'refused other', 'e2', 'e1'), ('e1', 'retired', '
                          ('e1', 'gone', 'e1', None), ('e9', 'gone', 'e1', None),
                          ('e3', 'refused asked', 'e1', None)]],
            'pkillret': [[], [('k1', 'gone', 'k1', None)]]}
+
+# The trim courses (M4.T0; docs/skyzfs-m4-discard-plan.md, "A rewind
+# makes the next cut whole", and its item 4 under Rigs): each phase ->
+# the name published after its rewind. Phase a commits the trim's holes
+# before the rewind; phase b holds the trim's discards through it, with
+# object storage down.
+TRIM_PHASES = {'ptrim': {'a': 'q1', 'b': 'q2'}, 'ptrimnw': {'a': 'q1'}, 'ptrimkd': {'b': 'q2'}}
+# The controls, each a plant of `serve --plant` on its own setup and
+# serve: course -> the plant, and for each of the three trim lines
+# whether the plant must fail it (CAUGHT) or leave it as on the daemon as
+# built (SAME). A line that differs from this, either way, fails the run.
+TRIM_CONTROLS = {
+    # The discards cleared and nothing marked whole: the cuts after the
+    # rewind are deltas over the chain that holds the trim's holes, and
+    # no whole cut follows.
+    'ptrimnw': ('rewind-not-whole', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'CAUGHT'}),
+    # The held cuts abandoned and the whole mark made, the discards kept:
+    # the whole cut holds the trim's blocks as holes.
+    'ptrimkd': ('rewind-keeps-d', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'SAME'}),
+}
+# Where node B must catch a trim control: blocks of the pool read as
+# zeros, as nodeb_check's control `hole`.
+TRIM_CAUGHT_AT = ('import', 'mount', 'files', 'copies')
+# serve.log's line for each plant (bins/skyzfsd/src/serve.rs).
+PLANTED = re.compile(r'^skyzfsd: test hook --plant (\S+): planted, the store breaks this rule on purpose$', re.M)
+ZERO_BLOCK = hashlib.sha256(bytes(4096)).digest()[:8].hex()
 
 
 def flat(text):
@@ -1059,6 +1132,295 @@ def assist_pace(rows, cuts, before, after, flow_s, txgs):
     }
 
 
+def trim_case(records, dcuts, phase, number):
+    """A trim course's phase, from the request log's records and cuts
+    (cut_daemon_check.records_of, with the rig's marks) -> (blocks,
+    trims, cut).
+
+    blocks: {block: hash} of the blocks written while PHASE's files were
+    (between the marks PHASE-begin and PHASE-end; the hash, the first 8
+    bytes of SHA-256, as the last `applied` write there left the block),
+    discarded whole after PHASE-end and before PHASE-rewind, and neither
+    written nor discarded again from PHASE-end, those discards apart, up
+    to the instant of cut NUMBER: the first cut of that number counted
+    after PHASE-rewind. A block no write there covered whole, a block of
+    zeros, and a write-zeroes are left out: zeros read alike as a hole.
+    These are what the rewound pool may need and the trim discarded:
+    the cut after the rewind must carry them as written (design §4.1: a
+    discard changes nothing in the store; M4.2's whole cut).
+    trims: {block: the index of its first discard after PHASE-end}: a
+    hole a cut after it took stays in the chain whatever discards the
+    block again (autotrim can discard a block twice).
+    cut: that cut (a record of records_of's cuts), or None where no cut
+    of that number was counted after the rewind; the blocks are then
+    read to the log's end."""
+    at = {}
+    for r in records:
+        if 'mark' in r['flags']:
+            at.setdefault(r['mark'], r['i'])
+    names = [f'{phase}-begin', f'{phase}-end', f'{phase}-rewind']
+    lack = [n for n in names if n not in at]
+    if lack:
+        raise RigError(f"no mark {', '.join(lack)} in marks.tsv")
+    begin, end, rewind = (at[n] for n in names)
+    if not begin < end < rewind:
+        raise RigError(f'the marks {", ".join(names)} are not in that order in the request log')
+    cut = next((c for c in dcuts if c['number'] == str(number) and c['prefix'] > rewind), None)
+    stop = cut['prefix'] if cut is not None else len(records) - 1
+    written, trims, later = {}, {}, set()
+    for r in records[begin:stop + 1]:
+        f = r['flags']
+        if (f and f not in (['discard'], ['trim'])) or not r['bytes']:
+            continue            # marks, receipts, barriers, an instance
+        lo, hi = r['offset'] // cut_daemon_check.BLOCK, (r['offset'] + r['bytes'] - 1) // cut_daemon_check.BLOCK
+        if f == ['trim']:
+            whole, part = cut_daemon_check.full_blocks(r['offset'], r['bytes'])
+            if end <= r['i'] < rewind:
+                for k in whole:
+                    trims.setdefault(k, r['i'])
+            elif r['i'] > rewind:
+                later.update(whole + part)
+            continue
+        # A write (no flag), or a write-zeroes (`discard`, records_of's).
+        if r['i'] < end:
+            hs = r.get('hashes') if not f else None
+            for k in range(lo, hi + 1):
+                written[k] = hs[k - lo] if hs else None
+        else:
+            later.update(range(lo, hi + 1))
+    blocks = {k: h for k, h in written.items() if h and h != ZERO_BLOCK and k in trims and k not in later}
+    return blocks, {k: trims[k] for k in blocks}, cut
+
+
+def image_hashes(path, blocks):
+    """{block: hash} of BLOCKS in the image at PATH (a block past its end
+    reads as zeros); None where there is no image."""
+    if not os.path.exists(path):
+        return None
+    out = {}
+    with open(path, 'rb') as f:
+        for k in sorted(blocks):
+            f.seek(k * cut_daemon_check.BLOCK)
+            b = f.read(cut_daemon_check.BLOCK)
+            out[k] = hashlib.sha256(b + bytes(cut_daemon_check.BLOCK - len(b))).digest()[:8].hex()
+    return out
+
+
+def judge_trimmed(want, got, cut):
+    """The case's blocks WANT ({block: hash}) against node B's image of
+    the snapshot GOT ({block: hash}, or None) -> [what is wrong]: each must
+    read as written, in the cut after the rewind (CUT, None where the
+    published cut was not counted after it)."""
+    if cut is None:
+        return ['the published cut was not counted after the rewind']
+    if got is None:
+        return ['node B fetched no image of the snapshot']
+    bad = [k for k in sorted(want) if got.get(k) != want[k]]
+    if not bad:
+        return []
+    zeros = sum(1 for k in bad if got.get(k) == ZERO_BLOCK)
+    k = bad[0]
+    return [f'{len(bad)} of {len(want)} blocks are not as written ({zeros} of them zeros, a hole); the first, '
+            f'block {k} (byte {k * cut_daemon_check.BLOCK}), reads {got.get(k)}, written {want[k]}']
+
+
+def hole_committed(dcuts, last, rewind_at, row):
+    """Phase a's premise: the trim's holes committed before the rewind.
+    ROW, the cut (state, number, group) node B's row named before the
+    export (a-holed-row.txt), must be at or after the first cut counted
+    after LAST, the latest of the case's blocks' first discards (so that
+    every block's hole is in a cut committed), and that cut must have
+    been counted before the rewind (the record REWIND_AT) -> [what does
+    not hold]."""
+    first = next((c for c in dcuts if c['prefix'] > last), None)
+    if first is None:
+        return ['no cut was counted after the trim']
+    if first['prefix'] > rewind_at:
+        return [f"the first cut after the trim, {first['number']}, was counted after the rewind"]
+    if row is None:
+        return ["node B's row named no cut before the export"]
+    if row[1] < int(first['number']):
+        return [f"node B's row named cut {row[1]} before the export, not the trim's cut {first['number']} or a "
+                'later one: its holes were not committed before the rewind']
+    return []
+
+
+def stall_held(down, export, rewound, down_at, first):
+    """Phase b's premise: the trim's discards never let go before the
+    rewind. Nothing was committed from the store's stop (the statuses'
+    `uploaded` at the stop DOWN, at the export EXPORT and after the import
+    REWOUND are one and the same), a cut was held at the export, and the
+    case's first discard (the record FIRST) came after the stop (the mark
+    b-down, the record DOWN_AT) -> [what does not hold]."""
+    bad = []
+    ups = [s.get('uploaded', '') for s in (down, export, rewound)]
+    if not all(u.isdigit() for u in ups) or len(set(ups)) != 1:
+        bad.append(f"uploaded at the stop, the export and the import: {', '.join(u or 'none' for u in ups)}, "
+                   'not one and the same')
+    held = export.get('cuts_held', '')
+    if not (held.isdigit() and int(held) > 0):
+        bad.append(f'cuts held at the export: {held or "none"}')
+    if down_at is None or first < down_at:
+        bad.append('a discard of the case before the store stopped')
+    return bad
+
+
+def judge_whole(before, after):
+    """`uploaded_whole` in the status before the rewind and once the name
+    was published -> [what is wrong]: a whole cut uploaded after the
+    rewind (M4.2: the first cut after a rewind is whole, and the cut that
+    takes its map is whole too)."""
+    b, a = before.get('uploaded_whole', ''), after.get('uploaded_whole', '')
+    if not (b.isdigit() and a.isdigit()):
+        raise RigError(f'uploaded_whole before the rewind {b or "none"}, after the publish {a or "none"}: '
+                       'the statuses cannot say')
+    return [] if int(a) > int(b) else [f'uploaded_whole {b} before the rewind and {a} once published: no whole cut '
+                                       'uploaded after the rewind']
+
+
+def nodeb_control(seen):
+    """Node B's stages on a trim control -> CAUGHT (at a stage of
+    TRIM_CAUGHT_AT), SAME (every stage passed), or CAUGHT_AT_<STAGE>
+    (elsewhere: the plant's catch is not the one the line pins)."""
+    st = seen.failed()
+    if st is None:
+        return 'SAME'
+    return 'CAUGHT' if st in TRIM_CAUGHT_AT else f'CAUGHT_AT_{st.upper()}'
+
+
+LABEL_TXG = re.compile(r'^\s*txg = (\d+)\s*$', re.M)
+
+
+def label_txgs(text):
+    """zdb -lu's output -> the group (`txg = N`, dump_uberblock) of each
+    uberblock it printed, in its order. zdb prints each valid uberblock
+    once, in the first label that holds it; the label's config has
+    `txg: N`, which is not an uberblock's."""
+    return [int(m) for m in LABEL_TXG.findall(text)]
+
+
+def landed_at(text, t):
+    """zdb -lu's output read after the export and before `import -T T`
+    -> what keeps the import from loading T itself, [] when nothing.
+    -T loads the best uberblock at or below T that the labels hold
+    (vdev_uberblock_load_done skips ub_txg > spa_load_max_txg) and says
+    so only in the debug log: with T's slot (T mod 32 at ashift 12)
+    overwritten by a later group, the pool imported is an older one."""
+    if not text.strip():
+        return ['zdb -lu read nothing before the import']
+    txgs = label_txgs(text)
+    if not txgs:
+        return [f'no uberblock in the labels before the import: {text.strip().splitlines()[-1]}']
+    if t not in txgs:
+        return [f'no uberblock of group {t} among the {len(txgs)} in the labels before the import (groups '
+                f'{min(txgs)} to {max(txgs)}): -T {t} loads the best one below it']
+    return []
+
+
+def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise):
+    """The trim courses' lines (M4.T0), through main's PUT, HOLDS and
+    PREMISE -> the exit their controls ask for (0, or 1 where a control
+    line differs from TRIM_CONTROLS). SEEN_OF: T -> (phase, node B's
+    Seen, the case's blocks, their discards, the cut after the rewind,
+    node B's image's hashes of the blocks, the row), for each T node B
+    read.
+
+    For each phase, on the daemon as built (pins), or as its plant's
+    control (`ctl_PLANT_*`, CAUGHT or SAME as TRIM_CONTROLS says):
+    - nodeb: node B's stages on snap/T, zdb first (every copy of every
+      block the pool reaches), then the import, the snapshot and its
+      files against the agent's manifest;
+    - trimmed: the case's blocks read in node B's image as written: the
+      cut after the rewind carries the trimmed blocks the rewound pool
+      may need (design §4.1, a discard changes no content in the store;
+      M4.2);
+    - whole: a whole cut uploaded after the rewind (`uploaded_whole`).
+    And, pins on both: snap/T's cut is of a group above the abandoned
+    history's top (pin_T_above_top; with pin_T_row and pin_T_cut,
+    nothing of the abandoned history is published).
+    The premises: the plant serve.log names (none on ptrim); `-T` loaded
+    T itself (imported_at_t: T's uberblock in zdb -lu's labels after the
+    export, PHASE-labels.txt; else a control would differ on an older
+    pool, exit 1 for the rig's fault); the case's blocks are there; phase a committed their holes before the rewind
+    (hole_committed), phase b held their discards through it (stall_held).
+    Lines first, then the premises, so that a premise that fails leaves
+    the lines in the table."""
+    rc = 0
+    plant, want = TRIM_CONTROLS.get(name, (None, {}))
+    at = {}
+    for r in records:
+        if 'mark' in r['flags']:
+            at.setdefault(r['mark'], r['i'])
+    checks = []
+    for phase, t in trim.items():
+        if t not in seen_of:
+            put(f'obs_{t}_trim', 'NA', 'server', f'{t} was not published (pin_{t} says why): no trim line judged')
+            continue
+        _, seen, blocks, trims, cut, got, row = seen_of[t]
+        before = status_of(text_of(f'{phase}-status.txt'))
+        after = status_of(text_of(f'{phase}-after-status.txt'))
+        failed = seen.failed()
+        bad = {'nodeb': [f'node B failed at {failed}: {seen.text()}'] if failed else [],
+               'trimmed': judge_trimmed(blocks, got, cut),
+               'whole': judge_whole(before, after)}
+        good = {'nodeb': seen.text(),
+                'trimmed': f'{len(blocks)} blocks of {phase}\'s files, trimmed before the rewind, read as written '
+                           f"in node B's image of snap/{t}",
+                'whole': f"uploaded_whole {before.get('uploaded_whole')} before the rewind, "
+                         f"{after.get('uploaded_whole')} once {t} was published"}
+        rests = {'nodeb': 'kernel and server', 'trimmed': 'server', 'whole': 'server'}
+        pins = {'nodeb': f'pin_{t}_nodeb', 'trimmed': f'pin_{t}_trimmed_as_written',
+                'whole': f'pin_{t}_whole_after_rewind'}
+        for k in ('nodeb', 'trimmed', 'whole'):
+            if plant is None:
+                holds(pins[k], bad[k], rests[k], good[k])
+                continue
+            verdict = nodeb_control(seen) if k == 'nodeb' else 'CAUGHT' if bad[k] else 'SAME'
+            ok = verdict == want[k]
+            put(f'ctl_{plant}_{k}', verdict, 'check',
+                f"{'; '.join(bad[k]) or good[k]} (expected: {want[k]}{'' if ok else '; DIFFERS'})")
+            rc = max(rc, 0 if ok else 1)
+        top = text_of(f'{phase}-top.txt').strip()
+        if not top.isdigit():
+            raise RigError(f'{phase}-top.txt: not a group: {top!r}')
+        group = row['group'] if isinstance(row, dict) else None
+        holds(f'pin_{t}_above_top', [] if group is not None and group > int(top) else
+              [f"snap/{t}'s cut is of group {group if group is not None else 'none'}, not above the top {top}"],
+              'server', f"snap/{t}'s cut is of group {group}, above the abandoned history's top {top}")
+        put(f'obs_{phase}_discards', 'INFO', 'server', 'at the export: ' + ', '.join(
+            f"{k} {before.get(k, 'none')}" for k in ('discard_ops', 'discard_blocks', 'upload_discard_holes',
+                                                    'upload_discard_saved_blocks', 'cuts_held', 'cuts_abandoned')))
+        checks.append((phase, t, blocks, trims, cut))
+    planted = sorted(set(PLANTED.findall(text_of('serve.log', need=False))))
+    premise('premise_plant', planted == ([plant] if plant else []),
+            f"serve.log plants {', '.join(planted) or 'nothing'}"
+            + (f': the control of {plant}' if plant else ': the daemon as built'))
+    for phase, t in trim.items():
+        g = text_of(f'{phase}-txg', need=False).strip()
+        bad = landed_at(text_of(f'{phase}-labels.txt', need=False), int(g)) if g.isdigit() else \
+            [f'{phase}-txg: not a group: {g!r}']
+        premise(f'premise_{t}_imported_at_t', not bad, '; '.join(bad) or
+                f"group {g}'s uberblock in the labels before `import -T {g}`: the pool imported is {phase}'s T")
+    for phase, t, blocks, trims, cut in checks:
+        upto = f"cut {cut['number']}" if cut else "the log's end"
+        premise(f'premise_{t}_trimmed_blocks', bool(blocks),
+                f"{len(blocks)} blocks written while {phase}'s files were, discarded after and before the rewind, "
+                f'and not written or discarded again up to {upto}')
+        if phase == 'a':
+            row = cut_daemon_check.read_row(text_of('a-holed-row.txt'), 'a-holed-row.txt')['cut']
+            bad = hole_committed(dcuts, max(trims.values()), at['a-rewind'], row)
+            premise(f'premise_{t}_hole_committed', not bad, '; '.join(bad) or
+                    f"node B's row named cut {row[1]} before the export: the trim's holes were committed before the "
+                    'rewind')
+        else:
+            bad = stall_held(status_of(text_of('b-down-status.txt')), status_of(text_of('b-status.txt')),
+                             status_of(text_of('b-rewound-status.txt')), at.get('b-down'), min(trims.values()))
+            premise(f'premise_{t}_held_through_the_rewind', not bad, '; '.join(bad) or
+                    'nothing committed from the store\'s stop through the import, cuts held at the export, and the '
+                    'trim after the stop: its discards were never let go before the rewind')
+    return rc
+
+
 def status_of(text):
     out = {}
     for ln in text.splitlines():
@@ -1144,6 +1506,14 @@ def main():
 
         controlled = False
         carried = {}
+        # The trim courses: the request log's records with the rig's
+        # marks (one daemon instance), and what node B read of each case.
+        trim = TRIM_PHASES.get(name, {})
+        trim_seen = {}
+        if trim:
+            records, dcuts = cut_daemon_check.records_of(
+                cut_daemon_check.log_lines(instances),
+                cut_daemon_check.read_marks(text_of('marks.tsv')))
         for t, label in PUBLISHED[name].items():
             req = published.get(t)
             if req is None:
@@ -1185,10 +1555,18 @@ def main():
             want = nodeb_check.read_sums(sent.decode(errors='replace'))
             if not want:
                 raise RigError(f'the manifest of {t} lists no file')
-            seen = nb.verify(vol, f'snap/{t}', t, want, damaged=False)
-            failed = seen.failed()
-            holds(f'pin_{t}_nodeb', [f'node B failed at {failed}: {seen.text()}'] if failed else [],
-                  'kernel and server', seen.text())
+            if t in trim.values():
+                # zdb first: a control's image, damaged by its plant, is
+                # never imported (nodeb_check, #201's B9). Judged below.
+                seen = nb.verify(vol, f'snap/{t}', t, want, damaged=name in TRIM_CONTROLS, userland_first=True)
+                phase = next(p for p, q in trim.items() if q == t)
+                blocks, trims, cut = trim_case(records, dcuts, phase, row['number'] if isinstance(row, dict) else -1)
+                trim_seen[t] = (phase, seen, blocks, trims, cut, image_hashes(nb.image, blocks), row)
+            else:
+                seen = nb.verify(vol, f'snap/{t}', t, want, damaged=False)
+                failed = seen.failed()
+                holds(f'pin_{t}_nodeb', [f'node B failed at {failed}: {seen.text()}'] if failed else [],
+                      'kernel and server', seen.text())
             if name == 'pplain' and not controlled and isinstance(row, dict):
                 controlled = True
                 for key, bad_ in (('ctl_below', judge_row(got, dict(req, group=row['group'] + 1), commit)),
@@ -1208,6 +1586,10 @@ def main():
             holds(f'pin_{t}_absent', [w for w, there in (('a ref snap/T', got['ref'] is not None),
                                                           ('a row', got['row'] is not None)) if there],
                   'server', f'no snap/{t} and no row')
+        if trim:
+            # Called first: its pins set rc through holds as it goes.
+            ctl = trim_lines(name, trim, trim_seen, records, dcuts, text_of, put, holds, premise)
+            rc = max(rc, ctl)
         if name == 'pkill':
             tw, tk = published.get('tw'), published.get('tk')
             if tw is None or tk is None:
