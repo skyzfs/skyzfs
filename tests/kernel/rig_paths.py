@@ -89,6 +89,31 @@ def closure(roots):
     return seen
 
 
+def workspace_packages():
+    """The workspace's package names -> their directories."""
+    return {toml(d)['package']['name']: d for d in toml('.')['workspace']['members']}
+
+
+CARGO_BUILDS = re.compile(r'\bcargo\s+(?:build|run|test|install)\b')
+PACKAGE = re.compile(r'(?:^|\s)(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)')
+
+
+def built_packages(text):
+    """The packages named with -p or --package by the `cargo build`,
+    `run`, `test` and `install` commands in a workflow's or a
+    Dockerfile's text -> a set of names. Comment lines are skipped, a
+    line that ends in a backslash goes on in the next, and a line is cut
+    into commands at &&, ||, |, ; and parentheses, so that `mkdir -p`
+    beside a cargo command is not read as a package."""
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith('#')]
+    out = set()
+    for ln in re.sub(r'\\\n\s*', ' ', '\n'.join(lines)).splitlines():
+        for cmd in re.split(r'&&|\|\||[|;()]', ln):
+            if CARGO_BUILDS.search(cmd):
+                out |= set(PACKAGE.findall(cmd))
+    return out
+
+
 def cargo_closure(metadata, roots):
     """The same closure from `cargo metadata --format-version 1`'s
     output (parsed), for the check of closure() against cargo."""

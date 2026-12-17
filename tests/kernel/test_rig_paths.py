@@ -8,7 +8,9 @@ until M4.5e a change to crates/skynbd-format alone did not start the
 publish rig, whose list named the engine but not the format it reads.
 Every workflow whose pull request or push paths name a program or a
 crate (bins/ or crates/), and every skyzfs-*-rig.yml, is in one of the
-tables below, so that a new one must be put in one or the other."""
+tables below, so that a new one must be put in one or the other. A
+pinned rig's roots are the programs its `cargo build -p` lines build, so
+that a program added to a rig cannot leave its crates out of the list."""
 import glob
 import json
 import os
@@ -21,19 +23,23 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rig_paths  # noqa: E402
-from rig_paths import ROOT, WORKFLOWS, cargo_closure, closure, matches, workflow_paths  # noqa: E402
+from rig_paths import (ROOT, WORKFLOWS, built_packages, cargo_closure, closure, matches,  # noqa: E402
+                       workflow_file, workflow_paths, workspace_packages)
 
 AGENT_ROOTS = ('bins/skyzfs-agent', 'bins/skyzfsd', 'bins/skyzfs-nodeb')
 DAEMON_ROOTS = ('bins/skyzfsd', 'bins/skyzfs-nodeb')
 
 # Workflow -> the crates whose programs the rig builds and runs. Every
-# crate in their closure must start the workflow.
+# crate in their closure must start the workflow, and they are the
+# packages its cargo commands build (built_roots()).
 PINNED = {
     'skyzfs-publish-rig.yml': DAEMON_ROOTS,
     'skyzfs-nodeb-rig.yml': ('bins/skyzfs-nodeb',),
     'skyzfs-agent-rig.yml': AGENT_ROOTS,
-    'skyzfs-restore-rig.yml': AGENT_ROOTS,
-    'skyzfs-cache-rig.yml': DAEMON_ROOTS,
+    # The clone course serves the clone through skyzfs-reguid-launch.
+    'skyzfs-restore-rig.yml': AGENT_ROOTS + ('bins/skyzfs-reguid-launch',),
+    # cfull and the rebase courses run the agent (SKYZFS_AGENT).
+    'skyzfs-cache-rig.yml': AGENT_ROOTS,
     'skyzfs-reguid-rig.yml': ('bins/skyzfs-reguid-launch',),
     # The efficiency harness serves its pool with skyzfsd and reads each
     # commit back with skyzfs-nodeb; its PUT counts move with the engine
@@ -49,7 +55,7 @@ NOT_PINNED = {
     'skyzfs-daemon-rig.yml': 'by subject on purpose: the daemon and the block path (CLAUDE.md, "The daemon rig")',
     'skyzfs-replay-rig.yml': 'by subject on purpose: the daemon\'s write path (CLAUDE.md, "The replay rig")',
     'skyzfs-control-rig.yml': 'by subject on purpose: the ublk binding and what drives it (CLAUDE.md, "The control rig")',
-    'skyzfs-sweep-rig.yml': 'by subject on purpose: of the engine it names sweep.rs alone',
+    'skyzfs-sweep-rig.yml': 'by subject: docs/skyzfs-sweep-courses-plan.md (Order of work, item 3) set its list to its files, the engine\'s sweep.rs, the uploader and the two programs, and records no reason; the rest of the closure (skynbd-store, skynbd-refs among it) starts the publish and efficiency rigs, pinned on the same two programs',
     'skyzfs-cut-rig.yml': 'builds no crate: it records pools with no daemon (CLAUDE.md, "The cut rig")',
     'images.yml': 'k3s-smoke.yml (pinned) builds the same Dockerfile\'s two images on every crate; this one is the image build\'s own smoke',
     'skyzfs-powercut-rig.yml': 'no pull_request trigger: it runs on a push and by dispatch',
@@ -57,6 +63,42 @@ NOT_PINNED = {
 
 # What every pinned rig builds with besides the crates.
 ALWAYS = ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')
+
+# Workflow -> the files besides its own text whose cargo commands it runs:
+# the smoke builds the Dockerfile through .github/actions/k3s-cluster.
+BUILDS_FROM = {'k3s-smoke.yml': ('Dockerfile',)}
+
+
+def built_roots(workflow, extra=None):
+    """The directories of the packages a workflow builds with cargo, from
+    its text and BUILDS_FROM's files (or `extra`); a package that is not
+    the workspace's is given as '?NAME'."""
+    files = [workflow_file(workflow)] + [os.path.join(ROOT, f) for f in (
+        BUILDS_FROM.get(os.path.basename(workflow), ()) if extra is None else extra)]
+    names = set()
+    for f in files:
+        with open(f) as fh:
+            names |= built_packages(fh.read())
+    ws = workspace_packages()
+    return {ws.get(n, '?' + n) for n in names}
+
+
+def roots_drift(workflow, roots, extra=None):
+    """(programs the workflow builds that are not among `roots`, roots it
+    does not build), each sorted."""
+    built = built_roots(workflow, extra)
+    return sorted(built - set(roots)), sorted(set(roots) - built)
+
+
+def without(workflow, gone, directory):
+    """A copy of the workflow in `directory` with the list entries
+    `gone` taken out -> its path."""
+    with open(workflow_file(workflow)) as f:
+        lines = f.read().splitlines(keepends=True)
+    out = os.path.join(directory, workflow)
+    with open(out, 'w') as f:
+        f.writelines(ln for ln in lines if ln.strip().lstrip('- ').strip('\'"') not in gone)
+    return out
 
 
 def rig_workflows(directory=WORKFLOWS):
@@ -93,6 +135,58 @@ class RigPaths(unittest.TestCase):
             with self.subTest(workflow):
                 self.assertEqual(missing(workflow, roots, workflow_paths(workflow)), [],
                                  f'{workflow}: these do not start the rig on a pull request')
+
+    def test_the_roots_are_what_the_rig_builds(self):
+        """A pinned rig's roots are the packages its cargo commands build:
+        none left out (the next program added to a rig must be pinned),
+        none that it does not build."""
+        for workflow, roots in sorted(PINNED.items()):
+            with self.subTest(workflow):
+                self.assertEqual(roots_drift(workflow, roots), ([], []))
+
+    def test_the_control_the_cache_rig_on_the_daemon_alone(self):
+        """The cache rig builds and runs the agent: pinned on the daemon's
+        roots alone it drifts by the agent, and a copy of its list
+        without the agent's crates misses exactly those."""
+        w = 'skyzfs-cache-rig.yml'
+        self.assertEqual(roots_drift(w, DAEMON_ROOTS), (['bins/skyzfs-agent'], []))
+        gone = ('bins/skyzfs-agent/**', 'crates/skyzfs-agent/**', 'crates/skyzfs-nvlist/**')
+        with tempfile.TemporaryDirectory() as d:
+            cut = workflow_paths(without(w, gone, d))
+        self.assertEqual(missing(w, PINNED[w], cut),
+                         ['bins/skyzfs-agent', 'crates/skyzfs-agent', 'crates/skyzfs-nvlist'])
+
+    def test_the_control_the_restore_rig_without_the_launcher(self):
+        """The restore rig builds skyzfs-reguid-launch: pinned on the
+        agent's roots alone it drifts by the launcher, and a copy of its
+        list without the launcher misses exactly that crate."""
+        w = 'skyzfs-restore-rig.yml'
+        self.assertEqual(roots_drift(w, AGENT_ROOTS), (['bins/skyzfs-reguid-launch'], []))
+        with tempfile.TemporaryDirectory() as d:
+            cut = workflow_paths(without(w, ('bins/skyzfs-reguid-launch/**',), d))
+        self.assertEqual(missing(w, PINNED[w], cut), ['bins/skyzfs-reguid-launch'])
+
+    def test_the_control_the_smoke_without_its_dockerfile(self):
+        """The smoke's workflow names no package itself: without the
+        Dockerfile its roots are missing, so BUILDS_FROM is what pins
+        it."""
+        self.assertEqual(roots_drift('k3s-smoke.yml', PINNED['k3s-smoke.yml'], extra=()),
+                         ([], ['bins/skynbd-csi-driver', 'bins/skynbdd']))
+
+    def test_the_packages_a_command_builds(self):
+        text = '\n'.join((
+            '# cargo build -p in-a-comment',
+            '          mkdir -p out && cargo build --release --locked -p skyzfsd --features test-hooks',
+            '          (cd "$src" && cargo build --locked -p skyzfs-agent-cli --features test-hooks \\',
+            '            && cargo build --locked --package=skyzfs-nodeb && cargo test -p skyzfs-reguid-launch)',
+            'RUN cargo build --release \\',
+            '        -p skynbd-csi-driver -p skynbdd --features skynbdd/s3; \\',
+            '    install -D target/release/skynbdd -t /out',
+            '          cargo tree -p skynbd-tree; cargo clippy -p skynbd-refs',
+        ))
+        self.assertEqual(built_packages(text), {'skyzfsd', 'skyzfs-agent-cli', 'skyzfs-nodeb',
+                                                'skyzfs-reguid-launch', 'skynbd-csi-driver', 'skynbdd'})
+        self.assertEqual(built_roots('k3s-smoke.yml', extra=()), set())
 
     def test_the_control_a_list_without_the_format(self):
         """The check catches one crate left out: the publish rig's list
@@ -150,7 +244,11 @@ class RigPaths(unittest.TestCase):
     def test_the_list_is_read_as_github_reads_it(self):
         """workflow_paths() reads the text; where PyYAML is at hand, it
         agrees with a YAML parser on every workflow's pull_request and
-        push lists."""
+        push lists.
+
+        A tripwire on purpose: workflow_paths() reads block lists only, so
+        a workflow whose `paths` is written in flow style (`paths: [a, b]`)
+        fails here until workflow_paths() learns that style."""
         try:
             import yaml
         except ImportError:
