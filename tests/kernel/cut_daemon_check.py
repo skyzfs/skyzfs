@@ -1308,6 +1308,32 @@ def held_cuts_problem(st):
             f"discard_start_whole {st.get('discard_start_whole')!r}, cuts_abandoned {ab!r})")
 
 
+def rings_at_take_over(records, dcuts, ubs):
+    """The request log at the first later instance (a take-over) ->
+    {'top': the newest group of an uberblock applied before it, the rings'
+    top its start reads, or None; 'cut': the group of the newest cut stored
+    before it (the cut lines after unstored_at_kill), or None}; None where
+    the log has one instance. top above cut is a group synced and never
+    cut: a kill between an applied uberblock and its flush, which is what
+    makes a start count itself in discard_start_whole (M4.2). Only the
+    writes the daemon applied are in it: one handed to it and not applied
+    is handed to the next instance again, and its start does not see it."""
+    at = next((r['i'] for r in records if 'instance' in r['flags']), None)
+    if at is None:
+        return None
+    tops = [u['txg'] for u in ubs if u['record'] < at]
+    stored = [d['txg'] for d in dcuts if d['prefix'] < at]
+    return {'top': max(tops) if tops else None, 'cut': stored[-1] if stored else None}
+
+
+def start_rule_fired(st):
+    """A start's status (status-start-K.txt) -> whether that start counted
+    itself in `discard_start_whole` (1) and abandoned a held cut
+    (`cuts_abandoned` at least 1), as held_cuts_problem reads them."""
+    ab = st.get('cuts_abandoned', '')
+    return st.get('discard_start_whole', '') == '1' and ab.isdigit() and int(ab) >= 1
+
+
 def instance_lines(put, rdir, instances, dcuts, records, begun=None):
     """Each instance's start with --hold-cuts (stage 2b): its `cuts` line,
     and its status read once it was ready (DIR/status-start-K.txt) ->
@@ -1959,10 +1985,11 @@ def at_least(n):
     return lambda v: v.isdigit() and int(v) >= n
 
 
-def course_wants(name, rdir, status):
+def course_wants(name, rdir, status, rings=None):
     """What the status after the drain must say in recording name, and
     the course's own findings -> ({key: str or predicate}, [problems],
-    [notes])."""
+    [notes]). rings: the request log at the take-over (rings_at_take_over),
+    which ukill holds a start rule counted at the take-over to."""
     # The holder the row names (M2.4c-2's table), as node B last read it.
     rows = [ln.split('\t') for ln in read_file(rdir, 'rows.tsv').splitlines()]
     if not rows or len(rows[-1]) != 4:
@@ -2089,7 +2116,31 @@ def course_wants(name, rdir, status):
         point = 'the swap of commit 3 ' if name == 'ukill' else 'segment PUT 5 landed'
         if not hook or point not in hook[0]:
             bad.append(f"the first instance's log says {hook[:1] or 'nothing'} of the kill, not {point.strip()}")
-        if name == 'ukill':
+        st2 = stat('status-start-2.txt') if os.path.exists(os.path.join(rdir, 'status-start-2.txt')) else {}
+        if name == 'ukill' and start_rule_fired(st2):
+            # The kill, with the writer going, fell between an applied
+            # uberblock and its flush (run 50110542883): the take-over's
+            # start abandoned the held cuts, the one under upload among
+            # them, and made the next cut whole (M4.2, held_cuts_problem).
+            # No row can name a cut it still holds: nothing found
+            # committed, and the volume went up whole. The counters are
+            # the daemon's own; the request log says whether the start
+            # had a group synced and never cut to find.
+            if rings is None:
+                raise RigError('status-start-2.txt says the start rule fired (discard_start_whole 1, cuts_abandoned '
+                               f"{st2.get('cuts_abandoned')}) and the request log has no take-over to hold it to")
+            top, cut = rings['top'], rings['cut']
+            counters = (f"status-start-2.txt: discard_start_whole 1, cuts_abandoned {st2.get('cuts_abandoned')}, "
+                        f"cuts_held {st2.get('cuts_held')!r}")
+            if top is None or (cut is not None and top <= cut):
+                bad.append(f'the take-over counted itself in discard_start_whole 1 ({counters}), but the request log '
+                           f"has no group synced and never cut before it: the newest uberblock applied is group {top}, "
+                           f'the newest cut stored group {cut}')
+            want.update(upload_found_committed='0', uploaded_whole='1', uploaded=at_least(1))
+            notes.append(f'the start rule (M4.2) fired at the take-over ({counters}): the held cuts were abandoned '
+                         'and the next cut went up whole, not rule (1); the request log agrees where an uberblock '
+                         f'of group {top} was applied before the kill and the newest cut stored was group {cut}')
+        elif name == 'ukill':
             # Rule (1): the row is the cut it holds; let go, nothing uploaded.
             want.update(upload_found_committed='1', uploaded_whole='0', uploaded=at_least(1))
         else:
@@ -2224,7 +2275,7 @@ def upload_balance(start, end):
     return rest == d['cuts'], detail
 
 
-def upload_lines(put, rdir, records, dcuts, status, name='life'):
+def upload_lines(put, rdir, records, dcuts, status, name='life', rings=None):
     """The daemon's uploads (M2.T3 on M2.4c), where the watcher ran beside
     the recording -> (1 when a line is a verdict against the daemon, else
     0; whether a line is the rig's ERROR).
@@ -2307,7 +2358,7 @@ def upload_lines(put, rdir, records, dcuts, status, name='life'):
         rc = rc if good else 1
     drain = read_file(rdir, 'drain.txt').splitlines()
     secs = drain[0].split()[-1] if drain and drain[0].startswith('seconds ') else '?'
-    want, cbad, notes = course_wants(name, rdir, status)
+    want, cbad, notes = course_wants(name, rdir, status, rings)
     wrong = [f"{k} {status.get(k)!r}, not {v if isinstance(v, str) else 'as the course wants'}"
              for k, v in want.items()
              if not (status.get(k) == v if isinstance(v, str) else v(status.get(k) or ''))]
@@ -2451,7 +2502,7 @@ def main():
             if len(instances) > 1 and name not in TWO_STARTS:
                 raise RigError(f'{len(instances)} instances of the daemon in a recording that uploads: only '
                                f"{', '.join(TWO_STARTS)} start it again")
-            v, e = upload_lines(put, rdir, records, dcuts, status, name)
+            v, e = upload_lines(put, rdir, records, dcuts, status, name, rings_at_take_over(records, dcuts, ubs))
             rc, errored = max(rc, v), errored or e
         elif len(instances) > 1:
             raise RigError(f'{len(instances)} instances of the daemon and no holder: only a recording that holds '

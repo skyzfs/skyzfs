@@ -8,7 +8,8 @@
 # last `zpool sync` to end. The rig's own functions and its own syncer
 # line are cut from it and run against a made-up zpool; no kernel, no
 # ZFS. Planted faults: a default that stops the loop, a stop that kills
-# the writer too, a stop that leaves the loop's zpool sync running.
+# the writer too, a stop that leaves the loop's zpool sync running. And
+# the artifacts' names, which end in -VARIANT when one is asked.
 # Run: bash tests/kernel/test_daemon_clear_variant.sh
 # shellcheck disable=SC2034,SC2329,SC2016  # SC2016: the patterns read the rig's own text
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -130,6 +131,26 @@ is "... hands it to the rig only when it is not none" \
     "$(grep -c '^            \[ "\$CLEAR_VARIANT" = none \] || printf '"'"'export RIG_CLEAR_VARIANT=%q\\n'"'"' "\$CLEAR_VARIANT"$' "$WF")" 1
 is "... and says in the summary which one ran" "$(grep -c "^          echo \"Check d's zpool clear: variant \\\\\`\$CLEAR_VARIANT\\\\\`" "$WF")" 1
 is "... and runs this test" "$(grep -c '^      - run: bash tests/kernel/test_daemon_clear_variant.sh$' "$WF")" 1
+
+# The artifact's name: the step's own lines, run with the matrix's values
+# and the input; -VARIANT only when the input is not none, so that a run
+# of the variant is not read as a plain run of the same image and server.
+artifact_name() { # IMAGE SERVER VARIANT -> the step's name output
+    local step out=$T/gh-output
+    step=$(sed -n '/^      - name: Artifact name$/,/^      - /p' "$WF" | sed -n '/^        run: |$/,$p' | sed '1d; $d; s/^          //')
+    [ -n "$step" ] || { echo "no step Artifact name"; return; }
+    : > "$out"
+    (IMAGE=$1 SERVER=$2 VARIANT=$3 GITHUB_OUTPUT=$out; eval "$step")
+    tr '\n' ' ' < "$out"
+}
+is "the artifact's name: as always with no variant" "$(artifact_name ubuntu-26.04 daemon none)" \
+    "name=daemon-rig-ubuntu-26.04-daemon "
+is "... the variant after it when one is asked" "$(artifact_name ubuntu-26.04-arm stand-in no-sync-loop)" \
+    "name=daemon-rig-ubuntu-26.04-arm-stand-in-no-sync-loop "
+is "... the step reads the matrix and the input, none by default" \
+    "$(sed -n '/^      - name: Artifact name$/,/^      - /p' "$WF" | grep -cE '^        id: artifact$|^          IMAGE: \$\{\{ matrix.image \}\}$|^          SERVER: \$\{\{ matrix.server \}\}$|^          VARIANT: \$\{\{ inputs.clear_variant \|\| '"'none'"' \}\}$')" 4
+is "... and both uploads take it, and no other name" \
+    "$(grep -c '^          name: \${{ steps.artifact.outputs.name }}$' "$WF") $(grep -c '^          name: daemon-rig-' "$WF")" "2 0"
 
 echo
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
