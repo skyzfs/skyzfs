@@ -1235,9 +1235,9 @@ pub struct Hooks {
     /// `--kill-at-sweep PREFIX:N` (M4.4).
     pub kill_at_sweep: Option<KillAtSweep>,
     /// The rules of the sweep broken on purpose (M4.4 test tooling,
-    /// `crate::serve`'s `sweeps_of`): each `--plant sweep-NAME` given, in
-    /// the order given, each once; only with `--sweep`. Empty with none.
-    pub sweep_plants: Vec<SweepPlant>,
+    /// `crate::serve`'s `sweeps_of`): each `--plant sweep-NAME` given,
+    /// each once; only with `--sweep`. Empty with none.
+    pub sweep_plants: SweepPlants,
 }
 
 /// How the uploader sweeps the volume's objects (M4.4,
@@ -1324,6 +1324,36 @@ pub enum SweepPlant {
     /// `sweep-per-round`: a sweep is asked after every retire round,
     /// whatever the cadence (`GcPlants::SWEEP_PER_ROUND`).
     PerRound,
+}
+
+/// The `--plant sweep-NAME` given, as a set: each name is taken once, and
+/// the order they were given in changes nothing. Two bytes, so that the
+/// options of `serve` stay within clippy's bound on [`Command`]'s size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SweepPlants(u16);
+
+impl SweepPlants {
+    /// The set with `plant` in it too.
+    pub fn with(self, plant: SweepPlant) -> Self {
+        Self(self.0 | 1 << plant as u16)
+    }
+
+    /// Whether `plant` is in the set.
+    pub fn contains(self, plant: SweepPlant) -> bool {
+        self.0 & 1 << plant as u16 != 0
+    }
+
+    /// Whether no plant is in the set.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The plants in the set, in [`SweepPlant::ALL`]'s order.
+    pub fn iter(self) -> impl Iterator<Item = SweepPlant> {
+        SweepPlant::ALL
+            .into_iter()
+            .filter(move |plant| self.contains(*plant))
+    }
 }
 
 /// Where a [`SweepPlant`] sets its bit.
@@ -2344,19 +2374,23 @@ fn plants(given: &Given) -> Result<Vec<Plant>, UsageError> {
     Ok(plants)
 }
 
-/// Each `--plant sweep-NAME`, in the order given, each once (the parse
-/// refuses a name given twice); refused without `--sweep` (`on`), with
-/// which alone a sweep runs.
-fn sweep_plants(given: &Given, on: bool) -> Result<Vec<SweepPlant>, UsageError> {
-    let plants: Vec<SweepPlant> = given.all("--plant").filter_map(SweepPlant::named).collect();
-    if let Some(one) = plants.first().filter(|_| !on) {
+/// Each `--plant sweep-NAME`, each once (the parse refuses a name given
+/// twice); refused without `--sweep` (`on`), with which alone a sweep
+/// runs, naming the first given.
+fn sweep_plants(given: &Given, on: bool) -> Result<SweepPlants, UsageError> {
+    let mut plants = given.all("--plant").filter_map(SweepPlant::named);
+    let first = plants.next();
+    if let Some(one) = first.filter(|_| !on) {
         return Err(UsageError::Refused(format!(
             "--plant {} without --sweep: it breaks a rule of the sweep, which only --sweep \
              turns on, so it would change nothing",
             one.name()
         )));
     }
-    Ok(plants)
+    Ok(first
+        .into_iter()
+        .chain(plants)
+        .fold(SweepPlants::default(), SweepPlants::with))
 }
 
 /// `--hydrate[=MIB]`: bare, [`DEFAULT_HYDRATE_MIB`]; with a value, a

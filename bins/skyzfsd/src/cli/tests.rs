@@ -1078,7 +1078,7 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             kill_at_promote: None,
             kill_at_freeze: false,
             kill_at_sweep: None,
-            sweep_plants: Vec::new(),
+            sweep_plants: SweepPlants::default(),
         }
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
@@ -2677,7 +2677,11 @@ fn the_plants_of_the_sweep_are_parsed_only_with_sweep() {
                 planted(&format!("--sweep --plant {name}"))
             );
         };
-        assert_eq!(serve.hooks.sweep_plants, [want], "{name:?}");
+        assert_eq!(
+            serve.hooks.sweep_plants.iter().collect::<Vec<_>>(),
+            [want],
+            "{name:?}"
+        );
         assert_eq!(serve.hooks.plants, [], "{name:?}");
         assert_eq!(want.name(), name);
         assert_eq!(SweepPlant::named(name), Some(want));
@@ -2701,9 +2705,11 @@ fn the_plants_of_the_sweep_are_parsed_only_with_sweep() {
         SweepPlant::ALL.to_vec(),
         all.iter().map(|(_, plant, _)| *plant).collect::<Vec<_>>()
     );
-    let mut bits: Vec<SweepBit> = all.iter().map(|(_, _, bit)| *bit).collect();
-    bits.dedup();
-    assert_eq!(bits.len(), all.len(), "a bit each");
+    for (i, (one, _, bit)) in all.iter().enumerate() {
+        for (other, _, again) in &all[i + 1..] {
+            assert_ne!(bit, again, "{one} and {other} set the same bit");
+        }
+    }
     let every: String = all
         .iter()
         .rev()
@@ -2713,12 +2719,19 @@ fn the_plants_of_the_sweep_are_parsed_only_with_sweep() {
         panic!("{every:?}");
     };
     assert_eq!(
-        serve.hooks.sweep_plants,
-        all.iter()
-            .rev()
-            .map(|(_, plant, _)| *plant)
-            .collect::<Vec<_>>()
+        serve.hooks.sweep_plants.iter().collect::<Vec<_>>(),
+        SweepPlant::ALL,
+        "every one, whatever the order given"
     );
+    for plant in SweepPlant::ALL {
+        let only = SweepPlants::default().with(plant);
+        assert!(only.contains(plant) && !only.is_empty(), "{plant:?}");
+        let others: Vec<SweepPlant> = SweepPlant::ALL
+            .into_iter()
+            .filter(|other| *other != plant && only.contains(*other))
+            .collect();
+        assert_eq!(others, [], "{plant:?}");
+    }
     assert_eq!(
         planted("--sweep --plant sweep-bottom-up --plant sweep-bottom-up"),
         Err(UsageError::TwiceWith(
@@ -2732,11 +2745,14 @@ fn the_plants_of_the_sweep_are_parsed_only_with_sweep() {
         panic!("a store's plants and a sweep's");
     };
     assert_eq!(serve.hooks.plants, [Plant::NoWake, Plant::NoStartCheck]);
-    assert_eq!(serve.hooks.sweep_plants, [SweepPlant::BottomUp]);
     assert_eq!(
-        self::serve("serve --dir /v/a --sweep").hooks.sweep_plants,
-        []
+        serve.hooks.sweep_plants,
+        SweepPlants::default().with(SweepPlant::BottomUp)
     );
+    assert!(self::serve("serve --dir /v/a --sweep")
+        .hooks
+        .sweep_plants
+        .is_empty());
     for bad in [
         "sweep-",
         "sweep-bottom",

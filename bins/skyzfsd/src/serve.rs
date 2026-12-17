@@ -1217,7 +1217,7 @@ fn sweeps_of(serve: &Serve) -> Option<skyzfs_upload::Sweeps> {
         sweeps.answered = Some(crate::kill::at_sweep(at.phase, at.n));
     }
     #[cfg(feature = "test-hooks")]
-    for plant in &serve.hooks.sweep_plants {
+    for plant in serve.hooks.sweep_plants.iter() {
         match plant.bit() {
             crate::cli::SweepBit::Uploader(bit) => sweeps.plants.0 |= bit,
             crate::cli::SweepBit::Engine(bit) => sweeps.params.plants.0 |= bit,
