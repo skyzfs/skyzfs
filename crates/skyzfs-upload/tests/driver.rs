@@ -1125,6 +1125,10 @@ impl Swapping {
 
 #[async_trait::async_trait]
 impl skynbd_refs::RefStore for Swapping {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.refs.expectation()
+    }
+
     async fn get(
         &self,
         vol: skynbd_types::VolumeId,

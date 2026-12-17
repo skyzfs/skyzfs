@@ -23,14 +23,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use skynbd_format::{Codec, RefsObject};
+use skynbd_format::{Codec, FormatError, RefsObject, SealedRefs, FRAME_LEN};
 use skynbd_store::{ObjectStore, Precondition, StoreError};
 use skynbd_types::VolumeId;
 use skyzfs_crypt::LineageKey;
 
+use crate::plant::{planted, Plant};
 use crate::{
-    lease, CasOutcome, Clock, Lease, LeaseConfig, LeaseOutcome, RefError, RefEvent, RefOp,
-    RefStore, RefValue, RenewOutcome, Result, TxnOutcome, WATCH_CAPACITY,
+    lease, CasOutcome, Clock, Lease, LeaseConfig, LeaseOutcome, RefError, RefEvent, RefExpectation,
+    RefOp, RefStore, RefValue, RenewOutcome, Result, TxnOutcome, WATCH_CAPACITY,
 };
 
 /// The volume's refs object (design §5.1). Lives beside `sb/` and `base`
@@ -61,16 +62,42 @@ struct VolumeState {
     pins: BTreeMap<String, BTreeSet<String>>,
     meta: BTreeMap<String, Vec<u8>>,
     owner: Option<(String, u64, u64)>,
+    /// The `seq` of the sealed object read (SREF v2); 0 where there was
+    /// no object, or the store is plain.
+    seq: u64,
+}
+
+/// A refusal of the refs object's bytes: `RefError::Format`, never the
+/// store's `Backend` (the engine plan's Q4), so that a caller can tell an
+/// object that fails its tag from a store that does not answer.
+fn refused(e: FormatError) -> RefError {
+    if planted(Plant::AuthAsBackend) {
+        return RefError::Backend(e.to_string());
+    }
+    RefError::Format(e)
+}
+
+/// `bytes` opened as `vol`'s refs object under the expectation `key`
+/// (plain where `None`): its rows and its `seq`, 0 for a plain object.
+/// Each decoder refuses the other's objects by their version
+/// (`SealedWherePlain`, `PlainWhereSealed`); nothing here looks at the
+/// object to choose.
+fn open_refs(bytes: &[u8], key: Option<&LineageKey>, vol: VolumeId) -> Result<(RefsObject, u64)> {
+    match key {
+        None => Ok((RefsObject::decode(bytes).map_err(refused)?, 0)),
+        Some(key) => {
+            let sealed = SealedRefs::open(bytes, key, vol).map_err(refused)?;
+            Ok((sealed.rows, sealed.seq))
+        }
+    }
 }
 
 impl VolumeState {
-    fn decode(bytes: &[u8], key: Option<&LineageKey>) -> Result<Self> {
-        if key.is_some() {
-            return Err(RefError::Backend("not built".into()));
-        }
-        let obj = RefsObject::decode(bytes).map_err(|e| RefError::Backend(e.to_string()))?;
+    fn decode(bytes: &[u8], key: Option<&LineageKey>, vol: VolumeId) -> Result<Self> {
+        let (obj, seq) = open_refs(bytes, key, vol)?;
         let mut state = Self {
             owner: obj.owner,
+            seq,
             ..Self::default()
         };
         for (name, commit, generation) in obj.refs {
@@ -83,11 +110,9 @@ impl VolumeState {
         Ok(state)
     }
 
-    fn encode(&self, key: Option<&LineageKey>) -> Result<bytes::Bytes> {
-        if key.is_some() {
-            return Err(RefError::Backend("not built".into()));
-        }
-        let obj = RefsObject {
+    /// The rows as the refs object holds them.
+    fn rows(&self) -> RefsObject {
+        RefsObject {
             refs: self
                 .refs
                 .iter()
@@ -104,11 +129,36 @@ impl VolumeState {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             owner: self.owner.clone(),
+        }
+    }
+
+    /// `rows` as the next write seals them: at `seq` 1 where no object
+    /// was read, else at the `seq` read plus one, whoever wrote it (the
+    /// formats plan's Q7, the note's §6).
+    fn to_seal(&self, rows: RefsObject) -> Result<SealedRefs> {
+        let read = SealedRefs {
+            rows,
+            seq: self.seq,
         };
-        Ok(obj
-            .encode()
-            .map_err(|e| RefError::Backend(e.to_string()))?
-            .into())
+        let seq = if planted(Plant::SeqKept) {
+            read.seq
+        } else if planted(Plant::SeqRestarts) || read.seq == 0 {
+            1
+        } else {
+            read.next_seq().map_err(refused)?
+        };
+        Ok(SealedRefs { seq, ..read })
+    }
+
+    /// The state as `vol`'s refs object: SREF v1 where `key` is `None`,
+    /// else SREF v2 sealed for `vol` at the next `seq`.
+    fn encode(&self, key: Option<&LineageKey>, vol: VolumeId) -> Result<bytes::Bytes> {
+        let rows = self.rows();
+        let bytes = match key {
+            None => rows.encode().map_err(refused)?,
+            Some(key) => self.to_seal(rows)?.seal(key, vol).map_err(refused)?,
+        };
+        Ok(bytes.into())
     }
 
     /// The transaction semantics of [`crate::MemoryRefStore::transact`],
@@ -271,8 +321,27 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     /// the digest of its plaintext body; `None` where there is no
     /// object. Refused as the other reads are.
     pub async fn version(&self, vol: VolumeId) -> Result<Option<RefsVersion>> {
-        let _ = vol;
-        Err(RefError::Backend("not built".into()))
+        let bytes = match self.store.get(&refs_key(vol), None).await {
+            Ok(bytes) => bytes,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(RefError::Backend(e.to_string())),
+        };
+        let (rows, seq) = open_refs(&bytes, self.key.as_deref(), vol)?;
+        let digest = match self.key {
+            // The plaintext as `SealedRefs::seal` encodes it, postcard of
+            // the rows and then `seq`, made again from what was opened:
+            // of every object `seal` wrote, its body byte for byte.
+            Some(_) => {
+                let body = postcard::to_allocvec(&(&rows, seq))
+                    .map_err(|e| refused(FormatError::Encode(e.to_string())))?;
+                blake3::hash(&body)
+            }
+            None => blake3::hash(bytes.get(FRAME_LEN..).unwrap_or_default()),
+        };
+        Ok(Some(RefsVersion {
+            seq,
+            digest: *digest.as_bytes(),
+        }))
     }
 
     pub fn with_clock(mut self, clock: Clock) -> Self {
@@ -359,7 +428,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     async fn load(&self, vol: VolumeId) -> Result<(VolumeState, Precondition)> {
         match self.store.get_versioned(&refs_key(vol)).await {
             Ok((bytes, etag)) => Ok((
-                VolumeState::decode(&bytes, self.key.as_deref())?,
+                VolumeState::decode(&bytes, self.key.as_deref(), vol)?,
                 Precondition::IfMatch(etag),
             )),
             Err(StoreError::NotFound(_)) => Ok((VolumeState::default(), Precondition::IfNoneMatch)),
@@ -420,7 +489,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
             }
             match self
                 .store
-                .put_if(&refs_key(vol), state.encode(self.key.as_deref())?, pre)
+                .put_if(&refs_key(vol), state.encode(self.key.as_deref(), vol)?, pre)
                 .await
             {
                 Ok(_) => {
@@ -466,7 +535,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
             }
             match self
                 .store
-                .put_if(&refs_key(vol), state.encode(self.key.as_deref())?, pre)
+                .put_if(&refs_key(vol), state.encode(self.key.as_deref(), vol)?, pre)
                 .await
             {
                 Ok(_) => {
@@ -507,6 +576,13 @@ fn replace_rows(
 
 #[async_trait::async_trait]
 impl<S: ObjectStore> RefStore for ObjectRefStore<S> {
+    fn expectation(&self) -> RefExpectation {
+        match &self.key {
+            None => RefExpectation::Plain,
+            Some(key) => RefExpectation::of_key(key),
+        }
+    }
+
     async fn get(&self, vol: VolumeId, name: &str) -> Result<Option<RefValue>> {
         Ok(self.load(vol).await?.0.refs.get(name).copied())
     }

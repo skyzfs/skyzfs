@@ -449,6 +449,10 @@ struct FailNextMetaPut {
 
 #[async_trait::async_trait]
 impl RefStore for FailNextMetaPut {
+    fn expectation(&self) -> skynbd_refs::RefExpectation {
+        self.inner.expectation()
+    }
+
     async fn get(
         &self,
         vol: VolumeId,

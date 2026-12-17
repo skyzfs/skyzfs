@@ -18,7 +18,6 @@ use tokio::sync::RwLock;
 mod acting;
 mod cadence;
 mod object_store;
-#[allow(dead_code)]
 mod plant;
 mod redb_store;
 pub use acting::ActingRefStore;
@@ -481,6 +480,9 @@ pub struct RefEvent {
 /// Delegation through `Arc`, enabling type-erased `Arc<dyn RefStore>`.
 #[async_trait::async_trait]
 impl<T: RefStore + ?Sized> RefStore for Arc<T> {
+    fn expectation(&self) -> RefExpectation {
+        (**self).expectation()
+    }
     async fn get(&self, vol: VolumeId, name: &str) -> Result<Option<RefValue>> {
         (**self).get(vol, name).await
     }
