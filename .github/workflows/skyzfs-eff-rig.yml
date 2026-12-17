@@ -24,8 +24,8 @@ name: skyzfs-eff-rig
 # the input's does not; the summary says which (param_vol_gib,
 # param_vol_why). With `probe: true` only the probe runs.
 #
-# Runs on a pull request that touches the harness's files (ubuntu-26.04,
-# autotrim on and off), on a push of the workflow to a testing branch
+# Runs on a pull request that touches the harness's files or anything
+# skyzfsd and skyzfs-nodeb build with (ubuntu-26.04, autotrim on and off), on a push of the workflow to a testing branch
 # (the probe alone, both 26.04 images), and by dispatch.
 on:
   workflow_dispatch:
@@ -68,7 +68,30 @@ on:
       - tests/kernel/churn.py
       - tests/kernel/test_churn.py
       - tests/kernel/replay_check.py
+      # What it builds, skyzfsd and skyzfs-nodeb, and every workspace
+      # crate they build with: the PUT counts it measures move with the
+      # engine and the uploader (tests/kernel/test_rig_paths.py).
       - bins/skyzfs-nodeb/**
+      - bins/skyzfsd/**
+      - crates/skyzfs-upload/**
+      - crates/skyzfs-control/**
+      - crates/skyzfs-local/**
+      - crates/skyzfs-fetch/**
+      - crates/skyzfs-ublk/**
+      - crates/skyzfs-ublk-sys/**
+      - crates/skyzfs-blk/**
+      - crates/skyzfs-uberblock/**
+      - crates/skyzfs-mapped/**
+      - crates/skynbd-engine/**
+      - crates/skynbd-refs/**
+      - crates/skynbd-store/**
+      - crates/skynbd-tree/**
+      - crates/skynbd-types/**
+      - crates/skynbd-format/**
+      - crates/skyzfs-crypt/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/skyzfs-eff-rig.yml
   push:
     branches: ['skyzfs-testing*']
