@@ -55,9 +55,27 @@ pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 /// `new` made new to write ([`write_replacing`]): a regular file left
 /// there removed first, anything else refused.
 fn open_replacing(new: &Path) -> io::Result<File> {
-    // Not built (M4.5f step f2): the leftover is written into as before.
-    let _ = planted(Plant::NewFileReused);
-    open(new, false, 0o600)
+    if planted(Plant::NewFileReused) {
+        return open(new, false, 0o600);
+    }
+    match open(new, true, 0o600) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(new)?;
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{}: left by an earlier write and not a regular file (a link, a \
+                         directory): not removed",
+                        new.display()
+                    ),
+                ));
+            }
+            std::fs::remove_file(new)?;
+            open(new, true, 0o600)
+        }
+        opened => opened,
+    }
 }
 
 /// `path` opened to write: made new (`O_EXCL`) where `new`, else made

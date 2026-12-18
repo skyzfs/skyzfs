@@ -68,7 +68,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use skynbd_types::VolumeId;
-use skyzfs_crypt::{Expectation, FrameSize, Suite};
+use skyzfs_crypt::{Expectation, FrameSize, KeyId, Suite, KCV_LEN};
 
 /// The file's name in the volume's directory.
 pub const REMOTE: &str = "remote";
@@ -201,12 +201,19 @@ impl Remote {
     }
 
     /// The file's bytes: version 1 for a plain volume, version 2 with its
-    /// line `encryption` for an encrypted one (not built: version 1).
+    /// line `encryption` for an encrypted one (the module's docs).
     pub fn encode(&self) -> String {
-        format!(
-            "{FIRST_LINE}\nendpoint {}\nbucket {}\nvolume {}\nid {}\n",
+        let place = format!(
+            "endpoint {}\nbucket {}\nvolume {}\nid {}\n",
             self.endpoint, self.bucket, self.name, self.id.0
-        )
+        );
+        match &self.encryption {
+            None => format!("{FIRST_LINE}\n{place}"),
+            Some(e) => format!(
+                "{FIRST_LINE_V2}\n{place}encryption {}\n",
+                encryption_line(e)
+            ),
+        }
     }
 
     /// The file's bytes, read back: refused unless they are exactly what
@@ -221,7 +228,7 @@ impl Remote {
         let mut lines = body.split('\n');
         let v2 = match lines.next() {
             Some(FIRST_LINE) => false,
-            Some(FIRST_LINE_V2) => return Err(unreadable("version 2: not built")),
+            Some(FIRST_LINE_V2) => true,
             Some(first) if first.starts_with("skyzfs-remote ") => {
                 return Err(RemoteError::Unreadable(format!(
                     "a version this daemon does not know ({first:?})"
@@ -257,7 +264,7 @@ impl Remote {
                 "a line after the id"
             }));
         }
-        let remote = Self::new(endpoint, bucket, name)
+        let mut remote = Self::new(endpoint, bucket, name)
             .map_err(|e| RemoteError::Unreadable(e.to_string()))?;
         if id != remote.id.0.to_string() {
             return Err(RemoteError::Unreadable(format!(
@@ -266,10 +273,102 @@ impl Remote {
             )));
         }
         if let Some(line) = encryption {
-            return Err(RemoteError::Unreadable(format!("{line}: not built")));
+            remote.encryption = encryption_of(line)?;
         }
         Ok(remote)
     }
+}
+
+/// The line `encryption`'s value for `e`: `SUITE F LINEAGE KEYID KCV`.
+fn encryption_line(e: &Encryption) -> String {
+    let lineage = ulid::Ulid::from(u128::from_be_bytes(e.expect.lineage));
+    let kcv: String = e.expect.kcv.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{} {} {lineage} {} {kcv}",
+        e.suite.number(),
+        frame_word(e.frame),
+        e.expect.key_id.0
+    )
+}
+
+/// F as the file spells it.
+fn frame_word(frame: FrameSize) -> &'static str {
+    match frame {
+        FrameSize::K64 => "64k",
+    }
+}
+
+/// The line `encryption`'s value read back: `none`, or exactly what
+/// [`encryption_line`] writes for a suite and an F of the fixed sets, a
+/// key id above 0 and a KCV of 32 lowercase hexadecimal digits.
+fn encryption_of(line: &str) -> Result<Option<Encryption>, RemoteError> {
+    let bad = |why: String| RemoteError::Unreadable(format!("the line encryption {line:?}: {why}"));
+    if line == "none" {
+        return Ok(None);
+    }
+    let words: Vec<&str> = line.split(' ').collect();
+    let [suite, frame, lineage, key_id, kcv] = words[..] else {
+        return Err(bad(
+            "not \"none\" or five words: SUITE F LINEAGE KEYID KCV".into()
+        ));
+    };
+    let suite = suite
+        .parse::<u8>()
+        .ok()
+        .filter(|n| n.to_string() == suite)
+        .and_then(Suite::from_number)
+        .ok_or_else(|| bad(format!("suite {suite:?} is not one this daemon knows (1)")))?;
+    let frame = [FrameSize::K64]
+        .into_iter()
+        .find(|f| frame_word(*f) == frame)
+        .ok_or_else(|| bad(format!("F {frame:?} is not one this daemon knows (64k)")))?;
+    let lineage = ulid::Ulid::from_string(lineage)
+        .ok()
+        .filter(|u| u.to_string() == lineage)
+        .map(|u| u128::from(u).to_be_bytes())
+        .ok_or_else(|| {
+            bad(format!(
+                "lineage {lineage:?} is not a ULID as this daemon writes one"
+            ))
+        })?;
+    let key_id = key_id
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0 && n.to_string() == key_id)
+        .map(KeyId)
+        .ok_or_else(|| bad(format!("key id {key_id:?} is not a number above 0")))?;
+    let digits = kcv.as_bytes();
+    let hex = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; KCV_LEN];
+    let read = digits.len() == 2 * KCV_LEN
+        && bytes.iter_mut().zip(digits.chunks(2)).all(|(b, pair)| {
+            match (hex(pair[0]), hex(pair[1])) {
+                (Some(h), Some(l)) => {
+                    *b = h << 4 | l;
+                    true
+                }
+                _ => false,
+            }
+        });
+    if !read {
+        return Err(bad(format!(
+            "KCV {kcv:?} is not {} lowercase hexadecimal digits",
+            2 * KCV_LEN
+        )));
+    }
+    Ok(Some(Encryption {
+        suite,
+        frame,
+        expect: Expectation {
+            lineage,
+            key_id,
+            kcv: bytes,
+        },
+    }))
 }
 
 impl fmt::Display for Remote {
