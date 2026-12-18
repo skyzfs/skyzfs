@@ -429,8 +429,8 @@
 //! | 2360 | 8 | `auth_failures_object`: those that failed on a sealed object that did not authenticate (the refs object, a manifest, a clone base), or a plain one where a sealed one was expected |
 //! | 2368 | 8 | `auth_failures_superblock`: the superblocks that failed their MAC: at step 8 of the start, and at an open of the uploader's engine |
 //! | 2376 | 8 | `auth_failures_hash`: the steps that failed on a commit or a node whose bytes are not of its hash |
-//! | 2384 | 8 | `refs_seq_high`: the highest refs `seq` accepted this serve (step f4; 0 until then) |
-//! | 2392 | 8 | `refs_seq_mark`: the `seq` in `refs.mark` on disk (step f4; 0 until then) |
+//! | 2384 | 8 | `refs_seq_high`: the highest refs `seq` accepted this serve (step f4) |
+//! | 2392 | 8 | `refs_seq_mark`: the `seq` in `refs.mark` on disk; 0 where there is none (step f4) |
 //! | 2400 | 8 | `refs_replay_refusals_seq`: refs versions refused by the mark's rule 1, `seq` below the mark (step f4) |
 //! | 2408 | 8 | `refs_replay_refusals_body`: by rule 2, the mark's `seq` with another body (step f4) |
 //! | 2416 | 8 | `refs_replay_refusals_head`: by rule 3, a head that does not descend from the mark's (step f4) |

@@ -207,6 +207,11 @@ fn the_lines_are_version_4s_words() {
             "pinned",
             "range",
             "disk",
+            // M4.5f step f4's, under the tolerance rule: a reader of
+            // version 4 from before it reads each as `unrecognized`.
+            "proof",
+            "challenge",
+            "moved",
             "unrecognized"
         ]
     );
@@ -1250,5 +1255,95 @@ fn a_sweep_says_whether_it_is_forced() {
         "sweep force=yes running=yes",
     ] {
         assert!(Request::parse(bad).is_err(), "`{bad}` parsed");
+    }
+}
+
+/// `accept-refs-begin`, `accept-refs-answer` and `challenge` (M4.5f step
+/// f4): their words, each read back as written, a mark or a head not
+/// had and a descent not known included; the names cut at a comma to
+/// fit a line, `-` where there are none. Mutant: a key renamed, or the
+/// names not cut.
+#[test]
+fn the_accept_refs_lines_read_back_and_fit() {
+    let answer = Request::AcceptRefsAnswer(AcceptRefsAnswer {
+        challenge: [0xc1; 32],
+        seq: 9,
+        digest: [0xd9; 32],
+        mac: [0xac; 32],
+    });
+    assert_eq!(Request::AcceptRefsBegin.line(), "accept-refs-begin");
+    assert_eq!(
+        answer.line(),
+        format!(
+            "accept-refs-answer challenge={} seq=9 digest={} mac={}",
+            "c1".repeat(32),
+            "d9".repeat(32),
+            "ac".repeat(32)
+        )
+    );
+    for request in [Request::AcceptRefsBegin, answer] {
+        assert_eq!(Request::parse(&request.line()), Ok(request));
+    }
+    let full = ChallengeReply {
+        challenge: [0xc1; 32],
+        mark: Some((5, [0x11; 32])),
+        refused: Some((6, 3)),
+        seq: 9,
+        digest: [0xd9; 32],
+        head: Some([0x33; 32]),
+        descends: Some(Some(2)),
+        added: 1,
+        removed: 2,
+        changed: 3,
+        names: "+snap/a,-snap/b,~skyzfs/snap/c".into(),
+    };
+    assert!(Reply::Challenge(Box::new(full.clone()))
+        .line()
+        .starts_with(&format!(
+            "challenge challenge={} mark-seq=5 ",
+            "c1".repeat(32)
+        )));
+    let none = ChallengeReply {
+        mark: None,
+        refused: None,
+        head: None,
+        descends: None,
+        names: String::new(),
+        ..full.clone()
+    };
+    let no = ChallengeReply {
+        descends: Some(None),
+        ..full.clone()
+    };
+    assert!(Reply::Challenge(Box::new(none.clone()))
+        .line()
+        .ends_with(" names=-"));
+    for c in [full.clone(), none, no] {
+        let reply = Reply::Challenge(Box::new(c));
+        assert_eq!(Reply::parse(&reply.line()), Ok(reply));
+    }
+    // Names past a line: cut at a comma, the line within the limit.
+    let many: Vec<String> = (0..1000).map(|n| format!("+snap/s{n:04}")).collect();
+    let long = ChallengeReply {
+        names: many.join(","),
+        added: 1000,
+        ..full
+    };
+    let line = Reply::Challenge(Box::new(long.clone())).line();
+    assert!(line.len() < LINE_MAX, "{}", line.len());
+    match Reply::parse(&line) {
+        Ok(Reply::Challenge(read)) => {
+            assert_eq!(read.added, 1000);
+            assert!(long.names.starts_with(&read.names), "{}", read.names);
+            assert!(read
+                .names
+                .ends_with(&many[read.names.split(',').count() - 1]));
+            assert!(read.names.split(',').count() < 1000);
+        }
+        other => panic!("{other:?}"),
+    }
+    for code in [Code::Proof, Code::Challenge, Code::Moved] {
+        let reply = Reply::Refused(code, format!("why {}", code.word()));
+        assert_eq!(Reply::parse(&reply.line()), Ok(reply));
     }
 }

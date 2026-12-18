@@ -1,0 +1,93 @@
+//! Plants (the daemon plan's §5.2): mutations of this crate, each of
+//! which a named test must catch. Only a test build of this crate can set
+//! one, for the thread it runs on (`tests::plants`); in any other build
+//! [`planted`] is `false` and the branches it guards are compiled out, so
+//! that no plant is reachable from a build that serves data.
+
+/// A plant of steps f3 and f4, by the plan's number and name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Plant {
+    /// P-D6 `reused-id-retried`: the driver keeps its engine and its
+    /// stage after a reused segment id, as before M4.5f. Caught by D-T15.
+    ReusedIdRetried,
+    /// P27 `mark-memory-only`: `refs.mark` never written. Caught by
+    /// D-T14 (a).
+    MarkMemoryOnly,
+    /// P30 `mark-seq-only`: rule 3 skipped. Caught by D-T14 (b).
+    MarkSeqOnly,
+    /// P31 `mark-same-seq-any-body`: rule 2 skipped. Caught by D-T14 (c).
+    MarkSameSeqAnyBody,
+    /// P32 `mark-no-rows`: rule 4 skipped. Caught by D-T14 (d).
+    MarkNoRows,
+    /// P33 `refusal-not-sticky`: a refusal held in memory only and not
+    /// applied to the next version. Caught by D-T14 (e).
+    RefusalNotSticky,
+    /// P34 `refusal-stops-serve`: a refusal ends the uploads as a failure
+    /// does, for good. Caught by D-T14 (f).
+    RefusalStopsServe,
+    /// P35 `mark-foreign-kept` (the clone's half): `create` and `clone`
+    /// keep another volume's mark. Caught by D-T14 (g).
+    MarkForeignKept,
+    /// P38 `refusal-on-store-error`: a store error, a timeout or a commit
+    /// not found in the start's check recorded as a refusal. Caught by
+    /// D-T14 (i).
+    RefusalOnStoreError,
+    /// P39 `inflight-not-settled`: a start accepts S or S′ and leaves S′
+    /// in the mark. Caught by D-T14 (d).
+    InflightNotSettled,
+    /// P40 `rows-digest-has-pins`: the rows digest covers the pins and
+    /// the `skyzfs/pin/` rows. Caught by D-T14 (j).
+    RowsDigestHasPins,
+    /// P-D7 `refusal-says-no-check`: a refusal tells the store that no
+    /// check is to come. Caught by D-T14 (f).
+    RefusalSaysNoCheck,
+    /// P-D11 `inflight-commit-not-accepted`: no commit is entered into H′
+    /// before its PUT. Caught by D-T14 (k).
+    InflightCommitNotAccepted,
+    /// P-D12 `accept-mac-unchecked`: an `accept-refs` answer is taken
+    /// without its MAC checked. Caught by D-T14 (l).
+    AcceptMacUnchecked,
+    /// P-D13 `accept-challenge-reused`: a challenge kept after its
+    /// answer. Caught by D-T14 (l).
+    AcceptChallengeReused,
+    /// P-D14 `accept-over-a-moving-mark`: an answer writes the mark from
+    /// V whatever the mark became since the begin, and empties H′, as
+    /// first built. Caught by D-T14 (l), the mark moving.
+    AcceptOverAMovingMark,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLANTED: std::cell::Cell<Option<Plant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `plant` is set on this thread.
+#[cfg(test)]
+pub(crate) fn planted(plant: Plant) -> bool {
+    PLANTED.with(|p| p.get() == Some(plant))
+}
+
+/// Whether `plant` is set: never, outside this crate's tests.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) const fn planted(_: Plant) -> bool {
+    false
+}
+
+/// `plant` set on this thread until the guard is dropped.
+#[cfg(test)]
+pub(crate) fn plant(plant: Plant) -> Planted {
+    PLANTED.with(|p| p.set(Some(plant)));
+    Planted
+}
+
+/// A plant set; unset on drop.
+#[cfg(test)]
+pub(crate) struct Planted;
+
+#[cfg(test)]
+impl Drop for Planted {
+    fn drop(&mut self) {
+        PLANTED.with(|p| p.set(None));
+    }
+}

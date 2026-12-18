@@ -45,19 +45,23 @@ pub mod gc;
 pub mod lease;
 pub mod local;
 pub mod look;
+pub mod mark;
 pub mod publish;
 pub mod queued;
 pub mod remote;
 pub mod row;
 pub mod uploader;
 
+mod plant;
+
 pub use backoff::Backoff;
 pub use check::{judge, Mismatch, Rule, Verdict};
 pub use driver::{AuthFailures, Checked, Doing, Driver, Figures, Step, SLICE_BLOCKS};
 pub use gc::{Cadence, CadenceConfig, InProcess, ReaderPin, Roots};
-pub use lease::{Keeper, LeaseState, LeaseWatch, Refused, StartCheck, StartChecked};
+pub use lease::{Chain, Keeper, LeaseState, LeaseWatch, Refused, StartCheck, StartChecked};
 pub use local::{CacheBase, CutsNow, Local, Released, Store, Uploadable};
 pub use look::{Seen, Unread};
+pub use mark::{Mark, MarkCheck, MarkFigures, MarkFile, MarkFiles};
 pub use publish::{Answer, Known, Progress, PublishFigures, Publishing, Refusal, Request};
 pub use queued::{Desk, Queued};
 pub use remote::{
@@ -69,3 +73,11 @@ pub use uploader::{
     no_descent_why, stopped_why, Control, PublishesShown, RetireRefused, Shown, State, SweepAsked,
     SweepFigures, Sweeps, Uploader,
 };
+
+// The in-crate tests reach the crate by its name, as the tests under
+// `tests/` do, so that they share `tests/common`.
+#[cfg(test)]
+extern crate self as skyzfs_upload;
+
+#[cfg(test)]
+mod tests;

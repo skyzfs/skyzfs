@@ -101,6 +101,8 @@
 //! | `volume` | `volume id=V size=Z block=B uploads=U base=X` |
 //! | `scrub running=R` | `scrub running=R` |
 //! | `sweep force=F` | `accepted` |
+//! | `accept-refs-begin` | `challenge challenge=N mark-seq=M mark-head=H refused=R seq=S digest=D head=X descends=K added=A removed=B changed=C names=L` |
+//! | `accept-refs-answer challenge=N seq=S digest=D mac=Z` | `accepted` |
 //!
 //! Any request can be answered `refused CODE TEXT`: CODE is one word
 //! ([`Code`]) and TEXT says why in words, for a person.
@@ -250,6 +252,30 @@
 //!   step 6b refuses `scrub` `malformed`, as a daemon that does not
 //!   know the verb does; the agent reads any refusal as "not passed
 //!   through" and goes on, the scrub then reading through the cache.
+//!
+//! - `accept-refs-begin` and `accept-refs-answer` (added in version 4 by
+//!   version 4's tolerance, M4.5f step f4; the daemon plan's §1.11.7):
+//!   `skyzfsd accept-refs` of a served encrypted volume. The begin is
+//!   answered with a challenge N (64 hex digits, 32 bytes of the
+//!   daemon's generator, good for 60 s, replacing any pending), what the
+//!   mark holds (M its `seq` and H its head, or `none`, R the refusal
+//!   recorded as `SEQ:RULE` or `none`), and the version V of the bucket
+//!   it would accept (S its `seq`, D its body's digest, X its head or
+//!   `none`), whether X descends from H (K the commits between, `no`, or
+//!   `unknown`), and the snapshot rows added, removed and changed from
+//!   the mark's to V's (A, B and C, and L the names, each after `+`, `-`
+//!   or `~`, separated by commas, cut to fit the line, `-` where none).
+//!   The answer carries Z, HMAC-SHA256 under a key derived from the
+//!   volume key with `skyzfs/accept-refs/v1` over that label, the
+//!   volume's id, N, S and D (`skyzfs_crypt::LineageKey::accept_refs_mac`):
+//!   the client proves it holds the key, and the daemon never sends a
+//!   MAC. `accepted`: the mark is written from V and the refusal cleared.
+//!   `refused proof`: the MAC is not the key's (counted,
+//!   `accept_refs_refused`); `refused challenge`: no such challenge pends
+//!   (used, replaced or older than 60 s); `refused moved`: the bucket's
+//!   version is not V now. A challenge is taken out at its answer, right
+//!   or wrong. A daemon of a plain volume, or before step f4, refuses
+//!   both, `no-upload` or `malformed`.
 //!
 //! A name T that no publish can have
 //! ([`valid_name`]) is refused `name` by each of
@@ -412,6 +438,54 @@ pub enum Request {
     /// Refused `no-upload` where the uploader does not sweep, and
     /// `stopped` once it steps no more.
     Sweep(bool),
+    /// `accept-refs-begin` (M4.5f step f4, version 4's tolerance).
+    AcceptRefsBegin,
+    /// `accept-refs-answer challenge=N seq=S digest=D mac=Z` (M4.5f step
+    /// f4).
+    AcceptRefsAnswer(AcceptRefsAnswer),
+}
+
+/// What `accept-refs-answer` carries: the client's proof of the key for
+/// the version it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptRefsAnswer {
+    /// The challenge answered, N.
+    pub challenge: [u8; 32],
+    /// V's `seq`, S.
+    pub seq: u64,
+    /// V's body digest, D.
+    pub digest: [u8; 32],
+    /// The MAC, Z.
+    pub mac: [u8; 32],
+}
+
+/// The answer to `accept-refs-begin` (M4.5f step f4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengeReply {
+    /// N.
+    pub challenge: [u8; 32],
+    /// The mark's `seq` and head, H; `None` where none was accepted.
+    pub mark: Option<(u64, [u8; 32])>,
+    /// The refusal recorded: its `seq` and its rule's number.
+    pub refused: Option<(u64, u8)>,
+    /// V's `seq`, S.
+    pub seq: u64,
+    /// V's body digest, D.
+    pub digest: [u8; 32],
+    /// V's head, X.
+    pub head: Option<[u8; 32]>,
+    /// Whether X descends from H: by how many commits, or `None` where it
+    /// does not; the outer `None` where it is not known.
+    pub descends: Option<Option<u64>>,
+    /// Snapshot rows added from the mark's to V's.
+    pub added: u64,
+    /// Removed.
+    pub removed: u64,
+    /// Changed.
+    pub changed: u64,
+    /// Their names, each after `+`, `-` or `~`, separated by commas, cut
+    /// to fit the line; empty where none.
+    pub names: String,
 }
 
 /// What `read` names: a range of the volume, in bytes. A parsed request
@@ -507,6 +581,9 @@ pub enum Reply {
     Volume(VolumeReply),
     /// `scrub` (M3.8): whether the daemon now holds that a scrub runs.
     Scrub(bool),
+    /// `accept-refs-begin` (M4.5f step f4): the challenge and what it
+    /// would accept.
+    Challenge(Box<ChallengeReply>),
     /// Refused, and why.
     Refused(Code, String),
 }
@@ -675,6 +752,15 @@ pub enum Code {
     /// `read` (version 4): the disk failed the read, or the volume has
     /// failed.
     Disk,
+    /// `accept-refs-answer` (M4.5f step f4): the MAC does not prove the
+    /// volume's key. Nothing was written.
+    Proof,
+    /// `accept-refs-answer` (M4.5f step f4): no such challenge pends:
+    /// used, replaced by a later begin, or older than 60 s.
+    Challenge,
+    /// `accept-refs-answer` (M4.5f step f4): the bucket's refs are not
+    /// the version the challenge named.
+    Moved,
     /// A code this reader does not know (version 4's tolerance): a later
     /// version's. Its word is kept at the head of the refusal's text. No
     /// daemon sends it; its own word is `unrecognized`, which no version
@@ -682,7 +768,7 @@ pub enum Code {
     Unrecognized,
 }
 
-const CODES: [(Code, &str); 22] = [
+const CODES: [(Code, &str); 25] = [
     (Code::Name, "name"),
     (Code::Attachment, "attachment"),
     (Code::State, "state"),
@@ -704,6 +790,9 @@ const CODES: [(Code, &str); 22] = [
     (Code::Pinned, "pinned"),
     (Code::Range, "range"),
     (Code::Disk, "disk"),
+    (Code::Proof, "proof"),
+    (Code::Challenge, "challenge"),
+    (Code::Moved, "moved"),
     (Code::Unrecognized, "unrecognized"),
 ];
 
@@ -913,6 +1002,19 @@ impl Request {
                 "running",
             )?)),
             "sweep" => Ok(Request::Sweep(yes_no(&pairs(rest, &["force"])?, "force")?)),
+            "accept-refs-begin" => {
+                pairs(rest, &[])?;
+                Ok(Request::AcceptRefsBegin)
+            }
+            "accept-refs-answer" => {
+                let p = pairs(rest, &["challenge", "seq", "digest", "mac"])?;
+                Ok(Request::AcceptRefsAnswer(AcceptRefsAnswer {
+                    challenge: hash(&p, "challenge")?,
+                    seq: number(&p, "seq")?,
+                    digest: hash(&p, "digest")?,
+                    mac: hash(&p, "mac")?,
+                }))
+            }
             other => Err(format!("`{other}` is not a request")),
         }
     }
@@ -944,6 +1046,14 @@ impl Request {
             Request::Volume => "volume".into(),
             Request::Scrub(running) => format!("scrub running={}", yes_or_no(*running)),
             Request::Sweep(force) => format!("sweep force={}", yes_or_no(*force)),
+            Request::AcceptRefsBegin => "accept-refs-begin".into(),
+            Request::AcceptRefsAnswer(a) => format!(
+                "accept-refs-answer challenge={} seq={} digest={} mac={}",
+                hex(&a.challenge),
+                a.seq,
+                hex(&a.digest),
+                hex(&a.mac)
+            ),
         }
     }
 }
@@ -1067,6 +1177,7 @@ impl Reply {
                 &answer_pairs(rest, &["running"])?,
                 "running",
             )?)),
+            "challenge" => Ok(Reply::Challenge(Box::new(challenge_of(rest)?))),
             other => Err(format!("`{other}` is not an answer")),
         }
     }
@@ -1122,6 +1233,7 @@ impl Reply {
                 v.base.map_or_else(|| "none".into(), |b| hex(&b))
             ),
             Reply::Scrub(running) => format!("scrub running={}", yes_or_no(*running)),
+            Reply::Challenge(c) => challenge_line(c),
             Reply::Refused(code, text) => {
                 let text: String = text
                     .chars()
@@ -1171,6 +1283,126 @@ impl Reply {
             _ => &[],
         }
     }
+}
+
+/// `none`, or `f` of the value.
+fn or_none<T>(text: &str, f: impl FnOnce(&str) -> Result<T, String>) -> Result<Option<T>, String> {
+    match text {
+        "none" => Ok(None),
+        text => f(text).map(Some),
+    }
+}
+
+/// The pairs of a `challenge` answer.
+fn challenge_of(rest: &[&str]) -> Result<ChallengeReply, String> {
+    let p = answer_pairs(
+        rest,
+        &[
+            "challenge",
+            "mark-seq",
+            "mark-head",
+            "refused",
+            "seq",
+            "digest",
+            "head",
+            "descends",
+            "added",
+            "removed",
+            "changed",
+            "names",
+        ],
+    )?;
+    let digits = |key: &str, text: &str| -> Result<u64, String> {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("`{key}` is not a number: `{text}`"));
+        }
+        text.parse()
+            .map_err(|_| format!("`{key}` is out of range: `{text}`"))
+    };
+    let hash_of = |key: &str, text: &str| -> Result<[u8; 32], String> {
+        unhex(text).ok_or_else(|| format!("`{key}` is not 64 hex digits: `{text}`"))
+    };
+    let mark_seq = or_none(take(&p, "mark-seq")?, |t| digits("mark-seq", t))?;
+    let mark_head = or_none(take(&p, "mark-head")?, |t| hash_of("mark-head", t))?;
+    let mark = match (mark_seq, mark_head) {
+        (Some(seq), Some(head)) => Some((seq, head)),
+        (None, None) => None,
+        _ => return Err("`mark-seq` and `mark-head` do not go together".into()),
+    };
+    let refused = or_none(take(&p, "refused")?, |t| {
+        let (seq, rule) = t
+            .split_once(':')
+            .ok_or_else(|| format!("`refused` is not SEQ:RULE: `{t}`"))?;
+        let rule = digits("refused", rule)?;
+        let rule = u8::try_from(rule).map_err(|_| format!("`refused` rule {rule}"))?;
+        Ok((digits("refused", seq)?, rule))
+    })?;
+    let descends = match take(&p, "descends")? {
+        "unknown" => None,
+        "no" => Some(None),
+        text => Some(Some(digits("descends", text)?)),
+    };
+    let names = match take(&p, "names")? {
+        "-" => String::new(),
+        text => text.to_string(),
+    };
+    Ok(ChallengeReply {
+        challenge: hash(&p, "challenge")?,
+        mark,
+        refused,
+        seq: number(&p, "seq")?,
+        digest: hash(&p, "digest")?,
+        head: or_none(take(&p, "head")?, |t| hash_of("head", t))?,
+        descends,
+        added: number(&p, "added")?,
+        removed: number(&p, "removed")?,
+        changed: number(&p, "changed")?,
+        names,
+    })
+}
+
+/// A `challenge` answer's line, its names cut to fit [`LINE_MAX`] at a
+/// comma.
+fn challenge_line(c: &ChallengeReply) -> String {
+    let (mark_seq, mark_head) = match c.mark {
+        Some((seq, head)) => (seq.to_string(), hex(&head)),
+        None => ("none".into(), "none".into()),
+    };
+    let refused = c
+        .refused
+        .map_or_else(|| "none".into(), |(seq, rule)| format!("{seq}:{rule}"));
+    let descends = match c.descends {
+        None => "unknown".to_string(),
+        Some(None) => "no".to_string(),
+        Some(Some(by)) => by.to_string(),
+    };
+    let line = format!(
+        "challenge challenge={} mark-seq={mark_seq} mark-head={mark_head} refused={refused} \
+         seq={} digest={} head={} descends={descends} added={} removed={} changed={} names=",
+        hex(&c.challenge),
+        c.seq,
+        hex(&c.digest),
+        c.head.map_or_else(|| "none".into(), |h| hex(&h)),
+        c.added,
+        c.removed,
+        c.changed,
+    );
+    let room = (LINE_MAX - 1).saturating_sub(line.len());
+    let mut names = String::new();
+    for name in c.names.split(',').filter(|n| !n.is_empty()) {
+        let more = if names.is_empty() { 0 } else { 1 } + name.len();
+        if names.len() + more > room {
+            break;
+        }
+        if !names.is_empty() {
+            names.push(',');
+        }
+        names.push_str(name);
+    }
+    if names.is_empty() {
+        names.push('-');
+    }
+    line + &names
 }
 
 /// Read one line of at most [`LINE_MAX`] bytes, its `\n` included, and

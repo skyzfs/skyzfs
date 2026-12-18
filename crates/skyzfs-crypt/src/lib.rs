@@ -76,7 +76,8 @@ mod slots;
 pub use error::{AuthKind, CryptError};
 pub use frames::{FrameSize, Widened, FRAME_FORMAT, TAG_LEN};
 pub use keys::{
-    Kcv, KeyId, LineageKey, SegmentId, Suite, VolumeId, VolumeKey, KCV_LEN, KEY_LEN, MAC_LEN,
+    Kcv, KeyId, LineageKey, SegmentId, Suite, VolumeId, VolumeKey, ACCEPT_REFS_CHALLENGE_LEN,
+    ACCEPT_REFS_KEY_INFO, ACCEPT_REFS_MESSAGE, KCV_LEN, KEY_LEN, MAC_LEN,
 };
 pub use object::{ObjectKind, OBJECT_OVERHEAD, SALT_LEN};
 pub use secret::Secret;

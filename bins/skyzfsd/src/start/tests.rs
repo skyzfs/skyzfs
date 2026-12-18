@@ -34,6 +34,8 @@ use super::{prepare, Key, Refused, Started, Step, Steps, SB_COPY};
 use crate::cli::{Exit, Serve};
 use crate::remote::{Encryption, Remote};
 
+mod accept;
+
 /// What the start did, in order: its steps, the KDF's runs, its
 /// requests of object storage and what it said.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,6 +439,7 @@ pub(super) fn check_the_start_order() -> Result<(), String> {
                     kdf_unlocked,
                     superblock,
                     key,
+                    mark: None,
                 },
             remote: Some(r),
         }) => {

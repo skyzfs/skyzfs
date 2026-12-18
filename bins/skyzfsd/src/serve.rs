@@ -1047,13 +1047,14 @@ pub fn serve(serve: &Serve) -> Exit {
     // lock reads and checks it itself), the file `remote`, and an
     // encrypted volume's unlock, all before memory is locked; then the
     // lock (M4.5f, `crate::start`).
-    let started = match crate::start::prepare(serve, &mut Start, &skyzfs_crypt::Argon2id) {
-        Ok(started) => started,
-        Err(refused) => {
-            say(refused.why);
-            return refused.exit;
-        }
-    };
+    let started =
+        match crate::start::prepare(serve, &mut crate::start::OwnSteps, &skyzfs_crypt::Argon2id) {
+            Ok(started) => started,
+            Err(refused) => {
+                say(refused.why);
+                return refused.exit;
+            }
+        };
     // The test build's `--pause-after-unlock FILE` (M4.5f, Q16).
     #[cfg(feature = "test-hooks")]
     if let Some(file) = &serve.hooks.pause_after_unlock {
@@ -1110,41 +1111,6 @@ fn pause_after_unlock(file: &Path, poll: Duration) -> io::Result<()> {
         std::thread::sleep(poll);
     }
     Ok(())
-}
-
-/// The start's steps as `serve` takes them (`crate::start::Steps`): the
-/// process made not dumpable, `sb/0` read from object storage within
-/// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT), memory locked, and the
-/// lines said on standard error.
-struct Start;
-
-impl crate::start::Steps for Start {
-    fn not_dumpable(&mut self) -> io::Result<()> {
-        skyzfs_keys::not_dumpable()
-    }
-
-    fn superblock(&mut self, remote: &Remote) -> Result<Option<Vec<u8>>, String> {
-        crate::upload::within(crate::upload::PLACE_LIMIT, async {
-            // Before the unlock: no key yet, and only the objects are read.
-            let (store, _) = crate::upload::connect(remote, None).await;
-            let key = skynbd_engine::keys::superblock(remote.id, 0);
-            match skynbd_store::ObjectStore::get(&*store, &key, None).await {
-                Ok(bytes) => Ok(Some(bytes.to_vec())),
-                Err(skynbd_store::StoreError::NotFound(_)) => Ok(None),
-                Err(e) => Err(e.to_string()),
-            }
-        })
-    }
-
-    fn lock_all_memory(&mut self) -> io::Result<()> {
-        skyzfs_ublk_sys::lock_all_memory()
-    }
-
-    fn done(&mut self, _: crate::start::Step) {}
-
-    fn say(&mut self, line: &str) {
-        say(line);
-    }
 }
 
 /// Where the host's name is read, for the lease's holder unless
@@ -1252,7 +1218,9 @@ fn uploads_of(
             key,
             superblock,
             kdf_unlocked,
+            mark,
         } => Some(crate::upload::UploadKey {
+            mark: mark.as_deref().cloned(),
             crypto: crate::encrypted::Crypto::new(
                 Arc::clone(key),
                 superblock.generation(),
@@ -1545,7 +1513,12 @@ fn why_no_upload(found: Option<Option<&AtStart>>) -> String {
 /// What the channel answers with where the uploader runs: the
 /// attachment it serves, the volume's place, and its key where it is
 /// encrypted (the `look`'s refs are sealed under it, M4.5f).
-type Answering = ([u8; 16], Remote, Option<Arc<skyzfs_crypt::LineageKey>>);
+type Answering = (
+    [u8; 16],
+    Remote,
+    Option<Arc<skyzfs_crypt::LineageKey>>,
+    Option<Arc<skyzfs_upload::mark::Mark>>,
+);
 
 /// Where the channel's figures go: the board (`Board::post_channel`).
 type ChannelPost = Arc<dyn Fn(ChannelShown) + Send + Sync>;
@@ -1557,11 +1530,25 @@ type ChannelPost = Arc<dyn Fn(ChannelShown) + Send + Sync>;
 async fn lookup_of(
     remote: Remote,
     key: Option<Arc<skyzfs_crypt::LineageKey>>,
+    mark: Option<Arc<skyzfs_upload::mark::Mark>>,
 ) -> handler::Lookup<crate::upload::Refs> {
-    let (_, refs) = crate::upload::connect(&remote, key).await;
+    let (objects, refs) = crate::upload::connect(&remote, key.clone()).await;
+    // An encrypted volume's `accept-refs` (step f4): over the channel's
+    // client, with the key the start unlocked, which runs no KDF here.
+    let accept = match (mark, key) {
+        (Some(mark), Some(key)) => Some(Arc::new(skyzfs_upload::mark::AcceptOn {
+            mark,
+            refs: Arc::clone(&refs),
+            objects,
+            vol: remote.id,
+            key,
+        }) as Arc<dyn skyzfs_upload::mark::AcceptDesk>),
+        _ => None,
+    };
     handler::Lookup {
         vol: remote.id,
         refs,
+        accept,
     }
 }
 
@@ -1591,8 +1578,8 @@ fn open_channel(
     let no_upload = ChannelStateShown::NoUpload;
     let limit = control::ANSWER_LIMIT;
     let (handler, state) = match answers {
-        Ok((attachment, remote, key)) => {
-            let lookup = move || lookup_of(remote, key);
+        Ok((attachment, remote, key, mark)) => {
+            let lookup = move || lookup_of(remote, key, mark);
             let again = handler::Served {
                 volume: served.volume,
                 desk: Arc::clone(&served.desk),
@@ -2386,10 +2373,12 @@ fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
                         Box::new(move |shown| board.post_encryption(shown))
                     },
                 }),
+                mark: None,
             };
             // The channel looks snapshots up in the volume's place.
             let remote = begun.remote().clone();
             let calls = Arc::clone(&desk);
+            let mark = begun.mark().cloned();
             match begun.begin(
                 calls,
                 publishes,
@@ -2398,7 +2387,7 @@ fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
             ) {
                 Ok(thread) => {
                     uploading = Some(thread);
-                    answers = attachment.clone().map(|a| (a, remote, key.clone()));
+                    answers = attachment.clone().map(|a| (a, remote, key.clone(), mark));
                 }
                 Err(e) => {
                     say(format_args!(
@@ -7656,7 +7645,7 @@ mod tests {
             ..placed()
         };
         let lookup = runtime
-            .block_on(lookup_of(remote.clone(), None))
+            .block_on(lookup_of(remote.clone(), None, None))
             .expect("the runtime");
         assert_eq!(lookup.vol, remote.id);
         assert_ne!(lookup.vol, placed().id);
@@ -7733,7 +7722,7 @@ mod tests {
         let channel = open_channel(
             &path,
             served(),
-            Ok(([1; 16], placed(), None)),
+            Ok(([1; 16], placed(), None, None)),
             requests.clone(),
             post.clone(),
             |h| h,
@@ -7752,7 +7741,7 @@ mod tests {
         assert!(open_channel(
             &nowhere,
             served(),
-            Ok(([1; 16], placed(), None)),
+            Ok(([1; 16], placed(), None, None)),
             requests,
             post,
             |h| h

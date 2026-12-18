@@ -22,6 +22,35 @@ pub const MAC_LEN: usize = 32;
 /// whose prefix it found the object), never one read from the object
 /// being checked (§3.2).
 pub type VolumeId = [u8; 16];
+
+/// The HKDF info of `accept-refs`' key, K_acc (M4.5f, the daemon plan's
+/// §1.11.7): `"skyzfs/accept-refs/v1"`.
+pub const ACCEPT_REFS_KEY_INFO: &[u8] = b"skyzfs/accept-refs/v1";
+
+/// The label that begins every message `accept-refs` MACs under K_acc:
+/// `"skyzfs/accept-refs/v1"`, the same words as the key's info, so that
+/// a MAC of this key is of nothing else.
+pub const ACCEPT_REFS_MESSAGE: &[u8] = b"skyzfs/accept-refs/v1";
+
+/// The length of a serving daemon's `accept-refs` challenge.
+pub const ACCEPT_REFS_CHALLENGE_LEN: usize = 32;
+
+/// What `accept-refs` MACs: [`ACCEPT_REFS_MESSAGE`] ‖ volume id ‖
+/// challenge ‖ `seq` big-endian ‖ `digest`.
+fn accept_refs_message(
+    volume: &VolumeId,
+    challenge: &[u8; ACCEPT_REFS_CHALLENGE_LEN],
+    seq: u64,
+    digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(ACCEPT_REFS_MESSAGE.len() + 16 + 32 + 8 + 32);
+    message.extend_from_slice(ACCEPT_REFS_MESSAGE);
+    message.extend_from_slice(volume);
+    message.extend_from_slice(challenge);
+    message.extend_from_slice(&seq.to_be_bytes());
+    message.extend_from_slice(digest);
+    message
+}
 /// A segment's id: the sixteen big-endian bytes of its ULID.
 pub type SegmentId = [u8; 16];
 /// A key check value (§3.1).
@@ -263,6 +292,56 @@ impl LineageKey {
     ) -> Result<(), CryptError> {
         hmac::verify(&self.superblock_key(volume)?, signed, mac)
             .map_err(|_| CryptError::Auth(AuthKind::Superblock))
+    }
+
+    /// The key of `accept-refs`' proof (M4.5f, the daemon plan's
+    /// §1.11.7): K_acc = HKDF(VK, [`ACCEPT_REFS_KEY_INFO`]), under the
+    /// lineage id as every derived key.
+    fn accept_refs_key(&self) -> Result<hmac::Key, CryptError> {
+        let key = self.derive(&[ACCEPT_REFS_KEY_INFO])?;
+        Ok(hmac::Key::new(hmac::HMAC_SHA256, key.as_ref()))
+    }
+
+    /// `accept-refs`' answer to a serving daemon's challenge (M4.5f, the
+    /// daemon plan's §1.11.7): HMAC-SHA256(K_acc,
+    /// [`ACCEPT_REFS_MESSAGE`] ‖ volume id ‖ challenge ‖ `seq` (8 bytes,
+    /// big-endian) ‖ `digest`), with K_acc = HKDF-SHA256(VK, info
+    /// [`ACCEPT_REFS_KEY_INFO`]). It proves that the client holds
+    /// VK, for the version (`seq`, the body's `digest`) it accepts, once:
+    /// the challenge is the daemon's, fresh at each ask.
+    pub fn accept_refs_mac(
+        &self,
+        volume: &VolumeId,
+        challenge: &[u8; ACCEPT_REFS_CHALLENGE_LEN],
+        seq: u64,
+        digest: &[u8; 32],
+    ) -> Result<[u8; MAC_LEN], CryptError> {
+        let tag = hmac::sign(
+            &self.accept_refs_key()?,
+            &accept_refs_message(volume, challenge, seq, digest),
+        );
+        let mut mac = [0u8; MAC_LEN];
+        mac.copy_from_slice(tag.as_ref());
+        Ok(mac)
+    }
+
+    /// Whether `mac` is [`LineageKey::accept_refs_mac`] of the same
+    /// fields, compared in constant time (`ring::hmac::verify`). A `mac`
+    /// of another length is not.
+    pub fn accept_refs_mac_is(
+        &self,
+        volume: &VolumeId,
+        challenge: &[u8; ACCEPT_REFS_CHALLENGE_LEN],
+        seq: u64,
+        digest: &[u8; 32],
+        mac: &[u8],
+    ) -> Result<bool, CryptError> {
+        Ok(hmac::verify(
+            &self.accept_refs_key()?,
+            &accept_refs_message(volume, challenge, seq, digest),
+            mac,
+        )
+        .is_ok())
     }
 
     /// Whether `kcv` is this key's, in constant time.

@@ -19,6 +19,10 @@
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
 //! skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
 //! skyzfsd status --dir DIR [--run-dir DIR]
+//! skyzfsd accept-refs --dir DIR [--run-dir DIR] [--yes]
+//!                (--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+//!                 | --recovery-key-file PATH) [--slot N]
+//!                [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
 //! skyzfsd help
 //! ```
 //!
@@ -198,6 +202,10 @@ pub const USAGE: &str = "usage:
   skyzfsd volume --dir DIR [--run-dir DIR]
   skyzfsd read   --dir DIR --offset O --length L --out FILE [--run-dir DIR]
   skyzfsd sweep  --dir DIR [--force] [--run-dir DIR]
+  skyzfsd accept-refs --dir DIR [--run-dir DIR] [--yes]
+                 (--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+                  | --recovery-key-file PATH) [--slot N]
+                 [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
   skyzfsd help";
 
 /// The test hooks, which a build with the feature `test-hooks` takes and
@@ -1847,8 +1855,23 @@ pub enum Command {
     /// `cuts`, `publish`, `publish-progress`, `withdraw`, `look` or
     /// `retire`.
     Ask(Ask),
+    /// `accept-refs` (M4.5f step f4, `crate::accept`).
+    AcceptRefs(Accepting),
     /// `help`, `--help` or `-h`: print [`HELP`].
     Help,
+}
+
+/// `accept-refs` (M4.5f step f4, `crate::accept`): accept the bucket's
+/// refs of an encrypted volume as its mark's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepting {
+    /// The volume.
+    pub volume: Volume,
+    /// The passphrase's source, the slot and the KDF lock: a source is
+    /// always given.
+    pub key: KeyOptions,
+    /// `--yes`: write (or have the daemon write) the mark.
+    pub yes: bool,
 }
 
 /// `cuts`, `publish`, `publish-progress`, `withdraw`, `look` and
@@ -1880,6 +1903,7 @@ impl Command {
             Command::Rebase(_) => "rebase",
             Command::Demote(_) => "demote",
             Command::Status(_) => "status",
+            Command::AcceptRefs(_) => "accept-refs",
             Command::Ask(ask) => match ask.request {
                 crate::control::Request::Cuts => "cuts",
                 crate::control::Request::Publish(_) => "publish",
@@ -1891,6 +1915,8 @@ impl Command {
                 crate::control::Request::Volume => "volume",
                 crate::control::Request::Scrub(_) => "scrub",
                 crate::control::Request::Sweep(_) => "sweep",
+                crate::control::Request::AcceptRefsBegin => "accept-refs-begin",
+                crate::control::Request::AcceptRefsAnswer(_) => "accept-refs-answer",
             },
             Command::Help => "help",
         }
@@ -2038,6 +2064,20 @@ const SERVE: &[Opt] = &[
 ];
 
 const VOLUME: &[Opt] = &[opt("--dir", true, false), opt("--run-dir", true, false)];
+
+/// The options of `accept-refs` (M4.5f step f4).
+const ACCEPT_REFS: &[Opt] = &[
+    opt("--dir", true, false),
+    opt("--run-dir", true, false),
+    opt("--yes", false, false),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
+];
 
 /// The options of `sweep` (M4.4).
 const SWEEP: &[Opt] = &[
@@ -3085,6 +3125,23 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
         "status" => Ok(Command::Status(volume(&Given::collect(
             VOLUME, args, hooks,
         )?)?)),
+        "accept-refs" => {
+            let given = Given::collect(ACCEPT_REFS, args, hooks)?;
+            let key = key_options(&given)?;
+            if key.source.is_none() {
+                return Err(UsageError::Refused(
+                    "accept-refs unlocks the volume in its own process: give its passphrase \
+                     (--passphrase-file, --passphrase-env, --passphrase-stdin or \
+                     --recovery-key-file)"
+                        .into(),
+                ));
+            }
+            Ok(Command::AcceptRefs(Accepting {
+                volume: volume(&given)?,
+                key,
+                yes: given.flag("--yes"),
+            }))
+        }
         "cuts" => Ok(Command::Ask(Ask {
             volume: volume(&Given::collect(VOLUME, args, hooks)?)?,
             request: crate::control::Request::Cuts,

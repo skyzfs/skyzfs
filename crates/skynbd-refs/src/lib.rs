@@ -22,7 +22,9 @@ mod plant;
 mod redb_store;
 pub use acting::ActingRefStore;
 pub use cadence::CadencedRefStore;
-pub use object_store::{refs_key, ObjectRefStore, RefsVersion};
+pub use object_store::{
+    refs_key, ObjectRefStore, RefsGuard, RefsRows, RefsVersion, Refused, VersionView,
+};
 pub use redb_store::RedbRefStore;
 
 /// A ref value: commit pointer + CAS generation (design §6.1).
@@ -239,6 +241,11 @@ pub enum RefError {
     /// A fenced write: this store's holder no longer owns the volume
     /// (design D-M3). The engine maps this to `Conflict` — drop the
     /// overlay, `NBD_ESHUTDOWN` — the I2 self-fence.
+    /// A write refused by the store's guard (M4.5f's `refs.mark`,
+    /// [`RefsGuard`]) before anything was sent: the version read was
+    /// opened and authenticated, and the guard said no, in these words.
+    #[error("refs version refused by this node's mark: {0}")]
+    Refused(String),
     #[error("lease lost: {vol} is owned by {holder:?} (epoch {epoch})")]
     LeaseLost {
         vol: VolumeId,
@@ -1620,6 +1627,8 @@ pub mod conformance {
 mod tests {
     use super::*;
 
+    /// The guard and the view of one version (M4.5f step f4).
+    mod guard;
     /// Step e1's plants, each caught by its named test.
     mod plants;
     /// Sealed refs (M4.5e step e1): E-T1 to E-T4, in `src/tests/`.

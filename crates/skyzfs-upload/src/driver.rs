@@ -580,10 +580,6 @@ pub struct Driver<L, R> {
     /// [`RemoteError::SegmentIdReused`]), until a cut is committed: a
     /// second in a row on it stops the driver.
     reused_on: Option<u64>,
-    /// The plant P-D6 `reused-id-retried`: a reused segment id leaves
-    /// the stage and the engine as they were, so that the same id is PUT
-    /// again (the uploader before M4.5f). Never set outside a test.
-    reuse_kept: bool,
 }
 
 /// What a `cache` volume's check found of head and the base.
@@ -620,17 +616,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             base_pinned: None,
             base_unpinned: false,
             reused_on: None,
-            reuse_kept: false,
         }
-    }
-
-    /// The plant P-D6 `reused-id-retried` (M4.5f): the driver keeps its
-    /// engine and its stage after a reused segment id, as before M4.5f,
-    /// so that the test that pins the redo is shown to catch it. Not for
-    /// use outside a test.
-    #[doc(hidden)]
-    pub fn plant_reused_id_retried(&mut self) {
-        self.reuse_kept = true;
     }
 
     /// The cut whose last attempt found a segment id reused, until a cut
@@ -883,7 +869,9 @@ impl<L: Local, R: Remote> Driver<L, R> {
     /// stops the driver: the uploads stop, as for no random bytes, and
     /// the pool is still served. Any other result leaves `stage` as it is.
     fn after_reuse(&mut self, stage: Stage, result: &Result<Step, RemoteError>) -> Stage {
-        if !matches!(result, Err(RemoteError::SegmentIdReused(_))) || self.reuse_kept {
+        if !matches!(result, Err(RemoteError::SegmentIdReused(_)))
+            || crate::plant::planted(crate::plant::Plant::ReusedIdRetried)
+        {
             return stage;
         }
         let number = match &stage {
@@ -1198,6 +1186,14 @@ impl<L: Local, R: Remote> Driver<L, R> {
     /// for good). The driver's own rests tell it at their step.
     pub async fn no_check_to_come(&mut self) {
         self.check_pending(false).await;
+    }
+
+    /// The refs refused by the mark (M4.5f step f4): the store told that
+    /// a check is to come (`pending`; the plant P-D7 says not) and that no
+    /// eviction may go on, until a check after `accept-refs` allows it.
+    pub async fn refs_refused(&mut self, pending: bool) {
+        self.check_pending(pending).await;
+        self.allow_eviction(false).await;
     }
 
     /// Tell the store whether a check is to come, where that changes.

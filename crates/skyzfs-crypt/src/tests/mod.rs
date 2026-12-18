@@ -14,6 +14,7 @@ use crate::{
     VolumeId, VolumeKey, KDF_OUT_LEN, SALT_LEN,
 };
 
+mod accept;
 mod frames;
 mod kat;
 mod objects;

@@ -29,6 +29,8 @@ pub fn to_stderr(text: &str) {
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
+#[cfg(target_os = "linux")]
+pub mod accept;
 pub mod bound;
 pub mod cli;
 pub mod clone;

@@ -188,6 +188,27 @@ pub trait StartCheck: Send {
     fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>>;
 }
 
+/// Start checks made one after the other (M4.5f: step 8, then the refs
+/// mark's): each that passes is not made again; the first that does not
+/// pass ends the check with its answer.
+pub struct Chain(pub Vec<Box<dyn StartCheck>>);
+
+impl StartCheck for Chain {
+    fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>> {
+        Box::pin(async move {
+            while let Some(first) = self.0.first_mut() {
+                match first.check().await {
+                    StartChecked::Passed => {
+                        self.0.remove(0);
+                    }
+                    other => return other,
+                }
+            }
+            StartChecked::Passed
+        })
+    }
+}
+
 /// Why a keeper does nothing more ([`Keeper::refused`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
