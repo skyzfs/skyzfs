@@ -5,7 +5,7 @@
 //! expectation, so that the writers of an encrypted volume seal what the
 //! writers of a plain one encode, and M4.5f has one function to call.
 
-use skynbd_format::{FormatError, SnapshotManifest};
+use skynbd_format::{seal_zfs_manifest, Codec, FormatError, SnapshotManifest};
 use skynbd_types::VolumeId;
 
 use crate::Encryption;
@@ -18,8 +18,10 @@ pub fn snapshot_manifest_bytes(
     enc: &Encryption,
     manifest: &SnapshotManifest,
 ) -> Result<Vec<u8>, FormatError> {
-    let _ = (enc, manifest);
-    Err(FormatError::Encode("not built".into()))
+    match enc {
+        Encryption::Plain => manifest.encode(),
+        Encryption::Sealed(key) => manifest.seal(key, manifest.vol_id),
+    }
 }
 
 /// The bytes of a ZFS manifest of `vol` as a volume of `enc` stores
@@ -32,6 +34,8 @@ pub fn zfs_manifest_bytes(
     manifest: &[u8],
     vol: VolumeId,
 ) -> Result<Vec<u8>, FormatError> {
-    let _ = (enc, manifest, vol);
-    Err(FormatError::Encode("not built".into()))
+    match enc {
+        Encryption::Plain => Ok(manifest.to_vec()),
+        Encryption::Sealed(key) => seal_zfs_manifest(manifest, key, vol),
+    }
 }

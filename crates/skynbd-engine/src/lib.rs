@@ -164,8 +164,8 @@ pub enum EngineError {
 /// What an engine expects of a volume's objects (the engine plan's §1.1;
 /// the encryption note's B1): the plain decoders, which refuse every
 /// sealed object, or a verified volume key with its context, under which
-/// the superblock, the clone bases and (in later steps) the segments and
-/// manifests are checked and which refuses every plain one. The
+/// the superblock, the clone bases, the segments and the snapshot
+/// manifests are sealed and checked and which refuses every plain one. The
 /// expectation comes from outside the bucket, never from what `sb/0`
 /// holds.
 #[derive(Debug, Clone, Default)]
@@ -277,7 +277,7 @@ async fn base_superblock<S: ObjectStore>(
 /// encrypted volume (the engine plan's §1.8, Q8: an emap is not
 /// authenticated), else as [`EngineConfig::use_emap`] says.
 fn takes_emap(cfg: &EngineConfig) -> bool {
-    cfg.use_emap && !cfg.encryption.is_sealed()
+    cfg.use_emap && (!cfg.encryption.is_sealed() || planted(Plant::EmapTaken))
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -854,8 +854,20 @@ fn fetches(cold: Vec<ColdRange>, enc: &Encryption) -> Result<Vec<Fetch>> {
     };
     let frame = key.frame();
     let mut widened = Vec::with_capacity(cold.len());
+    // The plant: a CAS piece GET as a plain one.
+    let mut cas = Vec::new();
     for c in cold {
         let maintenance::DataKey::Seg(segment) = c.obj else {
+            if planted(Plant::CasAllowed) {
+                cas.push(Fetch {
+                    obj: c.obj,
+                    start: c.offset,
+                    end: c.offset + c.len,
+                    get: c.offset..c.offset + c.len,
+                    pieces: vec![c],
+                });
+                continue;
+            }
             return Err(EngineError::Encrypted("a CAS extent"));
         };
         let frames = (frame.widen(c.offset..c.offset + c.len))
@@ -897,6 +909,7 @@ fn fetches(cold: Vec<ColdRange>, enc: &Encryption) -> Result<Vec<Fetch>> {
             };
             Ok(f)
         })
+        .chain(cas.into_iter().map(Ok))
         .collect()
 }
 
@@ -1583,14 +1596,22 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     }
 
     /// [`EngineError::Encrypted`] of `what` on an encrypted volume: a
-    /// path that is plain-only, or whose encrypted form a later step of
-    /// M4.5e builds, refuses rather than run plain.
+    /// path that is plain-only (an emap, a CAS object, the old gc; the
+    /// engine plan's §1.8) refuses before any request rather than run
+    /// plain.
     fn plain_only(&self, what: &'static str) -> Result<()> {
         if self.cfg.encryption.is_sealed() {
             Err(EngineError::Encrypted(what))
         } else {
             Ok(())
         }
+    }
+
+    /// `manifest`'s bytes as this volume stores them: SSNP v1 plain, SSNP
+    /// v2 sealed for the volume on an encrypted one (the engine plan's
+    /// §1.9). Every snapshot manifest the engine writes goes through it.
+    pub(crate) fn manifest_bytes(&self, manifest: &SnapshotManifest) -> Result<Vec<u8>> {
+        Ok(snapshot_manifest_bytes(&self.cfg.encryption, manifest)?)
     }
 
     /// This engine's walk fan-out ([`EngineConfig::walk_concurrency`]).
@@ -1608,10 +1629,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// manifest, then CAS-create `snap/<name>`. Manifest-before-ref
     /// ordering guarantees a ref never dangles (§9.1). O(1) beyond the
     /// forced commit: on a clean volume this writes exactly one object.
+    ///
+    /// On an encrypted volume the manifest is sealed
+    /// ([`snapshot_manifest_bytes`]) and no emap is written (the engine
+    /// plan's §1.8, Q8: an emap is not authenticated).
     pub async fn snapshot_create(&mut self, name: &str) -> Result<(SnapId, CommitHash)> {
-        self.plain_only(
-            "a snapshot's manifest of an encrypted volume is not built yet (M4.5e step e5)",
-        )?;
         validate_snapshot_name(name)?;
         let ref_name = format!("snap/{name}");
         if self.refs.get(self.vol_id, &ref_name).await?.is_some() {
@@ -1634,7 +1656,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.store
             .put(
                 &keys::snapshot(self.vol_id, snap_id),
-                manifest.encode()?.into(),
+                self.manifest_bytes(&manifest)?.into(),
             )
             .await?;
 
@@ -1643,6 +1665,9 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             .compare_and_swap(self.vol_id, &ref_name, None, Some(commit_hash))
             .await?
         {
+            CasOutcome::Committed(_) if self.cfg.encryption.is_sealed() => {
+                Ok((snap_id, commit_hash))
+            }
             CasOutcome::Committed(_) => {
                 // The D-M7 cadence: each snapshot leaves its commit's
                 // materialized map behind, so this snapshot's export —
@@ -1705,9 +1730,6 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// GC. Manifest-before-ref ordering as in [`Self::snapshot_create`].
     /// Idempotent when `to` already points at `from`'s commit.
     pub async fn snapshot_alias(&mut self, from: &str, to: &str) -> Result<CommitHash> {
-        self.plain_only(
-            "a snapshot's manifest of an encrypted volume is not built yet (M4.5e step e5)",
-        )?;
         validate_snapshot_name(to)?;
         let from_ref = format!("snap/{from}");
         let Some(src) = self.refs.get(self.vol_id, &from_ref).await? else {
@@ -1729,11 +1751,14 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             kind: SnapKind::Manual,
             created_at_ms: now_ms(),
         };
+        // The plant: an SSNP v1 on an encrypted volume.
+        let bytes = if planted(Plant::ManifestPlain) {
+            manifest.encode()?
+        } else {
+            self.manifest_bytes(&manifest)?
+        };
         self.store
-            .put(
-                &keys::snapshot(self.vol_id, manifest.snap_id),
-                manifest.encode()?.into(),
-            )
+            .put(&keys::snapshot(self.vol_id, manifest.snap_id), bytes.into())
             .await?;
         match self
             .refs
@@ -1806,9 +1831,6 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// `ref_name = "rpo"`, replacing the previous manifest's ref. No-ops
     /// when nothing changed since the current rpo commit.
     pub async fn rpo_advance(&mut self) -> Result<Option<CommitHash>> {
-        self.plain_only(
-            "a snapshot's manifest of an encrypted volume is not built yet (M4.5e step e5)",
-        )?;
         let cur = self.refs.get(self.vol_id, "rpo").await?;
         if self.overlay.is_empty() {
             if let Some(rv) = cur {
@@ -1837,7 +1859,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         self.store
             .put(
                 &keys::snapshot(self.vol_id, snap_id),
-                manifest.encode()?.into(),
+                self.manifest_bytes(&manifest)?.into(),
             )
             .await?;
         match self
@@ -1899,7 +1921,10 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// M6 ingestion — see maintenance module docs). Requires a clean
     /// overlay so the head ref covers all acked state (I6).
     pub async fn gc(&mut self) -> Result<GcReport> {
-        self.plain_only("the old gc would delete every sealed manifest")?;
+        // The plant: the old gc on an encrypted volume.
+        if !planted(Plant::OldGcAllowed) {
+            self.plain_only("the old gc would delete every sealed manifest")?;
+        }
         if !self.overlay.is_empty() {
             return Err(EngineError::DirtyGc);
         }
@@ -1947,10 +1972,14 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         let snap_prefix = format!("{}snap/", keys::volume_prefix(self.vol_id));
         for key in self.store.list(&snap_prefix).await? {
             let bytes = self.store.get(&key, None).await?;
-            if let Ok(m) = skynbd_format::SnapshotManifest::decode(&bytes) {
-                if ref_names.contains(&m.ref_name) {
+            match skynbd_format::SnapshotManifest::decode(&bytes) {
+                Ok(m) if ref_names.contains(&m.ref_name) => {
                     live.insert(key);
                 }
+                // A sealed manifest this plain reader cannot open would
+                // be skipped and so deleted: refused, before any delete.
+                Err(e @ FormatError::SealedWherePlain { .. }) => return Err(e.into()),
+                _ => {}
             }
         }
 

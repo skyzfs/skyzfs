@@ -180,13 +180,15 @@ fn pe8_read_not_widened_is_caught_by_e_t10() {
 
 /// P-E14 `refs-store-unchecked`, caught too by the check of the plain-only
 /// functions (the review of #340): `recover_head` over an encrypted
-/// volume's sealed refs store moves its head.
+/// volume's sealed refs store makes a request. Before step e5 it moved the
+/// head; since e5 its read of `sb/0` (B4) refuses the encrypted volume
+/// next, so the plant costs that one request.
 #[test]
 fn pe14_refs_store_unchecked_is_caught_by_the_plain_only_functions() {
     caught(
         Plant::RefsStoreUnchecked,
         check_the_plain_only_functions_check_the_refs_store,
-        "RecoverHead with a sealed refs store: Ok(Some(",
+        "RecoverHead with a sealed refs store: Err(Encrypted(\"recover_head adopts commits by listing\")); requests [\"GET skynbd/v1/",
     );
 }
 

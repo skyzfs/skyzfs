@@ -56,23 +56,18 @@ pub(crate) enum Plant {
     /// P12 `rebuild-allowed`: `rebuild_refs` and `recover_head` go on
     /// past an encrypted volume's superblock. Caught by E-T19 (a head
     /// adopted by listing, into an SREF v1).
-    #[cfg_attr(not(test), allow(dead_code))]
     RebuildAllowed,
     /// P13 `emap-taken` (the encrypted half): a sealed open takes its
     /// commit's emap where `use_emap` says so. Caught by E-T17.
-    #[cfg_attr(not(test), allow(dead_code))]
     EmapTaken,
     /// P14 `cas-allowed`: a read of an encrypted volume GETs a CAS piece
     /// as a plain one. Caught by E-T18.
-    #[cfg_attr(not(test), allow(dead_code))]
     CasAllowed,
     /// P-E11 `manifest-plain`: `snapshot_alias` writes SSNP v1 on a
     /// sealed config. Caught by E-T20.
-    #[cfg_attr(not(test), allow(dead_code))]
     ManifestPlain,
     /// P-E12 `old-gc-allowed`: `Engine::gc` runs on a sealed config.
     /// Caught by E-T21.
-    #[cfg_attr(not(test), allow(dead_code))]
     OldGcAllowed,
 }
 
