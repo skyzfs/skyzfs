@@ -602,7 +602,7 @@ class Splain(Run):
         got, rc = self.judge()
         self.assertEqual(rc, 2, got)
         self.assertEqual(got[key][0], 'ERROR', got[key])
-        for pin in ('pin_t1_collected', 'pin_t2_kept', 'pin_counts', 'pin_closure', 'pin_fsck'):
+        for pin in ('pin_t1_collected', 'pin_t2_kept', 'pin_counts', 'pin_closure', 'pin_not_put_again', 'pin_fsck'):
             self.assertEqual(got[pin][0], 'NOT JUDGED', (pin, got[pin]))
         return got
 
@@ -616,7 +616,7 @@ class TheRightSplain(Splain):
         for c in sc.SPLAIN_CONTROLS:
             self.assertIn('caught', got[c][1])
         for k in ('pin_stops', 'pin_sweep_accepted', 'pin_sweep_done', 'pin_t1_collected', 'pin_t2_kept',
-                  'pin_counts', 'pin_closure', 'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head',
+                  'pin_counts', 'pin_closure', 'pin_not_put_again', 'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head',
                   'premise_published', 'premise_sweep_on', 'premise_one_sweep', 'premise_listed_before',
                   'premise_t1_old'):
             self.assertEqual(got[k][0], 'ok', k)
@@ -632,6 +632,10 @@ class TheRightSplain(Splain):
         got, _ = self.judge()
         self.assertIn('manifest 2/2', got['splain_deleted'][1])
         self.assertIn('node 1/1', got['splain_deleted'][1])
+        # The plan's S1 has a segment phase too, skillput's; until that
+        # course is built, the line says so (the review of #343).
+        self.assertIn('seg 0/0', got['splain_deleted'][1])
+        self.assertIn('the segment phase stays open until skillput is built', got['splain_deleted'][1])
         self.assertIn('1 extra', got['splain_exact'][1])
 
     def test_a_delete_retried_after_a_refusal_or_answered_twice_counts_once(self):
@@ -714,6 +718,18 @@ class TheSplainPins(Splain):
                                              status='204') + '\n')
         self.write('sweep-1-status.txt', splain_status(sweep_last_deleted_commit='1'))
         self.assert_failed('pin_closure')
+
+    def test_a_deleted_key_put_again_after_its_delete(self):
+        # S2 (the review of #343): a key the sweep DELETEd that the daemon
+        # PUTs again afterwards was a key a root still wanted.
+        self.append('proxy/put-log.tsv', req(900, ASK + 30 * S, ASK + 30 * S + 9, 'PUT', T1_KEYS[1]) + '\n')
+        got = self.assert_failed('pin_not_put_again')
+        self.assertIn(T1_KEYS[1], got['pin_not_put_again'][1])
+
+    def test_a_deleted_key_posted_again_refused_or_not(self):
+        self.append('proxy/put-log.tsv', req(900, ASK + 30 * S, ASK + 30 * S + 9, 'POST', ORPHAN,
+                                             outcome='refused', status='503') + '\n')
+        self.assert_failed('pin_not_put_again')
 
     def test_plain_fsck_missing(self):
         self.write('fsck.txt', f'missing\t{P}seg/seg4\nfsck\tmissing\t1\tbad\t0\n')
@@ -853,6 +869,29 @@ class TheSplainRules(unittest.TestCase):
         self.assertEqual(sc.deleted_by_phase(e1, ASK + 10 * S)[0], {'manifest': 0, 'commit': 0, 'node': 0, 'seg': 0})
         odd = sc.read_put_log(req(1, ASK + 1, ASK + 2, 'DELETE', REFS, status='204'))
         self.assertEqual(sc.deleted_by_phase(odd, ASK)[1], [REFS])
+
+    def test_put_again(self):
+        e1 = sc.read_put_log('\n'.join(splain_e1()))
+        # The PUTs of t1's keys before their DELETEs are not again.
+        self.assertEqual(sc.put_again(e1, ASK), [])
+        k = T1_KEYS[0]
+        d = sc.deletes(e1, k, ASK, ok=True)[0]
+        after = sc.read_put_log('\n'.join(splain_e1() + [req(900, d['begin'] + 1, d['begin'] + 9, 'PUT', k)]))
+        self.assertEqual(len(sc.put_again(after, ASK)), 1)
+        # A PUT of the key during the DELETE, begun after it was sent, is
+        # again too.
+        during = sc.read_put_log('\n'.join(splain_e1() + [req(900, d['begin'], d['end'] + 9, 'PUT', k)]))
+        self.assertEqual(len(sc.put_again(during, ASK)), 1)
+        # A DELETE not answered 2xx deleted nothing: a PUT after it is not
+        # a key put again.
+        refused = [ln.replace('\t204\tok\t', '\t503\trefused\t') if k in ln and '\tDELETE\t' in ln else ln
+                   for ln in splain_e1()]
+        self.assertEqual(sc.put_again(sc.read_put_log('\n'.join(
+            refused + [req(900, d['begin'] + 1, d['begin'] + 9, 'PUT', k)])), ASK), [])
+        # A GET of a deleted key is not a write.
+        self.assertEqual(sc.put_again(sc.read_put_log('\n'.join(
+            splain_e1() + [req(900, d['begin'] + 1, d['begin'] + 9, 'GET', k, outcome='refused', status='404')])),
+            ASK), [])
 
     def test_read_refs(self):
         self.assertEqual(sc.read_refs(f'head\t{C[4]}\t9\nsnap/t2\t{C[3]}\t5\n'), {'head': C[4], 'snap/t2': C[3]})
