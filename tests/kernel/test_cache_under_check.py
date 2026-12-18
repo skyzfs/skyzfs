@@ -912,6 +912,130 @@ class PlantedStarts(Base):
         self.caught('course_daemon_stopped')
 
 
+TRAIL_HEAD = 'seconds\tfiles\tused_image\tused_copies\tevicted\tpasses\talloc\tfrag\n'
+# The trail of run 50130180188's shape: the image held at 188 MB under a bound of 320 MB.
+TRAIL = TRAIL_HEAD + '2\t153\t188000000\t80003072\t0\t3\t400000000\t12\n531\t6192\t188000000\t80003072\t0\t40\t' \
+                     '410000000\t31\n'
+PAST_NO = (f'written\t25970000000\nrc\t0\nended\tyes\nseconds\t720\nstore\tback 300\npast\tno\npast_s\t-\n'
+           f'checks\t6040\nfiles\t6192\nlive_files\t16\n')
+PAST_YES = (f'written\t{2 * M + (8 << 20)}\nrc\t0\nended\tyes\nseconds\t41\nstore\tdown\npast\tyes\npast_s\t37\n'
+            f'checks\t3\nfiles\t40\nlive_files\t16\n')
+
+
+class Trail(unittest.TestCase):
+    """work-trail.tsv as cache-under-record.sh writes it, read by the check."""
+
+    def test_the_lines_by_column(self):
+        rows = uc.read_trail(TRAIL)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1], {'seconds': '531', 'files': '6192', 'used_image': '188000000',
+                                    'used_copies': '80003072', 'evicted': '0', 'passes': '40',
+                                    'alloc': '410000000', 'frag': '31'})
+        self.assertEqual(uc.read_trail(TRAIL_HEAD), [])
+        self.assertEqual(uc.read_trail(''), [])
+
+    def test_another_first_line_is_the_rigs(self):
+        with self.assertRaisesRegex(uc.RigError, 'not the columns'):
+            uc.read_trail(TRAIL.replace('evicted\tpasses', 'passes\tevicted'))
+
+    def test_a_line_short_of_a_field_is_the_rigs(self):
+        with self.assertRaisesRegex(uc.RigError, 'a line of 7 fields, not 8'):
+            uc.read_trail(TRAIL_HEAD + '2\t153\t188000000\t80003072\t0\t3\t400000000\n')
+
+    def test_said(self):
+        self.assertEqual(uc.trail_said(TRAIL), (
+            "the trail's last line (2 status reads): seconds 531, files 6192, used_image 188000000, used_copies "
+            "80003072, evicted 0, passes 40, alloc 410000000, frag 31"))
+        self.assertEqual(uc.trail_said(None), 'no work-trail.tsv')
+        self.assertEqual(uc.trail_said(TRAIL_HEAD), 'work-trail.tsv has no status read')
+        self.assertIn('not the columns', uc.trail_said('x\n'))
+
+
+class Premise(Base):
+    """premise_past: a writer that ends past no with the count's most 0 after the work is the rig's error, the
+    count not judged; where the premise held, the count is judged as it was."""
+
+    def never_past(self):
+        self.d.put('work.tsv', PAST_NO)
+        self.d.put('work-trail.tsv', TRAIL)
+        self.d.put('status-work.txt', status(2, count=counted(188000000)))
+        self.d.put('end-status.txt', 'seconds 4\n' + status(2, count=counted(188000000)))
+
+    def test_past_no_is_the_rigs_with_the_trail(self):
+        self.never_past()
+        lines = self.caught('premise_past', 'ERROR')
+        self.assertEqual(lines['premise_past'][1], (
+            "the touched set stayed under the bound after 25970000000 bytes written (6192 files, 6040 status reads, "
+            "720 s): the status not past the bound at UNDER_PAST_S, the count's premise; the trail's last line "
+            "(2 status reads): seconds 531, files 6192, used_image 188000000, used_copies 80003072, evicted 0, "
+            "passes 40, alloc 410000000, frag 31"))
+        self.assertEqual(lines['count'][0], 'ERROR')
+        self.assertTrue(lines['count'][1].startswith('not judged: its premise does not hold (premise_past)'),
+                        lines['count'])
+        self.assertEqual(lines['workload'][0], 'ok')
+
+    def test_past_no_without_a_trail_says_so(self):
+        self.never_past()
+        self.d.rm('work-trail.tsv')
+        self.assertIn('; no work-trail.tsv', self.caught('premise_past', 'ERROR')['premise_past'][1])
+
+    def test_an_overshoot_with_nothing_past_fails(self):
+        """past no and an overshoot with the used under the bound: the count FAILED, exit 1, no premise line."""
+        self.never_past()
+        self.d.put('status-work.txt', status(2, count=dict(counted(188000000), cache_overshoot='4096',
+                                                           cache_overshoot_max='4096')))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['count'], rc), ('FAILED', 1), lines)
+        self.assertNotIn('premise_past', v)
+
+    def test_a_count_wrong_where_the_premise_failed_fails(self):
+        """A most of 0 with a used above the bound: the count FAILED, whatever the premise says."""
+        self.never_past()
+        self.d.put('status-work.txt', status(2, count=dict(WORK, cache_overshoot='0', cache_overshoot_max='0')))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['count'], v['premise_past'], rc), ('FAILED', 'ERROR', 1), lines)
+
+    def test_past_no_and_past_after_the_last_read_is_judged(self):
+        """The writer stopped asking before the status said past, and the status after the work says past: the
+        premise held, the count judged (ok), no premise line."""
+        self.never_past()
+        self.d.put('status-work.txt', status(2, step2=True, count=WORK))
+        self.d.put('end-status.txt', 'seconds 4\n' + status(2, count=END))
+        v, rc, lines = self.verdicts()
+        self.assertEqual((v['count'], rc), ('ok', 0), lines)
+        self.assertNotIn('premise_past', v)
+
+    def test_past_yes_is_judged_as_before(self):
+        """A run that went past: the same lines with the trail as without it, and no premise line."""
+        self.d.put('work.tsv', PAST_YES)
+        before, rc0 = self.d.lines()
+        self.d.put('work-trail.tsv', TRAIL)
+        after, rc1 = self.d.lines()
+        strip = lambda ls: {k: v for k, v in ls.items() if k != 'time'}  # noqa: E731
+        self.assertEqual((strip(after), rc1), (strip(before), rc0))
+        self.assertEqual((after['count'][0], rc1), ('ok', 0), after)
+        self.assertNotIn('premise_past', after)
+
+    def test_past_yes_with_a_most_of_0_keeps_its_words(self):
+        """past yes and a most of 0 after the work (the status read later): the count's ERROR as it was."""
+        self.d.put('work.tsv', PAST_YES)
+        self.d.put('work-trail.tsv', TRAIL)
+        self.d.put('status-work.txt', status(2, count=counted(1 << 20)))
+        self.d.put('end-status.txt', 'seconds 4\n' + status(2, count=counted(1 << 20)))
+        lines = self.caught('count', 'ERROR')
+        self.assertTrue(lines['count'][1].startswith('the writer did not take the volume past its bound by the '
+                                                     'count: after the work: used'), lines['count'])
+        self.assertNotIn('premise_past', lines)
+
+    def test_a_course_from_before_the_writer_asked(self):
+        """work.tsv with no past: the count's ERROR as it was, no premise line."""
+        self.d.put('status-work.txt', status(2, count=counted(1 << 20)))
+        self.d.put('end-status.txt', 'seconds 4\n' + status(2, count=counted(1 << 20)))
+        lines = self.caught('count', 'ERROR')
+        self.assertTrue(lines['count'][1].startswith('the writer did not take'), lines['count'])
+        self.assertNotIn('premise_past', lines)
+
+
 class TheRigsOwn(Base):
     """What the rig did not do reads ERROR, not a verdict."""
 

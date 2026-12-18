@@ -1514,7 +1514,8 @@ status_until() {
 # committed, and so one a publish of G asked after C could be made by.
 # For up to SECONDS; with nudge, 4 KiB written and the pool synced
 # between two looks, so that the pool cuts (an idle pool's sync makes no
-# cut). 1 when it did not, which the check judges.
+# cut). 1 when it did not, which the check judges, with what the last
+# look read in ROW_SAID (the line logged).
 row_past() {
     local t0=$SECONDS st="" n="" g=""
     while :; do
@@ -1528,7 +1529,8 @@ row_past() {
         fi
         sleep 0.5
     done
-    log "$NAME: node B's row names cut ${n:-none} of group ${g:-none}${st:+ ($st)}, not one after $2 of group $3 or later, $4 s on"
+    ROW_SAID="node B's row names cut ${n:-none} of group ${g:-none}${st:+ ($st)}, not one after $2 of group $3 or later, $4 s on"
+    log "$NAME: $ROW_SAID"
     return 1
 }
 # T SECONDS: until the agent's publish of T has its answer in agent.tsv
@@ -2343,7 +2345,15 @@ ptrim_hole() {
     out=$(pagent ask cuts 2>> "$RDIR/agent.err") || rig_error "the agent's cuts after a's trim ended $?: $out"
     c=$(sed -n 's/.* count=\([0-9]*\) .*/\1/p' <<< "$out")
     [ -n "$c" ] || rig_error "a cuts answer with no count after a's trim: $out"
-    row_past a-holed-row.txt "$c" 0 180 nudge || true
+    # The check's premise_q1_hole_committed wants the row at or after the
+    # trim's cut, the first counted after the last of the case's first
+    # discards, and a discard can land after the ask: in run 50150417168
+    # the ask counted 9, cut 10 was counted 0.3 ms before the last
+    # discard and the trim's cut was 11. A row past C alone named 10.
+    # The row is awaited past C + 1; one not there in 180 s is the rig's
+    # error, the premise named, and not left to the check.
+    row_past a-holed-row.txt $((c + 1)) 0 180 nudge \
+        || rig_error "premise_q1_hole_committed: node B's row did not pass cut $((c + 1)) (the count at the ask after a's trim, $c, and one) in 180 s: $ROW_SAID"
     ptrim_ring a
     ustatus a-status.txt
     ptrim_rewind a

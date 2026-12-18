@@ -87,7 +87,12 @@
 #   going down, at which the status said past, - where it did not;
 #   checks: the statuses the writer read from BYTES on; files: the files
 #   written, of live_files rewritten in turn), work-status.txt (the figures of the
-#   last status the writer read), work.log, store.tsv (down or up and
+#   last status the writer read), work-trail.tsv (its first line
+#   UNDER_TRAIL_COLUMNS, then one line a status the writer read: the
+#   second from the store's going down, the files written by then, the
+#   status's cache_used_image, cache_used_copies, cache_evicted and
+#   cache_passes, and `zpool list -Hp`'s alloc and frag; - for a figure
+#   not read), work.log, store.tsv (down or up and
 #   the course's second, one a line) and store.log, status-work.txt,
 #   pool-status.txt, end-status.txt (the drain);
 # - sizes-a.txt, status-sizes.txt, sizes-b.txt (under_at_rest): the
@@ -124,6 +129,11 @@ UNDER_PROBE=4096
 UNDER_CASES="crprobe:create:probe:low:- clprobe:clone:probe:low:- clunder:clone:least-1:low:- clat:clone:least:low:- clfree:clone:none:low:- crunder:create:least-1:low:- crat:create:least:low:- clagain:clone:least:raised:clat clother:clone:least+4096:raised:clat clnone:clone:none:raised:clat clextra:clone:least:raised:clfree"
 UNDER_WRITE_FACTOR=${CUT_UNDER_WRITE_FACTOR:-2}
 UNDER_FILES=16
+# work-trail.tsv's columns, its first line, and the status's keys of its
+# four figures, in its order. Fix them here and TRAIL_COLUMNS in
+# cache_under_check.py together.
+UNDER_TRAIL_COLUMNS="seconds files used_image used_copies evicted passes alloc frag"
+UNDER_TRAIL_KEYS="cache_used_image cache_used_copies cache_evicted cache_passes"
 UNDER_WORK_S=${CUT_UNDER_WORK_S:-900}
 # The writer asks for more past UNDER_WRITE_FACTOR x M until this many
 # seconds after the store went down, and no longer: under UNDER_WORK_S,
@@ -293,15 +303,37 @@ under_store() {
     esac
     printf '%s\t%s\n' "$1" "$SECONDS" >> "$CDIR/store.tsv"
 }
-# Whether the status says the volume went past its bound by the count:
-# cache_overshoot_max above 0, the condition of the count's pin
-# (cache_under_check.py's judge_count). cache_past_bound alone is not:
-# the fallback can be entered with the count back under the bound, and a
-# writer stopped there leaves the count's pin an ERROR. The figures it
-# read in work-status.txt; 1 where the status could not be read.
+# SECONDS FILES STATUS: a line of work-trail.tsv (UNDER_TRAIL_COLUMNS)
+# from the status's text and the pool's alloc and frag; - for a figure
+# not read. Why a run stays under its bound (run 50130180188: 26 GB
+# written, the image at 188 MB under a bound of 320 MB) is read here:
+# the pool's blocks used again, or the daemon's eviction or count.
+# `zpool list` has no limit, as the writer's `zpool sync` just before it
+# has none: lim's polling would add a tenth of a second to each of some
+# thousands of reads and change the work it records.
+under_trail() {
+    local k v line=$1$'\t'$2 a f
+    for k in $UNDER_TRAIL_KEYS; do
+        v=$(sed -n "s/^$k //p" <<< "$3" | head -n 1)
+        v=${v%% *}
+        line+=$'\t'${v:--}
+    done
+    read -r a f < <(zpool list -Hp -o alloc,frag "$POOL" 2>/dev/null | head -n 1) || true
+    printf '%s\t%s\t%s\n' "$line" "${a:--}" "${f:--}" >> "$CDIR/work-trail.tsv"
+}
+# SECONDS FILES: whether the status says the volume went past its bound
+# by the count: cache_overshoot_max above 0, the condition of the
+# count's pin (cache_under_check.py's judge_count). cache_past_bound
+# alone is not: the fallback can be entered with the count back under
+# the bound, and a writer stopped there leaves the count's pin an ERROR.
+# The figures it read in work-status.txt, and a line of work-trail.tsv
+# (under_trail, with SECONDS and FILES) for each read, read or not; 1
+# where the status could not be read.
 under_past() {
-    local st over
-    st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || return 1
+    local st="" over rc=0
+    st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || rc=1
+    under_trail "$1" "$2" "$st"
+    [ "$rc" = 0 ] || return 1
     over=$(sed -n 's/^cache_overshoot_max //p' <<< "$st" | head -n 1)
     grep -E '^(cache_used_(image|copies|state)|cache_bound|cache_overshoot(_max)?|cache_past_bound) ' <<< "$st" \
         | tr '\n' ' ' > "$CDIR/work-status.txt"
@@ -310,7 +342,8 @@ under_past() {
 }
 # BYTES: object storage taken down, then a writer on the pool that writes
 # at least BYTES, in 4 MiB files rewritten in turn and a sync every
-# eighth, and from BYTES on a sync and a status after each file, until
+# eighth, and from BYTES on a sync and a status after each file (each
+# a line of work-trail.tsv), until
 # the status says the volume went past its bound or UNDER_PAST_S has
 # passed since the store went down; work.tsv says how it ended. The
 # store is brought back UNDER_DOWN_S after it went down if the writer
@@ -325,6 +358,7 @@ under_work() {
     [ "$UNDER_PAST_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_PAST_S $UNDER_PAST_S is not under UNDER_WORK_S $UNDER_WORK_S"
     rm -f "$CDIR/work-written.txt" "$CDIR/work-files.txt" "$CDIR/work-past.txt" "$CDIR/work-status.txt" \
         "$CDIR/work-past-s.txt" "$CDIR/work-checks.txt"
+    tr ' ' '\t' <<< "$UNDER_TRAIL_COLUMNS" > "$CDIR/work-trail.tsv"
     under_store down
     t0=$SECONDS
     deadline=$((t0 + UNDER_WORK_S))
@@ -342,7 +376,7 @@ under_work() {
           fi
           zpool sync "$POOL" || exit 4
           checks=$((checks + 1)); echo "$checks" > "$CDIR/work-checks.txt"
-          if under_past; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
+          if under_past $((SECONDS - t0)) "$k"; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
           if [ "$SECONDS" -ge "$past_until" ]; then echo no > "$CDIR/work-past.txt"; break; fi
       done
       zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
