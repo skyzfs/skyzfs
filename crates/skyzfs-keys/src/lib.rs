@@ -66,7 +66,9 @@ pub use lock::{
     acquire, HeldLock, Holder, Lock, LockConfig, LockError, DEFAULT_LOCK_DIR, DEFAULT_WAIT_S,
     LOCK_FILE, SAY_AFTER, WAIT_S_MAX, WAIT_S_MIN,
 };
-pub use recovery::{generate_passphrase, RecoveryFile, GENERATED_LEN, RECOVERY_FIRST_LINE};
+pub use recovery::{
+    generate_passphrase, is_generated, RecoveryFile, GENERATED_LEN, RECOVERY_FIRST_LINE,
+};
 pub use source::{read, Source, SourceError, Unlocking, PASSPHRASE_MAX};
 pub use unlock::{slot_choice, Opening, UnlockError, Unlocked};
 

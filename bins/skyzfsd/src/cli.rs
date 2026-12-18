@@ -363,8 +363,9 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       --passphrase-stdin, read as serve reads it),
       --generate-passphrase-file PATH (32 random bytes as 52 base32
       characters, written to a new file of mode 0400; a file there
-      already is read as the passphrase of an earlier run of the same
-      create), or --no-encryption. Encrypted, the volume in object
+      already is taken only in that form, as the passphrase of an
+      earlier run of the same create, and anything else is refused),
+      or --no-encryption. Encrypted, the volume in object
       storage is sealed under a new volume key, opened by the
       passphrase's slot (position 0) and, with --recovery-key-file PATH,
       by a recovery slot (position 1) whose passphrase is written, with
@@ -1226,8 +1227,9 @@ pub enum CreatePassphrase {
     Source(skyzfs_keys::Source),
     /// `--generate-passphrase-file PATH`: 32 random bytes as 52 base32
     /// characters, written to a new file (`O_EXCL`, mode 0400); a file
-    /// there already is read as the passphrase of an earlier run of the
-    /// same create, cut off after it wrote it.
+    /// there already is taken only in that form (a regular file of mode
+    /// 0400), as the passphrase of an earlier run of the same create, cut
+    /// off after it wrote it, and anything else is refused.
     Generate(PathBuf),
 }
 

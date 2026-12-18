@@ -641,6 +641,11 @@ pub async fn reserve_sealed<S: ObjectStore>(
 /// verifies under the key (no KDF) and its generation is higher.
 fn successor(there: &[u8], ours: &[u8], key: &LineageKey, vol: skynbd_types::VolumeId) -> bool {
     use skynbd_format::UnverifiedSuperblock;
+    // No expectation is needed: `key` is S's own, and `verify` requires
+    // the superblock's lineage id and key id to be the key's, its MAC to
+    // hold under the key for `vol` (which binds the lineage and key id
+    // too), and its KCV to be the key's. That is all an expectation
+    // would add, from the same key.
     let generation = |bytes: &[u8]| {
         UnverifiedSuperblock::parse(bytes)
             .and_then(|parsed| parsed.verify(key, vol, None))
