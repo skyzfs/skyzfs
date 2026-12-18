@@ -1386,7 +1386,19 @@ class Courses(unittest.TestCase):
                                   'not count the rule', due[0])
                 else:
                     self.assertEqual(due, [], (files, rings))
-            for rings in ({'top': 30, 'cut': 30}, {'top': 29, 'cut': 30}, {'top': None, 'cut': 30}):
+            # No cut stored before the take-over: any uberblock applied is
+            # a group never cut (as for the cross-check below), so the
+            # note is given, and rule (1) still judges.
+            wrong, bad, notes = self.judge('ukill', files, found, {'top': 31, 'cut': None})
+            self.assertEqual((wrong, bad), ([], []), files)
+            due = [n for n in notes if 'did not count the rule' in n]
+            self.assertEqual(len(due), 1, (files, notes))
+            self.assertIn('group 31', due[0])
+            self.assertIn('no cut was stored before it', due[0])
+            self.assertEqual(sorted(self.judge('ukill', files, whole, {'top': 31, 'cut': None})[0]),
+                             ['upload_found_committed', 'uploaded_whole'], files)
+            for rings in ({'top': 30, 'cut': 30}, {'top': 29, 'cut': 30}, {'top': None, 'cut': 30},
+                          {'top': None, 'cut': None}):
                 wrong, bad, notes = self.judge('ukill', files, found, rings)
                 self.assertEqual((wrong, bad), ([], []), (files, rings))
                 self.assertEqual([n for n in notes if 'did not count the rule' in n], [], (files, rings))
