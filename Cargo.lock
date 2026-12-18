@@ -4312,6 +4312,7 @@ dependencies = [
  "skynbd-store",
  "skynbd-types",
  "skyzfs-blk",
+ "skyzfs-crypt",
  "skyzfs-local",
  "skyzfs-upload",
  "tokio",

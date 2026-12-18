@@ -3,7 +3,7 @@
 //! one, for the thread it runs on (`tests::plants`); in any other build
 //! [`planted`] is `false` and the branches it guards are compiled out.
 
-/// A plant of step e2, by the plan's number and name.
+/// A plant of steps e2 to e4, by the plan's number and name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Plant {
     /// P5 `act-before-mac` (the engine's half): an open reads `head`
@@ -31,6 +31,28 @@ pub(crate) enum Plant {
     /// expectation with the config's removed, at every site. Caught by
     /// E-T6.
     RefsStoreUnchecked,
+    /// P11 `plaintext-seg-meta`: a segment's `SegmentMeta` over its
+    /// plaintext, not the bytes stored. Caught by E-T11.
+    PlaintextSegMeta,
+    /// P15 `seg-put-overwrite`: an encrypted volume's segments PUT with
+    /// `put`, not `IfNoneMatch`. Caught by E-T13.
+    SegPutOverwrite,
+    /// P-E6 `seg-412-taken`: a segment's 412 taken as landed, without
+    /// reading the object back. Caught by E-T13 (the reused id is
+    /// committed).
+    Seg412Taken,
+    /// P-E7 `frames-fetched-twice`: cold ranges of one segment that share
+    /// a frame fetched apart. Caught by E-T14.
+    FramesFetchedTwice,
+    /// P-E8 `read-not-widened`: the plaintext range GET as stored offsets.
+    /// Caught by E-T10.
+    ReadNotWidened,
+    /// P-E9 `namespace-own`: a segment's frames opened under the reader's
+    /// own volume, not the namespace it was found in. Caught by E-T15.
+    NamespaceOwn,
+    /// P-E10 `clone-sb-copied`: the clone's `sb/0` the source's bytes,
+    /// MAC included. Caught by E-T16.
+    CloneSbCopied,
 }
 
 #[cfg(test)]
