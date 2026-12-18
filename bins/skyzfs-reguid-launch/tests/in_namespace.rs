@@ -5,7 +5,8 @@
 //! a C compiler with a static libc. Run it with `sudo -E cargo test -p
 //! skyzfs-reguid-launch --test in_namespace -- --ignored`. Each test
 //! takes user ids of its own, so that they may run at once: the
-//! launcher refuses ids a process holds.
+//! launcher refuses ids a process holds. The tests of `settled` run
+//! with the workspace's, with no root.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -56,6 +57,27 @@ fn uids_of(pid: u32) -> Option<String> {
     s.lines()
         .find_map(|l| l.strip_prefix("Uid:"))
         .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// What `read` gives once it equals `want`, read every `step`, or its
+/// last reading once `limit` has passed. The launcher takes the tool's
+/// ids only after `spawn` returns, which may be after the tool's first
+/// lines (`src/main.rs`): a reading of its ids at the probe's last line
+/// can still be root's on a loaded machine.
+fn settled<T: PartialEq>(
+    mut read: impl FnMut() -> T,
+    want: &T,
+    limit: Duration,
+    step: Duration,
+) -> T {
+    let start = Instant::now();
+    loop {
+        let got = read();
+        if got == *want || start.elapsed() >= limit {
+            return got;
+        }
+        std::thread::sleep(step);
+    }
 }
 
 /// Whether a process has ended: gone, or a zombie not reaped yet.
@@ -280,16 +302,23 @@ fn the_tool_ends_when_its_launcher_is_killed() {
             break;
         }
     }
-    // The launcher waits under the tool's ids, with no capability left
-    // to signal another user's process (design §5.4).
-    assert_eq!(
-        uids_of(launcher).as_deref(),
-        Some("64131 64131 64131 64131")
-    );
     let children = std::fs::read_to_string(format!("/proc/{launcher}/task/{launcher}/children"))
         .expect("the launcher's children");
     let tool: u32 = children.trim().parse().expect("one child");
-    assert_eq!(uids_of(tool).as_deref(), Some("64131 64131 64131 64131"));
+    let tools = uids_of(tool);
+    // The launcher waits under the tool's ids, with no capability left
+    // to signal another user's process (design §5.4). It takes them
+    // after the tool has started, so they are read once they are the
+    // tool's, 10 s at most (run 50130180174 read root's at the probe's
+    // last line).
+    let launchers = settled(
+        || uids_of(launcher),
+        &tools,
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+    );
+    assert_eq!(launchers.as_deref(), Some("64131 64131 64131 64131"));
+    assert_eq!(tools.as_deref(), Some("64131 64131 64131 64131"));
     run.kill().expect("kill the launcher");
     let _ = run.wait();
     let start = Instant::now();
@@ -304,4 +333,62 @@ fn the_tool_ends_when_its_launcher_is_killed() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reading as the launcher's ids: root's until `after`, the tool's
+/// from then on.
+fn ids_at(start: Instant, after: Duration) -> &'static str {
+    if start.elapsed() < after {
+        "0 0 0 0"
+    } else {
+        "64131 64131 64131 64131"
+    }
+}
+
+#[test]
+fn settled_waits_for_ids_taken_late() {
+    let start = Instant::now();
+    let got = settled(
+        || ids_at(start, Duration::from_millis(150)),
+        &"64131 64131 64131 64131",
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+    );
+    assert_eq!(got, "64131 64131 64131 64131");
+    assert!(start.elapsed() >= Duration::from_millis(150));
+}
+
+#[test]
+fn settled_reads_once_a_step_and_not_in_a_spin() {
+    let mut reads = 0u32;
+    let start = Instant::now();
+    let got = settled(
+        || {
+            reads += 1;
+            "0 0 0 0"
+        },
+        &"64131 64131 64131 64131",
+        Duration::from_millis(200),
+        Duration::from_millis(20),
+    );
+    // The last reading, for the assertion that follows to name it.
+    assert_eq!(got, "0 0 0 0");
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    // 200 ms in steps of 20 ms: eleven reads at most, and more than one.
+    assert!((2..=11).contains(&reads), "{reads} reads");
+}
+
+#[test]
+fn settled_ends_at_once_on_ids_already_taken() {
+    let mut reads = 0u32;
+    let got = settled(
+        || {
+            reads += 1;
+            "64131 64131 64131 64131"
+        },
+        &"64131 64131 64131 64131",
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+    );
+    assert_eq!((got, reads), ("64131 64131 64131 64131", 1));
 }

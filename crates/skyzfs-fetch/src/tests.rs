@@ -608,3 +608,25 @@ fn a_fetcher_connected_on_its_runtime_reads_the_base() {
     f.begin(5, 1);
     assert_eq!(one(&mut f, &wakes).data.unwrap().to_vec(), first_content(5));
 }
+
+/// A segment of an encrypted volume that does not open (a frame that
+/// fails its tag, a short or malformed one: `EngineError::Crypt`, M4.5e
+/// step e3) ends the fetch as data that is not valid, and is not tried
+/// again: a tag that fails does not pass on a retry.
+#[test]
+fn a_segment_that_does_not_open_is_invalid_data_and_final() {
+    use skyzfs_crypt::{AuthKind, CryptError};
+    for error in [
+        CryptError::Auth(AuthKind::Frame),
+        CryptError::Short {
+            asked: 0..4096,
+            ends: 100,
+        },
+        CryptError::Frames("frame 3 of 9 bytes".into()),
+    ] {
+        assert_eq!(
+            final_kind(&EngineError::Crypt(error)),
+            Some(io::ErrorKind::InvalidData)
+        );
+    }
+}

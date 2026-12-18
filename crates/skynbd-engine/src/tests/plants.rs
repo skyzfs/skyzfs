@@ -1,12 +1,22 @@
-//! The plants of step e2 (the engine plan's §5.2): each set in turn, and
+//! The plants of steps e2 to e4 (the engine plan's §5.2): each set in turn, and
 //! the check the plan names must fail under it, with the failure named
 //! here. The same checks pass with no plant set (their own tests), so
 //! each failure here is the plant's.
 
+use super::clones::{
+    check_a_clone_reads_its_bases_segments_in_the_bases_namespace,
+    check_a_clones_superblock_and_base_are_its_own,
+};
 use super::encrypted::{
     check_a_chain_is_one_lineage_all_plain_or_all_encrypted,
     check_an_encrypted_create_takes_the_superblock_there,
     check_an_encrypted_open_reads_nothing_before_the_mac, check_the_expectation_is_the_configs,
+};
+use super::refusals::check_the_plain_only_functions_check_the_refs_store;
+use super::segments::{
+    check_a_frame_is_fetched_once_per_read, check_encrypted_reads_equal_the_model,
+    check_segment_puts_are_conditional,
+    check_segments_are_sealed_and_their_meta_is_of_stored_bytes,
 };
 use crate::plant::{plant, Plant};
 
@@ -104,5 +114,94 @@ fn pe14_refs_store_unchecked_is_caught_by_e_t6() {
         Plant::RefsStoreUnchecked,
         check_the_expectation_is_the_configs,
         "a sealed engine over a plain refs store: Open: opened at the SREF v1's head",
+    );
+}
+
+/// P11 `plaintext-seg-meta`, caught by E-T11: a segment's `SegmentMeta`
+/// is of its plaintext, not of the bytes stored.
+#[test]
+fn p11_plaintext_seg_meta_is_caught_by_e_t11() {
+    caught(
+        Plant::PlaintextSegMeta,
+        check_segments_are_sealed_and_their_meta_is_of_stored_bytes,
+        "its SegmentMeta (len 133120) is not of the 133168 bytes stored",
+    );
+}
+
+/// P15 `seg-put-overwrite`, caught by E-T13: an encrypted engine PUTs its
+/// segments with `put`.
+#[test]
+fn p15_seg_put_overwrite_is_caught_by_e_t13() {
+    caught(
+        Plant::SegPutOverwrite,
+        check_segment_puts_are_conditional,
+        "a sealed commit's segment requests: [\"PUT skynbd/v1/",
+    );
+}
+
+/// P-E6 `seg-412-taken`, caught by E-T13: a segment's 412 is taken as
+/// landed without reading the object back, and a reused id is committed.
+#[test]
+fn pe6_seg_412_taken_is_caught_by_e_t13() {
+    caught(
+        Plant::Seg412Taken,
+        check_segment_puts_are_conditional,
+        "another object at a segment's id: the commit: Ok(\"landed\")",
+    );
+}
+
+/// P-E7 `frames-fetched-twice`, caught by E-T14: two cold ranges of one
+/// segment that share a frame are fetched apart.
+#[test]
+fn pe7_frames_fetched_twice_is_caught_by_e_t14() {
+    caught(
+        Plant::FramesFetchedTwice,
+        check_a_frame_is_fetched_once_per_read,
+        "two ranges that share frame 0: 2 GETs of the segment, want 1",
+    );
+}
+
+/// P-E8 `read-not-widened`, caught by E-T10: the plaintext range is
+/// asked of the store as stored offsets, and its frames do not open.
+#[test]
+fn pe8_read_not_widened_is_caught_by_e_t10() {
+    caught(
+        Plant::ReadNotWidened,
+        check_encrypted_reads_equal_the_model,
+        ": Crypt(Auth(Frame))",
+    );
+}
+
+/// P-E14 `refs-store-unchecked`, caught too by the check of the plain-only
+/// functions (the review of #340): `recover_head` over an encrypted
+/// volume's sealed refs store moves its head.
+#[test]
+fn pe14_refs_store_unchecked_is_caught_by_the_plain_only_functions() {
+    caught(
+        Plant::RefsStoreUnchecked,
+        check_the_plain_only_functions_check_the_refs_store,
+        "RecoverHead with a sealed refs store: Ok(Some(",
+    );
+}
+
+/// P-E9 `namespace-own`, caught by E-T15: a clone opens its base's
+/// segments under its own id, and their frames fail their tags.
+#[test]
+fn pe9_namespace_own_is_caught_by_e_t15() {
+    caught(
+        Plant::NamespaceOwn,
+        check_a_clone_reads_its_bases_segments_in_the_bases_namespace,
+        "a clone of a written base: a read of 0+1048576: Crypt(Auth(Frame))",
+    );
+}
+
+/// P-E10 `clone-sb-copied`, caught by E-T16: the clone's `sb/0` is its
+/// source's bytes, whose MAC holds for the source's id only.
+#[test]
+fn pe10_clone_sb_copied_is_caught_by_e_t16() {
+    caught(
+        Plant::CloneSbCopied,
+        check_a_clones_superblock_and_base_are_its_own,
+        "the clone's sb/0 under the clone's id: Crypt(Auth(Superblock))",
     );
 }

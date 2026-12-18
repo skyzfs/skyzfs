@@ -161,8 +161,10 @@ pub(super) fn check_an_encrypted_open_reads_nothing_before_the_mac() -> Result<(
             sealed_cfg(&k),
         )
         .await;
+        // A clone of c (step e4): the same reads, the source's chain each
+        // superblock-checked, before anything else is asked or written.
         let seen = store.log();
-        if seen.first() != Some(&get_sb(c)) || !store.writes().is_empty() {
+        if got.is_err() || seen.get(..chain.len()) != Some(&chain[..]) {
             return Err(format!("the chain: CloneNew: {got:?}; requests {seen:?}"));
         }
         Ok(())

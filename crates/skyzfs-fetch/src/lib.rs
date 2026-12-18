@@ -33,8 +33,9 @@
 //! #203's review). A fetch ends with an error only where trying again
 //! cannot help: an object that is not there
 //! ([`io::ErrorKind::NotFound`]), one whose bytes are not the ones its
-//! name says or do not decode, or content of a length other than the
-//! one asked for ([`io::ErrorKind::InvalidData`]), and a range outside
+//! name says or do not decode, a segment of an encrypted volume whose
+//! frames do not open, or content of a length other than the one asked
+//! for ([`io::ErrorKind::InvalidData`]), and a range outside
 //! the base's size ([`io::ErrorKind::InvalidInput`]). Which errors of
 //! the store are "out of reach" is the conservative reading of N1: a
 //! backend error (a refused connection, a timeout, a 5xx) is tried
@@ -265,9 +266,13 @@ fn final_kind(error: &EngineError) -> Option<io::ErrorKind> {
         EngineError::Store(StoreError::Backend(_)) => return None,
         EngineError::Refs(RefError::Backend(_)) => return None,
         EngineError::Store(StoreError::NotFound(_)) => io::ErrorKind::NotFound,
+        // A segment of an encrypted volume that does not open (a frame
+        // that fails its tag, bytes short of the plaintext asked): final,
+        // since a tag that fails does not pass on a retry.
         EngineError::Store(StoreError::BadRange { .. })
         | EngineError::Format(_)
-        | EngineError::Corrupt(_) => io::ErrorKind::InvalidData,
+        | EngineError::Corrupt(_)
+        | EngineError::Crypt(_) => io::ErrorKind::InvalidData,
         EngineError::InvalidIo(_) => io::ErrorKind::InvalidInput,
         _ => io::ErrorKind::Other,
     })
