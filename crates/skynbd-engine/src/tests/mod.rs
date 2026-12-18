@@ -1,6 +1,7 @@
-//! The encryption's engine, steps e2 to e4 (the engine plan's §5):
+//! The encryption's engine, steps e2 to e5 (the engine plan's §5):
 //! E-T5 to E-T9 in `encrypted`, E-T10 to E-T14 in `segments`, E-T15 and
-//! E-T16 in `clones`, the
+//! E-T16 in `clones`, E-T17 and E-T18 in `emap_cas`, E-T19 in `rebuild`,
+//! E-T20 and E-T21 in `manifests`, the
 //! review of e2's items in `refusals`, the widened read at every byte
 //! about a frame's edge and a segment's end in `byte_edges` (the review
 //! of e3), the plants' meta-test in `plants`. Each property a
@@ -18,8 +19,11 @@
 
 mod byte_edges;
 mod clones;
+mod emap_cas;
 mod encrypted;
+mod manifests;
 mod plants;
+mod rebuild;
 mod refusals;
 mod segments;
 

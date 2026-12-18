@@ -319,8 +319,10 @@ pub async fn fsck_with<S: ObjectStore, R: RefStore>(
             .map(|e| e.to_string());
         // D-M7: the emap is a cache of the tree, and fsck is where the
         // two are compared — a disagreeing emap would serve wrong reads
-        // on the next open.
-        if err.is_none() {
+        // on the next open. Not on an encrypted volume, whose opens never
+        // take an emap (the engine plan's §1.8, Q8): one there is a bucket
+        // writer's, and is not asked for.
+        if err.is_none() && !enc.is_sealed() {
             err = match emap_extents(store, vol, &rv.commit).await {
                 Ok(None) => None,
                 Ok(Some(from_emap)) => {
@@ -350,6 +352,44 @@ pub struct RebuildReport {
     pub refs_existing: usize,
 }
 
+/// The first request of [`rebuild_refs`] and [`recover_head`], which
+/// take no key (the engine plan's §1.8, B4): `vol`'s `sb/0`, decoded
+/// plain. An encrypted volume's (SSUP v3, which the plain decoder refuses
+/// as sealed) is refused [`EngineError::Encrypted`] with `what`, before
+/// any listing, the base chain or the refs: adopting a head or a snapshot
+/// ref from listed plaintext commits is what an encrypted volume's
+/// authenticated refs exist to prevent, and a refs object written by a
+/// plain refs store there would be a stray SREF v1. An absent `sb/0` is
+/// refused too (Q13): plain cannot be told from encrypted.
+async fn plain_volume_first<S: ObjectStore>(
+    store: &S,
+    vol: VolumeId,
+    what: &'static str,
+) -> Result<()> {
+    let bytes = match store.get(&keys::superblock(vol, 0), None).await {
+        Ok(bytes) => bytes,
+        Err(skynbd_store::StoreError::NotFound(_)) => {
+            return Err(EngineError::Corrupt(format!(
+                "{vol} has no superblock: a plain volume cannot be told from an encrypted one"
+            )))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match skynbd_format::Superblock::decode(&bytes) {
+        Ok(_) => Ok(()),
+        // The plant: an encrypted volume taken as plain.
+        Err(skynbd_format::FormatError::SealedWherePlain { .. })
+            if crate::plant::planted(crate::plant::Plant::RebuildAllowed) =>
+        {
+            Ok(())
+        }
+        Err(skynbd_format::FormatError::SealedWherePlain { .. }) => {
+            Err(EngineError::Encrypted(what))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Rebuild *missing* refs from S3 (design §6.5). Existing refs are never
 /// touched: they are the source of truth (rollback caveat). Head is
 /// recovered as the complete-closure commit with the highest
@@ -365,8 +405,12 @@ pub struct RebuildReport {
 /// survives, it also caps the scan: commits claiming an epoch the lease
 /// history never granted are ignored outright.
 ///
-/// Plain volumes only: a refs store whose expectation is not plain is
-/// refused before any request ([`EngineError::RefsExpectation`]).
+/// Plain volumes only (the engine plan's §1.8, B4): a refs store whose
+/// expectation is not plain is refused before any request
+/// ([`EngineError::RefsExpectation`]); then `sb/0` is read first, before
+/// the base chain and any listing, and an encrypted volume's is refused
+/// [`EngineError::Encrypted`], an absent one too (Q13). A snapshot manifest a plain reader
+/// cannot open because it is sealed is refused, not skipped.
 pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
@@ -374,8 +418,7 @@ pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
 ) -> Result<RebuildReport> {
     // No key: a refs store that expects one is refused before any request.
     crate::refs_agree(&Encryption::Plain, refs)?;
-    // Plain volumes only, as ever: M4.5e step e5 makes it read `sb/0`
-    // first and refuse an encrypted volume.
+    plain_volume_first(store, vol, "rebuild_refs adopts commits by listing").await?;
     let resolver = crate::Resolver::for_volume(store, vol, &Encryption::Plain).await?;
     let existing: HashSet<String> = refs.list(vol).await?.into_iter().map(|(n, _)| n).collect();
     let mut report = RebuildReport {
@@ -414,8 +457,11 @@ pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
     let snap_prefix = format!("{}snap/", keys::volume_prefix(vol));
     for key in store.list(&snap_prefix).await? {
         let bytes = store.get(&key, None).await?;
-        let Ok(m) = SnapshotManifest::decode(&bytes) else {
-            continue;
+        let m = match SnapshotManifest::decode(&bytes) {
+            Ok(m) => m,
+            // Sealed: not skipped as if it were not a manifest.
+            Err(e @ skynbd_format::FormatError::SealedWherePlain { .. }) => return Err(e.into()),
+            Err(_) => continue,
         };
         if existing.contains(&m.ref_name) || report.refs_rebuilt.contains(&m.ref_name) {
             continue;
@@ -471,7 +517,10 @@ pub async fn recover_head<S: ObjectStore, R: RefStore>(
 /// ([`crate::EngineConfig::walk_concurrency`]).
 ///
 /// Plain volumes only: a refs store whose expectation is not plain is
-/// refused before any request ([`EngineError::RefsExpectation`]).
+/// refused before any request ([`EngineError::RefsExpectation`]); then
+/// `sb/0` is read first, before the head and any listing, and an
+/// encrypted volume's is refused [`EngineError::Encrypted`], an absent
+/// one too (Q13).
 pub async fn recover_head_with<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
@@ -482,6 +531,7 @@ pub async fn recover_head_with<S: ObjectStore, R: RefStore>(
     // No key: a refs store that expects one is refused before any request,
     // or the head of an encrypted volume would move on plaintext commits.
     crate::refs_agree(&Encryption::Plain, refs)?;
+    plain_volume_first(store, vol, "recover_head adopts commits by listing").await?;
     let Some(head) = refs.get(vol, "head").await? else {
         // Nothing to roll forward from; total loss is rebuild_refs' job.
         return Ok(None);
@@ -518,7 +568,7 @@ pub async fn recover_head_with<S: ObjectStore, R: RefStore>(
     }
     candidates.sort_unstable_by(|a, b| b.cmp(a));
 
-    // Plain volumes only, as `rebuild_refs` (M4.5e step e5).
+    // Plain volumes only, as `rebuild_refs`.
     let resolver = crate::Resolver::for_volume(store, vol, &Encryption::Plain)
         .await?
         .walk(walk);

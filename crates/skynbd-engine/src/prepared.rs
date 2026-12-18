@@ -453,7 +453,7 @@ impl<S: ObjectStore + Clone, R: RefStore + Clone> PreparedSession<S, R> {
             .store()
             .put(
                 &keys::snapshot(vol, self.snap_id),
-                manifest.encode()?.into(),
+                self.engine.manifest_bytes(&manifest)?.into(),
             )
             .await?;
 
