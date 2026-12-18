@@ -258,7 +258,7 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   through a daemon started as after a reboot. A pull request that
   touches `tests/kernel/`, `tests/lib/` or the workflow runs both kinds
   of job; one that touches `crates/skyzfs-local/`, `crates/skyzfs-ublk/`,
-  `crates/skyzfs-ublk-sys/`, `crates/skyzfs-control/`, `crates/skyzfs-fetch/` or `bins/skyzfsd/` runs the daemon jobs.
+  `crates/skyzfs-ublk-sys/`, `crates/skyzfs-control/`, `crates/skyzfs-fetch/`, `crates/skyzfs-keys/` or `bins/skyzfsd/` runs the daemon jobs.
   On a pull request they check the marks and every flush boundary,
   about twenty-five minutes a job. By dispatch, `server` chooses
   `reference` (the default), `daemon` or `both`, and `daemon_budget`
@@ -281,7 +281,7 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   that touches `tests/kernel/`, `tests/lib/`, `bins/skyzfsd/`,
   `bins/skyzfs-blkcheck/`, `crates/skyzfs-ublk/`,
   `crates/skyzfs-ublk-sys/`, `crates/skyzfs-local/`, `crates/skyzfs-blk/`,
-  `crates/skyzfs-control/`, `crates/skyzfs-fetch/`, `Cargo.lock`, `Cargo.toml` or `rust-toolchain.toml`,
+  `crates/skyzfs-control/`, `crates/skyzfs-fetch/`, `crates/skyzfs-keys/`, `Cargo.lock`, `Cargo.toml` or `rust-toolchain.toml`,
   and by dispatch. It drives a server through the kernel and ZFS on Ubuntu 24.04 and
   26.04: parameters, overlapping writes, `kill -9` under load, a start
   that is refused, a device that waits 300 s for a server, the
