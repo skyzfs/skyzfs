@@ -430,6 +430,12 @@ const SEGMENT_KEY_SITES: &[(&str, &str)] = &[
         "crates/skynbd-engine/src/keys.rs",
         "if under.starts_with(\"seg/\") {",
     ),
+    // The meter's crypto bytes of a PUT at a segment's key (M4.5e step
+    // e6): the key's name and the stored length, never the object.
+    (
+        "crates/skynbd-engine/src/keys.rs",
+        "let crypto = if under.starts_with(\"seg/\") {",
+    ),
     // `DataKey::key`: the key `Engine::read` GETs through
     // `Resolver::get` and the closure walks probe with `exists`.
     (

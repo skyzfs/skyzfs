@@ -409,8 +409,11 @@ async fn plain_volume_first<S: ObjectStore>(
 /// expectation is not plain is refused before any request
 /// ([`EngineError::RefsExpectation`]); then `sb/0` is read first, before
 /// the base chain and any listing, and an encrypted volume's is refused
-/// [`EngineError::Encrypted`], an absent one too (Q13). A snapshot manifest a plain reader
-/// cannot open because it is sealed is refused, not skipped.
+/// [`EngineError::Encrypted`], an absent one too (Q13). A snapshot
+/// manifest a plain reader cannot open because it is sealed is refused,
+/// not skipped, and before any write: every manifest is read and checked
+/// before the head or a ref is rebuilt, so a refusal leaves the refs as
+/// they were.
 pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
@@ -421,6 +424,20 @@ pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
     plain_volume_first(store, vol, "rebuild_refs adopts commits by listing").await?;
     let resolver = crate::Resolver::for_volume(store, vol, &Encryption::Plain).await?;
     let existing: HashSet<String> = refs.list(vol).await?.into_iter().map(|(n, _)| n).collect();
+    // Every snapshot manifest is read and checked before the first write
+    // (the review of #346): one a plain reader refuses (sealed) is
+    // refused here, with the head and every ref as they were.
+    let snap_prefix = format!("{}snap/", keys::volume_prefix(vol));
+    let mut manifests = Vec::new();
+    for key in store.list(&snap_prefix).await? {
+        let bytes = store.get(&key, None).await?;
+        match SnapshotManifest::decode(&bytes) {
+            Ok(m) => manifests.push(m),
+            // Sealed: not skipped as if it were not a manifest.
+            Err(e @ skynbd_format::FormatError::SealedWherePlain { .. }) => return Err(e.into()),
+            Err(_) => continue,
+        }
+    }
     let mut report = RebuildReport {
         head_rebuilt: false,
         refs_rebuilt: Vec::new(),
@@ -454,15 +471,7 @@ pub async fn rebuild_refs<S: ObjectStore, R: RefStore>(
         }
     }
 
-    let snap_prefix = format!("{}snap/", keys::volume_prefix(vol));
-    for key in store.list(&snap_prefix).await? {
-        let bytes = store.get(&key, None).await?;
-        let m = match SnapshotManifest::decode(&bytes) {
-            Ok(m) => m,
-            // Sealed: not skipped as if it were not a manifest.
-            Err(e @ skynbd_format::FormatError::SealedWherePlain { .. }) => return Err(e.into()),
-            Err(_) => continue,
-        };
+    for m in manifests {
         if existing.contains(&m.ref_name) || report.refs_rebuilt.contains(&m.ref_name) {
             continue;
         }

@@ -3,7 +3,7 @@
 //! one, for the thread it runs on (`tests::plants`); in any other build
 //! [`planted`] is `false` and the branches it guards are compiled out.
 
-/// A plant of steps e2 to e5, by the plan's number and name.
+/// A plant of steps e2 to e6, by the plan's number and name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Plant {
     /// P5 `act-before-mac` (the engine's half): an open reads `head`
@@ -69,6 +69,10 @@ pub(crate) enum Plant {
     /// P-E12 `old-gc-allowed`: `Engine::gc` runs on a sealed config.
     /// Caught by E-T21.
     OldGcAllowed,
+    /// P-E13 `crypto-by-kind-off`: the meter's crypto function counts a
+    /// plain volume's bytes (as an encrypted one's of 64 KiB frames), and
+    /// 56 for an SSNP, an SZMN's envelope. Caught by E-T22.
+    CryptoByKindOff,
 }
 
 #[cfg(test)]
