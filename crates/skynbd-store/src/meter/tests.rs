@@ -342,3 +342,106 @@ async fn a_look_at_the_figures_walks_no_key() {
     assert_eq!((f.in_flight, f.lost_resent), (0, 40));
     partitioned(&f);
 }
+
+/// A crypto function for these tests: 16 per segment PUT, 48 per refs
+/// PUT, 0 for the rest.
+fn crypto() -> CryptoBytes {
+    Arc::new(|key: &str, _stored: u64| match kind(key) {
+        KeyKind::Segment => 16,
+        KeyKind::Refs => 48,
+        _ => 0,
+    })
+}
+
+/// M4.5e6: the crypto bytes are the function's, of every PUT offered
+/// through every view, failed ones and lost races included, as
+/// `put_bytes` counts them; outside the partition. A meter made by
+/// `new` counts none.
+///
+/// Plants: the crypto bytes counted only through the cut view; a lost
+/// race's taken back.
+#[tokio::test]
+async fn the_crypto_bytes_are_the_functions() {
+    let meter = Meter::with_crypto(kind, Some(crypto()));
+    let objects = MemoryStore::new();
+    let cut = meter.view(objects.clone(), View::Cut);
+    let lease = meter.view(objects.clone(), View::Lease);
+    cut.put("v/seg/a", bytes(100)).await.expect("put");
+    cut.put("v/node/n", bytes(30)).await.expect("put");
+    cut.put_if("v/refs", bytes(50), Precondition::IfNoneMatch)
+        .await
+        .expect("the row");
+    lease
+        .put_if("v/refs", bytes(51), Precondition::IfNoneMatch)
+        .await
+        .expect_err("a lost race");
+    let f = meter.figures();
+    assert_eq!(f.put_bytes_crypto, 16 + 48 + 48);
+    partitioned(&f);
+    meter.close(Outcome::Committed { cut: Some(1) });
+    assert_eq!(meter.figures().put_bytes_crypto, 112, "the close keeps it");
+
+    let plain = Meter::new(kind);
+    let store = plain.view(MemoryStore::new(), View::Cut);
+    store.put("v/seg/a", bytes(100)).await.expect("put");
+    store
+        .put_if("v/refs", bytes(50), Precondition::IfNoneMatch)
+        .await
+        .expect("the row");
+    assert_eq!(plain.figures().put_bytes_crypto, 0);
+}
+
+/// M4.5e6: a segment's `put_if` refused 412 is a resend of its key, not
+/// a lost race: an earlier attempt's copy, its reply lost, closed with a
+/// lost cut; the next attempt's 412 is the segment's last copy, charged
+/// to the committed cut. In one attempt, the earlier copy is
+/// `lost_resent` and the 412's committed, as a `put` made again. A refs
+/// object's 412 is still a lost race.
+///
+/// Plant: a segment's 412 moved to the lost races: the committed cut has
+/// no segment bytes.
+#[tokio::test]
+async fn a_segments_412_is_a_resend() {
+    let meter = Meter::new(kind);
+    let store = meter.view(MemoryStore::new(), View::Cut);
+    store
+        .put_if("v/seg/a", bytes(100), Precondition::IfNoneMatch)
+        .await
+        .expect("the segment");
+    meter.close(Outcome::LostCut);
+    let lost = store
+        .put_if("v/seg/a", bytes(100), Precondition::IfNoneMatch)
+        .await;
+    assert!(matches!(lost, Err(StoreError::PreconditionFailed(_))));
+    store
+        .put_if("v/refs", bytes(50), Precondition::IfNoneMatch)
+        .await
+        .expect("the row");
+    let raced = store
+        .put_if("v/refs", bytes(51), Precondition::IfNoneMatch)
+        .await;
+    assert!(matches!(raced, Err(StoreError::PreconditionFailed(_))));
+    assert_eq!(meter.figures().in_flight, 201);
+    meter.close(Outcome::Committed { cut: Some(2) });
+    let f = meter.figures();
+    assert_eq!(f.lost_cut, 100);
+    assert_eq!(f.committed, [100, 0, 0, 50, 0]);
+    assert_eq!(f.last_cut_bytes, [100, 0, 0, 50, 0]);
+    assert_eq!(f.lost_resent, 51, "only the refs object's race");
+    partitioned(&f);
+
+    // In one attempt: the first copy landed, the second is refused.
+    store
+        .put_if("v/seg/b", bytes(20), Precondition::IfNoneMatch)
+        .await
+        .expect("the segment");
+    store
+        .put_if("v/seg/b", bytes(20), Precondition::IfNoneMatch)
+        .await
+        .expect_err("a 412");
+    meter.close(Outcome::Committed { cut: Some(3) });
+    let f = meter.figures();
+    assert_eq!(f.last_cut_bytes, [20, 0, 0, 0, 0]);
+    assert_eq!(f.lost_resent, 51 + 20);
+    partitioned(&f);
+}
