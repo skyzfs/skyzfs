@@ -248,6 +248,9 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         printf 'printf "cache_bound 9\\ncache_overshoot 0\\ncache_overshoot_max 0\\ncache_past_bound 1\\n"\n' >> "$T/wk/skz"
     elif [ "${5:-0}" = never ]; then
         printf 'printf "cache_bound 9\\ncache_overshoot 0\\ncache_overshoot_max 0\\ncache_past_bound 0\\n"\n' >> "$T/wk/skz"
+        # The trail's figures: the image 10 more at each read, nothing
+        # evicted, a pass a read, and no cache_used_copies (-).
+        printf 'printf "cache_used_image $((n * 10))\\ncache_evicted 0\\ncache_passes $n\\n"\n' >> "$T/wk/skz"
     else
         printf 'if [ "$n" -gt %s ]; then o=4096; else o=0; fi\nprintf "cache_bound 9\\ncache_overshoot $o\\ncache_overshoot_max $o\\ncache_past_bound 0\\n"\n' "${5:-0}" >> "$T/wk/skz"
     fi
@@ -263,7 +266,7 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         rig_error() { echo "rig_error $*" >> "$T/wk/calls"; exit 2; }
         cache_verdict() { echo "verdict $1" >> "$T/wk/calls"; }
         eval "dd() { sleep $1; }"
-        zpool() { :; }
+        zpool() { [ "$*" != "list -Hp -o alloc,frag p" ] || printf '1234\t7\n'; }
         under_work $((8 << 20))
         echo "down:${S3_IS_DOWN:-no}" >> "$T/wk/calls"
     ) > "$T/wk/out" 2>&1
@@ -333,12 +336,66 @@ never_course() { # [WSCRIPT]
 }
 is "a status never past: the writer stops at UNDER_PAST_S, ends, and says past no" "$(never_course)" "no yes 0"
 is "... before UNDER_WORK_S" "$(( $(work_key seconds) < 6 ))" 1
+# work-trail.tsv of the course never past: its columns, then one line a
+# status read (work.tsv's checks), each the second from the store's going
+# down (0 or 1 at the first, files of 0.2 s), the files written by then
+# (from the second file on: BYTES is two), the status's figures in the
+# trail's order (- for cache_used_copies, which it lacks) and the pool's
+# alloc and frag. Prints the columns, the lines, the checks and the lines
+# that are not so.
+trail_of() { # [WSCRIPT]
+    never_course "$1" > /dev/null
+    printf '%s|%s|%s|%s' "$(head -n 1 "$T/wk/u/work-trail.tsv")" "$(($(wc -l < "$T/wk/u/work-trail.tsv") - 1))" \
+        "$(work_key checks)" \
+        "$(awk -F'\t' 'NR > 1 { i = NR - 1
+            if (NF != 8 || $1 !~ /^[0-9]+$/ || (i == 1 && $1 > 1) || $1 > 3 || $2 != i + 1 || $3 != i * 10 \
+                || $4 != "-" || $5 != 0 || $6 != i || $7 != 1234 || $8 != 7) bad++ } END { print bad + 0 }' \
+            "$T/wk/u/work-trail.tsv")"
+}
+got=$(trail_of)
+cols=$(printf 'seconds\tfiles\tused_image\tused_copies\tevicted\tpasses\talloc\tfrag')
+is "work-trail.tsv: its columns, a line a status read, each as the status and the pool said" \
+    "$(cut -d'|' -f1,4 <<< "$got") $(( $(cut -d'|' -f2 <<< "$got") == $(cut -d'|' -f3 <<< "$got") && $(cut -d'|' -f3 <<< "$got") > 1 ))" \
+    "$cols|0 1"
+# shellcheck source=tests/kernel/cache-under-record.sh
+trail_cols=$( (RECS=""; UPLOAD=1; . "$SCRIPT"; echo "$UNDER_TRAIL_COLUMNS") )
+is "the trail's columns are the check's" "$trail_cols" \
+    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_under_check as u; print(" ".join(u.TRAIL_COLUMNS))' "$HERE")"
+# The course never past, judged: the premise is the rig's ERROR, with the
+# bytes written and the trail's last line, read as the check reads it.
+premise=$(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import cache_under_check as u
+work = u.read_work(open(sys.argv[2]).read())
+line = u.judge_premise_past(work, {"cache_overshoot_max": "0"}, open(sys.argv[3]).read())
+print(line[0], line[1], int(f"after {work["written"]} bytes written" in line[2]),
+      int(f"({work["checks"]} status reads): seconds " in line[2]),
+      int(f"files {int(work["checks"]) + 1}, used_image {int(work["checks"]) * 10}, used_copies -" in line[2]))
+' "$HERE" "$T/wk/u/work.tsv" "$T/wk/u/work-trail.tsv")
+is "the course never past: premise_past is the rig's ERROR, with the bytes and the trail's last line" \
+    "$premise" "premise_past ERROR 1 1 1"
+# The planted faults of the trail: no line written, the figures in
+# another order, the second not from the store's going down. Each
+# caught by the test of the trail above.
+sed 's/^    under_trail "\$1" "\$2" "\$st"$/    :/' "$SCRIPT" > "$T/notrail.sh"
+is "planted: a status read with no line in the trail is caught" \
+    "$(grep -c '^    :$' "$T/notrail.sh") $([ "$(trail_of "$T/notrail.sh" | cut -d'|' -f2)" = 0 ] && echo caught || echo missed)" \
+    "1 caught"
+sed 's/^UNDER_TRAIL_KEYS="cache_used_image cache_used_copies cache_evicted cache_passes"$/UNDER_TRAIL_KEYS="cache_used_image cache_used_copies cache_passes cache_evicted"/' "$SCRIPT" > "$T/order.sh"
+is "planted: the figures in another order are caught" \
+    "$(grep -c 'cache_passes cache_evicted"$' "$T/order.sh") $([ "$(trail_of "$T/order.sh" | cut -d'|' -f4)" = 0 ] && echo missed || echo caught)" \
+    "1 caught"
+sed 's/under_past \$((SECONDS - t0)) "\$k"/under_past "$SECONDS" "$k"/' "$SCRIPT" > "$T/clock.sh"
+is "planted: the trail's second not from the store's going down is caught" \
+    "$(grep -c 'under_past "\$SECONDS"' "$T/clock.sh") $([ "$(trail_of "$T/clock.sh" | cut -d'|' -f4)" = 0 ] && echo missed || echo caught)" \
+    "1 caught"
 is "UNDER_PAST_S under UNDER_WORK_S, or the course's own error" \
     "$(work_with 0 30 6 0 0 6 2> /dev/null | cut -d'|' -f1)" "rig_error UNDER_PAST_S 6 is not under UNDER_WORK_S 6 "
 # The planted faults: a writer that stops at its bytes without asking
 # the status, and one that asks with no end but UNDER_WORK_S. Each is
 # caught by the tests above.
-sed 's/^          if under_past; then echo yes/          if true; then echo yes/' "$SCRIPT" > "$T/early.sh"
+sed 's/^          if under_past \$((SECONDS - t0)) "\$k"; then echo yes/          if true; then echo yes/' "$SCRIPT" > "$T/early.sh"
 is "planted: a writer that stops at its bytes is caught" \
     "$(grep -c 'if true; then echo yes' "$T/early.sh") $([ "$(past_course "$T/early.sh")" = "yes 5 $((5 << 22)) yes 0" ] && echo missed || echo caught)" \
     "1 caught"

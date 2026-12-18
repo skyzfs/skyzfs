@@ -427,6 +427,15 @@ class TheRules(unittest.TestCase):
         self.assertEqual(sc.phase_of(f'{P}node/ab'), 'node')
         self.assertEqual(sc.phase_of(f'{P}seg/ab'), 'seg')
         self.assertIsNone(sc.phase_of(REFS))
+        # The phase `manifest` deletes both keys of a snapshot (sweep.rs,
+        # Phase::Manifests): its engine object snap/<SnapId> and the
+        # ZFS manifest skyzfs/manifest/<SnapId>.
+        self.assertEqual(sc.phase_of(f'{P}snap/01JABCDEFGHJKMNPQRSTVWXYZ0'), 'manifest')
+        # A name is read under the volume's prefix only, not anywhere in
+        # the key.
+        self.assertIsNone(sc.phase_of(f'{P}rig/seg/x'))
+        self.assertIsNone(sc.phase_of(f'{P}sb/0'))
+        self.assertIsNone(sc.phase_of('-'))
 
     def test_judge_exact(self):
         self.assertEqual(sc.judge_exact('fsck\tclean\n', 0), [])
@@ -448,6 +457,412 @@ class TheRules(unittest.TestCase):
                          ['skyzfs/reader/nodeb-1'])
         self.assertEqual(sc.head_of(f'head\t{HEAD}\nrow\tnone\n'), HEAD.replace('\t', ' '))
         self.assertIsNone(sc.head_of('row\tnone\n'))
+
+
+# ---------------------------------------------------------------- splain
+# A right splain run: one serve with --sweep, four cuts (C1 to C4, head
+# C4), t1 published on C2 and t2 on C3, t1 retired, the uploader at rest,
+# then one forced sweep that deletes t1's two keys (the phase `manifest`)
+# and one node no root reaches (the phase `node`), and nothing else.
+ID1, ID2 = '01JF00000000000000000000T1', '01JF00000000000000000000T2'
+C = {i: f'{i}' * 64 for i in range(1, 5)}
+T1_KEYS = [f'{P}snap/{ID1}', f'{P}skyzfs/manifest/{ID1}']
+T2_KEYS = [f'{P}snap/{ID2}', f'{P}skyzfs/manifest/{ID2}']
+ORPHAN = f'{P}node/orphan'
+SUMS = {'t1': f"{'a' * 64}  ./f1\n", 't2': f"{'b' * 64}  ./f1\n{'c' * 64}  ./f2\n"}
+
+
+def splain_e1():
+    ls, n, t = [], 0, 100 * S
+
+    def put(key, method='PUT'):
+        nonlocal n, t
+        n += 1
+        t += S
+        ls.append(req(n, t, t + 1000, method, key))
+    put(f'{P}sb/0')
+    put(REFS)
+    put(ORPHAN)
+    for c in range(1, 5):
+        for kind in ('seg', 'node'):
+            put(f'{P}{kind}/{kind}{c}')
+        put(f'{P}commit/{C[c]}')
+        put(REFS)
+        if c in (2, 3):
+            for k in (T1_KEYS if c == 2 else T2_KEYS):
+                put(k)
+            put(REFS)
+    put(REFS)  # t1's retire
+    for t2 in range(t + 10 * S, ASK, 10 * S):
+        n += 1
+        ls.append(req(n, t2, t2 + 1, 'PUT', REFS))
+    for i, k in enumerate(T1_KEYS + [ORPHAN]):
+        n += 1
+        ls.append(req(n, ASK + (2 + i) * S, ASK + (2 + i) * S + 5, 'DELETE', k, status='204'))
+    return ls
+
+
+def splain_listing(keys, ref_ms=REF_MS, age_ms=600_000):
+    return objects(keys, ref_ms, age_ms)
+
+
+SPLAIN_BEFORE = [REFS, f'{P}sb/0', ORPHAN] + [f'{P}{kind}/{kind}{c}' for c in range(1, 5) for kind in ('seg', 'node')] \
+    + [f'{P}commit/{C[c]}' for c in range(1, 5)] + T1_KEYS + T2_KEYS
+SPLAIN_AFTER = [k for k in SPLAIN_BEFORE if k not in T1_KEYS and k != ORPHAN]
+
+
+def snap_row(c, snap):
+    return f"ref\t{c}\t5\nsnaprow\t{'e' * 32}\t3\t40\t{c}\t{snap}\t120\t{'f' * 64}\n"
+
+
+def splain_status(**kw):
+    kw = {'sweep_last_deleted_manifest': '2', 'sweep_last_deleted_commit': '0', 'sweep_last_deleted_node': '1',
+          'sweep_last_deleted_seg': '0', 'sweep_last_given_up': '0', **kw}
+    return status(**kw)
+
+
+def right_splain(d):
+    files = {
+        'prefix.txt': P + '\n',
+        'proxy/put-log.tsv': '\n'.join(splain_e1()) + '\ntotal\t1\t2\t3\t4\n',
+        'ends.tsv': f't1\tdone commit={C[2]}\nt2\tdone commit={C[3]}\nt1-retire\tretired\n',
+        'published.tsv': ''.join(f"{t}\t40\t{'a' * 32}\t{'e' * 32}\t3\t{os.path.join(d, 'manifest-' + t)}\t30\n"
+                                 for t in ('t1', 't2')),
+        'manifest-t1': SUMS['t1'], 'manifest-t2': SUMS['t2'],
+        't1-row.txt': snap_row(C[2], ID1), 't2-row.txt': snap_row(C[3], ID2),
+        'sweep-tries.tsv': f'1\t{ASK}\taccepted\tyes\n',
+        'sweep-1-before.txt': status(sweeps='0', sweeps_done='0', sweep_last_why='none', sweep_last_ended='none'),
+        'sweep-1-status.txt': splain_status(),
+        'sweep-1-readers.txt': '',
+        'sweep-1-objects-before.tsv': splain_listing(SPLAIN_BEFORE),
+        'sweep-1-objects.tsv': splain_listing(SPLAIN_AFTER),
+        'refs-after-sweep.txt': f'head\t{C[4]}\t9\nsnap/t2\t{C[3]}\t5\n',
+        'refs-rest.txt': f'head\t{C[4]}\t9\nsnap/t2\t{C[3]}\t5\n',
+        'objects-rest.tsv': splain_listing(SPLAIN_AFTER),
+        'fsck.txt': 'fsck\tclean\n', 'fsck.rc': '0\n',
+        # t1's commit, kept by the daemon's known window, is an extra of
+        # fsck --exact (no in-process roots): not a finding of splain.
+        'fsck-exact.txt': f'extra\t{P}commit/{C[2]}\nfsck\tmissing\t0\textra\t1\n', 'fsck-exact.rc': '1\n',
+        'stop-1.txt': '0\n',
+    }
+    for fn, text in files.items():
+        p = os.path.join(d, fn)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'w') as f:
+            f.write(text)
+
+
+class FakeNodeB:
+    """nodeb_check.NodeB with no store and no kernel: each read passes every stage, but those FAIL names
+    (ref -> stage)."""
+    FAIL = {}
+    calls = []
+
+    def __init__(self, rdir, logdev):
+        self.rdir, self.logdev = rdir, logdev
+
+    def verify(self, volume, ref, snap, want, damaged, userland_first=False):
+        FakeNodeB.calls.append((volume, ref, snap, dict(want), damaged))
+        seen = sc.nodeb_check.Seen()
+        for st in sc.nodeb_check.STAGES:
+            bad = FakeNodeB.FAIL.get(ref) == st
+            seen.put(st, not bad, f'{st} of {ref}')
+            if bad:
+                break
+        return seen
+
+
+class Splain(Run):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        right_splain(self.d)
+        FakeNodeB.FAIL = {}
+        FakeNodeB.calls = []
+        p = mock.patch.object(sc.nodeb_check, 'NodeB', FakeNodeB)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def judge(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            lines, rc = sc.judge('splain', self.d)
+        return {ln.split('\t')[0]: ln.split('\t', 2)[1:] for ln in lines}, rc
+
+    def e1(self, lines):
+        self.write('proxy/put-log.tsv', '\n'.join(lines) + '\n')
+
+    def assert_failed(self, pin):
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got[pin][0], 'FAILED', got[pin])
+        for c in sc.SPLAIN_CONTROLS:
+            self.assertEqual(got[c][0], 'ok', (c, got[c]))
+        return got
+
+    def assert_premise(self, key):
+        got, rc = self.judge()
+        self.assertEqual(rc, 2, got)
+        self.assertEqual(got[key][0], 'ERROR', got[key])
+        for pin in ('pin_t1_collected', 'pin_t2_kept', 'pin_counts', 'pin_closure', 'pin_fsck'):
+            self.assertEqual(got[pin][0], 'NOT JUDGED', (pin, got[pin]))
+        return got
+
+
+class TheRightSplain(Splain):
+    def test_a_right_run_ends_0_every_line_holding(self):
+        got, rc = self.judge()
+        self.assertEqual(rc, 0, got)
+        for k, (v, _) in got.items():
+            self.assertIn(v, ('ok', 'INFO'), (k, v))
+        for c in sc.SPLAIN_CONTROLS:
+            self.assertIn('caught', got[c][1])
+        for k in ('pin_stops', 'pin_sweep_accepted', 'pin_sweep_done', 'pin_t1_collected', 'pin_t2_kept',
+                  'pin_counts', 'pin_closure', 'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head',
+                  'premise_published', 'premise_sweep_on', 'premise_one_sweep', 'premise_listed_before',
+                  'premise_t1_old'):
+            self.assertEqual(got[k][0], 'ok', k)
+
+    def test_node_b_reads_snap_t2_and_head_at_t2_against_t2s_manifest(self):
+        self.judge()
+        self.assertEqual([(v, r, s, d) for v, r, s, _, d in FakeNodeB.calls],
+                         [('cut-splain', 'snap/t2', 't2', False), ('cut-splain', 'head', 't2', False)])
+        for call in FakeNodeB.calls:
+            self.assertEqual(call[3], {'./f1': 'b' * 64, './f2': 'c' * 64})
+
+    def test_the_info_lines(self):
+        got, _ = self.judge()
+        self.assertIn('manifest 2/2', got['splain_deleted'][1])
+        self.assertIn('node 1/1', got['splain_deleted'][1])
+        self.assertIn('1 extra', got['splain_exact'][1])
+
+    def test_a_delete_retried_after_a_refusal_or_answered_twice_counts_once(self):
+        lines = splain_e1()
+        k = T1_KEYS[1]
+        lines.append(req(900, ASK + 20 * S, ASK + 20 * S + 5, 'DELETE', k, outcome='refused', status='503'))
+        lines.append(req(901, ASK + 21 * S, ASK + 21 * S + 5, 'DELETE', k, status='204'))
+        self.e1(lines)
+        got, rc = self.judge()
+        self.assertEqual(rc, 0, got)
+
+    def test_main_judges_splain(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = sc.main(['splain', self.d, '-', '-', '1024'])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(self.d, 'results.tsv')) as f:
+            self.assertIn('pin_t1_collected\tok\t', f.read())
+
+
+class TheSplainPins(Splain):
+    def test_t1s_manifest_still_listed_after_the_sweep(self):
+        self.write('sweep-1-objects.tsv', splain_listing(SPLAIN_AFTER + [T1_KEYS[1]]))
+        got = self.assert_failed('pin_t1_collected')
+        self.assertIn(T1_KEYS[1], got['pin_t1_collected'][1])
+
+    def test_t1s_snapshot_object_listed_at_rest(self):
+        self.write('objects-rest.tsv', splain_listing(SPLAIN_AFTER + [T1_KEYS[0]]))
+        self.assert_failed('pin_t1_collected')
+
+    def test_t1s_key_gone_with_no_delete_in_e1(self):
+        self.e1([ln for ln in splain_e1() if not (ln.split('\t')[3] == 'DELETE' and ln.split('\t')[4] == T1_KEYS[0])])
+        self.write('sweep-1-status.txt', splain_status(sweep_last_deleted_manifest='1'))
+        self.assert_failed('pin_t1_collected')
+
+    def test_t1s_delete_refused_only(self):
+        self.e1([ln.replace('\t204\tok\t', '\t503\trefused\t') if T1_KEYS[0] in ln and '\tDELETE\t' in ln else ln
+                 for ln in splain_e1()])
+        self.write('sweep-1-status.txt', splain_status(sweep_last_deleted_manifest='1'))
+        self.assert_failed('pin_t1_collected')
+
+    def test_t2s_manifest_not_listed_after_the_sweep(self):
+        self.write('sweep-1-objects.tsv', splain_listing([k for k in SPLAIN_AFTER if k != T2_KEYS[1]]))
+        got = self.assert_failed('pin_t2_kept')
+        self.assertIn(T2_KEYS[1], got['pin_t2_kept'][1])
+
+    def test_t2s_snapshot_object_deleted_even_refused(self):
+        self.append('proxy/put-log.tsv', req(900, ASK + 9 * S, ASK + 9 * S + 1, 'DELETE', T2_KEYS[0],
+                                             outcome='refused', status='503') + '\n')
+        self.assert_failed('pin_t2_kept')
+
+    def test_e5s_count_not_e1s(self):
+        self.write('sweep-1-status.txt', splain_status(sweep_last_deleted_node='2'))
+        got = self.assert_failed('pin_counts')
+        self.assertIn('node: E5 2, E1 1', got['pin_counts'][1])
+
+    def test_e5_without_a_count(self):
+        self.write('sweep-1-status.txt', splain_status().replace('sweep_last_deleted_seg 0\n', ''))
+        self.assert_failed('pin_counts')
+
+    def test_a_delete_outside_the_four_phases(self):
+        self.append('proxy/put-log.tsv', req(900, ASK + 9 * S, ASK + 9 * S + 1, 'DELETE', f'{P}sb/0',
+                                             status='204') + '\n')
+        got = self.assert_failed('pin_counts')
+        self.assertIn('sb/0', got['pin_counts'][1])
+
+    def test_heads_commit_deleted(self):
+        self.append('proxy/put-log.tsv', req(900, ASK + 9 * S, ASK + 9 * S + 1, 'DELETE', f'{P}commit/{C[4]}',
+                                             outcome='refused', status='503') + '\n')
+        got = self.assert_failed('pin_closure')
+        self.assertIn("head's commit", got['pin_closure'][1])
+
+    def test_snap_t2s_commit_not_listed_at_rest(self):
+        self.write('objects-rest.tsv', splain_listing([k for k in SPLAIN_AFTER if k != f'{P}commit/{C[3]}']))
+        got = self.assert_failed('pin_closure')
+        self.assertIn("snap/t2's commit", got['pin_closure'][1])
+
+    def test_a_ref_only_at_rest_is_held_too(self):
+        self.write('refs-rest.txt', f'head\t{C[4]}\t9\nsnap/t2\t{C[3]}\t5\nsnap/x\t{C[1]}\t2\n')
+        self.append('proxy/put-log.tsv', req(900, ASK + 9 * S, ASK + 9 * S + 1, 'DELETE', f'{P}commit/{C[1]}',
+                                             status='204') + '\n')
+        self.write('sweep-1-status.txt', splain_status(sweep_last_deleted_commit='1'))
+        self.assert_failed('pin_closure')
+
+    def test_plain_fsck_missing(self):
+        self.write('fsck.txt', f'missing\t{P}seg/seg4\nfsck\tmissing\t1\tbad\t0\n')
+        self.write('fsck.rc', '1\n')
+        self.assert_failed('pin_fsck')
+
+    def test_fsck_exact_missing(self):
+        self.write('fsck-exact.txt', f'missing\t{P}seg/seg3\nfsck\tmissing\t1\textra\t0\n')
+        self.assert_failed('pin_fsck')
+
+    def test_fsck_exact_refused(self):
+        self.write('fsck-exact.txt', 'refused\ta row that does not read\nfsck\trefused\n')
+        self.assert_failed('pin_fsck')
+
+    def test_node_b_cannot_read_snap_t2(self):
+        FakeNodeB.FAIL = {'snap/t2': 'content'}
+        got = self.assert_failed('pin_nodeb_snap_t2')
+        self.assertIn('content', got['pin_nodeb_snap_t2'][1])
+
+    def test_node_b_finds_a_copy_of_head_bad(self):
+        FakeNodeB.FAIL = {'head': 'copies'}
+        self.assert_failed('pin_nodeb_head')
+
+    def test_a_stop_that_did_not_end_0(self):
+        self.write('stop-1.txt', 'did not end 60 s after SIGTERM\n')
+        self.assert_failed('pin_stops')
+
+    def test_a_refused_ask(self):
+        self.write('sweep-tries.tsv', f'1\t{ASK}\trefused stopped\t-\n')
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got['pin_sweep_accepted'][0], 'FAILED')
+        self.assertEqual(got['pin_sweep_done'][0], 'FAILED')
+
+    def test_a_sweep_given_up(self):
+        self.write('sweep-1-status.txt', splain_status(sweep_last_ended='given-up', sweep_last_given_up='1'))
+        self.assert_failed('pin_sweep_done')
+
+    def test_a_sweep_done_with_a_delete_given_up(self):
+        self.write('sweep-1-status.txt', splain_status(sweep_last_given_up='1'))
+        self.assert_failed('pin_sweep_done')
+
+    def test_a_sweep_not_forced(self):
+        self.write('sweep-1-status.txt', splain_status(sweep_last_why='first'))
+        self.assert_failed('pin_sweep_done')
+
+
+class TheSplainPremises(Splain):
+    def test_t1_not_published(self):
+        self.write('ends.tsv', f't1\trefused store\nt2\tdone commit={C[3]}\nt1-retire\tretired\n')
+        got = self.assert_premise('premise_published')
+        self.assertEqual(got['pin_nodeb_snap_t2'][0], 'NOT JUDGED')
+        self.assertEqual(FakeNodeB.calls, [])
+
+    def test_t1_not_retired(self):
+        self.write('ends.tsv', f't1\tdone commit={C[2]}\nt2\tdone commit={C[3]}\nt1-retire\trefused other\n')
+        self.assert_premise('premise_published')
+
+    def test_a_row_of_another_commit(self):
+        self.write('t2-row.txt', snap_row(C[4], ID2))
+        self.assert_premise('premise_published')
+
+    def test_a_row_with_no_snapshot_id(self):
+        self.write('t1-row.txt', f'ref\t{C[2]}\t5\nsnaprow\tnone\n')
+        self.assert_premise('premise_published')
+
+    def test_a_serve_that_does_not_sweep(self):
+        self.write('sweep-1-before.txt', status(sweep_sweeping='0'))
+        self.assert_premise('premise_sweep_on')
+
+    def test_a_delete_before_the_ask(self):
+        self.append('proxy/put-log.tsv', req(900, ASK - 5 * S, ASK - 5 * S + 1, 'DELETE', ORPHAN, status='204')
+                    + '\n')
+        self.assert_premise('premise_one_sweep')
+
+    def test_a_sweep_ended_before_the_ask(self):
+        self.write('sweep-1-before.txt', status(sweeps_done='1'))
+        self.assert_premise('premise_one_sweep')
+
+    def test_t2_not_listed_before(self):
+        self.write('sweep-1-objects-before.tsv', splain_listing([k for k in SPLAIN_BEFORE if k != T2_KEYS[0]]))
+        self.assert_premise('premise_listed_before')
+
+    def test_t1_young_at_the_reference(self):
+        young = splain_listing([k for k in SPLAIN_BEFORE if k != T1_KEYS[1]]) \
+            + f'obj\t{T1_KEYS[1]}\t10\t{REF_MS - 16_000}\n'
+        self.write('sweep-1-objects-before.tsv', young)
+        got = self.assert_premise('premise_t1_old')
+        self.assertIn(T1_KEYS[1], got['premise_t1_old'][1])
+
+    def test_a_file_missing_is_the_rigs_error(self):
+        os.remove(os.path.join(self.d, 'refs-rest.txt'))
+        got, rc = self.judge()
+        self.assertEqual(rc, 2)
+        self.assertIn('no refs-rest.txt', got['rig_error'][1])
+
+
+class TheSplainControls(Splain):
+    """Each control catches a judge whose rule is broken."""
+
+    def assert_missed(self, control):
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got[control][0], 'FAILED', got[control])
+        self.assertIn('same', got[control][1])
+
+    def test_a_collected_rule_that_reads_e1_alone(self):
+        real = sc.collected
+        with mock.patch.object(sc, 'collected', lambda keys, listings, e1, ask: real(keys, [], e1, ask)):
+            self.assert_missed('ctl_keep_all')
+
+    def test_a_collected_rule_that_asks_only_that_something_was_deleted(self):
+        def some_deleted(keys, listings, e1, ask):
+            return [] if any(r['method'] == 'DELETE' and r['begin'] >= ask for r in e1) else ['nothing deleted']
+        with mock.patch.object(sc, 'collected', some_deleted):
+            self.assert_missed('ctl_manifest_by_name')
+
+    def test_a_closure_rule_that_reads_the_snapshots_alone(self):
+        real = sc.closure_touched
+        with mock.patch.object(sc, 'closure_touched', lambda prefix, maps, rest, e1: real(
+                prefix, [(lb, {n: c for n, c in m.items() if n.startswith('snap/')}) for lb, m in maps], rest, e1)):
+            self.assert_missed('ctl_missing')
+
+    def test_a_control_that_differs_from_expected_fails_even_when_caught(self):
+        with mock.patch.dict(sc.EXPECTED, {'ctl_keep_all': {'splain': 'same'}}):
+            got, rc = self.judge()
+        self.assertEqual(rc, 1)
+        self.assertEqual(got['ctl_keep_all'][0], 'FAILED')
+        self.assertIn('caught; EXPECTED same', got['ctl_keep_all'][1])
+
+
+class TheSplainRules(unittest.TestCase):
+    def test_deleted_by_phase(self):
+        e1 = sc.read_put_log('\n'.join(splain_e1()))
+        self.assertEqual(sc.deleted_by_phase(e1, ASK), ({'manifest': 2, 'commit': 0, 'node': 1, 'seg': 0}, []))
+        # Before the ask: not this sweep's.
+        self.assertEqual(sc.deleted_by_phase(e1, ASK + 10 * S)[0], {'manifest': 0, 'commit': 0, 'node': 0, 'seg': 0})
+        odd = sc.read_put_log(req(1, ASK + 1, ASK + 2, 'DELETE', REFS, status='204'))
+        self.assertEqual(sc.deleted_by_phase(odd, ASK)[1], [REFS])
+
+    def test_read_refs(self):
+        self.assertEqual(sc.read_refs(f'head\t{C[4]}\t9\nsnap/t2\t{C[3]}\t5\n'), {'head': C[4], 'snap/t2': C[3]})
+        with self.assertRaises(sc.RigError):
+            sc.read_refs('head\tnone\n')
+
+    def test_snap_id_of(self):
+        self.assertEqual(sc.snap_id_of(snap_row(C[2], ID1)), (C[2], ID1))
+        self.assertEqual(sc.snap_id_of('ref\tnone\nsnaprow\tnone\n'), (None, None))
+        self.assertEqual(sc.snap_id_of(snap_row(C[2], 'not-a-ulid')), (C[2], None))
 
 
 class TheCourseCommands(unittest.TestCase):

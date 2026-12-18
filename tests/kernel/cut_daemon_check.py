@@ -2143,6 +2143,18 @@ def course_wants(name, rdir, status, rings=None):
         elif name == 'ukill':
             # Rule (1): the row is the cut it holds; let go, nothing uploaded.
             want.update(upload_found_committed='1', uploaded_whole='0', uploaded=at_least(1))
+            # The converse of the cross-check above (the review of #341):
+            # the log shows a group synced and never cut before the
+            # take-over, and the start did not count the rule. The log
+            # alone does not make the rule certain there, so rule (1)
+            # still judges; the note says what the log showed.
+            top, cut = (rings or {}).get('top'), (rings or {}).get('cut')
+            if top is not None and (cut is None or top > cut):
+                notes.append(f'the request log has an uberblock of group {top} applied before the take-over and the '
+                             f'newest cut stored was group {cut}: the log shows an uberblock group above the newest '
+                             'stored cut and the start did not count the rule (status-start-2.txt: '
+                             f"discard_start_whole {st2.get('discard_start_whole', 'absent')}, cuts_abandoned "
+                             f"{st2.get('cuts_abandoned', 'absent')}); judged by rule (1)")
         else:
             # The cut being uploaded goes up again: whole where it was the
             # first, which the kill's point does not say.

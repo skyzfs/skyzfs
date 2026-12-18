@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """The sweep rig's judge (M4.T0's sweep courses, docs/skyzfs-sweep-courses-plan.md
-§2): course S0, `srestart`, a forced sweep at a restart, judged EXACT.
+§2): course S0, `srestart`, a forced sweep at a restart, judged EXACT;
+courses S1 and S2, `splain`, a retired snapshot collected and nothing a
+root reaches deleted (below, after S0's).
 
     sweep_check.py NAME DIR LOG BASE DEV_BYTES     (cut-record.sh's CUT_CHECK)
     sweep_check.py last-write PUT_LOG REFS_KEY     (the course's quiet wait)
@@ -85,16 +87,69 @@ committed a cut, the plan's "recorded beside the verdict"),
 counts), `s0_sweep` (E5), `s0_tries`, `s0_e1_e2` (E2 at rest against
 what E1 put and did not delete).
 
+**splain** (S1 and S2; sweep-record.sh's rec_splain). One serve, with
+`--sweep --sweep-first-s 86400` (as srestart's second: no sweep runs but
+the one asked, so E1's DELETEs after the ask are that sweep's alone),
+loads a pool, publishes t1 and then t2 (publish_agent.py's flow, as
+pretire's), reads both snapshot rows with node B (`t1-row.txt`,
+`t2-row.txt`: each names its commit and its SnapId), retires t1, exports
+the pool and lets the uploader come to rest. After the quiet premise's
+wait (35 s with no PUT but of refs, more than the plan's 20 s: the
+reference, `LastModified` of refs, can lag the sweep by a third of the
+lease), node B lists the store (`sweep-1-objects-before.tsv`), the rig
+asks one forced sweep, and node B lists the store again
+(`sweep-1-objects.tsv`) and its refs (`refs-after-sweep.txt`). The serve
+ends on SIGTERM, and at rest node B lists the store, its refs, `fsck`
+and `fsck --exact`. A snapshot's two keys are `snap/<SnapId>` and
+`skyzfs/manifest/<SnapId>`, both of the phase `manifest`.
+
+- Premises: `premise_published` (t1 and t2 answered `done`, their rows
+  name that commit and a SnapId, t1's retire answered `retired`),
+  `premise_sweep_on`, `premise_one_sweep` (no DELETE before the ask, no
+  sweep ended before it), `premise_listed_before` (the keys of t1 and t2
+  listed before the sweep), `premise_t1_old` (t1's keys older than
+  `sweep_last_reference_ms` less 16 s: the age margin keeps neither).
+- Pins: `pin_stops`, `pin_sweep_accepted`, `pin_sweep_done` (forced,
+  done, `sweep_last_given_up 0`); S1: `pin_t1_collected` (t1's keys
+  DELETEd, answered 2xx, after the ask (E1), and listed neither after
+  the sweep nor at rest (E2)), `pin_t2_kept` (t2's keys listed after
+  the sweep and at rest, and no DELETE of either sent), `pin_counts`
+  (E5's `sweep_last_deleted_<phase>` is E1's count of keys DELETEd in
+  that phase, each once, and no DELETE of a key outside the phases);
+  S2: `pin_closure` (no DELETE sent of the commit of any ref node B
+  listed after the sweep or at rest, and each listed at rest: the part
+  of a closure the rig can name, as no node B command lists one),
+  `pin_fsck` (plain `fsck` clean; `fsck --exact` names nothing missing
+  and is not refused; its extras, the commits the daemon's known window
+  kept, are INFO, `splain_exact`), `pin_nodeb_snap_t2` and
+  `pin_nodeb_head` (E4: node B reads snap/t2 and head whole, imports
+  each, mounts POOL@t2 and holds its files against t2's manifest, then
+  every copy of every block; nodeb_check.NodeB, run as the publish
+  rig's check runs it).
+- Controls: `ctl_keep_all` (the listing from before the sweep given as
+  the one after and at rest), `ctl_manifest_by_name` (t1's two keys kept
+  in both listings and their DELETEs taken out of E1, as a daemon with
+  MANIFESTS_BY_NAME would leave them; the plan has no daemon plant for
+  it), `ctl_missing` (head's commit taken out of E2 at rest and its
+  DELETE added to E1). Each must be `caught`.
+- INFO: `splain_deleted` (E1 by phase / E5), `splain_exact`,
+  `splain_sweep`.
+
 results.tsv gets the lines (KEY, VERDICT, DETAIL), which cut_summary.py
 prints. Each detail says what it rests on: `server`, `rig` (a premise),
 or `check` (a control). Exit 0: every line holds. Exit 1: a verdict.
 Exit 2: the rig's own error, which is also what any exception ends in.
 """
 import os
+import re
 import sys
 import time
 
-COURSES = ('srestart',)
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import nodeb_check  # noqa: E402
+
+COURSES = ('srestart', 'splain')
 QUIET_BEFORE_NS = 35 * 10**9
 QUIET_AFTER_MS = 16_000
 WINDOW_MAX = 2
@@ -103,11 +158,20 @@ READER_PREFIX = 'skyzfs/reader/'
 PLANTED = 'rig/ctl-extra'
 CONTROLS = ('ctl_extra', 'ctl_missing', 'ctl_young', 'ctl_busy', 'ctl_window', 'ctl_cut_after', 'ctl_reader',
             'ctl_pending', 'ctl_store_extra')
+SPLAIN_CONTROLS = ('ctl_keep_all', 'ctl_manifest_by_name', 'ctl_missing')
+COURSE_CONTROLS = {'srestart': CONTROLS, 'splain': SPLAIN_CONTROLS}
 # control -> course -> what it must give: 'caught', or a tuple of the
 # answers allowed while runs have not shown which (none here).
-EXPECTED = {c: {'srestart': 'caught'} for c in CONTROLS}
+EXPECTED = {}
+for _course, _controls in COURSE_CONTROLS.items():
+    for _c in _controls:
+        EXPECTED.setdefault(_c, {})[_course] = 'caught'
 WRITES = ('PUT', 'POST')
 PHASES = ('manifest', 'commit', 'node', 'seg')
+# splain's snapshots: t1 published and retired, t2 published and kept.
+SPLAIN_GONE, SPLAIN_KEPT = 't1', 't2'
+ULID = re.compile(r'[0-9A-HJKMNP-TV-Z]{26}')
+HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
 class RigError(Exception):
@@ -188,10 +252,15 @@ def read_tries(text):
 
 
 def phase_of(key):
-    if '/skyzfs/manifest/' in key:
+    """The sweep's phase that deletes KEY (sweep.rs, `Phase::prefixes`), by its name under the volume's prefix
+    `skynbd/v1/<volume>/`: `manifest` for `snap/` and `skyzfs/manifest/`, then `commit`, `node`, `seg`; None for
+    any other key."""
+    f = key.split('/', 3)
+    rest = f[3] if len(f) == 4 else ''
+    if rest.startswith(('snap/', 'skyzfs/manifest/')):
         return 'manifest'
     for p in ('commit', 'node', 'seg'):
-        if f'/{p}/' in key:
+        if rest.startswith(f'{p}/'):
             return p
     return None
 
@@ -314,6 +383,121 @@ def plant_seen(rest_text, planted_text, planted_rc, key):
     return bad
 
 
+# ------------------------------------------------------------------ splain's rules
+def read_refs(text):
+    """node B's `refs` -> {name: commit}."""
+    out = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        f = line.split('\t')
+        if len(f) != 3 or not HEX64.fullmatch(f[1]) or not f[2].isdigit():
+            raise RigError(f'refs line {n} is not a name, a commit and a generation: {line[:120]!r}')
+        out[f[0]] = f[1]
+    return out
+
+
+def snap_id_of(text):
+    """node B's `snap-row` -> (the row's commit, its SnapId), each None where the row names none."""
+    for line in text.splitlines():
+        f = line.split('\t')
+        if f[0] == 'snaprow' and len(f) == 8:
+            return (f[4] if HEX64.fullmatch(f[4]) else None), (f[5] if ULID.fullmatch(f[5]) else None)
+    return None, None
+
+
+def snap_keys(prefix, snap_id):
+    """A snapshot's two keys, which the phase `manifest` deletes together (sweep.rs, Phase::Manifests)."""
+    return [f'{prefix}snap/{snap_id}', f'{prefix}skyzfs/manifest/{snap_id}']
+
+
+def deletes(e1, key, since=None, ok=False):
+    """E1's DELETEs of KEY (begun at or after SINCE; answered 2xx with OK)."""
+    return [r for r in e1 if r['method'] == 'DELETE' and r['key'] == key
+            and (since is None or r['begin'] >= since) and (not ok or r['outcome'] == 'ok')]
+
+
+def collected(keys, listings, e1, ask):
+    """S1: KEYS are in no listing of LISTINGS ([(label, objects)], E2), and each was DELETEd, answered 2xx, by the
+    sweep asked at ASK (E1)."""
+    bad = []
+    for k in keys:
+        bad.extend(f'{k} listed {label}' for label, objs in listings if k in objs)
+        if not deletes(e1, k, ask, ok=True):
+            bad.append(f'{k}: no DELETE answered 2xx after the ask (E1)')
+    return bad
+
+
+def kept(keys, listings, e1):
+    """S1: KEYS are in every listing of LISTINGS (E2), and no DELETE of any was sent, answered or not (E1)."""
+    bad = []
+    for k in keys:
+        bad.extend(f'{k} not listed {label}' for label, objs in listings if k not in objs)
+        d = deletes(e1, k)
+        if d:
+            bad.append(f"{k} DELETEd (E1 seq {d[0]['seq']}, {d[0]['outcome']})")
+    return bad
+
+
+def deleted_by_phase(e1, ask):
+    """-> ({phase: the keys DELETEd and answered 2xx at or after ASK, each once}, [the keys DELETEd at or after ASK
+    that are in no phase]). A key DELETEd twice (the S3 client's retry) counts once."""
+    keys, odd = {p: set() for p in PHASES}, []
+    for r in e1:
+        if r['method'] != 'DELETE' or r['begin'] < ask:
+            continue
+        p = phase_of(r['key'])
+        if p is None:
+            odd.append(r['key'])
+        elif r['outcome'] == 'ok':
+            keys[p].add(r['key'])
+    return {p: len(v) for p, v in keys.items()}, odd
+
+
+def counts_differ(e1, ask, status):
+    """S1: E5's `sweep_last_deleted_<phase>` is E1's count of keys DELETEd in that phase by the sweep asked at ASK,
+    and the sweep sent no DELETE of a key outside the four phases."""
+    got, odd = deleted_by_phase(e1, ask)
+    bad = [f'a DELETE of {k}, which no phase deletes' for k in odd]
+    for p in PHASES:
+        v = status.get(f'sweep_last_deleted_{p}')
+        if v is None or not v.isdigit():
+            bad.append(f'sweep_last_deleted_{p} reads {v!r}')
+        elif int(v) != got[p]:
+            bad.append(f'{p}: E5 {v}, E1 {got[p]}')
+    return bad
+
+
+def closure_touched(prefix, ref_maps, rest, e1):
+    """S2, on what the rig can name of each live ref's closure, its commit object (no node B command lists a
+    closure; E4 and E3 hold the rest): for every ref of REF_MAPS ([(label, {name: commit})]), no DELETE of its
+    commit was sent, answered or not (E1), and the commit is listed at rest (E2)."""
+    bad, said = [], set()
+    for label, refs in ref_maps:
+        for name, c in sorted(refs.items()):
+            k = f'{prefix}commit/{c}'
+            d = deletes(e1, k)
+            for why in ([f"DELETEd (E1 seq {d[0]['seq']}, {d[0]['outcome']})"] if d else []) + \
+                    ([] if k in rest else ['not listed at rest']):
+                if (name, c, why) not in said:
+                    said.add((name, c, why))
+                    bad.append(f"{name}'s commit {c[:12]} ({label}) {why}")
+    return bad
+
+
+def fsck_missing(fsck_text, fsck_rc, exact_text):
+    """S2's E3: plain `fsck` clean, and `fsck --exact` names nothing missing and was not refused. Its extras are
+    not splain's question: the daemon's known window keeps commits that fsck --exact, with no in-process roots,
+    names extra."""
+    bad = [f'fsck: {b}' for b in judge_exact(fsck_text, fsck_rc)]
+    lines = [ln for ln in exact_text.splitlines() if ln.strip()]
+    if not lines or not lines[-1].startswith('fsck\t'):
+        bad.append(f"fsck --exact: no summary line (last {lines[-1] if lines else 'none'!r})")
+    bad.extend(f'fsck --exact: {ln}' for ln in lines if ln.split('\t', 1)[0] in ('missing', 'refused')
+               or ln == 'fsck\trefused')
+    return bad
+
+
 def control(name, course, got):
     """-> (verdict, detail) of a control that gave GOT ('caught' or 'same')."""
     want = EXPECTED[name][course]
@@ -333,204 +517,387 @@ class Lines:
         print(f'{self.name}: {key}: {verdict}: [{rests}] {flat(detail)}', flush=True)
 
 
-def judge(name, rdir):
-    """-> (lines, rc) for the course NAME recorded in RDIR."""
-    out = Lines(name)
+class Files:
+    """A recording's files, read by name: one that is not there is the rig's error."""
 
-    def text_of(fn):
-        p = os.path.join(rdir, fn)
+    def __init__(self, rdir):
+        self.rdir = rdir
+
+    def text(self, fn):
+        p = os.path.join(self.rdir, fn)
         if not os.path.exists(p):
             raise RigError(f'no {fn}')
         with open(p, errors='replace') as f:
             return f.read()
 
-    def int_of(fn):
-        v = text_of(fn).strip()
+    def int(self, fn):
+        v = self.text(fn).strip()
         if not v.lstrip('-').isdigit():
             raise RigError(f'{fn} reads {v[:40]!r}, not a number')
         return int(v)
 
+
+def judge(name, rdir):
+    """-> (lines, rc) for the course NAME recorded in RDIR."""
+    out = Lines(name)
     try:
         if name not in COURSES:
             raise RigError(f'not a sweep course: {name}')
-        prefix = text_of('prefix.txt').strip()
-        refs_key = f'{prefix}refs'
-        e1 = read_put_log(text_of('proxy/put-log.tsv'))
-        serve2 = int_of('serve2-begin-ns.txt')
-        tries = read_tries(text_of('sweep-tries.tsv'))
-        if not tries:
-            raise RigError('no sweep was asked (sweep-tries.tsv is empty)')
-        k, ask, answer, quiet = tries[-1]
-        accepted = answer == 'accepted'
-        status = read_status(text_of(f'sweep-{k}-status.txt')) if accepted else {}
-        before = read_status(text_of(f'sweep-{k}-before.txt'))
-        after = read_objects(text_of(f'sweep-{k}-objects.tsv')) if accepted else {}
-        rest = read_objects(text_of('objects-rest.tsv'))
-        exact_text, exact_rc = text_of('fsck-exact.txt'), int_of('fsck-exact.rc')
-        fsck_text, fsck_rc = text_of('fsck.txt'), int_of('fsck.rc')
-        rd_before, rd_rest = text_of(f'sweep-{k}-readers.txt'), text_of('rows-reader-rest.txt')
-        h_sweep, h_rest = head_of(text_of('row-after-sweep.txt')), head_of(text_of('row-rest.txt'))
-        ref = status.get('sweep_last_reference_ms', '')
-        ref_ms = int(ref) if ref.isdigit() else ref
-
-        # The premises.
-        premises = []
-
-        def premise(key, bad, good):
-            premises.append(key)
-            if bad:
-                out.put(key, 'ERROR', 'rig', '; '.join(bad))
-                out.rc = 2
-            else:
-                out.put(key, 'ok', 'rig', good)
-
-        c1 = commits(e1, None, serve2)
-        premise('premise_garbage', [] if len(c1) >= GARBAGE_MIN else
-                [f'instance 1 committed {len(c1)} cuts, not at least {GARBAGE_MIN}: nothing beyond head and '
-                 "head's parent to collect, the question is not asked"],
-                f'instance 1 committed {len(c1)} cuts (E1): the restart has commits beyond head and its parent')
-        premise('premise_sweep_on', [] if before.get('sweep_sweeping') == '1' else
-                [f"sweep_sweeping {before.get('sweep_sweeping', 'absent')}: the second instance does not sweep"],
-                'the second instance sweeps (sweep_sweeping 1)')
-        premise('premise_quiet_before', quiet_before(e1, refs_key, ask),
-                'no PUT or POST but of refs in the 35 s before the judged ask (E1)')
-        if answer == 'accepted':
-            premise('premise_quiet_after', quiet_after(after, ref_ms, refs_key),
-                    f'every key but refs older than the reference {ref_ms} less 16 s (E2 after the sweep)')
-            premise('premise_no_publish', publish_pending(status),
-                    f"no publish pending (publish_pending {status.get('publish_pending', 'absent')})")
-        premise('premise_window', window(e1, serve2, ask),
-                f'the second instance committed {len(commits(e1, serve2, ask))} cuts before the ask, at most '
-                f'{WINDOW_MAX}: its known window holds head and head\'s parent at most')
-        premise('premise_no_reader', [f'reader row {r}' for r in readers(rd_before, rd_rest)],
-                'no reader row before the judged sweep nor at rest')
-        premise('premise_no_cut_after', cut_after(e1, ask, h_sweep, h_rest),
-                f'no commit PUT after the ask, head {h_rest} after the sweep and at rest')
-        judged = out.rc == 0
-
-        # The pins.
-        def holds(key, bad, rests, good):
-            if not judged:
-                out.put(key, 'NOT JUDGED', rests, f"a premise failed; it saw: {'; '.join(bad) if bad else good}")
-            elif bad:
-                out.rc = max(out.rc, 1)
-                out.put(key, 'FAILED', rests, '; '.join(bad))
-            else:
-                out.put(key, 'ok', rests, good)
-
-        stops = [f'instance {i}: {text_of(f"stop-{i}.txt").strip()}' for i in (1, 2)
-                 if text_of(f'stop-{i}.txt').strip() != '0']
-        holds('pin_stops', stops, 'server', 'both instances ended 0 on SIGTERM')
-        holds('pin_sweep_accepted', [] if answer == 'accepted' else [f'answered {answer!r}'], 'server',
-              f'skyzfsd sweep --force answered accepted (try {k})')
-        done = [] if (status.get('sweep_last_ended') == 'done' and status.get('sweep_last_why') == 'forced') else \
-            [f"sweep_last_why {status.get('sweep_last_why', 'absent')}, sweep_last_ended "
-             f"{status.get('sweep_last_ended', 'absent')}"]
-        holds('pin_sweep_done', done, 'server', 'the judged sweep was forced and ended done (E5)')
-        exact = judge_exact(exact_text, exact_rc)
-        holds('pin_exact', exact, 'server',
-              'fsck --exact at rest: no extra and no missing key (E3, the same mark as the sweep\'s)')
-        holds('pin_fsck', judge_exact(fsck_text, fsck_rc), 'server', 'fsck at rest: every ref\'s closure is there')
-
-        # The answer to S0's question, either way.
-        if not judged:
-            why = ', '.join(p for p in premises if any(ln.startswith(f'{p}\tERROR') for ln in out.lines))
-            ans = (f'not answered: {why} failed, so fsck --exact\'s '
-                   f"{'clean' if not exact else 'findings (' + '; '.join(exact) + ')'} is recorded and not judged")
-        elif not exact:
-            ans = ('exact: after a restart (the known window empty) a forced sweep at rest left exactly the closure '
-                   "of the refs and head's parent. The final account of the soak (plan §4) can be judged exact "
-                   'after a restart, as S0 pins')
-        else:
-            extra = [ln for ln in exact_text.splitlines() if ln.startswith('extra\t')]
-            missing = [ln for ln in exact_text.splitlines() if ln.startswith('missing\t')]
-            parts = []
-            if extra:
-                parts.append(f'{len(extra)} extra: the restart\'s sweep kept keys no root reaches with every '
-                             'premise met, so the sweep keeps more than the roots of plan §2 (a root the plan does '
-                             'not know, or a key the mark does not list); the final account cannot be judged exact '
-                             'on this daemon and is reopened with the lead, not loosened (plan §5)')
-            if missing:
-                parts.append(f'{len(missing)} missing: the sweep deleted what a root reaches, or left a commit '
-                             'not whole: a loss, the worse answer')
-            ans = 'not exact: ' + '; '.join(parts or exact)
-        out.put('s0_answer', 'INFO', 'server', ans)
-        c2 = commits(e1, serve2)
-        out.put('s0_cut_came', 'INFO', 'server',
-                f'the second instance committed {len(c2)} cut(s) (E1), {len(commits(e1, serve2, ask))} before the '
-                f"judged ask; status sweeps {status.get('sweeps', '-')} (of which this the try {k})")
-        dels = {p: 0 for p in PHASES}
-        for r in e1:
-            if r['method'] == 'DELETE' and r['begin'] >= ask and phase_of(r['key']):
-                dels[phase_of(r['key'])] += 1
-        out.put('s0_deleted', 'INFO', 'server', 'E1 DELETEs of the judged sweep / E5: ' + ', '.join(
-            f"{p} {dels[p]}/{status.get(f'sweep_last_deleted_{p}', '-')}" for p in PHASES))
-        out.put('s0_sweep', 'INFO', 'server', ', '.join(f"{x} {status.get(f'sweep_last_{x}', '-')}" for x in (
-            'reference_ms', 'roots', 'young', 'took_ms', 'live_slice_bytes', 'dead_slice_bytes', 'segment_bytes',
-            'unsized_segments', 'stray', 'given_up')))
-        out.put('s0_tries', 'INFO', 'rig', ' | '.join(f'try {t}: {a}, quiet after {q}' for t, _, a, q in tries))
-        live = {}
-        for r in e1:
-            if r['outcome'] != 'ok' or r['key'] in ('-', refs_key):
-                continue
-            if r['method'] in WRITES:
-                live[r['key']] = True
-            elif r['method'] == 'DELETE':
-                live[r['key']] = False
-        put_live = {k for k, v in live.items() if v}
-        listed = set(rest) - {refs_key}
-        out.put('s0_e1_e2', 'INFO', 'server',
-                f'E2 at rest {len(listed)} keys but refs, E1 put and not deleted {len(put_live)}; in E2 only: '
-                f'{sorted(listed - put_live)[:4]}; in E1 only: {sorted(put_live - listed)[:4]}')
-
-        # The controls: each rule on the run's evidence with one thing falsified.
-        planted = f'{prefix}{PLANTED}'
-        some = sorted(k for k in rest if k != refs_key)
-        lines = [ln for ln in exact_text.splitlines() if ln.strip() and not ln.startswith('fsck\t')]
-        got = {
-            'ctl_extra': judge_exact('\n'.join(lines + [f'extra\t{planted}', 'fsck\tmissing\t0\textra\t1']), exact_rc),
-            'ctl_missing': judge_exact('\n'.join(lines + [f"missing\t{some[0] if some else planted}",
-                                                          'fsck\tmissing\t1\textra\t0']), exact_rc),
-            'ctl_young': quiet_after({**after, planted: (1, ref_ms - 10_000 if isinstance(ref_ms, int) else 0)},
-                                     ref_ms, refs_key),
-            'ctl_busy': quiet_before(e1 + [{'seq': 0, 'begin': ask - 11 * 10**9, 'end': ask - 10 * 10**9,
-                                            'method': 'PUT', 'key': f'{prefix}seg/ctl', 'status': '200',
-                                            'outcome': 'ok'}], refs_key, ask),
-            'ctl_window': window(e1 + [{'seq': 0, 'begin': serve2 + i, 'end': serve2 + i, 'method': 'PUT',
-                                        'key': f'{prefix}commit/ctl{i}', 'status': '200', 'outcome': 'ok'}
-                                       for i in range(1, 4)], serve2, ask),
-            'ctl_cut_after': cut_after(e1 + [{'seq': 0, 'begin': ask + 1, 'end': ask + 2, 'method': 'PUT',
-                                              'key': f'{prefix}commit/ctl', 'status': '200', 'outcome': 'ok'}],
-                                       ask, h_sweep, h_rest),
-            'ctl_reader': readers(rd_before + f'\nmeta\t{READER_PREFIX}nodeb-ctl\t48\t{"0" * 64}\n', rd_rest),
-            'ctl_pending': publish_pending(dict(status, publish_pending='1')),
-        }
-        pkey = text_of('planted-key.txt').strip()
-        if pkey != f'{prefix}rig/planted-extra':
-            raise RigError(f'planted-key.txt names {pkey!r}, not a key under the volume\'s prefix')
-        if int_of('planted-put.rc') != 0:
-            raise RigError(f"the rig could not PUT its planted key: {flat(text_of('planted-put.txt'))[:200]}")
-        p_text, p_rc = text_of('fsck-exact-planted.txt'), int_of('fsck-exact-planted.rc')
-        if p_rc == 2:
-            raise RigError('node B\'s fsck --exact with the planted key ended with its own error (2)')
-        # The real plant is caught only where fsck --exact names exactly
-        # it more and the exact rule then fails.
-        unseen = plant_seen(exact_text, p_text, p_rc, pkey)
-        caught = {c: bool(got[c]) for c in got}
-        caught['ctl_store_extra'] = not unseen and bool(judge_exact(p_text, p_rc))
-        got['ctl_store_extra'] = ['not seen: ' + '; '.join(unseen)] if unseen else judge_exact(p_text, p_rc)
-        for c in CONTROLS:
-            verdict, detail = control(c, name, 'caught' if caught[c] else 'same')
-            if verdict != 'ok':
-                out.rc = max(out.rc, 1)
-            out.put(c, verdict, 'check', f"{detail}: {'; '.join(got[c])[:200] if got[c] else 'nothing found'}")
-    except RigError as e:
+        JUDGES[name](out, Files(rdir))
+    except (RigError, nodeb_check.RigError) as e:
         out.put('rig_error', 'ERROR', 'rig', str(e))
         out.rc = 2
     except Exception as e:  # noqa: BLE001 -- anything else is the rig's too, not a verdict
         out.put('rig_error', 'ERROR', 'rig', f'{type(e).__name__}: {e}')
         out.rc = 2
     return out.lines, out.rc
+
+
+def judge_srestart(out, files):
+    """S0: srestart's lines into OUT."""
+    name = 'srestart'
+    text_of, int_of = files.text, files.int
+    prefix = text_of('prefix.txt').strip()
+    refs_key = f'{prefix}refs'
+    e1 = read_put_log(text_of('proxy/put-log.tsv'))
+    serve2 = int_of('serve2-begin-ns.txt')
+    tries = read_tries(text_of('sweep-tries.tsv'))
+    if not tries:
+        raise RigError('no sweep was asked (sweep-tries.tsv is empty)')
+    k, ask, answer, quiet = tries[-1]
+    accepted = answer == 'accepted'
+    status = read_status(text_of(f'sweep-{k}-status.txt')) if accepted else {}
+    before = read_status(text_of(f'sweep-{k}-before.txt'))
+    after = read_objects(text_of(f'sweep-{k}-objects.tsv')) if accepted else {}
+    rest = read_objects(text_of('objects-rest.tsv'))
+    exact_text, exact_rc = text_of('fsck-exact.txt'), int_of('fsck-exact.rc')
+    fsck_text, fsck_rc = text_of('fsck.txt'), int_of('fsck.rc')
+    rd_before, rd_rest = text_of(f'sweep-{k}-readers.txt'), text_of('rows-reader-rest.txt')
+    h_sweep, h_rest = head_of(text_of('row-after-sweep.txt')), head_of(text_of('row-rest.txt'))
+    ref = status.get('sweep_last_reference_ms', '')
+    ref_ms = int(ref) if ref.isdigit() else ref
+
+    # The premises.
+    premises = []
+
+    def premise(key, bad, good):
+        premises.append(key)
+        if bad:
+            out.put(key, 'ERROR', 'rig', '; '.join(bad))
+            out.rc = 2
+        else:
+            out.put(key, 'ok', 'rig', good)
+
+    c1 = commits(e1, None, serve2)
+    premise('premise_garbage', [] if len(c1) >= GARBAGE_MIN else
+            [f'instance 1 committed {len(c1)} cuts, not at least {GARBAGE_MIN}: nothing beyond head and '
+             "head's parent to collect, the question is not asked"],
+            f'instance 1 committed {len(c1)} cuts (E1): the restart has commits beyond head and its parent')
+    premise('premise_sweep_on', [] if before.get('sweep_sweeping') == '1' else
+            [f"sweep_sweeping {before.get('sweep_sweeping', 'absent')}: the second instance does not sweep"],
+            'the second instance sweeps (sweep_sweeping 1)')
+    premise('premise_quiet_before', quiet_before(e1, refs_key, ask),
+            'no PUT or POST but of refs in the 35 s before the judged ask (E1)')
+    if answer == 'accepted':
+        premise('premise_quiet_after', quiet_after(after, ref_ms, refs_key),
+                f'every key but refs older than the reference {ref_ms} less 16 s (E2 after the sweep)')
+        premise('premise_no_publish', publish_pending(status),
+                f"no publish pending (publish_pending {status.get('publish_pending', 'absent')})")
+    premise('premise_window', window(e1, serve2, ask),
+            f'the second instance committed {len(commits(e1, serve2, ask))} cuts before the ask, at most '
+            f'{WINDOW_MAX}: its known window holds head and head\'s parent at most')
+    premise('premise_no_reader', [f'reader row {r}' for r in readers(rd_before, rd_rest)],
+            'no reader row before the judged sweep nor at rest')
+    premise('premise_no_cut_after', cut_after(e1, ask, h_sweep, h_rest),
+            f'no commit PUT after the ask, head {h_rest} after the sweep and at rest')
+    judged = out.rc == 0
+
+    # The pins.
+    def holds(key, bad, rests, good):
+        if not judged:
+            out.put(key, 'NOT JUDGED', rests, f"a premise failed; it saw: {'; '.join(bad) if bad else good}")
+        elif bad:
+            out.rc = max(out.rc, 1)
+            out.put(key, 'FAILED', rests, '; '.join(bad))
+        else:
+            out.put(key, 'ok', rests, good)
+
+    stops = [f'instance {i}: {text_of(f"stop-{i}.txt").strip()}' for i in (1, 2)
+             if text_of(f'stop-{i}.txt').strip() != '0']
+    holds('pin_stops', stops, 'server', 'both instances ended 0 on SIGTERM')
+    holds('pin_sweep_accepted', [] if answer == 'accepted' else [f'answered {answer!r}'], 'server',
+          f'skyzfsd sweep --force answered accepted (try {k})')
+    done = [] if (status.get('sweep_last_ended') == 'done' and status.get('sweep_last_why') == 'forced') else \
+        [f"sweep_last_why {status.get('sweep_last_why', 'absent')}, sweep_last_ended "
+         f"{status.get('sweep_last_ended', 'absent')}"]
+    holds('pin_sweep_done', done, 'server', 'the judged sweep was forced and ended done (E5)')
+    exact = judge_exact(exact_text, exact_rc)
+    holds('pin_exact', exact, 'server',
+          'fsck --exact at rest: no extra and no missing key (E3, the same mark as the sweep\'s)')
+    holds('pin_fsck', judge_exact(fsck_text, fsck_rc), 'server', 'fsck at rest: every ref\'s closure is there')
+
+    # The answer to S0's question, either way.
+    if not judged:
+        why = ', '.join(p for p in premises if any(ln.startswith(f'{p}\tERROR') for ln in out.lines))
+        ans = (f'not answered: {why} failed, so fsck --exact\'s '
+               f"{'clean' if not exact else 'findings (' + '; '.join(exact) + ')'} is recorded and not judged")
+    elif not exact:
+        ans = ('exact: after a restart (the known window empty) a forced sweep at rest left exactly the closure '
+               "of the refs and head's parent. The final account of the soak (plan §4) can be judged exact "
+               'after a restart, as S0 pins')
+    else:
+        extra = [ln for ln in exact_text.splitlines() if ln.startswith('extra\t')]
+        missing = [ln for ln in exact_text.splitlines() if ln.startswith('missing\t')]
+        parts = []
+        if extra:
+            parts.append(f'{len(extra)} extra: the restart\'s sweep kept keys no root reaches with every '
+                         'premise met, so the sweep keeps more than the roots of plan §2 (a root the plan does '
+                         'not know, or a key the mark does not list); the final account cannot be judged exact '
+                         'on this daemon and is reopened with the lead, not loosened (plan §5)')
+        if missing:
+            parts.append(f'{len(missing)} missing: the sweep deleted what a root reaches, or left a commit '
+                         'not whole: a loss, the worse answer')
+        ans = 'not exact: ' + '; '.join(parts or exact)
+    out.put('s0_answer', 'INFO', 'server', ans)
+    c2 = commits(e1, serve2)
+    out.put('s0_cut_came', 'INFO', 'server',
+            f'the second instance committed {len(c2)} cut(s) (E1), {len(commits(e1, serve2, ask))} before the '
+            f"judged ask; status sweeps {status.get('sweeps', '-')} (of which this the try {k})")
+    dels = {p: 0 for p in PHASES}
+    for r in e1:
+        if r['method'] == 'DELETE' and r['begin'] >= ask and phase_of(r['key']):
+            dels[phase_of(r['key'])] += 1
+    out.put('s0_deleted', 'INFO', 'server', 'E1 DELETEs of the judged sweep / E5: ' + ', '.join(
+        f"{p} {dels[p]}/{status.get(f'sweep_last_deleted_{p}', '-')}" for p in PHASES))
+    out.put('s0_sweep', 'INFO', 'server', ', '.join(f"{x} {status.get(f'sweep_last_{x}', '-')}" for x in (
+        'reference_ms', 'roots', 'young', 'took_ms', 'live_slice_bytes', 'dead_slice_bytes', 'segment_bytes',
+        'unsized_segments', 'stray', 'given_up')))
+    out.put('s0_tries', 'INFO', 'rig', ' | '.join(f'try {t}: {a}, quiet after {q}' for t, _, a, q in tries))
+    live = {}
+    for r in e1:
+        if r['outcome'] != 'ok' or r['key'] in ('-', refs_key):
+            continue
+        if r['method'] in WRITES:
+            live[r['key']] = True
+        elif r['method'] == 'DELETE':
+            live[r['key']] = False
+    put_live = {k for k, v in live.items() if v}
+    listed = set(rest) - {refs_key}
+    out.put('s0_e1_e2', 'INFO', 'server',
+            f'E2 at rest {len(listed)} keys but refs, E1 put and not deleted {len(put_live)}; in E2 only: '
+            f'{sorted(listed - put_live)[:4]}; in E1 only: {sorted(put_live - listed)[:4]}')
+
+    # The controls: each rule on the run's evidence with one thing falsified.
+    planted = f'{prefix}{PLANTED}'
+    some = sorted(k for k in rest if k != refs_key)
+    lines = [ln for ln in exact_text.splitlines() if ln.strip() and not ln.startswith('fsck\t')]
+    got = {
+        'ctl_extra': judge_exact('\n'.join(lines + [f'extra\t{planted}', 'fsck\tmissing\t0\textra\t1']), exact_rc),
+        'ctl_missing': judge_exact('\n'.join(lines + [f"missing\t{some[0] if some else planted}",
+                                                      'fsck\tmissing\t1\textra\t0']), exact_rc),
+        'ctl_young': quiet_after({**after, planted: (1, ref_ms - 10_000 if isinstance(ref_ms, int) else 0)},
+                                 ref_ms, refs_key),
+        'ctl_busy': quiet_before(e1 + [{'seq': 0, 'begin': ask - 11 * 10**9, 'end': ask - 10 * 10**9,
+                                        'method': 'PUT', 'key': f'{prefix}seg/ctl', 'status': '200',
+                                        'outcome': 'ok'}], refs_key, ask),
+        'ctl_window': window(e1 + [{'seq': 0, 'begin': serve2 + i, 'end': serve2 + i, 'method': 'PUT',
+                                    'key': f'{prefix}commit/ctl{i}', 'status': '200', 'outcome': 'ok'}
+                                   for i in range(1, 4)], serve2, ask),
+        'ctl_cut_after': cut_after(e1 + [{'seq': 0, 'begin': ask + 1, 'end': ask + 2, 'method': 'PUT',
+                                          'key': f'{prefix}commit/ctl', 'status': '200', 'outcome': 'ok'}],
+                                   ask, h_sweep, h_rest),
+        'ctl_reader': readers(rd_before + f'\nmeta\t{READER_PREFIX}nodeb-ctl\t48\t{"0" * 64}\n', rd_rest),
+        'ctl_pending': publish_pending(dict(status, publish_pending='1')),
+    }
+    pkey = text_of('planted-key.txt').strip()
+    if pkey != f'{prefix}rig/planted-extra':
+        raise RigError(f'planted-key.txt names {pkey!r}, not a key under the volume\'s prefix')
+    if int_of('planted-put.rc') != 0:
+        raise RigError(f"the rig could not PUT its planted key: {flat(text_of('planted-put.txt'))[:200]}")
+    p_text, p_rc = text_of('fsck-exact-planted.txt'), int_of('fsck-exact-planted.rc')
+    if p_rc == 2:
+        raise RigError('node B\'s fsck --exact with the planted key ended with its own error (2)')
+    # The real plant is caught only where fsck --exact names exactly
+    # it more and the exact rule then fails.
+    unseen = plant_seen(exact_text, p_text, p_rc, pkey)
+    caught = {c: bool(got[c]) for c in got}
+    caught['ctl_store_extra'] = not unseen and bool(judge_exact(p_text, p_rc))
+    got['ctl_store_extra'] = ['not seen: ' + '; '.join(unseen)] if unseen else judge_exact(p_text, p_rc)
+    for c in CONTROLS:
+        verdict, detail = control(c, name, 'caught' if caught[c] else 'same')
+        if verdict != 'ok':
+            out.rc = max(out.rc, 1)
+        out.put(c, verdict, 'check', f"{detail}: {'; '.join(got[c])[:200] if got[c] else 'nothing found'}")
+
+
+def nodeb_reads(rdir, vol, snap, sums):
+    """E4: node B's whole read of snap/SNAP and of head, each imported and mounted at POOL@SNAP and its files held
+    against SUMS (SNAP's manifest), then every copy of every block (nodeb_check.NodeB's stages up to `copies`)."""
+    nb = nodeb_check.NodeB(rdir, None)
+    return [(ref, nb.verify(vol, ref, snap, sums, damaged=False)) for ref in (f'snap/{snap}', 'head')]
+
+
+def judge_splain(out, files):
+    """S1 and S2: splain's lines into OUT."""
+    name = 'splain'
+    text_of, int_of = files.text, files.int
+    prefix = text_of('prefix.txt').strip()
+    e1 = read_put_log(text_of('proxy/put-log.tsv'))
+    ends = {}
+    for line in text_of('ends.tsv').splitlines():
+        label, _, answer = line.partition('\t')
+        if label:
+            ends[label] = answer
+    tries = read_tries(text_of('sweep-tries.tsv'))
+    if len(tries) != 1:
+        raise RigError(f'splain asks one sweep; sweep-tries.tsv has {len(tries)} lines')
+    k, ask, answer, _ = tries[0]
+    accepted = answer == 'accepted'
+    status = read_status(text_of(f'sweep-{k}-status.txt')) if accepted else {}
+    before = read_status(text_of(f'sweep-{k}-before.txt'))
+    listed_before = read_objects(text_of(f'sweep-{k}-objects-before.tsv'))
+    after = read_objects(text_of(f'sweep-{k}-objects.tsv')) if accepted else {}
+    rest = read_objects(text_of('objects-rest.tsv'))
+    refs_sweep, refs_rest = read_refs(text_of('refs-after-sweep.txt')), read_refs(text_of('refs-rest.txt'))
+    fsck_text, fsck_rc, exact_text = text_of('fsck.txt'), int_of('fsck.rc'), text_of('fsck-exact.txt')
+    ref = status.get('sweep_last_reference_ms', '')
+    ref_ms = int(ref) if ref.isdigit() else ref
+
+    # The premises.
+    def premise(key, bad, good):
+        if bad:
+            out.put(key, 'ERROR', 'rig', '; '.join(bad))
+            out.rc = 2
+        else:
+            out.put(key, 'ok', 'rig', good)
+
+    snaps, bad = {}, []
+    for t, want in ((SPLAIN_GONE, 'done commit='), (SPLAIN_KEPT, 'done commit='), (f'{SPLAIN_GONE}-retire', 'retired')):
+        got = ends.get(t)
+        if got is None or not got.startswith(want):
+            bad.append(f'{t} answered {got!r}, not {want}')
+    for t in (SPLAIN_GONE, SPLAIN_KEPT):
+        commit, snap_id = snap_id_of(text_of(f'{t}-row.txt'))
+        done = ends.get(t, '')[len('done commit='):] if ends.get(t, '').startswith('done commit=') else None
+        if snap_id is None or commit is None:
+            bad.append(f"{t}'s row before the retire names no commit and SnapId")
+        elif done is not None and commit != done:
+            bad.append(f"{t}'s row names {commit[:12]}, its publish {done[:12]}")
+        snaps[t] = snap_id
+    premise('premise_published', bad, f'{SPLAIN_GONE} and {SPLAIN_KEPT} published, rows read with their SnapIds '
+            f'({snaps.get(SPLAIN_GONE)}, {snaps.get(SPLAIN_KEPT)}), {SPLAIN_GONE} retired')
+    gone = snap_keys(prefix, snaps[SPLAIN_GONE]) if snaps.get(SPLAIN_GONE) else []
+    there = snap_keys(prefix, snaps[SPLAIN_KEPT]) if snaps.get(SPLAIN_KEPT) else []
+    premise('premise_sweep_on', [] if before.get('sweep_sweeping') == '1' else
+            [f"sweep_sweeping {before.get('sweep_sweeping', 'absent')}: the serve does not sweep"],
+            'the serve sweeps (sweep_sweeping 1)')
+    early = [f"DELETE {r['key']} seq {r['seq']}, {(ask - r['begin']) / 1e9:.1f} s before the ask"
+             for r in e1 if r['method'] == 'DELETE' and r['begin'] < ask]
+    ended = sum(int(before.get(f'sweeps_{x}', '0') or 0) for x in ('done', 'given_up', 'refused', 'failed'))
+    premise('premise_one_sweep', early[:4] + ([f'{ended} sweep(s) ended before the ask'] if ended else []),
+            'no DELETE before the ask and no sweep ended before it: E1\'s DELETEs are the judged sweep\'s')
+    premise('premise_listed_before', [f'{k} not listed before the sweep' for k in gone + there if k not in listed_before]
+            or ([] if gone and there else ['no SnapId to name the keys by']),
+            f'the keys of {SPLAIN_GONE} and {SPLAIN_KEPT} listed before the sweep (E2)')
+    if accepted:
+        if not isinstance(ref_ms, int):
+            young = [f'sweep_last_reference_ms is {ref_ms!r}, not a time']
+        else:
+            young = [f'{k} put {(ref_ms - listed_before[k][1]) / 1000:.1f} s before the reference'
+                     for k in gone if k in listed_before and (listed_before[k][1] is None
+                                                              or listed_before[k][1] >= ref_ms - QUIET_AFTER_MS)]
+        premise('premise_t1_old', young, f'the keys of {SPLAIN_GONE} older than the reference {ref_ms} less 16 s: '
+                'the sweep\'s age margin keeps neither')
+    judged = out.rc == 0
+
+    def holds(key, bad, rests, good):
+        if not judged:
+            out.put(key, 'NOT JUDGED', rests, f"a premise failed; it saw: {'; '.join(bad) if bad else good}")
+        elif bad:
+            out.rc = max(out.rc, 1)
+            out.put(key, 'FAILED', rests, '; '.join(bad))
+        else:
+            out.put(key, 'ok', rests, good)
+
+    stop = text_of('stop-1.txt').strip()
+    holds('pin_stops', [] if stop == '0' else [f'the serve: {stop}'], 'server', 'the serve ended 0 on SIGTERM')
+    holds('pin_sweep_accepted', [] if accepted else [f'answered {answer!r}'], 'server',
+          'skyzfsd sweep --force answered accepted')
+    done = [] if (status.get('sweep_last_ended') == 'done' and status.get('sweep_last_why') == 'forced'
+                  and status.get('sweep_last_given_up') == '0') else \
+        [f"sweep_last_why {status.get('sweep_last_why', 'absent')}, sweep_last_ended "
+         f"{status.get('sweep_last_ended', 'absent')}, sweep_last_given_up {status.get('sweep_last_given_up', 'absent')}"]
+    holds('pin_sweep_done', done, 'server', 'the sweep was forced and ended done, no DELETE given up (E5)')
+    listings = [('after the sweep', after), ('at rest', rest)]
+    holds('pin_t1_collected', collected(gone, listings, e1, ask), 'server',
+          f"S1: {SPLAIN_GONE}'s snap/ and skyzfs/manifest/ keys DELETEd by the sweep (E1) and gone (E2)")
+    holds('pin_t2_kept', kept(there, listings, e1), 'server',
+          f"S1: {SPLAIN_KEPT}'s keys listed after the sweep and at rest (E2), never DELETEd (E1)")
+    holds('pin_counts', counts_differ(e1, ask, status) if accepted else ['no status of the sweep'], 'server',
+          "S1: E5's deleted counts by phase are E1's")
+    ref_maps = [('after the sweep', refs_sweep), ('at rest', refs_rest)]
+    holds('pin_closure', closure_touched(prefix, ref_maps, rest, e1), 'server',
+          f"S2: no DELETE of a live ref's commit (E1), each listed at rest (E2): "
+          f"{', '.join(sorted(set(refs_sweep) | set(refs_rest)))}")
+    holds('pin_fsck', fsck_missing(fsck_text, fsck_rc, exact_text), 'server',
+          'S2: fsck at rest clean, fsck --exact names nothing missing (E3, the same mark as the sweep\'s)')
+    if not any(ln.startswith('premise_published\tERROR') for ln in out.lines):
+        req = None
+        for line in text_of('published.tsv').splitlines():
+            f = line.split('\t')
+            if len(f) == 7 and f[0] == SPLAIN_KEPT:
+                req = f
+        if req is None:
+            raise RigError(f'no request of {SPLAIN_KEPT} in published.tsv')
+        with open(req[5], errors='replace') as fh:
+            sums = nodeb_check.read_sums(fh.read())
+        if not sums:
+            raise RigError(f'the manifest of {SPLAIN_KEPT} lists no file')
+        for ref_, seen in nodeb_reads(files.rdir, f'cut-{name}', SPLAIN_KEPT, sums):
+            failed = seen.failed()
+            holds(f"pin_nodeb_{ref_.replace('/', '_')}", [f'node B failed at {failed}: {seen.text()}'] if failed
+                  else [], 'kernel and server', f'S2 (E4), {ref_} at {SPLAIN_KEPT}: {seen.text()}')
+    else:
+        for ref_ in (f'snap/{SPLAIN_KEPT}', 'head'):
+            out.put(f"pin_nodeb_{ref_.replace('/', '_')}", 'NOT JUDGED', 'kernel and server',
+                    f'not read: {SPLAIN_KEPT} was not published')
+
+    per, odd = deleted_by_phase(e1, ask)
+    out.put('splain_deleted', 'INFO', 'server', 'E1 DELETEs of the sweep / E5: ' + ', '.join(
+        f"{p} {per[p]}/{status.get(f'sweep_last_deleted_{p}', '-')}" for p in PHASES)
+        + (f'; outside the phases: {odd[:4]}' if odd else ''))
+    extra = [ln for ln in exact_text.splitlines() if ln.startswith('extra\t')]
+    out.put('splain_exact', 'INFO', 'server', f'fsck --exact at rest: {len(extra)} extra (a commit the known window '
+            f"kept is one): {', '.join(ln.split(chr(9), 1)[1][len(prefix):] for ln in extra[:4])}")
+    out.put('splain_sweep', 'INFO', 'server', ', '.join(f"{x} {status.get(f'sweep_last_{x}', '-')}" for x in (
+        'reference_ms', 'roots', 'young', 'took_ms', 'live_slice_bytes', 'dead_slice_bytes', 'segment_bytes',
+        'stray', 'given_up')))
+
+    # The controls: each rule on the run's evidence with one thing falsified.
+    head_commit = refs_rest.get('head') or refs_sweep.get('head') or '0' * 64
+    head_key = f'{prefix}commit/{head_commit}'
+    kept_e1 = [r for r in e1 if not (r['method'] == 'DELETE' and r['key'] in gone)]
+    got = {
+        # The listing from before the sweep given as the one after and at rest.
+        'ctl_keep_all': collected(gone, [('after the sweep', listed_before), ('at rest', listed_before)], e1, ask),
+        # t1's two keys kept, as MANIFESTS_BY_NAME would keep them, and the
+        # rest of the evidence as such a daemon leaves it.
+        'ctl_manifest_by_name': collected(
+            gone, [('after the sweep', {**after, **{k: listed_before.get(k, (1, 0)) for k in gone}}),
+                   ('at rest', {**rest, **{k: listed_before.get(k, (1, 0)) for k in gone}})], kept_e1, ask),
+        # Head's commit gone from E2, and its DELETE in E1.
+        'ctl_missing': closure_touched(prefix, ref_maps, {k_: v for k_, v in rest.items() if k_ != head_key},
+                                       e1 + [{'seq': 0, 'begin': ask + 1, 'end': ask + 2, 'method': 'DELETE',
+                                              'key': head_key, 'status': '204', 'outcome': 'ok'}]),
+    }
+    for c in SPLAIN_CONTROLS:
+        verdict, detail = control(c, name, 'caught' if got[c] else 'same')
+        if verdict != 'ok':
+            out.rc = max(out.rc, 1)
+        out.put(c, verdict, 'check', f"{detail}: {'; '.join(got[c])[:200] if got[c] else 'nothing found'}")
+
+
+JUDGES = {'srestart': judge_srestart, 'splain': judge_splain}
 
 
 def main(argv=None):
