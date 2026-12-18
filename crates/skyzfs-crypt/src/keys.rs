@@ -7,6 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{AuthKind, CryptError};
 use crate::frames::FrameSize;
+use crate::secret::Secret;
 
 /// Length of the volume key and of every derived key, in bytes.
 pub const KEY_LEN: usize = 32;
@@ -67,30 +68,37 @@ impl Suite {
 }
 
 /// A volume key (§3.1): 32 random bytes made once per lineage, never
-/// stored unwrapped. Cleared on drop; its `Debug` shows nothing of it.
-/// Not `Clone`: who needs it twice shares it.
+/// stored unwrapped. Its bytes are on a [`Secret`] page of their own
+/// (left out of a core dump where the system allows it, M4.5f1), so that
+/// moving the key moves no copy of them; cleared on drop; its `Debug`
+/// shows nothing of it. Not `Clone`: who needs it twice shares it.
 pub struct VolumeKey {
-    bytes: [u8; KEY_LEN],
+    bytes: Secret,
 }
 
 impl VolumeKey {
-    /// A new volume key, from the operating system.
+    /// A new volume key, from the operating system, drawn straight onto
+    /// its page.
     pub fn generate() -> Result<VolumeKey, CryptError> {
-        let mut key = VolumeKey {
-            bytes: [0; KEY_LEN],
-        };
-        getrandom::fill(&mut key.bytes).map_err(|e| CryptError::NoRandomness(e.to_string()))?;
-        Ok(key)
+        let mut bytes = Secret::with_capacity(KEY_LEN);
+        getrandom::fill(bytes.spare_mut()).map_err(|e| CryptError::NoRandomness(e.to_string()))?;
+        if !bytes.mark_filled(KEY_LEN) {
+            return Err(CryptError::Crypto("a volume key's page"));
+        }
+        Ok(VolumeKey { bytes })
     }
 
     /// The volume key whose bytes are `bytes` (a copy: the caller clears
     /// its own).
     pub fn from_bytes(bytes: &[u8; KEY_LEN]) -> VolumeKey {
-        VolumeKey { bytes: *bytes }
+        VolumeKey {
+            bytes: Secret::from_slice(bytes),
+        }
     }
 
-    pub(crate) fn expose(&self) -> &[u8; KEY_LEN] {
-        &self.bytes
+    /// Its 32 bytes.
+    pub(crate) fn expose(&self) -> &[u8] {
+        self.bytes.as_bytes()
     }
 }
 

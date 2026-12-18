@@ -18,6 +18,7 @@ mod frames;
 mod kat;
 mod objects;
 mod plants;
+mod secret;
 mod slots;
 
 /// F, in bytes.

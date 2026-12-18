@@ -2,9 +2,10 @@
 //! the lifecycle's [`Control`](skyzfs_ublk::lifecycle::Control) and the
 //! pump's [`Queue`](skyzfs_ublk::pump::Queue) over a real kernel.
 //!
-//! **This crate and `skyzfs-mapped` (one module: a file mapped and
-//! locked, for the held cuts' state) are the only SkyZFS crates that
-//! may hold `unsafe`.** Every `unsafe` block says why it is sound.
+//! **This crate, `skyzfs-mapped` (one module: a file mapped and
+//! locked, for the held cuts' state) and `skyzfs-crypt` (one module: the
+//! secret page, M4.5f1) are the only SkyZFS crates that may hold
+//! `unsafe`.** Every `unsafe` block says why it is sound.
 //! `skyzfs-ublk` and the daemon forbid it.
 //!
 //! # What is the library's and what is ours

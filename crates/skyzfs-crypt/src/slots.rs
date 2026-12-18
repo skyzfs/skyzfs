@@ -20,6 +20,7 @@ use crate::frames::{FrameSize, TAG_LEN};
 use crate::keys::{aead_key, nonce, Kcv, KeyId, LineageKey, Suite, VolumeId, VolumeKey, KEY_LEN};
 use crate::object::SALT_LEN;
 use crate::plant::{planted, Plant};
+use crate::secret::Secret;
 
 /// The number of slot positions in a superblock.
 pub const SLOT_POSITIONS: usize = 8;
@@ -168,19 +169,29 @@ impl std::fmt::Debug for Slot {
     }
 }
 
-/// A passphrase, in a buffer cleared on drop. Its `Debug` shows nothing
+/// A passphrase, on a [`Secret`] page (left out of a core dump where the
+/// system allows it, M4.5f1), cleared on drop. Its `Debug` shows nothing
 /// of it, not its length.
-pub struct Passphrase(Zeroizing<Vec<u8>>);
+pub struct Passphrase(Secret);
 
 impl Passphrase {
-    /// The passphrase whose bytes are `bytes`, taken without a copy.
+    /// The passphrase whose bytes are `bytes`: copied onto a page of its
+    /// own, and `bytes` cleared before it is freed. A reader that sizes
+    /// its buffer once reads into a [`Secret`] and takes
+    /// [`Passphrase::from_secret`] instead, with no copy.
     pub fn new(bytes: Vec<u8>) -> Passphrase {
-        Passphrase(Zeroizing::new(bytes))
+        let bytes = Zeroizing::new(bytes);
+        Passphrase(Secret::from_slice(&bytes))
+    }
+
+    /// The passphrase that `bytes` holds, taken without a copy.
+    pub fn from_secret(bytes: Secret) -> Passphrase {
+        Passphrase(bytes)
     }
 
     /// Its bytes, for a [`Kdf`].
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        self.0.as_bytes()
     }
 }
 

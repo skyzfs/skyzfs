@@ -3,8 +3,8 @@
 //! the cut state lives in, so that a death of the daemon leaves every
 //! word it stored, and the next daemon takes them up.
 //!
-//! **This crate and `skyzfs-ublk-sys` are the only SkyZFS crates that
-//! may hold `unsafe`.** Here it is one module, [`Mapped`]'s, over
+//! **This crate, `skyzfs-ublk-sys` and `skyzfs-crypt` (its secret page,
+//! M4.5f1) are the only SkyZFS crates that may hold `unsafe`.** Here it is one module, [`Mapped`]'s, over
 //! `rustix`; every `unsafe` block says why it is sound, and the API is
 //! safe.
 //!
