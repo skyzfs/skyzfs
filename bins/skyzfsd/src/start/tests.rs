@@ -29,7 +29,7 @@ use skyzfs_keys::{Holder, LockConfig};
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::volume::{Policy, Volume};
 
-use super::{prepare, Key, Refused, Started, Step, Steps, SB_COPY};
+use super::{plain_services, prepare, Key, Refused, Started, Step, Steps, SB_COPY};
 use crate::cli::{Exit, Serve};
 use crate::remote::{Encryption, Remote};
 
@@ -814,6 +814,28 @@ pub(super) fn check_the_serves_kdf_lock() -> Result<(), String> {
         said(&events).iter().any(|l| l.contains("cannot be made")),
         || format!("no warning: {:?}", said(&events)),
     )
+}
+
+/// Fail closed until f3 (the review of #355): an unlocked encrypted
+/// volume gets no plain uploader and no plain fetcher, and an encrypted
+/// `cache` volume is refused; a plain volume keeps both, and a volume
+/// whose key could not be had none (its `cache` kind refused at the start).
+#[test]
+fn an_unlocked_key_starts_no_plain_service() {
+    let v = Volumed::new(
+        Policy::Complete,
+        Some(&remote(Some(7))),
+        Some(&superblock()),
+    );
+    let (got, _) = started(&v.serve(true, ""), Err("not asked".into()));
+    let unlocked = got.expect("the start").key;
+    assert!(matches!(unlocked, Key::Unlocked { .. }), "{unlocked:?}");
+    assert_eq!(plain_services(&unlocked, false), Ok(false));
+    let why = plain_services(&unlocked, true).expect_err("an encrypted cache volume");
+    assert!(why.contains("encrypted cache volume"), "{why}");
+    assert_eq!(plain_services(&Key::Plain, false), Ok(true));
+    assert_eq!(plain_services(&Key::Plain, true), Ok(true));
+    assert_eq!(plain_services(&Key::Unavailable, false), Ok(false));
 }
 
 #[test]

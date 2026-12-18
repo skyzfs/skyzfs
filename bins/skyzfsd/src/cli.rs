@@ -2216,7 +2216,6 @@ fn kill_at_sweep(text: &str) -> Result<KillAtSweep, UsageError> {
     Ok(KillAtSweep { phase, n })
 }
 
-/// A decimal number: digits only, no sign, no unit.
 /// The key's options ([`KeyOptions`]): at most one source; `--slot`,
 /// `--kdf-lock-dir` and `--kdf-lock-wait-s` only with one.
 fn key_options(given: &Given) -> Result<KeyOptions, UsageError> {
@@ -2274,6 +2273,7 @@ fn key_options(given: &Given) -> Result<KeyOptions, UsageError> {
     Ok(KeyOptions { source, slot, lock })
 }
 
+/// A decimal number: digits only, no sign, no unit.
 fn number(name: &'static str, text: &str) -> Result<u64, UsageError> {
     let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     digits

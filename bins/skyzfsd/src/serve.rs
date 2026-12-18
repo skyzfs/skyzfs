@@ -1587,13 +1587,21 @@ fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
     // since M3.1c (the delta rule): a cut of it holds only present
     // blocks, and goes onto head only where head descends from its base.
     let remote = started.remote.as_ref();
+    // An encrypted volume gets no plain uploader and no plain fetcher: one
+    // whose key could not be had is served with no upload
+    // (`--serve-without-upload`, `crate::start`), and an unlocked one the
+    // same until step f3 of M4.5f gives the uploads and the fetcher the
+    // key (a `cache` volume is refused). Failing closed here keeps a
+    // plain lease or a plain read from ever reaching an encrypted place.
+    let cache = volume_of(serve).map(|volume| volume.policy) == Some(Policy::Cache);
+    let plain = crate::start::plain_services(&started.key, cache)?;
+    // The refusals that build nothing stay first (`--read-ahead-kib`): a
+    // `cache` volume with no plain service was refused above.
     let mut fetch = fetch_of(serve, remote)?;
-    // An encrypted volume whose key could not be had is served with no
-    // upload (`--serve-without-upload`, `crate::start`). The key itself
-    // reaches the uploads and the fetcher in step f3 of M4.5f.
-    let mut uploads = match started.key {
-        crate::start::Key::Unavailable => None,
-        crate::start::Key::Plain | crate::start::Key::Unlocked { .. } => uploads_of(serve, remote)?,
+    let mut uploads = if plain {
+        uploads_of(serve, remote)?
+    } else {
+        None
     };
     // The test build's record of the requests (`--request-log`): opened
     // before the volume or a device is touched, so that a path that

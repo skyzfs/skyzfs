@@ -124,6 +124,23 @@ pub enum Key {
     Unavailable,
 }
 
+/// Whether the plain uploader may run for this key, and the plain
+/// fetcher may be built (fail closed until step f3 of M4.5f gives both
+/// the key): only for a plain volume. An unlocked encrypted volume is
+/// served with no upload for now, and a `cache` one is refused, as is an
+/// encrypted `cache` volume whose key could not be had (see `start`).
+pub fn plain_services(key: &Key, cache: bool) -> Result<bool, String> {
+    match key {
+        Key::Plain => Ok(true),
+        Key::Unavailable => Ok(false),
+        Key::Unlocked { .. } if cache => Err(
+            "an encrypted cache volume is not served yet: its fetcher needs the key (M4.5f step f3)"
+                .to_string(),
+        ),
+        Key::Unlocked { .. } => Ok(false),
+    }
+}
+
 /// What the start read before memory was locked.
 #[derive(Debug)]
 pub struct Started {
