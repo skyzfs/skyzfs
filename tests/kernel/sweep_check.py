@@ -119,8 +119,14 @@ and `fsck --exact`. A snapshot's two keys are `snap/<SnapId>` and
   S2: `pin_closure` (no DELETE sent of the commit of any ref node B
   listed after the sweep or at rest, and each listed at rest: the part
   of a closure the rig can name, as no node B command lists one),
-  `pin_fsck` (plain `fsck` clean; `fsck --exact` names nothing missing
-  and is not refused; its extras, the commits the daemon's known window
+  `pin_not_put_again` (no key the sweep DELETEd, answered 2xx, is PUT
+  or POSTed again after its DELETE was sent, answered or not (E1): a
+  key the daemon writes again after the sweep deleted it was one a
+  root still wanted; in splain nothing writes after the sweep, while a
+  course that writes on may see a content-addressed node or commit made
+  anew, which this rule would then have to tell apart), `pin_fsck`
+  (plain `fsck` clean; `fsck --exact` names nothing missing and is not
+  refused; its extras, the commits the daemon's known window
   kept, are INFO, `splain_exact`), `pin_nodeb_snap_t2` and
   `pin_nodeb_head` (E4: node B reads snap/t2 and head whole, imports
   each, mounts POOL@t2 and holds its files against t2's manifest, then
@@ -133,7 +139,13 @@ and `fsck --exact`. A snapshot's two keys are `snap/<SnapId>` and
   it), `ctl_missing` (head's commit taken out of E2 at rest and its
   DELETE added to E1). Each must be `caught`.
 - INFO: `splain_deleted` (E1 by phase / E5), `splain_exact`,
-  `splain_sweep`.
+  `splain_sweep`. splain's garbage is in the phases manifest (t1's
+  keys) and, where the uploader left any, node; its seg count is
+  expected 0/0. The plan's S1 also pins the segment phase with the
+  course skillput (`--kill-at-upload put:5`, then a forced sweep in the
+  second instance: every seg/ key instance 1 PUT after its last commit
+  is DELETEd), which is not built: the segment phase stays open until
+  skillput is built, and `splain_deleted` says so.
 
 results.tsv gets the lines (KEY, VERDICT, DETAIL), which cut_summary.py
 prints. Each detail says what it rests on: `server`, `rig` (a premise),
@@ -482,6 +494,22 @@ def closure_touched(prefix, ref_maps, rest, e1):
                 if (name, c, why) not in said:
                     said.add((name, c, why))
                     bad.append(f"{name}'s commit {c[:12]} ({label}) {why}")
+    return bad
+
+
+def put_again(e1, ask):
+    """S2: each key DELETEd and answered 2xx at or after ASK that a PUT or POST (answered or not) names again,
+    begun at or after that DELETE was sent (E1)."""
+    bad, said = [], set()
+    for d in e1:
+        if d['method'] != 'DELETE' or d['outcome'] != 'ok' or d['begin'] < ask or d['key'] in said:
+            continue
+        again = [r for r in e1 if r['method'] in WRITES and r['key'] == d['key'] and r['begin'] >= d['begin']]
+        if again:
+            said.add(d['key'])
+            bad.append(f"{d['key']} DELETEd (E1 seq {d['seq']}) and {again[0]['method']} again (seq "
+                       f"{again[0]['seq']}, {again[0]['outcome']}, {(again[0]['begin'] - d['begin']) / 1e9:.1f} s "
+                       'after the DELETE was sent)')
     return bad
 
 
@@ -839,6 +867,8 @@ def judge_splain(out, files):
     holds('pin_closure', closure_touched(prefix, ref_maps, rest, e1), 'server',
           f"S2: no DELETE of a live ref's commit (E1), each listed at rest (E2): "
           f"{', '.join(sorted(set(refs_sweep) | set(refs_rest)))}")
+    holds('pin_not_put_again', put_again(e1, ask), 'server',
+          'S2: no key the sweep DELETEd is PUT again after its DELETE (E1)')
     holds('pin_fsck', fsck_missing(fsck_text, fsck_rc, exact_text), 'server',
           'S2: fsck at rest clean, fsck --exact names nothing missing (E3, the same mark as the sweep\'s)')
     if not any(ln.startswith('premise_published\tERROR') for ln in out.lines):
@@ -865,7 +895,9 @@ def judge_splain(out, files):
     per, odd = deleted_by_phase(e1, ask)
     out.put('splain_deleted', 'INFO', 'server', 'E1 DELETEs of the sweep / E5: ' + ', '.join(
         f"{p} {per[p]}/{status.get(f'sweep_last_deleted_{p}', '-')}" for p in PHASES)
-        + (f'; outside the phases: {odd[:4]}' if odd else ''))
+        + (f'; outside the phases: {odd[:4]}' if odd else '')
+        + '; the segment phase stays open until skillput is built (the plan\'s S1: splain\'s garbage has no '
+        'segment; skillput, --kill-at-upload put:5 then a forced sweep, is not built yet)')
     extra = [ln for ln in exact_text.splitlines() if ln.startswith('extra\t')]
     out.put('splain_exact', 'INFO', 'server', f'fsck --exact at rest: {len(extra)} extra (a commit the known window '
             f"kept is one): {', '.join(ln.split(chr(9), 1)[1][len(prefix):] for ln in extra[:4])}")
