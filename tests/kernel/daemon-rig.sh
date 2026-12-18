@@ -635,7 +635,7 @@ PY
 KT_SERVE_EXTRA=()      # more arguments for every serve of a kill test
 kill_test() {
     local tk impl=$1 name=$2 kills=$3 dir=$WORK/vol-$2 pool=skzd-$2 mnt slog n i w pid inflight rc st ms t0 watcher live gone looks saw mark states hw klog
-    KT_WAITED=""; KT_WAIT_BAD=0; LK_VERDICT=""; LK_WHY=""; LK_SAID=""
+    KT_WAITED=""; KT_WAIT_BAD=0; KT_PREMISE=""; LK_VERDICT=""; LK_WHY=""; LK_SAID=""; LS_SAID=""
     mnt=$WORK/mnt/$pool
     KT_ERR=""; KT_REFUSED=""; KT_DONE=0; KT_INFLIGHT=0; KT_FAILED_WRITES=""; KT_VDEV=""; KT_SCRUB=""; KT_FILES=""; KT_ROUNDS=""; KT_MS=""; KT_QUIESCE=""
     # What each new server found applied and not acknowledged (status
@@ -721,21 +721,30 @@ kill_test() {
         fi
         # KT_WAIT_S: after the first kill no server comes for that long.
         if [ "${KT_WAIT_S:-0}" -gt 0 ] && [ "$n" = 1 ]; then
-            mark=$(klog_mark); i=$(wc -l < "$WORK/$name.record"); states=""; t0=$(now_ms)
+            mark=$(klog_mark); i=$(wc -l < "$WORK/$name.record")
             hw=$(cat /proc/sys/kernel/hung_task_warnings 2>/dev/null)
-            while [ $(( $(now_ms) - t0 )) -lt $((KT_WAIT_S * 1000)) ]; do
-                # Every look is an attempt: one that names no state is
-                # written down as "none", not left out.
-                states+="$(look_word "$(ublk_state "$BDEV")") "
-                sleep 10
-            done
+            # The killed server has been reaped, but the driver takes
+            # some tens of ms more to report the device QUIESCED (run
+            # 50224597477: LIVE at 56 ms, QUIESCED at 66 ms, and the
+            # wait's first look, taken at once, read LIVE). The looks are
+            # of the waiting device, so they begin once a look has read
+            # QUIESCED (one every 50 ms, for up to 5 s), and the wait's
+            # clock with them. A device that never does is the premise
+            # failing, the rig's error: not a verdict on the wait.
+            if looks_wait QUIESCED $((KT_WAIT_S * 1000)) 10000 ublk_state "$BDEV"; then
+                looks_judge "$LK_STATES" QUIESCED "$KT_WAIT_S"
+                states="no server for $((LK_WAITED_MS / 1000)) s more; the device's state every 10 s: $LK_SAID"
+            else
+                KT_PREMISE="premise_quiesced_before_looks: the device did not read QUIESCED after the killed server was reaped; the poll before the looks: $LS_SAID; the wait's looks were not taken"
+                states="the wait's looks were not taken"
+            fi
+            rec "${name}_quiesced_before_looks" "$LS_SAID"
             # No marker in the kernel log is no log of the wait: "lost",
             # which the pin reports as the rig's error and not as 0 lines.
             KT_WAIT_BAD=$(klog_bad_since "$mark" "$OUT/$name-wait-dmesg.log")
-            looks_judge "$states" QUIESCED "$KT_WAIT_S"
             if [ "$KT_WAIT_BAD" = lost ]; then klog="lost: the rig's marker was not found in it at the end of the wait"
             else klog="$(wc -l < "$OUT/$name-wait-dmesg.log") lines, $KT_WAIT_BAD with an I/O error, a request timed out or an abort; tasks reported blocked: $(klog_hung "$OUT/$name-wait-dmesg.log")"; fi
-            KT_WAITED="no server for $(( ($(now_ms) - t0) / 1000 )) s after the first kill; the device's state every 10 s: $LK_SAID; the writer finished $(( $(wc -l < "$WORK/$name.record") - i )) files in that time (an fsync is served by the log device, so it runs until the pool's dirty data is full); kernel log: $klog (the kernel had $hw reports left to make before the wait, -1 is no limit); pool $(pool_state "$pool") at the end of the wait"
+            KT_WAITED="after the first kill, the poll before the looks: $LS_SAID; $states; the writer finished $(( $(wc -l < "$WORK/$name.record") - i )) files in that time (an fsync is served by the log device, so it runs until the pool's dirty data is full); kernel log: $klog (the kernel had $hw reports left to make before the wait, -1 is no limit); pool $(pool_state "$pool") at the end of the wait"
         fi
         st=$(ublk_state "$BDEV")
         t0=$(now_ms)
@@ -1300,7 +1309,10 @@ check_b() {
         # Waiting at every look, nothing in the kernel log about the
         # device, and the take-over as clean as after any kill. The
         # reports of blocked tasks are the observation's.
-        if [ "$KT_VERDICT" = ERROR ]; then
+        if [ -n "$KT_PREMISE" ]; then
+            # The device never read QUIESCED before the looks: none taken.
+            pin device_waits_for_a_server ERROR "$KT_PREMISE"
+        elif [ "$KT_VERDICT" = ERROR ]; then
             pin device_waits_for_a_server ERROR "$KT_WHY"
         elif [ "$KT_WAIT_BAD" = lost ]; then
             pin device_waits_for_a_server ERROR "the rig's marker was not found in the kernel log at the end of the wait (the log wrapped, or dmesg failed), so there is no kernel log of the ${RIG_WAIT_S:-300} s to judge"
