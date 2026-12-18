@@ -2283,7 +2283,8 @@ fn may_pend(answer: &Reply) -> bool {
         | Reply::Gone
         | Reply::Data(_)
         | Reply::Volume(_)
-        | Reply::Scrub(_) => true,
+        | Reply::Scrub(_)
+        | Reply::Challenge(_) => true,
     }
 }
 

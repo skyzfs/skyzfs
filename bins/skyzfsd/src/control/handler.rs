@@ -38,14 +38,15 @@ use std::time::Duration;
 
 use skynbd_refs::RefStore;
 use skynbd_types::VolumeId;
+use skyzfs_upload::mark::{AcceptDesk, AcceptRefused, Answer as MarkAnswer, Challenge, Descent};
 use skyzfs_upload::publish::{Request as Ask, EXPIRY_DEFAULT};
 use skyzfs_upload::queued::Desk;
 use skyzfs_upload::{Answer, Control, SweepAsked};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    code_of, reply_of, retired_reply, seen_reply, Code, CutsReply, Handler, ReadRange, Reply,
-    Request, VolumeReply,
+    code_of, reply_of, retired_reply, seen_reply, AcceptRefsAnswer, ChallengeReply, Code,
+    CutsReply, Handler, ReadRange, Reply, Request, VolumeReply,
 };
 use crate::upload::Runtime;
 
@@ -106,6 +107,10 @@ pub struct Lookup<R> {
     pub vol: VolumeId,
     /// Its refs.
     pub refs: R,
+    /// An encrypted volume's `accept-refs` (M4.5f step f4): its mark,
+    /// over the channel's own client; `None` for a plain volume, which
+    /// refuses it `no-upload`.
+    pub accept: Option<Arc<dyn AcceptDesk>>,
 }
 
 /// A handler that asks the uploader through `inbox` (read by
@@ -272,6 +277,8 @@ fn answer<R: RefStore>(
         Request::Read(range) => read(waiter, desk, volume, *range)?,
         Request::Volume => Reply::Volume(*volume),
         Request::Scrub(running) => scrub(waiter, desk, *running)?,
+        Request::AcceptRefsBegin => accept_begin(waiter, lookup)?,
+        Request::AcceptRefsAnswer(a) => accept_answer(waiter, lookup, a)?,
         Request::Sweep(force) => {
             let (tx, rx) = oneshot::channel();
             send(
@@ -384,6 +391,99 @@ fn look<R: RefStore>(waiter: &Waiter<'_>, lookup: &Lookup<R>, name: &str) -> Res
                 waiter.limit.as_secs_f64()
             ),
         )),
+    }
+}
+
+/// The `accept-refs` of `lookup`, or the refusal of a volume that has
+/// none.
+fn accept_of<R>(lookup: &Lookup<R>) -> Result<&Arc<dyn AcceptDesk>, Reply> {
+    lookup.accept.as_ref().ok_or_else(|| {
+        Reply::Refused(
+            Code::NoUpload,
+            "this volume is not encrypted, or its uploads have no refs mark: there is nothing \
+             to accept"
+                .into(),
+        )
+    })
+}
+
+/// No answer from object storage within the waiter's limit.
+fn no_answer(waiter: &Waiter<'_>) -> Reply {
+    Reply::Refused(
+        Code::NoAnswer,
+        format!(
+            "object storage did not answer within what was left of the request's {} s",
+            waiter.limit.as_secs_f64()
+        ),
+    )
+}
+
+/// `accept-refs-begin` (M4.5f step f4): a challenge, and what it would
+/// accept.
+fn accept_begin<R>(waiter: &Waiter<'_>, lookup: &Lookup<R>) -> Result<Reply, Reply> {
+    let desk = accept_of(lookup)?;
+    match waiter.within(desk.begin())? {
+        Some(Ok(c)) => Ok(Reply::Challenge(Box::new(challenge_reply(&c)))),
+        Some(Err(why)) => Err(Reply::Refused(Code::Store, why)),
+        None => Err(no_answer(waiter)),
+    }
+}
+
+/// The answer to a begin, as the channel says it.
+fn challenge_reply(c: &Challenge) -> ChallengeReply {
+    let mut names: Vec<String> = Vec::new();
+    for (mark, of) in [
+        ('+', &c.diff.added),
+        ('-', &c.diff.removed),
+        ('~', &c.diff.changed),
+    ] {
+        names.extend(of.iter().map(|n| format!("{mark}{n}")));
+    }
+    ChallengeReply {
+        challenge: c.challenge,
+        mark: c.mark,
+        refused: c.refused.map(|r| (r.seq, r.rule.number())),
+        seq: c.view.seq,
+        digest: c.view.digest,
+        head: c.view.rows.head(),
+        descends: match &c.descent {
+            Descent::By(by) => Some(Some(*by)),
+            Descent::Not => Some(None),
+            Descent::Unknown(_) => None,
+        },
+        added: c.diff.added.len() as u64,
+        removed: c.diff.removed.len() as u64,
+        changed: c.diff.changed.len() as u64,
+        names: names.join(","),
+    }
+}
+
+/// `accept-refs-answer` (M4.5f step f4): the proof checked, the mark
+/// written from the version the challenge named.
+fn accept_answer<R>(
+    waiter: &Waiter<'_>,
+    lookup: &Lookup<R>,
+    a: &AcceptRefsAnswer,
+) -> Result<Reply, Reply> {
+    let desk = accept_of(lookup)?;
+    let answer = MarkAnswer {
+        challenge: a.challenge,
+        seq: a.seq,
+        digest: a.digest,
+        mac: a.mac,
+    };
+    match waiter.within(desk.answer(answer))? {
+        Some(Ok(())) => Ok(Reply::Accepted),
+        Some(Err(refused)) => {
+            let code = match refused {
+                AcceptRefused::Proof => Code::Proof,
+                AcceptRefused::Unknown | AcceptRefused::Expired => Code::Challenge,
+                AcceptRefused::Moved(_) => Code::Moved,
+                AcceptRefused::Failed(_) => Code::Store,
+            };
+            Err(Reply::Refused(code, refused.to_string()))
+        }
+        None => Err(no_answer(waiter)),
     }
 }
 

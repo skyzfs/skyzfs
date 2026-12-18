@@ -1417,6 +1417,8 @@ impl World {
             Request::Volume => "volume",
             Request::Scrub(_) => "scrub",
             Request::Sweep(_) => "sweep",
+            Request::AcceptRefsBegin => "accept-refs-begin",
+            Request::AcceptRefsAnswer(_) => "accept-refs-answer",
         });
         if *request == Request::Cuts {
             let k = self.cuts_read;
@@ -1525,7 +1527,7 @@ impl World {
                 Reply::Refused(Code::Malformed, "the fake daemon reads no volume".into())
             }
             // The agent never asks for a sweep; the fake keeps no store.
-            Request::Sweep(_) => {
+            Request::Sweep(_) | Request::AcceptRefsBegin | Request::AcceptRefsAnswer(_) => {
                 Reply::Refused(Code::NoUpload, "the fake daemon keeps no store".into())
             }
         })

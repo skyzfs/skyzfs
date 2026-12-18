@@ -1443,6 +1443,7 @@ fn uploading_with(world: &World, take: bool, before: impl FnOnce(&Runtime)) -> U
         sweeps: None,
         base_pin: false,
         encryption: None,
+        mark: None,
     };
     uploading_from(world, take, before, publishes)
 }
@@ -1806,6 +1807,7 @@ fn the_thread_answers_the_channel_for_its_attachment_and_state() {
         sweeps: None,
         base_pin: false,
         encryption: None,
+        mark: None,
     };
     let (up, posts, queue, _) = uploading_from(&world, true, |_| {}, publishes);
     idle_and_held(&posts);
@@ -1906,6 +1908,7 @@ fn the_carry_hook_passes_the_channel_on_and_counts_the_publishes_accepted() {
         sweeps: None,
         base_pin: false,
         encryption: None,
+        mark: None,
     };
     let carry = crate::kill::Carry::new(
         Some(crate::cli::KillAt::CarrySwap(1)),
@@ -2082,6 +2085,7 @@ fn the_plant_no_start_check_makes_no_start_check() {
             sweeps: None,
             base_pin: false,
             encryption: None,
+            mark: None,
         };
         let around = Planted::new(Plain, start_check);
         let (up, posts, queue, _) =

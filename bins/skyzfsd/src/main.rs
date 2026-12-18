@@ -113,6 +113,12 @@ fn run(command: &Command) -> Output {
         Command::Ask(ask) => commands::ask(ask, |path, request, manifest| {
             skyzfsd::control::ask(path, request, manifest, skyzfsd::control::ASK_LIMIT)
         }),
+        #[cfg(target_os = "linux")]
+        Command::AcceptRefs(accepting) => {
+            skyzfsd::accept::accept(accepting, &mut skyzfsd::accept::InWorld::default())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Command::AcceptRefs(_) => failed("accept-refs serves Linux volumes only".into()),
         // `serve` prints for itself: see `main`.
         Command::Serve(_) => failed("serve is run by main".into()),
     }

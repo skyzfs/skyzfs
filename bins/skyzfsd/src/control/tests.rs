@@ -450,6 +450,8 @@ mod socket {
                 Request::Volume => "volume".to_string(),
                 Request::Scrub(_) => "scrub".to_string(),
                 Request::Sweep(force) => format!("sweep {force}"),
+                Request::AcceptRefsBegin => "accept-refs-begin".to_string(),
+                Request::AcceptRefsAnswer(_) => "accept-refs-answer".to_string(),
             };
             if let Ok(mut names) = asked.lock() {
                 names.push(name.clone());
@@ -1110,6 +1112,7 @@ mod uploader {
         handler::Lookup {
             vol: VOL,
             refs: MemoryRefStore::new(),
+            accept: None,
         }
     }
 
@@ -1904,7 +1907,13 @@ mod uploader {
         drop(rx);
         let lookup = {
             let refs = Arc::clone(&refs);
-            move || async move { handler::Lookup { vol: VOL, refs } }
+            move || async move {
+                handler::Lookup {
+                    vol: VOL,
+                    refs,
+                    accept: None,
+                }
+            }
         };
         let mut handler =
             handler::uploader(A, tx, served(answered_desk()), lookup, LIMIT).expect("a handler");
@@ -1952,7 +1961,13 @@ mod uploader {
         let store = FaultStore::new(MemoryStore::new());
         let refs = ObjectRefStore::new(store.clone());
         make(&refs, "t", 3, Some(row(3)));
-        let lookup = move || async move { handler::Lookup { vol: VOL, refs } };
+        let lookup = move || async move {
+            handler::Lookup {
+                vol: VOL,
+                refs,
+                accept: None,
+            }
+        };
         let (tx, rx) = mpsc::channel(handler::INBOX);
         let mut handler =
             handler::uploader(A, tx, served(answered_desk()), lookup, LIMIT).expect("a handler");
@@ -2038,6 +2053,7 @@ mod uploader {
             handler::Lookup {
                 vol: VOL,
                 refs: ObjectRefStore::new(objects),
+                accept: None,
             }
         };
         let (tx, rx) = mpsc::channel(handler::INBOX);

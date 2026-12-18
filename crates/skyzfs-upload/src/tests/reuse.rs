@@ -6,9 +6,9 @@
 //! same cut stops the uploads, with their words. A plain volume PUTs its
 //! segments unconditionally, and is unchanged. The plant P-D6
 //! `reused-id-retried` (the driver keeping its engine, as before) is
-//! caught by the first.
-
-mod common;
+//! caught by the first. In the crate's tests since M4.5f step f4, so that
+//! the plant is set on the test's thread and no build that serves can set
+//! it (the daemon plan's §5.2).
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +30,8 @@ use skyzfs_upload::lease::Keeper;
 use skyzfs_upload::uploader::{State, Uploader};
 use skyzfs_upload::{Doing, Driver, EngineRemote, RemoteError, Step};
 
-use common::*;
+use super::common::*;
+use crate::plant::{plant, Plant};
 
 const HOLDER: &str = "node-a";
 const TTL: u64 = 30_000;
@@ -277,9 +278,7 @@ async fn check_one_reuse_is_redone(planted: bool) -> Result<(), String> {
     let volume = made(fx.vol, true).await;
     volume.store.collide(1);
     let mut up = Driver::with_slices(store, volume.remote(), 8);
-    if planted {
-        up.plant_reused_id_retried();
-    }
+    let _planted = planted.then(|| plant(Plant::ReusedIdRetried));
     let steps = steps(&mut up, 200).await;
     let planted_keys = volume.store.planted();
     if reused(&steps) != 1 {

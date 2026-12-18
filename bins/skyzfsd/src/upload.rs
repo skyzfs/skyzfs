@@ -105,7 +105,7 @@ use std::time::{Duration, Instant};
 
 use skynbd_engine::{keys, Encryption, Engine, EngineConfig, EngineError};
 use skynbd_format::{Codec as _, Commit, CommitKind, Node, Superblock};
-use skynbd_refs::{ActingRefStore, ObjectRefStore, RefStore};
+use skynbd_refs::{ActingRefStore, ObjectRefStore, RefStore, RefsGuard};
 use skynbd_store::{Meter, MeteredStore, ObjectStore, Precondition, S3Store, StoreError, View};
 use skyzfs_ublk::lifecycle::{LockError, OpenError, Volume};
 use skyzfs_ublk::status::{
@@ -121,6 +121,8 @@ use crate::encrypted::{Crypto, SbCheck};
 use crate::remote::Remote;
 use skyzfs_crypt::LineageKey;
 use skyzfs_ublk::status::EncryptionShown;
+use skyzfs_upload::mark::{Mark, MarkCheck, MarkFile};
+use skyzfs_upload::{Chain, StartCheck};
 
 /// The shard size of a volume `create` makes in object storage: 128 MiB
 /// (decided for M2.4: a shard's tree holds at most a level of extents,
@@ -271,8 +273,12 @@ pub struct Views {
 /// [`connect`]'s client of `remote`'s bucket, as three views of a new
 /// meter ([`Views`]), each sealed under `key` where one is given.
 /// Nothing is asked of the store here.
-pub async fn connect_views(remote: &Remote, key: Option<Arc<LineageKey>>) -> Views {
-    views_of(&client(remote).await, key)
+pub async fn connect_views(
+    remote: &Remote,
+    key: Option<Arc<LineageKey>>,
+    guard: Option<Arc<dyn RefsGuard>>,
+) -> Views {
+    views_guarded(&client(remote).await, key, guard)
 }
 
 /// The three views of a new meter over clients made from `s3`
@@ -280,13 +286,36 @@ pub async fn connect_views(remote: &Remote, key: Option<Arc<LineageKey>>) -> Vie
 /// engine's function (M4.5e6), and each refs object expects the refs
 /// `key` seals, or plain ones with none (M4.5f).
 pub fn views_of(s3: &S3Store, key: Option<Arc<LineageKey>>) -> Views {
+    views_guarded(s3, key, None)
+}
+
+/// [`views_of`], every write of the three refs stores passing `guard`
+/// where one is given: an encrypted volume's refs mark (M4.5f step f4).
+pub fn views_guarded(
+    s3: &S3Store,
+    key: Option<Arc<LineageKey>>,
+    guard: Option<Arc<dyn RefsGuard>>,
+) -> Views {
     let meter = meter_of(&encryption_of(key.as_ref()));
-    let (lease_objects, lease) = view_of(s3, &meter, View::Lease, key.clone());
+    let view = |view: View, key: Option<Arc<LineageKey>>| {
+        let (objects, refs) = view_of(s3, &meter, view, key);
+        let refs = match &guard {
+            Some(guard) => match Arc::try_unwrap(refs) {
+                Ok(refs) => Arc::new(refs.with_guard(Arc::clone(guard))),
+                Err(refs) => refs,
+            },
+            None => refs,
+        };
+        (objects, refs)
+    };
+    let (lease_objects, lease) = view(View::Lease, key.clone());
+    let cut = view(View::Cut, key.clone());
+    let publish = view(View::Publish, key);
     Views {
-        cut: view_of(s3, &meter, View::Cut, key.clone()),
+        cut,
         lease,
         lease_objects,
-        publish: view_of(s3, &meter, View::Publish, key),
+        publish,
         meter,
     }
 }
@@ -965,6 +994,8 @@ pub struct Uploads {
     /// An encrypted volume's key and what the status says of it (M4.5f);
     /// `None` for a plain volume.
     crypto: Option<Arc<Crypto>>,
+    /// An encrypted volume's refs mark (step f4); `None` for a plain one.
+    mark: Option<Arc<Mark>>,
     /// Whether the uploader's driver makes its start check: false under
     /// the test build's `--plant no-start-check` ([`Uploads::skip_start_check`]).
     #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -990,9 +1021,29 @@ impl Uploads {
         key: Option<UploadKey>,
     ) -> io::Result<Self> {
         let runtime = runtime()?;
+        // An encrypted volume's refs mark (step f4), the guard of every
+        // write of its three views, written at most once per renewal.
+        let mark = match (&key, remote.encryption.as_ref()) {
+            (Some(key), Some(_)) => {
+                let identity = crate::encrypted::identity_of(remote.id, key.crypto.key())
+                    .map_err(|e| io::Error::other(format!("the key's check value: {e}")))?;
+                let lazy = Duration::from_millis(ttl_s.saturating_mul(1000) / 3);
+                let mark = Mark::new(
+                    identity,
+                    key.mark.clone(),
+                    Box::new(crate::encrypted::DirFiles(key.dir.clone())),
+                    lazy.max(Duration::from_secs(1)),
+                )
+                .map_err(|e| io::Error::other(e.to_string()))?;
+                key.crypto.set_mark(Arc::clone(&mark));
+                Some(mark)
+            }
+            _ => None,
+        };
         let views = runtime.block_on(connect_views(
             remote,
             key.as_ref().map(|key| Arc::clone(key.crypto.key())),
+            mark.clone().map(|mark| mark as Arc<dyn RefsGuard>),
         ))?;
         let mut keeper = Keeper::new(
             Arc::clone(&views.lease),
@@ -1012,7 +1063,17 @@ impl Uploads {
                 Arc::clone(&key.crypto),
                 key.kdf,
             );
-            keeper = keeper.with_start_check(Box::new(check));
+            // Step 8, then the mark's check (step f4), before the first take.
+            let mut checks: Vec<Box<dyn StartCheck>> = vec![Box::new(check)];
+            if let Some(mark) = &mark {
+                checks.push(Box::new(MarkCheck::new(
+                    Arc::clone(mark),
+                    Arc::clone(&views.lease),
+                    Arc::clone(&views.lease_objects),
+                    remote.id,
+                )));
+            }
+            keeper = keeper.with_start_check(Box::new(Chain(checks)));
             crypto = Some(key.crypto);
         }
         Ok(Self {
@@ -1022,6 +1083,7 @@ impl Uploads {
             views,
             start: Start::new(runtime, keeper, serve_without_upload),
             crypto,
+            mark,
             #[cfg(all(target_os = "linux", feature = "test-hooks"))]
             start_check: true,
         })
@@ -1066,6 +1128,12 @@ impl Uploads {
         self.crypto.as_ref()
     }
 
+    /// An encrypted volume's refs mark (step f4): the channel's
+    /// `accept-refs` writes it; `None` for a plain volume.
+    pub fn mark(&self) -> Option<&Arc<Mark>> {
+        self.mark.as_ref()
+    }
+
     /// Start the uploader's thread over `desk`, posting with `publish`:
     /// see [`Uploading::start`]. Its remote writes as `holder` under the
     /// epoch the lease holds when its first turn makes it.
@@ -1095,6 +1163,7 @@ impl Uploads {
         if let Some(encryption) = publishes.encryption.as_mut() {
             encryption.crypto = self.crypto.clone();
         }
+        publishes.mark = self.mark.clone();
         let base_pin = publishes.base_pin;
         let sealed = encryption_of(self.crypto.as_ref().map(|crypto| crypto.key()));
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -1278,6 +1347,9 @@ pub struct Publishes {
     /// Where the status's encryption goes after each post (M4.5f,
     /// version 32); `None` posts none.
     pub encryption: Option<EncryptionPost>,
+    /// An encrypted volume's refs mark (M4.5f step f4): [`Uploads::begin`]
+    /// gives its own; `None` for a plain volume.
+    pub mark: Option<Arc<Mark>>,
 }
 
 /// What an encrypted volume's step 8 and engine need of the start's
@@ -1293,6 +1365,9 @@ pub struct UploadKey {
     pub dir: std::path::PathBuf,
     /// The KDF.
     pub kdf: Arc<dyn skyzfs_crypt::Kdf + Send + Sync>,
+    /// `refs.mark` as the start read it (step f4); `None` where there was
+    /// none.
+    pub mark: Option<MarkFile>,
 }
 
 /// Where the uploader's thread posts the status's encryption (M4.5f,
@@ -1746,6 +1821,9 @@ impl Uploading {
                 }
                 if let Some(sweeps) = publishes.sweeps {
                     uploader = uploader.with_sweeps(sweeps);
+                }
+                if let Some(mark) = publishes.mark {
+                    uploader = uploader.with_mark(mark);
                 }
                 // The test build's `--plant no-start-check`.
                 #[cfg(all(target_os = "linux", feature = "test-hooks"))]

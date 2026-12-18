@@ -16,13 +16,16 @@
 //!   storage records nothing, and the check is made again before the
 //!   next take.
 //! - **The status** ([`Crypto::shown`]): the twenty keys of status version 32,
-//!   0 on a plain volume; the `refs_*` keys are 0 until step f4.
+//!   0 on a plain volume; the `refs_*` keys and `accept_refs_refused` from
+//!   the volume's refs mark (step f4, [`Crypto::set_mark`]).
+//! - **`refs.mark`** ([`DirFiles`], [`identity_of`]): the mark's file in
+//!   the volume's directory, written whole, and whose a mark is.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use skynbd_engine::Encryption;
 use skynbd_format::{FormatError, UnverifiedSuperblock};
@@ -31,6 +34,7 @@ use skynbd_store::{ObjectStore, StoreError};
 use skynbd_types::VolumeId;
 use skyzfs_crypt::{AuthKind, CryptError, Expectation, Kdf, LineageKey};
 use skyzfs_ublk::status::EncryptionShown;
+use skyzfs_upload::mark::{Identity, Mark, MarkFiles, MARK_FILE};
 use skyzfs_upload::{Figures, StartCheck, StartChecked};
 
 use crate::remote::Remote;
@@ -48,6 +52,8 @@ pub struct Crypto {
     sb_generation: AtomicU64,
     sb_refused: AtomicBool,
     auth_superblock: AtomicU64,
+    /// The volume's refs mark, once the uploads have made it (step f4).
+    mark: OnceLock<Arc<Mark>>,
 }
 
 impl Crypto {
@@ -60,7 +66,19 @@ impl Crypto {
             sb_generation: AtomicU64::new(generation),
             sb_refused: AtomicBool::new(false),
             auth_superblock: AtomicU64::new(0),
+            mark: OnceLock::new(),
         })
+    }
+
+    /// The volume's refs mark, whose figures the status shows (step f4).
+    /// Set once; a second is ignored.
+    pub fn set_mark(&self, mark: Arc<Mark>) {
+        let _ = self.mark.set(mark);
+    }
+
+    /// The volume's refs mark, once set.
+    pub fn mark(&self) -> Option<&Arc<Mark>> {
+        self.mark.get()
     }
 
     /// The key.
@@ -96,15 +114,68 @@ impl Crypto {
         shown.set("kdf_unlocked", u64::from(self.kdf_unlocked));
         let superblock = self.auth_superblock.load(Ordering::SeqCst);
         shown.set("auth_failures_superblock", superblock);
+        let mut auth_object = 0;
+        if let Some(mark) = self.mark() {
+            let m = mark.figures();
+            shown.set("refs_seq_high", m.seq_high);
+            shown.set("refs_seq_mark", m.seq_mark);
+            shown.set("refs_replay_refusals_seq", m.refusals[0]);
+            shown.set("refs_replay_refusals_body", m.refusals[1]);
+            shown.set("refs_replay_refusals_head", m.refusals[2]);
+            shown.set("refs_replay_refusals_rows", m.refusals[3]);
+            shown.set("refs_refused", u64::from(m.refused));
+            shown.set("refs_walk_missing", m.walk_missing);
+            shown.set("accept_refs_refused", m.accept_refused);
+            auth_object = m.auth_object;
+        }
+        shown.set("auth_failures_object", auth_object);
         if let Some(figures) = figures {
             let auth = &figures.auth_failures;
             shown.set("auth_failures_frame", auth.frame);
-            shown.set("auth_failures_object", auth.object);
+            shown.set("auth_failures_object", auth_object + auth.object);
             shown.set("auth_failures_superblock", superblock + auth.superblock);
             shown.set("auth_failures_hash", auth.hash);
             shown.set("segment_id_reused", figures.segment_id_reused);
         }
         shown
+    }
+}
+
+/// Whose a mark is (step f4): the volume `vol`, the lineage and the KCV
+/// of `key`.
+pub fn identity_of(vol: VolumeId, key: &LineageKey) -> Result<Identity, CryptError> {
+    Ok(Identity {
+        volume: vol,
+        lineage: VolumeId(ulid::Ulid::from_bytes(*key.lineage())),
+        kcv: key.kcv()?,
+    })
+}
+
+/// `refs.mark` in a volume's directory ([`MarkFiles`]): read whole,
+/// written whole as `sb.copy` is (a new file, synced, renamed, the
+/// directory synced), removed with a sync of the directory.
+#[derive(Debug, Clone)]
+pub struct DirFiles(pub PathBuf);
+
+impl MarkFiles for DirFiles {
+    fn read(&self) -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::read(self.0.join(MARK_FILE)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        skyzfs_keys::write_replacing(&self.0, MARK_FILE, bytes)
+    }
+
+    fn remove(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.0.join(MARK_FILE)) {
+            Ok(()) => std::fs::File::open(&self.0)?.sync_all(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 

@@ -156,6 +156,8 @@ use crate::check::Rule;
 use crate::driver::{Doing, Driver, Figures, Step};
 use crate::lease::{Keeper, LeaseState, Refused};
 use crate::local::Local;
+use crate::mark::Mark;
+use crate::plant::{planted, Plant};
 use crate::publish::{Answer, Progress, PublishFigures, Publishing, Request};
 use crate::remote::{Remote, RemoteError, Retired};
 use crate::row::Named;
@@ -169,6 +171,11 @@ pub const IDLE: Duration = Duration::from_millis(250);
 /// The wait of an uploader that will do nothing more: its lease is lost
 /// or its driver stopped. It still turns, for the status.
 pub const AT_REST: Duration = Duration::from_secs(60);
+
+/// How often an uploader whose refs are refused by its mark looks again
+/// (M4.5f step f4): an `accept-refs` on the channel clears the refusal in
+/// the mark, and the uploads go on at the next look.
+pub const REFUSED_LOOK: Duration = Duration::from_secs(1);
 
 /// Whose step comes next, a publish's or the cut's ([module docs](self)):
 /// while both are due, the side that has had less time since both became
@@ -281,8 +288,11 @@ pub enum State {
     /// uploaded by this instance, and the pool is still served. Why.
     SbRefused(String),
     /// An encrypted volume's refs were refused by its mark (M4.5f step
-    /// f4): nothing is uploaded until they are accepted. Why. Not entered
-    /// before f4.
+    /// f4, [`crate::mark`]): no commit, publish, retire, renewal or sweep
+    /// is made, the pool is still served, and a `cache` volume's store is
+    /// told a check is to come and no eviction, so that a write past its
+    /// bound is held and not put into the reserve. Until `accept-refs`
+    /// clears the refusal. Why, as [`crate::mark::Refusal::said`] says.
     RefsRefused(String),
 }
 
@@ -609,6 +619,9 @@ pub struct Uploader<L, R, F, M> {
     sweeps: Option<Sweeps>,
     /// The sweeps' figures.
     swept: SweepFigures,
+    /// An encrypted volume's refs mark (M4.5f step f4,
+    /// [`Uploader::with_mark`]).
+    mark: Option<Arc<Mark>>,
 }
 
 impl<L, R, F, M> Uploader<L, R, F, M>
@@ -649,6 +662,26 @@ where
             start_check: true,
             sweeps: None,
             swept: SweepFigures::default(),
+            mark: None,
+        }
+    }
+
+    /// The uploader of an encrypted volume, whose refs `mark` guards
+    /// (M4.5f step f4): while the mark records a refusal, the uploader
+    /// makes no request of the refs ([`State::RefsRefused`]), and the mark
+    /// is written at an orderly stop. The guard itself is on the refs
+    /// stores the caller built, and its start check on the keeper.
+    pub fn with_mark(mut self, mark: Arc<Mark>) -> Self {
+        self.mark = Some(mark);
+        self
+    }
+
+    /// The store: the driver's once it is made, the one it will take
+    /// before.
+    pub fn local(&mut self) -> Option<&mut L> {
+        match self.driver {
+            Some(ref mut driver) => Some(driver.local()),
+            None => self.local.as_mut(),
         }
     }
 
@@ -816,6 +849,31 @@ where
         publish(shown);
     }
 
+    /// A turn with the refs refused by the mark ([`State::RefsRefused`]):
+    /// the store told that a check is to come and that no eviction may go
+    /// on, so that a `cache` volume holds a write past its bound (not into
+    /// the reserve) and is not failed; the publishes wait, and are not
+    /// stopped.
+    async fn refs_refused(&mut self, why: String) -> Duration {
+        if planted(Plant::RefusalStopsServe) {
+            self.state = State::Stopped(why);
+            self.publishing().stop();
+            return AT_REST;
+        }
+        self.state = State::RefsRefused(why);
+        let pending = !planted(Plant::RefusalSaysNoCheck);
+        match self.driver.as_mut() {
+            Some(driver) => driver.refs_refused(pending).await,
+            None => {
+                if let Some(local) = self.local.as_mut() {
+                    local.check_pending(pending).await;
+                    local.allow_eviction(false).await;
+                }
+            }
+        }
+        REFUSED_LOOK
+    }
+
     /// The lease.
     pub fn lease(&mut self) -> &mut Keeper<F> {
         &mut self.lease
@@ -862,6 +920,11 @@ where
         // Publishes whose time is up end now, whatever the uploader does
         // next, so that `publish?` says so as soon as it is so.
         self.publishing().expire(now);
+        // The refs refused by the mark (M4.5f step f4): no request of the
+        // refs at all, the lease's renewal included, until accept-refs.
+        if let Some(refusal) = self.mark.as_ref().and_then(|mark| mark.refused()) {
+            return self.refs_refused(refusal.said()).await;
+        }
         if now >= self.lease_at {
             self.lease_at = Self::keep_lease(&mut self.lease, &mut self.lease_backoff, now).await;
             now = Instant::now();
@@ -1359,6 +1422,10 @@ where
                     () = tokio::time::sleep_until(until) => continue 'turns,
                 }
             }
+        }
+        // An orderly stop writes the mark as it stands.
+        if let Some(mark) = &self.mark {
+            let _ = mark.flush();
         }
         self.lease
     }

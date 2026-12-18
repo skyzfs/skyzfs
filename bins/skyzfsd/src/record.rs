@@ -370,7 +370,9 @@ pub fn channel(mut handler: Handler, mut lines: Lines) -> Handler {
             | Request::Read(_)
             | Request::Volume
             | Request::Scrub(_)
-            | Request::Sweep(_) => {}
+            | Request::Sweep(_)
+            | Request::AcceptRefsBegin
+            | Request::AcceptRefsAnswer(_) => {}
         }
         reply
     })

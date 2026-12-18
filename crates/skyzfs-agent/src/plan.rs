@@ -852,7 +852,10 @@ fn ends(code: Code) -> bool {
         | Code::Other
         | Code::Pinned
         | Code::Range
-        | Code::Disk => true,
+        | Code::Disk
+        | Code::Proof
+        | Code::Challenge
+        | Code::Moved => true,
         Code::Asked
         | Code::Busy
         | Code::Ended
@@ -1037,6 +1040,9 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
             | Code::Pinned
             | Code::Range
             | Code::Disk
+            | Code::Proof
+            | Code::Challenge
+            | Code::Moved
             | Code::Unrecognized => Action::Stop(Stop::Refused(*code)),
         },
         // Not an answer about a publish: the daemon is not one this agent
@@ -1050,7 +1056,8 @@ fn onward(publish: &Publish, taken: &Taken, asked: Option<(u64, u64)>, seen: &Se
         | Reply::Gone
         | Reply::Data(_)
         | Reply::Volume(_)
-        | Reply::Scrub(_) => Action::Wait,
+        | Reply::Scrub(_)
+        | Reply::Challenge(_) => Action::Wait,
     }
 }
 

@@ -28,7 +28,11 @@
 //!    refused (exit 1), or, with `--serve-without-upload`, served with
 //!    no upload (the plan's Q6; a `cache` volume, which reads its absent
 //!    blocks with the key, is refused all the same).
-//! 5. (`refs.mark`: step f4.)
+//! 5. **`refs.mark`** read (step f4, `skyzfs_upload::mark`): a mark of
+//!    another volume, lineage or key, or a file that is not a mark, is
+//!    refused (exit 2): it was copied here, and `create` or `clone`
+//!    replaces it; none is trust on first use, the bucket's version taken
+//!    at the uploads' first check.
 //! 6. **`lock_all_memory`**: nothing after it runs a KDF.
 //!
 //! Every failure of steps 3 to 5 of the note is exit 19 with one
@@ -102,6 +106,41 @@ pub trait Steps {
     fn say(&mut self, line: &str);
 }
 
+/// The steps of `serve`'s start and of `accept-refs`' unlock on this
+/// node: the process made not dumpable, `sb/0` read through a client of
+/// object storage within the place's limit, memory locked, and each line
+/// said on standard error.
+pub struct OwnSteps;
+
+impl Steps for OwnSteps {
+    fn not_dumpable(&mut self) -> io::Result<()> {
+        skyzfs_keys::not_dumpable()
+    }
+
+    fn superblock(&mut self, remote: &Remote) -> Result<Option<Vec<u8>>, String> {
+        crate::upload::within(crate::upload::PLACE_LIMIT, async {
+            // Before the unlock: no key yet, and only the objects are read.
+            let (store, _) = crate::upload::connect(remote, None).await;
+            let key = skynbd_engine::keys::superblock(remote.id, 0);
+            match skynbd_store::ObjectStore::get(&*store, &key, None).await {
+                Ok(bytes) => Ok(Some(bytes.to_vec())),
+                Err(skynbd_store::StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    }
+
+    fn lock_all_memory(&mut self) -> io::Result<()> {
+        skyzfs_ublk_sys::lock_all_memory()
+    }
+
+    fn done(&mut self, _: Step) {}
+
+    fn say(&mut self, line: &str) {
+        crate::to_stderr(&format!("skyzfsd: {line}\n"));
+    }
+}
+
 /// What the start found of the volume's key.
 #[derive(Debug)]
 pub enum Key {
@@ -117,6 +156,9 @@ pub enum Key {
         /// The KDF ran without the node's lock (`kdf_unlocked`, in the
         /// status since step f3).
         kdf_unlocked: bool,
+        /// `refs.mark` as read, this volume's (step f4); `None` where
+        /// there is none.
+        mark: Option<Box<skyzfs_upload::mark::MarkFile>>,
     },
     /// An encrypted volume whose key could not be had (no `sb.copy`, and
     /// object storage did not give `sb/0`), served with no upload under
@@ -134,6 +176,47 @@ impl Key {
             Key::Plain | Key::Unavailable => None,
         }
     }
+}
+
+/// Who unlocks a volume, and with what: `serve`'s start, or `accept-refs`
+/// in its own process (step f4).
+#[derive(Debug, Clone, Copy)]
+pub struct Unlocker<'a> {
+    /// The volume's directory.
+    pub dir: &'a Path,
+    /// The passphrase's source, the slot and the KDF lock.
+    pub key: &'a crate::cli::KeyOptions,
+    /// Whether a volume whose key cannot be had is served with no upload.
+    pub serve_without_upload: bool,
+    /// The command, as the KDF lock's holder names it.
+    pub command: &'static str,
+}
+
+impl<'a> Unlocker<'a> {
+    /// `serve`'s.
+    pub fn of_serve(serve: &'a Serve) -> Self {
+        Self {
+            dir: &serve.dir,
+            key: &serve.key,
+            serve_without_upload: serve.serve_without_upload,
+            command: "serve",
+        }
+    }
+}
+
+/// An encrypted volume's key from its `sb.copy` (or `sb/0`) and the
+/// passphrase `by` gives, with its `refs.mark` read: steps 3 to 5 of
+/// `serve`'s start, for a command that unlocks in its own process
+/// (`accept-refs`, step f4). Every failure of the note's steps 3 to 5 is
+/// [`Exit::DoesNotOpen`].
+pub fn unlock_by(
+    by: &Unlocker<'_>,
+    steps: &mut dyn Steps,
+    kdf: &dyn Kdf,
+    remote: &Remote,
+    encryption: &Encryption,
+) -> Result<Key, Refused> {
+    unlock(by, steps, kdf, remote, encryption)
 }
 
 /// What the start read before memory was locked.
@@ -189,7 +272,9 @@ pub fn prepare(serve: &Serve, steps: &mut dyn Steps, kdf: &dyn Kdf) -> Result<St
     }
     let key = match remote.as_ref().and_then(|r| r.encryption.map(|e| (r, e))) {
         None => plain(serve)?,
-        Some((remote, encryption)) => unlock(serve, steps, kdf, remote, &encryption)?,
+        Some((remote, encryption)) => {
+            unlock(&Unlocker::of_serve(serve), steps, kdf, remote, &encryption)?
+        }
     };
     if !after_lock {
         lock_memory(serve, steps)?;
@@ -262,7 +347,7 @@ fn plain(serve: &Serve) -> Result<Key, Refused> {
 
 /// Steps 3 and 4 of an encrypted volume (the module's docs).
 fn unlock(
-    serve: &Serve,
+    serve: &Unlocker<'_>,
     steps: &mut dyn Steps,
     kdf: &dyn Kdf,
     remote: &Remote,
@@ -286,11 +371,11 @@ fn unlock(
         let len = unlocking.passphrase().as_bytes().len();
         steps.say(&format!("read a passphrase of {len} bytes"));
     }
-    let volume = FsDir::new(&serve.dir)
+    let volume = FsDir::new(serve.dir)
         .map_err(|e| e.to_string())
         .and_then(|fs| Volume::read(&fs).map_err(|e| e.to_string()))
         .map_err(|e| refused(Exit::Error, format!("{dir}: {e}")))?;
-    let (bytes, from_store) = match read_sb_copy(&serve.dir)? {
+    let (bytes, from_store) = match read_sb_copy(serve.dir)? {
         Some(bytes) => {
             steps.done(Step::SbCopy);
             (bytes, false)
@@ -322,7 +407,7 @@ fn unlock(
 /// `sb.copy` written where `bytes` came from object storage.
 #[allow(clippy::too_many_arguments)]
 fn opened(
-    serve: &Serve,
+    serve: &Unlocker<'_>,
     steps: &mut dyn Steps,
     kdf: &dyn Kdf,
     remote: &Remote,
@@ -358,7 +443,7 @@ fn opened(
         kdf,
         lock: &serve.key.lock,
         holder: Holder {
-            command: "serve",
+            command: serve.command,
             volume: &remote.name,
         },
         volume: remote.id,
@@ -388,22 +473,59 @@ fn opened(
         ));
     }
     if from_store {
-        skyzfs_keys::write_replacing(&serve.dir, SB_COPY, unlocked.superblock.bytes())
+        skyzfs_keys::write_replacing(serve.dir, SB_COPY, unlocked.superblock.bytes())
             .map_err(|e| refused(Exit::Error, format!("{dir}: writing {SB_COPY}: {e}")))?;
         steps.done(Step::SbCopyWritten);
     }
+    let mark = mark_of(serve.dir, remote, &unlocked.key)?;
     Ok(Key::Unlocked {
         key: Arc::new(unlocked.key),
         superblock: Box::new(unlocked.superblock),
         kdf_unlocked: unlocked.kdf_unlocked,
+        mark: mark.map(Box::new),
     })
+}
+
+/// `refs.mark` in `dir`, of the volume of `remote` under `key` (step 5,
+/// step f4): `None` where there is none; refused with exit 2 where it is
+/// not a mark or is another volume's, lineage's or key's, and exit 1
+/// where it cannot be read.
+fn mark_of(
+    dir: &Path,
+    remote: &Remote,
+    key: &LineageKey,
+) -> Result<Option<skyzfs_upload::mark::MarkFile>, Refused> {
+    use skyzfs_upload::mark::{read_mark, MarkError};
+    let shown = dir.display();
+    let identity = crate::encrypted::identity_of(remote.id, key)
+        .map_err(|e| refused(Exit::Error, format!("{shown}: the key's check value: {e}")))?;
+    let mark = match read_mark(&crate::encrypted::DirFiles(dir.to_path_buf())) {
+        Ok(mark) => mark,
+        Err(MarkError::Io(e)) => return Err(refused(Exit::Error, format!("{shown}: {e}"))),
+        Err(e) => {
+            return Err(refused(
+                Exit::Usage,
+                format!("{shown}: {e}: remove it only after checking where it came from"),
+            ))
+        }
+    };
+    if let Some(why) = mark.as_ref().and_then(|mark| mark.foreign(&identity)) {
+        return Err(refused(
+            Exit::Usage,
+            format!(
+                "{shown}: refs.mark is not this volume's ({why}): it was copied from another \
+                 volume's directory; serve refuses it, and create or clone replaces it"
+            ),
+        ));
+    }
+    Ok(mark)
 }
 
 /// No `sb.copy` and no `sb/0` (`why`): refused, or served with no
 /// upload under `--serve-without-upload` (the plan's Q6), but never a
 /// `cache` volume, whose absent blocks are read with the key.
 fn no_key(
-    serve: &Serve,
+    serve: &Unlocker<'_>,
     steps: &mut dyn Steps,
     volume: &Volume,
     why: &str,

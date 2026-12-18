@@ -820,6 +820,25 @@ fn clone_with_blocks(
     let mut warning = boot
         .and_then(|boot| create_warning(&cloning.dir, &cloning.run_dir, &boot))
         .map_or_else(String::new, |warning| format!("skyzfsd: {warning}\n"));
+    // A refs mark of another volume in the directory (M4.5f step f4):
+    // replaced. This clone is plain, and has no mark of its own; an
+    // encrypted clone (step f7) keeps its own and writes it once its refs
+    // land.
+    match skyzfs_upload::mark::keep_or_replace(
+        &crate::encrypted::DirFiles(cloning.dir.clone()),
+        None,
+    ) {
+        Ok(skyzfs_upload::mark::Kept::Replaced(why)) => {
+            let _ = writeln!(
+                warning,
+                "skyzfsd: {shown}: refs.mark was not this volume's ({why}): removed"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let _ = writeln!(warning, "skyzfsd: {shown}: {e}: left as it is");
+        }
+    }
     if let Some(note) = write_unit_note(write_unit, system_write_unit()) {
         let _ = writeln!(warning, "skyzfsd: {shown}: {note}");
     }

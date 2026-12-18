@@ -65,6 +65,9 @@ struct VolumeState {
     /// The `seq` of the sealed object read (SREF v2); 0 where there was
     /// no object, or the store is plain.
     seq: u64,
+    /// The digest of the body read ([`RefsVersion::digest`]); zeros where
+    /// there was no object.
+    digest: [u8; 32],
 }
 
 /// A refusal of the refs object's bytes: `RefError::Format`, never the
@@ -100,12 +103,29 @@ fn open_refs(bytes: &[u8], key: Option<&LineageKey>, vol: VolumeId) -> Result<(R
     }
 }
 
+/// The digest of a version's plaintext body ([`RefsVersion::digest`]):
+/// for a sealed object (`sealed`), postcard of its rows and then `seq`,
+/// as `SealedRefs::seal` encodes it, made again from what was opened; for
+/// a plain one, its bytes after the frame.
+fn body_digest(sealed: bool, bytes: &[u8], rows: &RefsObject, seq: u64) -> Result<[u8; 32]> {
+    let digest = if sealed {
+        let body = postcard::to_allocvec(&(rows, seq))
+            .map_err(|e| refused(FormatError::Encode(e.to_string())))?;
+        blake3::hash(&body)
+    } else {
+        blake3::hash(bytes.get(FRAME_LEN..).unwrap_or_default())
+    };
+    Ok(*digest.as_bytes())
+}
+
 impl VolumeState {
     fn decode(bytes: &[u8], key: Option<&LineageKey>, vol: VolumeId) -> Result<Self> {
         let (obj, seq) = open_refs(bytes, key, vol)?;
+        let digest = body_digest(key.is_some(), bytes, &obj, seq)?;
         let mut state = Self {
             owner: obj.owner,
             seq,
+            digest,
             ..Self::default()
         };
         for (name, commit, generation) in obj.refs {
@@ -159,14 +179,46 @@ impl VolumeState {
     }
 
     /// The state as `vol`'s refs object: SREF v1 where `key` is `None`,
-    /// else SREF v2 sealed for `vol` at the next `seq`.
-    fn encode(&self, key: Option<&LineageKey>, vol: VolumeId) -> Result<bytes::Bytes> {
+    /// else SREF v2 sealed for `vol` at the next `seq`; with the version
+    /// it is (M4.5f), its `seq` and its body's digest.
+    fn encode(
+        &self,
+        key: Option<&LineageKey>,
+        vol: VolumeId,
+    ) -> Result<(bytes::Bytes, u64, [u8; 32])> {
         let rows = self.rows();
-        let bytes = match key {
-            None => rows.encode().map_err(unwritten)?,
-            Some(key) => self.to_seal(rows)?.seal(key, vol).map_err(unwritten)?,
+        let (bytes, seq, digest) = match key {
+            None => {
+                let bytes = rows.encode().map_err(unwritten)?;
+                let digest = body_digest(false, &bytes, &rows, 0)?;
+                (bytes, 0, digest)
+            }
+            Some(key) => {
+                let sealed = self.to_seal(rows)?;
+                let digest = body_digest(true, &[], &sealed.rows, sealed.seq)?;
+                let seq = sealed.seq;
+                (sealed.seal(key, vol).map_err(unwritten)?, seq, digest)
+            }
         };
-        Ok(bytes.into())
+        Ok((bytes.into(), seq, digest))
+    }
+
+    /// The rows as a version holds them (M4.5f).
+    fn view_rows(&self) -> RefsRows {
+        RefsRows {
+            refs: self.refs.clone(),
+            pins: self.pins.clone(),
+            meta: self.meta.clone(),
+        }
+    }
+
+    /// The version read, as a guard is shown it.
+    fn read_view(&self) -> VersionView {
+        VersionView {
+            seq: self.seq,
+            digest: self.digest,
+            rows: self.view_rows(),
+        }
     }
 
     /// The transaction semantics of [`crate::MemoryRefStore::transact`],
@@ -280,6 +332,66 @@ pub struct ObjectRefStore<S> {
     /// `None` for plain ones (SREF v1): the instance's expectation, for
     /// every volume it is asked about (the engine plan's §1.7, Q3).
     key: Option<Arc<LineageKey>>,
+    /// The guard every write passes (M4.5f's `refs.mark`,
+    /// [`RefsGuard`]); `None`: no guard.
+    guard: Option<Arc<dyn RefsGuard>>,
+}
+
+/// A refs object's rows, as one version holds them (M4.5f): its refs,
+/// its pins and its meta rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefsRows {
+    /// The refs, by name.
+    pub refs: BTreeMap<String, RefValue>,
+    /// The pins: each ref's holders.
+    pub pins: BTreeMap<String, BTreeSet<String>>,
+    /// The meta rows, by key.
+    pub meta: BTreeMap<String, Vec<u8>>,
+}
+
+impl RefsRows {
+    /// The commit `head` names, where it names one.
+    pub fn head(&self) -> Option<skynbd_types::CommitHash> {
+        self.refs.get("head").map(|v| v.commit)
+    }
+}
+
+/// One version of a volume's refs object with its rows, from one GET
+/// ([`ObjectRefStore::version_view`]): what M4.5f's `refs.mark` judges
+/// (the daemon plan's §1.11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionView {
+    /// The object's write count (SREF v2); 0 for a plain object.
+    pub seq: u64,
+    /// BLAKE3 of the plaintext body, as [`RefsVersion::digest`].
+    pub digest: [u8; 32],
+    /// The rows the version holds.
+    pub rows: RefsRows,
+}
+
+/// A guard's refusal of a write ([`RefsGuard::admit`]): the write is not
+/// sent, and the caller is told [`RefError::Refused`] with these words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+/// What every write of a guarded [`ObjectRefStore`] passes (M4.5f, the
+/// daemon plan's §1.11.2): `admit` after the version the write is made
+/// on has been read and opened (never on a store error, nor on an object
+/// that fails its tag) and before its PUT, and `landed` once the PUT has
+/// landed, with the version written. A write refused by `admit` sends
+/// nothing.
+pub trait RefsGuard: Send + Sync {
+    /// Whether a write may be made on `read`, the version just read of
+    /// `vol`, whose rows the write makes `after`.
+    fn admit(
+        &self,
+        vol: VolumeId,
+        read: &VersionView,
+        after: &RefsRows,
+    ) -> std::result::Result<(), Refused>;
+
+    /// The write landed: `written` is the version it wrote.
+    fn landed(&self, vol: VolumeId, written: &VersionView);
 }
 
 /// One version of a volume's refs object, as [`ObjectRefStore::version`]
@@ -322,6 +434,61 @@ impl<S: ObjectStore> ObjectRefStore<S> {
             clock: crate::system_clock(),
             owner: None,
             key,
+            guard: None,
+        }
+    }
+
+    /// The store, every write of it passing `guard` (M4.5f, [`RefsGuard`]).
+    pub fn with_guard(mut self, guard: Arc<dyn RefsGuard>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// The volume's refs object's version with its rows, from one GET
+    /// (M4.5f): `None` where there is no object. Refused as the other
+    /// reads are. Not guarded: a read changes nothing.
+    pub async fn version_view(&self, vol: VolumeId) -> Result<Option<VersionView>> {
+        if not_built() {
+            return Err(RefError::Backend("not built".into()));
+        }
+        let bytes = match self.store.get(&refs_key(vol), None).await {
+            Ok(bytes) => bytes,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(RefError::Backend(e.to_string())),
+        };
+        Ok(Some(
+            VolumeState::decode(&bytes, self.key.as_deref(), vol)?.read_view(),
+        ))
+    }
+
+    /// `state`'s write, as read: passed by the guard (M4.5f), encoded,
+    /// and PUT under `pre`; the guard told where it landed.
+    async fn put_guarded(
+        &self,
+        vol: VolumeId,
+        read: Option<&VersionView>,
+        state: &VolumeState,
+        pre: Precondition,
+    ) -> Result<std::result::Result<(), StoreError>> {
+        if let (Some(guard), Some(read)) = (&self.guard, read) {
+            guard
+                .admit(vol, read, &state.view_rows())
+                .map_err(|Refused(why)| RefError::Refused(why))?;
+        }
+        let (bytes, seq, digest) = state.encode(self.key.as_deref(), vol)?;
+        match self.store.put_if(&refs_key(vol), bytes, pre).await {
+            Ok(_) => {
+                if let Some(guard) = &self.guard {
+                    let written = VersionView {
+                        seq,
+                        digest,
+                        rows: state.view_rows(),
+                    };
+                    guard.landed(vol, &written);
+                }
+                Ok(Ok(()))
+            }
+            Err(e) => Ok(Err(e)),
         }
     }
 
@@ -335,21 +502,9 @@ impl<S: ObjectStore> ObjectRefStore<S> {
             Err(e) => return Err(RefError::Backend(e.to_string())),
         };
         let (rows, seq) = open_refs(&bytes, self.key.as_deref(), vol)?;
-        let digest = match self.key {
-            // The plaintext as `SealedRefs::seal` encodes it, postcard of
-            // the rows and then `seq`, made again from what was opened:
-            // of every object `seal` wrote, its body byte for byte.
-            Some(_) => {
-                let body = postcard::to_allocvec(&(&rows, seq))
-                    .map_err(|e| refused(FormatError::Encode(e.to_string())))?;
-                blake3::hash(&body)
-            }
-            None => blake3::hash(bytes.get(FRAME_LEN..).unwrap_or_default()),
-        };
-        Ok(Some(RefsVersion {
-            seq,
-            digest: *digest.as_bytes(),
-        }))
+        // Of every object `seal` wrote, its body byte for byte.
+        let digest = body_digest(self.key.is_some(), &bytes, &rows, seq)?;
+        Ok(Some(RefsVersion { seq, digest }))
     }
 
     pub fn with_clock(mut self, clock: Clock) -> Self {
@@ -466,6 +621,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     ) -> Result<T> {
         for _ in 0..RACE_RETRIES {
             let (mut state, pre) = self.load(vol).await?;
+            let read = self.guard.as_ref().map(|_| state.read_view());
             // The D-M3 fence. A thief's steal bumped the object's etag, so
             // our next put_if fails, we land back here with fresh state,
             // and see the foreign owner. This is the moment the design
@@ -495,12 +651,8 @@ impl<S: ObjectStore> ObjectRefStore<S> {
                     }
                 }
             }
-            match self
-                .store
-                .put_if(&refs_key(vol), state.encode(self.key.as_deref(), vol)?, pre)
-                .await
-            {
-                Ok(_) => {
+            match self.put_guarded(vol, read.as_ref(), &state, pre).await? {
+                Ok(()) => {
                     for ev in events {
                         let _ = self.events.send(ev);
                     }
@@ -532,6 +684,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     ) -> Result<T> {
         for _ in 0..RACE_RETRIES {
             let (mut state, pre) = self.load(vol).await?;
+            let read = self.guard.as_ref().map(|_| state.read_view());
             let current = state.owner.as_ref().map(tuple_to_lease);
             lease::fence(current.as_ref(), vol, holder, epoch)?;
             let (out, events) = match mutate(&mut state) {
@@ -541,12 +694,8 @@ impl<S: ObjectStore> ObjectRefStore<S> {
             if let (Some(cfg), Some((_, _, expires))) = (&self.owner, &mut state.owner) {
                 *expires = (self.clock)().saturating_add(cfg.ttl_ms);
             }
-            match self
-                .store
-                .put_if(&refs_key(vol), state.encode(self.key.as_deref(), vol)?, pre)
-                .await
-            {
-                Ok(_) => {
+            match self.put_guarded(vol, read.as_ref(), &state, pre).await? {
+                Ok(()) => {
                     for ev in events {
                         let _ = self.events.send(ev);
                     }
@@ -766,4 +915,9 @@ fn tuple_to_lease((holder, epoch, expires_at_ms): &(String, u64, u64)) -> Lease 
         epoch: *epoch,
         expires_at_ms: *expires_at_ms,
     }
+}
+
+/// Not built (M4.5f step f4, its red commit).
+fn not_built() -> bool {
+    true
 }
