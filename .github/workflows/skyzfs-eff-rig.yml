@@ -90,6 +90,7 @@ on:
       - crates/skynbd-types/**
       - crates/skynbd-format/**
       - crates/skyzfs-crypt/**
+      - crates/skyzfs-keys/**
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
