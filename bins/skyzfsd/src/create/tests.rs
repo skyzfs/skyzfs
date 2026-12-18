@@ -1199,9 +1199,17 @@ pub(super) fn check_a_foreign_file_at_the_generated_path() -> Result<(), String>
         file_with(&node.generated(), &bytes, mode)?;
         let ran = run(&generating(&node), &bucket);
         ended(&ran, Exit::Usage, &what)?;
-        ensure(
+        // A file of a mode with no read bit cannot be read back by a
+        // process that is not root (root ignores modes), so there its
+        // length stands for its content.
+        let unchanged = if mode & 0o444 == 0 {
+            std::fs::symlink_metadata(node.generated())
+                .is_ok_and(|m| m.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+        } else {
             std::fs::read(node.generated()).ok() == Some(bytes)
-                && mode_of_link(&node.generated()) == Some(mode),
+        };
+        ensure(
+            unchanged && mode_of_link(&node.generated()) == Some(mode),
             || format!("{what}: the file was changed or removed"),
         )?;
         left(&node, &ran, &what)?;
