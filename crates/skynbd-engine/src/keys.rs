@@ -1,7 +1,10 @@
 //! S3 key scheme (design §5.1). All keys live under `skynbd/v1/{vol}/`.
 
-use skynbd_store::KeyKind;
+use skynbd_store::{CryptoBytes, KeyKind};
 use skynbd_types::{NodeHash, SegmentId, VolumeId};
+use skyzfs_crypt::FrameSize;
+
+use crate::Encryption;
 
 pub const PREFIX: &str = "skynbd/v1";
 
@@ -73,14 +76,7 @@ pub fn vol_index_prefix() -> String {
 /// (`skynbd_refs::refs_key`), or anything else. Given to
 /// `skynbd_store::Meter::new`, which cannot see this crate.
 pub fn kind_of(key: &str) -> KeyKind {
-    let Some(rest) = key
-        .strip_prefix(PREFIX)
-        .and_then(|rest| rest.strip_prefix('/'))
-    else {
-        return KeyKind::Other;
-    };
-    // The volume's part, then what lies under it.
-    let Some((_, under)) = rest.split_once('/') else {
+    let Some(under) = under_volume(key) else {
         return KeyKind::Other;
     };
     if under.starts_with("seg/") {
@@ -94,6 +90,76 @@ pub fn kind_of(key: &str) -> KeyKind {
     } else {
         KeyKind::Other
     }
+}
+
+/// What lies under the volume's part of `key`, a key of this scheme
+/// (`seg/<id>`, `refs`, `snap/<id>`, ...), or `None` for a key of no
+/// volume.
+fn under_volume(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix(PREFIX)?.strip_prefix('/')?;
+    Some(rest.split_once('/')?.1)
+}
+
+/// The bytes encryption adds to a PUT of `stored` bytes at `key` of an
+/// encrypted volume of frame size `frame` (the engine plan's §1.10, the
+/// note's §6), within its stored bytes:
+///
+/// - a segment: its tags, 16 per frame begun, the stored length less the
+///   plaintext's ([`FrameSize::plain_len`]); a length no plaintext gives
+///   (a last frame of 16 bytes or fewer, which no seal writes) counts 16
+///   per frame begun, never more than `stored`;
+/// - the refs object (SREF v2), a snapshot manifest (SSNP v2) and the
+///   clone base (SCLN v2): 48, the salt and the tag over the plain framed
+///   object ([`skyzfs_crypt::OBJECT_OVERHEAD`]);
+/// - a ZFS manifest (`SZMN` v1, `skyzfs/manifest/<id>`): 56, the frame
+///   too, since the plain one is the agent's bytes with no frame
+///   ([`skynbd_format::SEALED_OVERHEAD`]);
+/// - anything else 0: `sb/0`'s MAC and slots are not an envelope, and
+///   nodes, commits and the name index are plaintext.
+pub fn sealed_crypto_bytes(frame: FrameSize, key: &str, stored: u64) -> u64 {
+    crypto_of(frame, key, stored, false)
+}
+
+/// [`sealed_crypto_bytes`], and under plant P-E13 an SSNP counted as an
+/// `SZMN` (`ssnp_as_szmn`).
+fn crypto_of(frame: FrameSize, key: &str, stored: u64, ssnp_as_szmn: bool) -> u64 {
+    let object = skyzfs_crypt::OBJECT_OVERHEAD as u64;
+    let zfs = skynbd_format::SEALED_OVERHEAD as u64;
+    let Some(under) = under_volume(key) else {
+        return 0;
+    };
+    let crypto = if under.starts_with("seg/") {
+        let tags = skyzfs_crypt::TAG_LEN as u64 * stored.div_ceil(frame.stored_bytes());
+        frame.plain_len(stored).map_or(tags, |plain| stored - plain)
+    } else if under.starts_with("snap/") && ssnp_as_szmn {
+        zfs
+    } else if under == "refs" || under == "base" || under.starts_with("snap/") {
+        object
+    } else if under.starts_with("skyzfs/manifest/") {
+        zfs
+    } else {
+        0
+    };
+    crypto.min(stored)
+}
+
+/// The function a meter of a volume of `enc` counts its crypto bytes
+/// with (`skynbd_store::Meter::with_crypto`, the engine plan's §1.10):
+/// none for a plain volume, whose crypto bytes are 0, and
+/// [`sealed_crypto_bytes`] at the key's frame size for an encrypted one.
+/// The daemon's meter takes it in M4.5f, with the status key.
+pub fn crypto_bytes(enc: &Encryption) -> Option<CryptoBytes> {
+    // The plant: the function by kind off, a plain volume counted as an
+    // encrypted one of 64 KiB frames and an SSNP as an SZMN.
+    let off = crate::plant::planted(crate::plant::Plant::CryptoByKindOff);
+    let frame = match enc {
+        Encryption::Sealed(key) => key.frame(),
+        Encryption::Plain if off => FrameSize::K64,
+        Encryption::Plain => return None,
+    };
+    Some(std::sync::Arc::new(move |key: &str, stored: u64| {
+        crypto_of(frame, key, stored, off)
+    }))
 }
 
 #[cfg(test)]
