@@ -1115,6 +1115,73 @@ pub struct Create {
     /// Where `zfs_dirty_data_max` is read, where `--bound` is given:
     /// [`crate::bound::DIRTY_DATA_MAX`] (the tests give another file).
     pub dirty_data_max: PathBuf,
+    /// How the volume in object storage is encrypted (M4.5f step f5):
+    /// the operator's passphrase, the recovery key file and the KDF
+    /// lock. Boxed, as `serve`'s key is.
+    pub key: Box<CreateKey>,
+}
+
+/// How `create --endpoint` makes its volume (M4.5f step f5,
+/// `docs/skyzfs-m4-encryption-daemon-plan.md` §1.6): encrypted under the
+/// operator's passphrase ([`CreatePassphrase`]), with a recovery key file
+/// or none; or plain with `--no-encryption`; or, with neither choice,
+/// plain and a warning until step f10 refuses it (the plan's §6.1).
+/// Every option here needs `--endpoint`: a local volume has nothing in
+/// object storage to encrypt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateKey {
+    /// `--passphrase-file`, `--passphrase-env`, `--passphrase-stdin` or
+    /// `--generate-passphrase-file`: the volume is encrypted. `None`:
+    /// plain.
+    pub passphrase: Option<CreatePassphrase>,
+    /// `--no-encryption`: plain, by choice.
+    pub no_encryption: bool,
+    /// `--recovery-key-file PATH`: where the recovery key file is made
+    /// (`O_EXCL`, mode 0400). With encryption, exactly one of it and
+    /// `--no-recovery-key` (not with `--cache-of-head`, which makes no
+    /// key).
+    pub recovery: Option<PathBuf>,
+    /// `--no-recovery-key`: no recovery slot and no file.
+    pub no_recovery_key: bool,
+    /// `--slot N`: the slot that opens the head's superblock, with
+    /// `--cache-of-head` and a source only (a new volume's slots are
+    /// made at 0 and 1).
+    pub slot: Option<skyzfs_crypt::SlotPosition>,
+    /// `--kdf-lock-dir DIR` and `--kdf-lock-wait-s N`, with encryption.
+    pub lock: skyzfs_keys::LockConfig,
+    /// Test hook `--slot-params floor`: every slot made at the floor
+    /// (`SlotParams::FLOOR`), so that the rigs do not pay 256 MiB and a
+    /// second for each unlock (the plan's Q16).
+    pub floor_slots: bool,
+    /// Test hook `--kill-at-create STEP`: the step right after which the
+    /// command kills itself, as `kill -9` would (the plan's Q16).
+    pub kill_at: Option<crate::create::CreateStep>,
+}
+
+impl CreateKey {
+    /// Whether the volume is to be encrypted.
+    pub fn encrypts(&self) -> bool {
+        self.passphrase.is_some()
+    }
+
+    /// Whether `--endpoint` was given with neither encryption choice: a
+    /// plain volume and a warning until step f10 (the plan's §6.1).
+    pub fn neither(&self) -> bool {
+        self.passphrase.is_none() && !self.no_encryption
+    }
+}
+
+/// The operator's passphrase of an encrypted `create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatePassphrase {
+    /// Read from a source, as `serve` reads one (never the recovery key
+    /// file: at `create` that option names the file to make).
+    Source(skyzfs_keys::Source),
+    /// `--generate-passphrase-file PATH`: 32 random bytes as 52 base32
+    /// characters, written to a new file (`O_EXCL`, mode 0400); a file
+    /// there already is read as the passphrase of an earlier run of the
+    /// same create, cut off after it wrote it.
+    Generate(PathBuf),
 }
 
 /// `clone`: make a clone of a published snapshot, in object storage and
@@ -1986,6 +2053,18 @@ const CREATE: &[Opt] = &[
     opt("--volume", true, false),
     opt("--cache-of-head", false, true),
     opt("--bound", true, true),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--generate-passphrase-file", true, false),
+    opt("--no-encryption", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--no-recovery-key", false, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
+    opt("--slot-params", true, true),
+    opt("--kill-at-create", true, true),
 ];
 
 const DELETE: &[Opt] = &[
@@ -2320,6 +2399,30 @@ fn key_options(given: &Given) -> Result<KeyOptions, UsageError> {
     )
     .map_err(|_| UsageError::Value("--kdf-lock-wait-s".into(), "1 to 3600"))?;
     Ok(KeyOptions { source, slot, lock })
+}
+
+/// The encryption's options of `create` ([`CreateKey`], M4.5f step f5).
+fn create_key(given: &Given, placed: bool, cache_of_head: bool) -> Result<CreateKey, UsageError> {
+    let _ = (placed, cache_of_head);
+    for name in [
+        "--passphrase-file",
+        "--passphrase-env",
+        "--passphrase-stdin",
+        "--generate-passphrase-file",
+        "--no-encryption",
+        "--recovery-key-file",
+        "--no-recovery-key",
+        "--slot",
+        "--kdf-lock-dir",
+        "--kdf-lock-wait-s",
+        "--slot-params",
+        "--kill-at-create",
+    ] {
+        if given.get(name).is_some() {
+            return Err(UsageError::Refused(format!("{name}: not built")));
+        }
+    }
+    Ok(CreateKey::default())
 }
 
 /// A decimal number: digits only, no sign, no unit.
@@ -2699,6 +2802,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .into(),
                 ));
             }
+            let key = create_key(&given, remote.is_some(), cache_of_head)?;
             Ok(Command::Create(Create {
                 dir,
                 size,
@@ -2709,6 +2813,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 cache_of_head,
                 bound,
                 dirty_data_max: crate::bound::DIRTY_DATA_MAX.into(),
+                key: Box::new(key),
             }))
         }
         "clone" => {

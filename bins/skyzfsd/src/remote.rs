@@ -435,21 +435,34 @@ mod tests {
         assert_eq!(sample().id, volume_id("pg-data"));
     }
 
-    /// The file is the five lines of the module's documentation, and is
-    /// read back as it was written.
+    /// The five lines of version 1, as a daemon before M4.5f step f5
+    /// wrote them for every place.
+    fn version_1() -> String {
+        format!(
+            "skyzfs-remote 1\nendpoint http://127.0.0.1:9000\nbucket volumes\nvolume \
+             pg-data\nid {}\n",
+            volume_id("pg-data").0
+        )
+    }
+
+    /// A plain place is written as version 2 with `encryption none`
+    /// (M4.5f step f5, the plan's §1.3 and §7 item 18: forward-only), and
+    /// read back as it was written; version 1, which daemons before step
+    /// f5 wrote, is still read, as plain.
     #[test]
-    fn the_file_is_five_lines_and_reads_back() {
+    fn the_file_is_six_lines_and_reads_back() {
         let remote = sample();
         let text = remote.encode();
         assert_eq!(
             text,
             format!(
-                "skyzfs-remote 1\nendpoint http://127.0.0.1:9000\nbucket volumes\nvolume \
-                 pg-data\nid {}\n",
+                "skyzfs-remote 2\nendpoint http://127.0.0.1:9000\nbucket volumes\nvolume \
+                 pg-data\nid {}\nencryption none\n",
                 volume_id("pg-data").0
             )
         );
-        assert_eq!(Remote::decode(text.as_bytes()), Ok(remote));
+        assert_eq!(Remote::decode(text.as_bytes()), Ok(remote.clone()));
+        assert_eq!(Remote::decode(version_1().as_bytes()), Ok(remote));
     }
 
     /// Anything but exactly those lines is refused, with what is wrong:
@@ -458,7 +471,7 @@ mod tests {
     /// options would refuse.
     #[test]
     fn a_file_that_is_not_exactly_the_five_lines_is_refused() {
-        let good = sample().encode();
+        let good = version_1();
         let id = volume_id("pg-data").0.to_string();
         let other = volume_id("other").0.to_string();
         let cases: Vec<(String, &str)> = vec![
@@ -541,11 +554,10 @@ mod tests {
     /// D-T4 `remote_v2_pins_the_expectation` (M4.5f step f2, the plan's
     /// §1.3): an encrypted volume's file is version 2, six lines, the
     /// last its expectation, and reads back as written; version 1 reads
-    /// as plain, and so does version 2 with `encryption none`; a plain
-    /// place is still written as version 1 (the plan's §7 item 18 waits
-    /// for the readers outside the daemon); every malformed line
-    /// `encryption`, a line missing or added, and an id not its name's
-    /// are refused, saying what.
+    /// as plain, and so does version 2 with `encryption none`, which is
+    /// what a plain place is written as since step f5 (the plan's §7
+    /// item 18); every malformed line `encryption`, a line missing or
+    /// added, and an id not its name's are refused, saying what.
     #[test]
     fn remote_v2_pins_the_expectation() {
         let remote = sample().encrypted(encryption());
@@ -561,12 +573,16 @@ mod tests {
         );
         assert_eq!(Remote::decode(text.as_bytes()), Ok(remote.clone()));
         assert_eq!(remote.expectation(), Some(&encryption().expect));
-        let v1 = sample().encode();
-        assert!(v1.starts_with("skyzfs-remote 1\n"), "{v1}");
+        let v1 = version_1();
         assert_eq!(Remote::decode(v1.as_bytes()), Ok(sample()));
         assert_eq!(sample().expectation(), None);
         let none = v1.replace("skyzfs-remote 1", "skyzfs-remote 2") + "encryption none\n";
         assert_eq!(Remote::decode(none.as_bytes()), Ok(sample()));
+        assert_eq!(
+            sample().encode(),
+            none,
+            "a plain place is written as version 2"
+        );
 
         let line = "encryption 1 64k 01JF8Z4C8DB5WVJ4ZQ9Q5N3V2M 1 9b2c0d4e5f60718293a4b5c6d7e8f901";
         let with = |new: &str| text.replace(line, new);
@@ -631,5 +647,128 @@ mod tests {
         std::fs::write(dir.path().join(REMOTE), "skyzfs-remote 9\n").expect("damaged");
         let refused = read(dir.path()).expect_err("refused");
         assert!(refused.contains("remote: the file remote"), "{refused}");
+    }
+
+    /// Where the fixtures of the file are, from the repository's root:
+    /// what this daemon writes, which every other reader is tested on.
+    const FIXTURES: &str = "tests/fixtures/remote";
+
+    /// The fixtures by name, each as this daemon writes it (`v1` as a
+    /// daemon before M4.5f step f5 did).
+    fn fixtures() -> [(&'static str, String); 3] {
+        [
+            ("v1", version_1()),
+            ("v2-plain", sample().encode()),
+            ("v2-encrypted", sample().encrypted(encryption()).encode()),
+        ]
+    }
+
+    /// Every program or script but this module that reads the file
+    /// `remote`, with the test file that holds it to the fixtures.
+    const READERS: [(&str, &str); 2] = [
+        (
+            "crates/skyzfs-agent/src/program.rs",
+            "crates/skyzfs-agent/src/program/tests.rs",
+        ),
+        (
+            "tests/kernel/clone_check.py",
+            "tests/kernel/test_clone_check.py",
+        ),
+    ];
+
+    /// The repository's root.
+    fn root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// Whether `rel`, a path from the root, is a test's (it may write a
+    /// file `remote` of any shape on purpose) and not a reader's.
+    fn a_test(rel: &str) -> bool {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        name.starts_with("test_")
+            || name == "tests.rs"
+            || rel.starts_with("tests/fixtures/")
+            || ((rel.starts_with("bins/") || rel.starts_with("crates/"))
+                && rel.split('/').any(|part| part == "tests"))
+    }
+
+    /// The files under `dir` (a path from the root) of the kinds that
+    /// hold code: Rust, Python and shell.
+    fn code_under(dir: &str, found: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(root().join(dir)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = format!("{dir}/{name}");
+            if name == "target" || name.starts_with('.') {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => code_under(&rel, found),
+                Ok(kind)
+                    if kind.is_file()
+                        && [".rs", ".py", ".sh"].iter().any(|ext| name.ends_with(ext)) =>
+                {
+                    found.push(rel)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// M4.5f step f5 (the lead's decision on #358's f2 deviation 1): a
+    /// plain `create` writes version 2 only once every other reader of
+    /// the file takes it. The fixtures are exactly what this module
+    /// writes; every file outside a test that names the file's first
+    /// line is this module or a reader listed in [`READERS`], so that a
+    /// reader added elsewhere, or one moved, fails here; and each
+    /// reader's test file reads each fixture, so that a reader's test
+    /// dropped fails here (each of those tests fails where its reader
+    /// refuses a fixture of version 2).
+    #[test]
+    fn the_readers_of_the_file_take_what_this_daemon_writes() {
+        for (name, text) in fixtures() {
+            let path = root().join(FIXTURES).join(name);
+            let there = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(
+                there, text,
+                "the fixture {name} is not what this daemon writes"
+            );
+            assert!(Remote::decode(there.as_bytes()).is_ok(), "{name}");
+        }
+        let mut code = Vec::new();
+        for dir in ["bins", "crates", "tests", "scripts", "contrib"] {
+            code_under(dir, &mut code);
+        }
+        code.sort();
+        let mut readers: Vec<String> = code
+            .iter()
+            .filter(|rel| !a_test(rel) && rel.as_str() != "bins/skyzfsd/src/remote.rs")
+            .filter(|rel| {
+                std::fs::read_to_string(root().join(rel.as_str()))
+                    .is_ok_and(|text| text.contains("skyzfs-remote "))
+            })
+            .cloned()
+            .collect();
+        readers.sort();
+        let mut listed: Vec<String> = READERS.iter().map(|(r, _)| (*r).to_string()).collect();
+        listed.sort();
+        assert_eq!(readers, listed, "the readers of the file remote");
+        for (reader, test) in READERS {
+            let text = std::fs::read_to_string(root().join(test))
+                .unwrap_or_else(|e| panic!("{test}: {e}"));
+            assert!(
+                text.contains(FIXTURES),
+                "{test} ({reader}'s) reads no fixture of {FIXTURES}"
+            );
+            for (name, _) in fixtures() {
+                assert!(
+                    text.contains(&format!("\"{name}\"")) || text.contains(&format!("'{name}'")),
+                    "{test} ({reader}'s) does not read the fixture {name}"
+                );
+            }
+        }
     }
 }

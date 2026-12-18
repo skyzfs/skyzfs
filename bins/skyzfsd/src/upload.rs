@@ -587,6 +587,54 @@ where
     found(&store, vol, &named, &head, size).await
 }
 
+/// An encrypted create's `sb/0` (M4.5f step f5, `crate::create`'s
+/// steps 2 and 3): `superblock`, S, put where there is none
+/// (`IfNoneMatch`); on a 412 the object there is read back, and taken
+/// where it is S (this create's own put, its reply lost) or a successor
+/// that `key` verifies for `vol` with the same lineage, key id and KCV
+/// and a higher generation. The bytes there; anything else is
+/// [`PlaceError::Taken`](crate::create::PlaceError), a store error
+/// `Failed`.
+pub async fn reserve_sealed<S: ObjectStore>(
+    store: &S,
+    vol: skynbd_types::VolumeId,
+    superblock: &[u8],
+    key: &LineageKey,
+) -> Result<Vec<u8>, crate::create::PlaceError> {
+    let _ = (store, vol, superblock, key);
+    Err(crate::create::PlaceError::Failed("not built".into()))
+}
+
+/// An encrypted create's volume (M4.5f step f5, `crate::create`'s step
+/// 4): no lease row of a serve, then `Engine::create_reserved` on
+/// `there` under `refs`, sealed under `key`; a head there already is
+/// taken where it is the empty commit a create makes. With the mark of
+/// the refs version it ends at (`refs.mark`'s first).
+pub async fn make_sealed<S: ObjectStore + Clone>(
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    remote: &Remote,
+    there: &[u8],
+    key: &Arc<LineageKey>,
+) -> Result<(Placed, skyzfs_upload::mark::MarkFile), crate::create::PlaceError> {
+    let _ = (store, refs, remote, there, key);
+    Err(crate::create::PlaceError::Failed("not built".into()))
+}
+
+/// Test hook `create --cache-of-head` on an encrypted volume (M4.5f step
+/// f5): [`head_of`] through `refs`, sealed under `key`, with the mark of
+/// the version whose head it takes.
+pub async fn head_sealed<S: ObjectStore + Clone>(
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    remote: &Remote,
+    size: u64,
+    key: &Arc<LineageKey>,
+) -> Result<(Placed, skyzfs_upload::mark::MarkFile), String> {
+    let _ = (store, refs, remote, size, key);
+    Err("not built".into())
+}
+
 /// No lease row for `vol`, `named` in words, or one that a delete of the
 /// name let go: a volume that a daemon has served is not one a create
 /// left. A lease of `skyzfsd delete --clone` ([`crate::clone::delete::HOLDER`])

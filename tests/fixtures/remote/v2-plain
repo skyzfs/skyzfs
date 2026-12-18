@@ -1,0 +1,6 @@
+skyzfs-remote 2
+endpoint http://127.0.0.1:9000
+bucket volumes
+volume pg-data
+id 0XX0D00GKE92KSGBWBYKVXBQ25
+encryption none

@@ -214,6 +214,8 @@ REMOTE_WHY = ("/w/k-r-mb holds this clone's volume, but its place in object stor
               "clr-mb-clrefuse (ID) in bucket B at E, not volume clr-mb-clrefuse (ID) in bucket B at E2. "
               "Nothing was done")
 REMOTE = 'skyzfs-remote 1\nendpoint E\nbucket B\nvolume clr-mb-clrefuse\nid ID\n'
+# The file `remote` as skyzfsd writes it (tests/fixtures/remote, M4.5f step f5).
+REMOTE_FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'fixtures', 'remote')
 MB_FILES = ['clone'] + VOLUME_FILES + ['remote']
 MB_RECORD = record(H[1], name='clrefuse', vol='clr-mb-clrefuse')
 # The records the refusals' directories held: manback's (dother), and
@@ -1367,6 +1369,26 @@ class Refuse(unittest.TestCase):
         self.assertEqual(kc.remote_place(REMOTE.encode()), 'volume clr-mb-clrefuse (ID) in bucket B at E')
         with self.assertRaises(kc.RigError):
             kc.remote_place(b'skyzfs-remote 1\n\xff\n')
+
+    def test_the_file_remote_as_skyzfsd_writes_it_each_version(self):
+        # M4.5f step f5: the fixtures in tests/fixtures/remote, which
+        # skyzfsd's test the_readers_of_the_file_take_what_this_daemon_writes
+        # holds to its writer: version 1, and version 2 plain and
+        # encrypted, each read as its place. Version 2 is six lines, the
+        # last `encryption` and a value.
+        want = 'volume pg-data (0XX0D00GKE92KSGBWBYKVXBQ25) in bucket volumes at http://127.0.0.1:9000'
+        for name in ('v1', 'v2-plain', 'v2-encrypted'):
+            with open(os.path.join(REMOTE_FIXTURES, name), 'rb') as f:
+                data = f.read()
+            self.assertEqual(kc.remote_place(data), want, name)
+            self.assertEqual(kc.remote_place(data.decode()), want, name)
+        with open(os.path.join(REMOTE_FIXTURES, 'v2-encrypted')) as f:
+            v2 = f.read()
+        line = v2.splitlines()[-1]
+        for bad in (v2.replace(line + '\n', ''), v2.replace(line, 'encryption'), v2.replace(line, 'encryption '),
+                    v2.replace('skyzfs-remote 2', 'skyzfs-remote 3'), v2 + 'extra\n'):
+            with self.assertRaises(kc.RigError, msg=bad):
+                kc.remote_place(bad)
 
     def test_kept_said_is_the_daemons_sentence(self):
         # #225's review, B2: the pattern must match what the daemon writes.
