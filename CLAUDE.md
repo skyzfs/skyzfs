@@ -454,7 +454,7 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     head's commit hash), judged and read by commit; the first commit after
     an upgrade is whole and writes v2; a downgrade to a daemon from before
     F1 stops uploads and is unsupported.
-  - Status is version 30 now (`SKYZST30`, below; 8 to 29 are still read).
+  - Status is version 32 now (`SKYZST32`, last bullets of this list; 8 to 31 are still read).
     What the older versions added: version 17 (M2.4e, 1032
     bytes; version 16 is still read, with no holes) added
     `intent_header_sync`, the header's syncs and times, and the hole set's
@@ -608,6 +608,7 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
     `skyzfs-agent run` prints one line at its first round when the
     pool's `autotrim` is off (no refusal). The M4 notes' "M4.2: as
     built" has the rest.
+  - Status version 31 (`SKYZST31`, 2328 bytes; M4.4, `docs/skyzfs-m4-gc-design.md`) adds the 35 `sweep*` keys at 2048 to 2320 (`sweep_last_why`: none, forced, asked, first, growth, retire; `sweep_last_ended`: none, done, refused, given-up, failed), opt-in by `serve --sweep` (the age margin is 15 s; `fsck --exact` has none). Status version 32 (`SKYZST32`, 2488 bytes; M4.5f3) adds 20 keys at 2328 to 2488 for encrypted volumes (`encryption`, `key_id`, `put_bytes_crypto`, `auth_failures_*`, `refs_seq_*`, `refs_replay_refusals_*`, `refs_refused`, `sb_generation`, `sb_refused`, `kdf_unlocked`, `segment_id_reused`, `refs_walk_missing`, `accept_refs_refused`), all 0 on a plain volume; the agent's `hold.rs` reads 24 to 32. The M4 notes' "M4.5f3: as built" has the rest. Passphrase sources, the KDF lock directory (`/run/skyzfs`, `--kdf-lock-dir`) and the exit 19 for a passphrase that does not open (M4.5f1, f2) are in the M4 notes' sections for those steps and the plan `docs/skyzfs-m4-encryption-daemon-plan.md`.
   - **The meter** (M4.1, `docs/skyzfs-m4-metrics-plan.md`):
     `skynbd_store::MeteredStore` is a view (cut, lease or publish) of one
     `Meter` per serve, beneath each `ObjectRefStore`, over an `S3Store`
