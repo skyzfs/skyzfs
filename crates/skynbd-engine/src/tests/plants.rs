@@ -281,7 +281,7 @@ fn pe13_crypto_by_kind_off_is_caught_by_e_t22_on_a_plain_volume() {
     caught(
         Plant::CryptoByKindOff,
         check_the_meter_counts_crypto_bytes,
-        "a plain volume: put_bytes_crypto 96, want 0",
+        "a plain volume: put_bytes_crypto 280, want 0",
     );
 }
 

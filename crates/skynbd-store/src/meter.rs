@@ -15,8 +15,8 @@
 //!   would count it.
 //! - Through the [`View::Cut`] view, the bytes also go into the **ledger**
 //!   of the cut's attempt under way, by key; a `put_if` that lost its race
-//!   (`PreconditionFailed`) is moved out of its key's attempts when the
-//!   answer comes and kept apart as a lost race. The ledger is
+//!   (`PreconditionFailed`, but a segment's: below) is moved out of its
+//!   key's attempts when the answer comes and kept apart as a lost race. The ledger is
 //!   charged once, when the driver ends the attempt ([`Meter::close`]):
 //!   for each key, every attempt but the last is `lost_resent`, and the
 //!   last goes to the attempt's [`Outcome`]; every lost race is
@@ -204,7 +204,8 @@ pub struct Figures {
     /// The committed attempts' bytes, by kind, without repeats.
     pub committed: [u64; KINDS],
     /// Earlier copies of a key PUT again in one attempt, and `put_if`s
-    /// that lost their race, in attempts of any outcome.
+    /// that lost their race, in attempts of any outcome. A segment's 412
+    /// is a copy of its key, not a lost race ([module docs](self)).
     pub lost_resent: u64,
     /// The last copies of the attempts that ended before their commit.
     pub lost_cut: u64,
@@ -357,8 +358,10 @@ impl Meter {
     /// the store is awaited.
     fn offered(&self, view: View, key: &str, bytes: u64) {
         let kind = self.kind_of(key);
+        let crypto = self.crypto.as_ref().map_or(0, |crypto| crypto(key, bytes));
         let mut state = self.state();
         state.figures.put_bytes[kind.index()] += bytes;
+        state.figures.put_bytes_crypto += crypto;
         match view {
             View::Lease => state.figures.not_a_cut_lease += bytes,
             View::Publish => state.figures.not_a_cut_publish += bytes,
@@ -524,7 +527,11 @@ impl<S: ObjectStore> ObjectStore for MeteredStore<S> {
         let bytes = data.len() as u64;
         self.meter.offered(self.view, key, bytes);
         let result = self.inner.put_if(key, data, pre).await;
-        if matches!(result, Err(StoreError::PreconditionFailed(_))) {
+        // A segment's 412 is a resend of its key, not a lost race
+        // ([module docs](self)): its bytes stay with its attempts.
+        if matches!(result, Err(StoreError::PreconditionFailed(_)))
+            && self.meter.kind_of(key) != KeyKind::Segment
+        {
             self.meter.raced(self.view, key, bytes);
         }
         result
