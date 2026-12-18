@@ -86,15 +86,102 @@ pub enum RemoteError {
     /// (the second non-blocking item of #321's review).
     #[error("no random bytes from the operating system: {0}")]
     NoRandomness(String),
+    /// What was read did not authenticate (M4.5f, the daemon plan's
+    /// §1.10): a segment's frame, a sealed object (the refs object, a
+    /// manifest, a base), a superblock, or a commit or node whose bytes
+    /// are not those its hash names. Nothing of it was taken. Counted in
+    /// the status by its kind ([`AuthFailure`]).
+    #[error("{kind} failed its authentication: {why}")]
+    Auth {
+        /// What failed.
+        kind: AuthFailure,
+        /// The error's own words.
+        why: String,
+    },
+    /// On an encrypted volume, a segment's conditional PUT found another
+    /// object at its key (`EngineError::SegmentIdReused`, the daemon
+    /// plan's §1.13): the driver redoes the cut under new ids, and stops
+    /// at a second in a row on the same cut.
+    #[error("segment id {0} reused: another object is at its key")]
+    SegmentIdReused(String),
+}
+
+/// What failed its authentication ([`RemoteError::Auth`]): the four
+/// `auth_failures_*` keys of the status (M4.5f, the daemon plan's §1.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// A segment's frame: its GCM tag.
+    Frame,
+    /// A sealed small object (the refs object, a manifest, a base): its
+    /// GCM tag, or a plain object where a sealed one is expected.
+    Object,
+    /// A superblock: its MAC (the start's step 8).
+    Superblock,
+    /// A commit or a node whose bytes are not those its hash names.
+    Hash,
+}
+
+impl std::fmt::Display for AuthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AuthFailure::Frame => "a segment's frame",
+            AuthFailure::Object => "a sealed object",
+            AuthFailure::Superblock => "a superblock",
+            AuthFailure::Hash => "a commit or node's hash",
+        })
+    }
+}
+
+impl From<skyzfs_crypt::AuthKind> for AuthFailure {
+    fn from(kind: skyzfs_crypt::AuthKind) -> Self {
+        match kind {
+            skyzfs_crypt::AuthKind::Frame => AuthFailure::Frame,
+            skyzfs_crypt::AuthKind::Object => AuthFailure::Object,
+            skyzfs_crypt::AuthKind::Superblock => AuthFailure::Superblock,
+        }
+    }
+}
+
+/// What failed its authentication in a format error, if anything did: a
+/// tag or MAC, or a plain object where a sealed one is expected. A sealed
+/// object where a plain one is expected is not (a plain volume's).
+fn auth_of_format(e: &skynbd_format::FormatError) -> Option<AuthFailure> {
+    match e {
+        skynbd_format::FormatError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => {
+            Some((*kind).into())
+        }
+        skynbd_format::FormatError::PlainWhereSealed { .. } => Some(AuthFailure::Object),
+        _ => None,
+    }
+}
+
+/// What failed its authentication in an engine error, if anything did
+/// (the daemon plan's §1.10). A refs object this daemon could not encode
+/// or seal (`RefError::Encode`) is not: nothing was read.
+pub fn auth_of(e: &EngineError) -> Option<AuthFailure> {
+    match e {
+        EngineError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => Some((*kind).into()),
+        EngineError::Format(f) => auth_of_format(f),
+        EngineError::Refs(RefError::Format(f)) => auth_of_format(f),
+        e if skynbd_engine::fails_its_hash(e) => Some(AuthFailure::Hash),
+        _ => None,
+    }
 }
 
 impl From<EngineError> for RemoteError {
     fn from(e: EngineError) -> Self {
+        if let Some(kind) = auth_of(&e) {
+            return RemoteError::Auth {
+                kind,
+                why: e.to_string(),
+            };
+        }
         match e {
             EngineError::Conflict | EngineError::OpConflict { .. } => RemoteError::Conflict,
             EngineError::Fenced { holder, epoch } => RemoteError::Fenced { holder, epoch },
             EngineError::Corrupt(why) => RemoteError::Volume(why),
             EngineError::NoRandomness(why) => RemoteError::NoRandomness(why),
+            EngineError::SegmentIdReused(id) => RemoteError::SegmentIdReused(id.to_string()),
             other => RemoteError::Store(other.to_string()),
         }
     }
@@ -716,4 +803,114 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use skynbd_format::FormatError;
+    use skyzfs_crypt::{AuthKind, CryptError};
+
+    use super::*;
+    use crate::driver::{AuthFailures, Figures};
+
+    /// D-T17 of the daemon's encryption plan (M4.5f): each error of the
+    /// plan's §1.10 is counted in `auth_failures` by its kind; a refs
+    /// object this daemon could not encode or seal, a sealed object where
+    /// a plain one is expected, and an error of the store are not, and
+    /// a segment id reused is counted as itself.
+    #[test]
+    fn errors_are_counted_by_their_kind_of_authentication() {
+        let auth = |kind| CryptError::Auth(kind);
+        let plain_where_sealed = || FormatError::PlainWhereSealed {
+            magic: *b"SREF",
+            version: 1,
+        };
+        let cases: Vec<(EngineError, Option<AuthFailure>)> = vec![
+            (
+                EngineError::Crypt(auth(AuthKind::Frame)),
+                Some(AuthFailure::Frame),
+            ),
+            (
+                EngineError::Format(FormatError::Crypt(auth(AuthKind::Object))),
+                Some(AuthFailure::Object),
+            ),
+            (
+                RefError::Format(FormatError::Crypt(auth(AuthKind::Object))).into(),
+                Some(AuthFailure::Object),
+            ),
+            (
+                RefError::Format(plain_where_sealed()).into(),
+                Some(AuthFailure::Object),
+            ),
+            (
+                EngineError::Format(plain_where_sealed()),
+                Some(AuthFailure::Object),
+            ),
+            (
+                EngineError::Format(FormatError::Crypt(auth(AuthKind::Superblock))),
+                Some(AuthFailure::Superblock),
+            ),
+            (
+                EngineError::Corrupt(format!(
+                    "the commit {} {}",
+                    "ab".repeat(32),
+                    skynbd_engine::ANOTHER_HASH
+                )),
+                Some(AuthFailure::Hash),
+            ),
+            // Not authentication.
+            (
+                RefError::Encode(FormatError::Crypt(auth(AuthKind::Object))).into(),
+                None,
+            ),
+            (
+                EngineError::Format(FormatError::SealedWherePlain {
+                    magic: *b"SREF",
+                    version: 2,
+                }),
+                None,
+            ),
+            (EngineError::Corrupt("the volume has no head".into()), None),
+            (StoreError::Backend("unreachable".into()).into(), None),
+        ];
+        let mut figures = Figures::default();
+        let mut expected = AuthFailures::default();
+        for (e, kind) in cases {
+            let said = e.to_string();
+            let remote = RemoteError::from(e);
+            match kind {
+                Some(kind) => {
+                    assert!(
+                        matches!(&remote, RemoteError::Auth { kind: k, why } if *k == kind && *why == said),
+                        "{said}: {remote:?}"
+                    );
+                    expected.count(kind);
+                }
+                None => assert!(
+                    !matches!(remote, RemoteError::Auth { .. }),
+                    "{said}: {remote:?}"
+                ),
+            }
+            figures.count_error(&remote);
+        }
+        assert_eq!(figures.auth_failures, expected);
+        assert_eq!(
+            (
+                expected.frame,
+                expected.object,
+                expected.superblock,
+                expected.hash
+            ),
+            (1, 4, 1, 1)
+        );
+        assert_eq!(figures.errors, 11);
+        assert_eq!(figures.segment_id_reused, 0);
+
+        let id = skynbd_types::SegmentId(ulid::Ulid::from(5u128));
+        let reused = RemoteError::from(EngineError::SegmentIdReused(id));
+        assert_eq!(reused, RemoteError::SegmentIdReused(id.to_string()));
+        figures.count_error(&reused);
+        assert_eq!(figures.segment_id_reused, 1);
+        assert_eq!(figures.auth_failures, expected);
+    }
 }

@@ -18,6 +18,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use skynbd_format::{Codec as _, NewSuperblock, Superblock, SSUP_V3_LEN};
@@ -29,7 +30,7 @@ use skyzfs_keys::{Holder, LockConfig};
 use skyzfs_local::fs::FsDir;
 use skyzfs_local::volume::{Policy, Volume};
 
-use super::{plain_services, prepare, Key, Refused, Started, Step, Steps, SB_COPY};
+use super::{prepare, Key, Refused, Started, Step, Steps, SB_COPY};
 use crate::cli::{Exit, Serve};
 use crate::remote::{Encryption, Remote};
 
@@ -816,12 +817,15 @@ pub(super) fn check_the_serves_kdf_lock() -> Result<(), String> {
     )
 }
 
-/// Fail closed until f3 (the review of #355): an unlocked encrypted
-/// volume gets no plain uploader and no plain fetcher, and an encrypted
-/// `cache` volume is refused; a plain volume keeps both, and a volume
-/// whose key could not be had none (its `cache` kind refused at the start).
+/// Since f3 the key reaches the uploads, the fetcher and the channel
+/// (`Key::lineage_key`): an unlocked volume's key is the one unlocked,
+/// and a plain volume, or one whose key could not be had, gives none (no
+/// service of the latter is built: `serve` serves it with no upload).
+/// Before f3 this test pinned that no plain service started for an
+/// unlocked key (the review of #355); the services now take the key
+/// instead (`crate::encrypted`'s tests, D-T16).
 #[test]
-fn an_unlocked_key_starts_no_plain_service() {
+fn an_unlocked_key_reaches_the_services() {
     let v = Volumed::new(
         Policy::Complete,
         Some(&remote(Some(7))),
@@ -829,13 +833,14 @@ fn an_unlocked_key_starts_no_plain_service() {
     );
     let (got, _) = started(&v.serve(true, ""), Err("not asked".into()));
     let unlocked = got.expect("the start").key;
-    assert!(matches!(unlocked, Key::Unlocked { .. }), "{unlocked:?}");
-    assert_eq!(plain_services(&unlocked, false), Ok(false));
-    let why = plain_services(&unlocked, true).expect_err("an encrypted cache volume");
-    assert!(why.contains("encrypted cache volume"), "{why}");
-    assert_eq!(plain_services(&Key::Plain, false), Ok(true));
-    assert_eq!(plain_services(&Key::Plain, true), Ok(true));
-    assert_eq!(plain_services(&Key::Unavailable, false), Ok(false));
+    let Key::Unlocked { key, .. } = &unlocked else {
+        panic!("{unlocked:?}");
+    };
+    let given = unlocked.lineage_key().expect("the key");
+    assert!(Arc::ptr_eq(&given, key));
+    assert_eq!(given.kcv(), key_of(7).kcv());
+    assert!(Key::Plain.lineage_key().is_none());
+    assert!(Key::Unavailable.lineage_key().is_none());
 }
 
 #[test]

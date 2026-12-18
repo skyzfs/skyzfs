@@ -83,9 +83,14 @@ fn served(world: &World, name: &str) {
     let taken = block_on(refs.lease_acquire(vol, "node-a", 30_000)).expect("taken");
     assert!(matches!(taken, LeaseOutcome::Acquired(_)), "{taken:?}");
     block_on(async {
-        let mut engine = Engine::open(world.store.clone(), world.refs(), vol, engine_config(0))
-            .await
-            .expect("opened");
+        let mut engine = Engine::open(
+            world.store.clone(),
+            world.refs(),
+            vol,
+            engine_config(0, skynbd_engine::Encryption::Plain),
+        )
+        .await
+        .expect("opened");
         engine.write(0, &[0x5a; BLOCK]).expect("a write");
         engine.commit(CommitKind::Flush).await.expect("a commit");
         let outcome = refs

@@ -4443,6 +4443,7 @@ dependencies = [
  "skynbd-types",
  "skyzfs-blk",
  "skyzfs-control",
+ "skyzfs-crypt",
  "skyzfs-local",
  "skyzfs-uberblock",
  "thiserror 2.0.19",

@@ -103,7 +103,7 @@ use std::io;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use skynbd_engine::{keys, Engine, EngineConfig, EngineError};
+use skynbd_engine::{keys, Encryption, Engine, EngineConfig, EngineError};
 use skynbd_format::{Codec as _, Commit, CommitKind, Node, Superblock};
 use skynbd_refs::{ActingRefStore, ObjectRefStore, RefStore};
 use skynbd_store::{Meter, MeteredStore, ObjectStore, Precondition, S3Store, StoreError, View};
@@ -117,7 +117,10 @@ use skyzfs_upload::{
     Queued, Rule, Shown, State, Uploader,
 };
 
+use crate::encrypted::{Crypto, SbCheck};
 use crate::remote::Remote;
+use skyzfs_crypt::LineageKey;
+use skyzfs_ublk::status::EncryptionShown;
 
 /// The shard size of a volume `create` makes in object storage: 128 MiB
 /// (decided for M2.4: a shard's tree holds at most a level of extents,
@@ -162,17 +165,33 @@ pub type Objects = Arc<MeteredStore<S3Store>>;
 pub type Refs = Arc<ObjectRefStore<Objects>>;
 
 /// The engine's configuration for a volume of SkyZFS, writing under the
-/// lease's `epoch` (0: no lease, at `create`). No emap is ever taken
-/// (M4.5b, the encryption design's §1): an emap is an unauthenticated
-/// copy of the block map that nothing ties to the tree, so every open
-/// walks the tree and checks every node's hash.
-pub fn engine_config(epoch: u64) -> EngineConfig {
+/// lease's `epoch` (0: no lease, at `create`), with the volume's
+/// `encryption` (M4.5f: sealed under the key the start unlocked, or
+/// plain). No emap is ever taken (M4.5b, the encryption design's §1): an
+/// emap is an unauthenticated copy of the block map that nothing ties to
+/// the tree, so every open walks the tree and checks every node's hash.
+pub fn engine_config(epoch: u64, encryption: Encryption) -> EngineConfig {
     EngineConfig {
         shard_bytes: SHARD_BYTES,
         epoch,
         use_emap: false,
+        encryption,
         ..EngineConfig::default()
     }
+}
+
+/// The engine's encryption under `key`, or plain with none.
+pub fn encryption_of(key: Option<&Arc<LineageKey>>) -> Encryption {
+    match key {
+        Some(key) => Encryption::Sealed(Arc::clone(key)),
+        None => Encryption::Plain,
+    }
+}
+
+/// A new meter of the bytes PUT, which counts what `encryption` adds to
+/// them (`put_bytes_crypto`, M4.5e6) by the engine's function.
+fn meter_of(encryption: &Encryption) -> Arc<Meter> {
+    Meter::with_crypto(keys::kind_of, keys::crypto_bytes(encryption))
 }
 
 /// A runtime of one thread, for `create`, the lease at the start and the
@@ -225,10 +244,12 @@ impl Drop for Runtime {
 ///
 /// The objects are the cut view of a meter of their own (M4.1), beneath
 /// the refs object, as each of [`connect_views`]'s; nothing reads that
-/// meter but a caller that takes it from the objects.
-pub async fn connect(remote: &Remote) -> (Objects, Refs) {
-    let meter = Meter::new(keys::kind_of);
-    view_of(&client(remote).await, &meter, View::Cut)
+/// meter but a caller that takes it from the objects. The refs object
+/// is sealed under `key` where one is given, and plain otherwise
+/// (M4.5f, `view_of`).
+pub async fn connect(remote: &Remote, key: Option<Arc<LineageKey>>) -> (Objects, Refs) {
+    let meter = meter_of(&encryption_of(key.as_ref()));
+    view_of(&client(remote).await, &meter, View::Cut, key)
 }
 
 /// The three views of one serve's bytes PUT (M4.1, [module
@@ -241,35 +262,55 @@ pub struct Views {
     pub cut: (Objects, Refs),
     /// The lease's: the [`Keeper`]'s refs.
     pub lease: Refs,
+    /// The lease's objects: what step 8 reads `sb/0` through (M4.5f).
+    pub lease_objects: Objects,
     /// The publishes' and retires'.
     pub publish: (Objects, Refs),
 }
 
 /// [`connect`]'s client of `remote`'s bucket, as three views of a new
-/// meter ([`Views`]). Nothing is asked of the store here.
-pub async fn connect_views(remote: &Remote) -> Views {
-    views_of(&client(remote).await)
+/// meter ([`Views`]), each sealed under `key` where one is given.
+/// Nothing is asked of the store here.
+pub async fn connect_views(remote: &Remote, key: Option<Arc<LineageKey>>) -> Views {
+    views_of(&client(remote).await, key)
 }
 
 /// The three views of a new meter over clients made from `s3`
-/// ([`connect_views`]).
-pub fn views_of(s3: &S3Store) -> Views {
-    let meter = Meter::new(keys::kind_of);
+/// ([`connect_views`]): the meter counts what encryption adds by the
+/// engine's function (M4.5e6), and each refs object expects the refs
+/// `key` seals, or plain ones with none (M4.5f).
+pub fn views_of(s3: &S3Store, key: Option<Arc<LineageKey>>) -> Views {
+    let meter = meter_of(&encryption_of(key.as_ref()));
+    let (lease_objects, lease) = view_of(s3, &meter, View::Lease, key.clone());
     Views {
-        cut: view_of(s3, &meter, View::Cut),
-        lease: view_of(s3, &meter, View::Lease).1,
-        publish: view_of(s3, &meter, View::Publish),
+        cut: view_of(s3, &meter, View::Cut, key.clone()),
+        lease,
+        lease_objects,
+        publish: view_of(s3, &meter, View::Publish, key),
         meter,
     }
 }
 
 /// `s3` as `view` of `meter`: its client counting the SDK's resends as
 /// the view's, the meter's view of it, and the refs object over that,
-/// so that every PUT of the refs passes the meter.
-fn view_of(s3: &S3Store, meter: &Arc<Meter>, view: View) -> (Objects, Refs) {
+/// so that every PUT of the refs passes the meter. The refs object
+/// expects the refs `key` seals, or plain ones with none
+/// (`ObjectRefStore::expecting`, M4.5f): the one constructor of every
+/// view, so that no store of the daemon reads a volume's refs as the
+/// other kind.
+fn view_of(
+    s3: &S3Store,
+    meter: &Arc<Meter>,
+    view: View,
+    key: Option<Arc<LineageKey>>,
+) -> (Objects, Refs) {
     let objects = Arc::new(meter.view(s3.counting_resends(Arc::clone(meter), view), view));
-    let refs = Arc::new(ObjectRefStore::new(Arc::clone(&objects)));
-    (objects, refs)
+    let refs = if crate::encrypted::plant::planted(crate::encrypted::plant::Plant::PlainView) {
+        ObjectRefStore::new(Arc::clone(&objects))
+    } else {
+        ObjectRefStore::expecting(Arc::clone(&objects), key)
+    };
+    (objects, Arc::new(refs))
 }
 
 /// The client of `remote`'s bucket ([`connect`]).
@@ -349,7 +390,8 @@ pub fn region(env: impl Fn(&str) -> Option<String>) -> String {
 /// lookup that hangs, is not waited for ([`Runtime`]; Codex on #118).
 pub fn place_within(remote: &Remote, size: u64) -> Result<Placed, String> {
     within(PLACE_LIMIT, async {
-        let (objects, refs) = connect(remote).await;
+        // A plain volume's: `create` of an encrypted one is step f5's.
+        let (objects, refs) = connect(remote, None).await;
         place(objects, refs, remote, size).await
     })
 }
@@ -357,7 +399,8 @@ pub fn place_within(remote: &Remote, size: u64) -> Result<Placed, String> {
 /// [`head_of`] on a runtime of its own, ended at [`PLACE_LIMIT`].
 pub fn head_within(remote: &Remote, size: u64) -> Result<Placed, String> {
     within(PLACE_LIMIT, async {
-        let (objects, refs) = connect(remote).await;
+        // A plain volume's: `create` of an encrypted one is step f5's.
+        let (objects, refs) = connect(remote, None).await;
         head_of(objects, refs, remote, size).await
     })
 }
@@ -484,7 +527,14 @@ where
                 return Err(refused_over(&refs, remote, &named, &superblock, size).await);
             }
         }
-        match Engine::create_volume(store.clone(), refs.clone(), vol, size, engine_config(0)).await
+        match Engine::create_volume(
+            store.clone(),
+            refs.clone(),
+            vol,
+            size,
+            engine_config(0, Encryption::Plain),
+        )
+        .await
         {
             Ok(_) => return Ok(Placed::Made),
             // Another create of the name, of this size and shards (the
@@ -742,6 +792,12 @@ pub enum AtStart {
     /// limit, and why: the volume is served, and the uploader's thread
     /// takes the lease when it can.
     Unreached(String),
+    /// The keeper refused before any take (M4.5f): an encrypted volume's
+    /// step 8 refused its superblock (`sb_refused`), or a refs store of
+    /// the other expectation. The volume is served, and nothing is
+    /// uploaded by this instance: the uploader's thread starts to say so,
+    /// and answers the channel's publishes `stopped`.
+    Refused(String),
 }
 
 impl AtStart {
@@ -764,6 +820,9 @@ impl AtStart {
                 "lease: none after {ms} ms: {why}. Served, and the uploader takes the lease \
                  when it can"
             ),
+            AtStart::Refused(why) => {
+                format!("lease: not taken: {why}. Served, and nothing is uploaded by this instance")
+            }
         }
     }
 }
@@ -809,6 +868,10 @@ impl<R: RefStore> Start<R> {
             .runtime
             .block_on(async move { tokio::time::timeout(limit, keeper.keep()).await.cloned() });
         self.spent += began.elapsed();
+        if let Some(refused) = self.keeper.refused() {
+            self.found = Some(AtStart::Refused(refused.to_string()));
+            return Ok(());
+        }
         let found = match taken {
             Ok(Ok(LeaseState::Held { epoch, .. } | LeaseState::Unsure { epoch, .. })) => {
                 AtStart::Taken { epoch }
@@ -865,6 +928,16 @@ impl<R: RefStore> Start<R> {
                 publishes: Default::default(),
                 sweeps: None,
             },
+            AtStart::Refused(why) => Shown {
+                state: match self.keeper.refused() {
+                    Some(skyzfs_upload::Refused::Expectation(_)) => State::Stopped(why.clone()),
+                    _ => State::SbRefused(why.clone()),
+                },
+                lease: LeaseState::None(why.clone()),
+                figures: Figures::default(),
+                publishes: Default::default(),
+                sweeps: None,
+            },
         };
         Some(shown_of(&shown, self.keeper.holder()))
     }
@@ -889,6 +962,9 @@ pub struct Uploads {
     holder: String,
     views: Views,
     start: Start<Refs>,
+    /// An encrypted volume's key and what the status says of it (M4.5f);
+    /// `None` for a plain volume.
+    crypto: Option<Arc<Crypto>>,
     /// Whether the uploader's driver makes its start check: false under
     /// the test build's `--plant no-start-check` ([`Uploads::skip_start_check`]).
     #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -900,26 +976,52 @@ impl Uploads {
     /// the lease of `holder` for `ttl_s` seconds, not yet taken. With
     /// `serve_without_upload`, another holder's lease does not refuse the
     /// volume. Nothing is asked of object storage here.
+    ///
+    /// An encrypted volume gives `key` (M4.5f): its views are sealed
+    /// under it, the meter counts what it adds, and step 8
+    /// ([`SbCheck`]) is made before the lease's first take. The lease's
+    /// keeper compares its refs store with what `remote` says the
+    /// volume's refs are before its first request, plain or sealed.
     pub fn new(
         remote: &Remote,
         holder: String,
         ttl_s: u64,
         serve_without_upload: bool,
+        key: Option<UploadKey>,
     ) -> io::Result<Self> {
         let runtime = runtime()?;
-        let views = runtime.block_on(connect_views(remote))?;
-        let keeper = Keeper::new(
+        let views = runtime.block_on(connect_views(
+            remote,
+            key.as_ref().map(|key| Arc::clone(key.crypto.key())),
+        ))?;
+        let mut keeper = Keeper::new(
             Arc::clone(&views.lease),
             remote.id,
             holder.clone(),
             ttl_s.saturating_mul(1000),
-        );
+        )
+        .expecting(crate::encrypted::ref_expectation(remote));
+        let mut crypto = None;
+        if let (Some(key), Some(encryption)) = (key, remote.encryption.as_ref()) {
+            let check = SbCheck::new(
+                Arc::clone(&views.lease_objects),
+                remote.id,
+                key.dir,
+                encryption.expect,
+                key.sb_copy,
+                Arc::clone(&key.crypto),
+                key.kdf,
+            );
+            keeper = keeper.with_start_check(Box::new(check));
+            crypto = Some(key.crypto);
+        }
         Ok(Self {
             vol: remote.id,
             remote: remote.clone(),
             holder,
             views,
             start: Start::new(runtime, keeper, serve_without_upload),
+            crypto,
             #[cfg(all(target_os = "linux", feature = "test-hooks"))]
             start_check: true,
         })
@@ -958,6 +1060,12 @@ impl Uploads {
         &self.remote
     }
 
+    /// An encrypted volume's key and what the status says of it; `None`
+    /// for a plain volume.
+    pub fn crypto(&self) -> Option<&Arc<Crypto>> {
+        self.crypto.as_ref()
+    }
+
     /// Start the uploader's thread over `desk`, posting with `publish`:
     /// see [`Uploading::start`]. Its remote writes as `holder` under the
     /// epoch the lease holds when its first turn makes it.
@@ -984,7 +1092,11 @@ impl Uploads {
         let (holder, vol) = (self.holder, self.vol);
         let mut publishes = publishes;
         publishes.meter = Some(meter);
+        if let Some(encryption) = publishes.encryption.as_mut() {
+            encryption.crypto = self.crypto.clone();
+        }
         let base_pin = publishes.base_pin;
+        let sealed = encryption_of(self.crypto.as_ref().map(|crypto| crypto.key()));
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         {
             let start_check = self.start_check;
@@ -997,6 +1109,7 @@ impl Uploads {
                 holder,
                 vol,
                 base_pin,
+                sealed,
                 kill,
                 die,
                 carry.clone(),
@@ -1025,6 +1138,7 @@ impl Uploads {
                 holder,
                 vol,
                 base_pin,
+                sealed,
             );
             Uploading::start(runtime, keeper, make, desk, publishes, publish, Plain)
         }
@@ -1161,6 +1275,48 @@ pub struct Publishes {
     /// Whether each commit writes the holder's base pin row: a `cache`
     /// volume's (M4.4, `EngineRemote::with_base_pin`).
     pub base_pin: bool,
+    /// Where the status's encryption goes after each post (M4.5f,
+    /// version 32); `None` posts none.
+    pub encryption: Option<EncryptionPost>,
+}
+
+/// What an encrypted volume's step 8 and engine need of the start's
+/// unlock (M4.5f): the key, `sb.copy`'s bytes as verified, the volume's
+/// directory where `sb.copy` is replaced, and the KDF, which step 8 never
+/// runs (only its plant does).
+pub struct UploadKey {
+    /// The key, and what the status says of it.
+    pub crypto: Arc<Crypto>,
+    /// `sb.copy` as verified at the start.
+    pub sb_copy: Vec<u8>,
+    /// The volume's directory.
+    pub dir: std::path::PathBuf,
+    /// The KDF.
+    pub kdf: Arc<dyn skyzfs_crypt::Kdf + Send + Sync>,
+}
+
+/// Where the uploader's thread posts the status's encryption (M4.5f,
+/// [`Board::post_encryption`](skyzfs_ublk::status::Board::post_encryption)),
+/// from its figures and the meter's after each post. A plain volume's
+/// posts every key 0.
+pub struct EncryptionPost {
+    /// The key and what the status says of it; `None`: a plain volume.
+    /// [`Uploads::begin`] gives its own.
+    pub crypto: Option<Arc<Crypto>>,
+    /// Where it goes.
+    pub post: Box<dyn FnMut(EncryptionShown) + Send>,
+}
+
+impl EncryptionPost {
+    /// Post what the status says of the encryption, from the uploader's
+    /// `figures` and the meter's `put_bytes_crypto`.
+    fn post(&mut self, figures: &Figures, put_bytes_crypto: u64) {
+        let shown = match &self.crypto {
+            Some(crypto) => crypto.shown(Some(figures), put_bytes_crypto),
+            None => crate::encrypted::shown_without_key(false),
+        };
+        (self.post)(shown);
+    }
 }
 
 /// The daemon's line for the publish of `name` that ended as `progress`:
@@ -1184,6 +1340,7 @@ pub fn maker_publishing<S, F>(
     holder: String,
     vol: skynbd_types::VolumeId,
     base_pin: bool,
+    encryption: Encryption,
 ) -> impl FnMut(u64) -> EngineRemote<S, Arc<ActingRefStore<F>>> + Send + 'static
 where
     S: ObjectStore + Clone + 'static,
@@ -1193,9 +1350,9 @@ where
     move |epoch| {
         let acting = ActingRefStore::new(refs.clone(), holder.clone(), epoch);
         let publishing = ActingRefStore::new(publish_refs.clone(), holder.clone(), epoch);
-        let remote =
-            EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
-                .publishing_through(publish_objects.clone(), Arc::new(publishing));
+        let config = engine_config(epoch, encryption.clone());
+        let remote = EngineRemote::new(objects.clone(), Arc::new(acting), vol, config)
+            .publishing_through(publish_objects.clone(), Arc::new(publishing));
         // The base pin row is the holder's own (B2 of the review of #313).
         if base_pin {
             remote.with_base_pin(&holder)
@@ -1206,8 +1363,8 @@ where
 }
 
 /// The remote the uploader makes at its first take, under the lease's
-/// `epoch`: the engine over `objects`, writing as `holder` with every
-/// commit fenced by that epoch.
+/// `epoch`: the engine over `objects` of a plain volume, writing as
+/// `holder` with every commit fenced by that epoch.
 pub fn maker<S, F>(
     objects: S,
     refs: F,
@@ -1220,7 +1377,8 @@ where
 {
     move |epoch| {
         let acting = ActingRefStore::new(refs.clone(), holder.clone(), epoch);
-        EngineRemote::new(objects.clone(), Arc::new(acting), vol, engine_config(epoch))
+        let config = engine_config(epoch, Encryption::Plain);
+        EngineRemote::new(objects.clone(), Arc::new(acting), vol, config)
     }
 }
 
@@ -1414,6 +1572,14 @@ pub fn shown_of(shown: &Shown, holder: &str) -> UploadShown {
             out.state = UploadStateShown::NoDescent;
             out.why = Text::new(why);
         }
+        State::SbRefused(why) => {
+            out.state = UploadStateShown::SbRefused;
+            out.why = Text::new(why);
+        }
+        State::RefsRefused(why) => {
+            out.state = UploadStateShown::RefsRefused;
+            out.why = Text::new(why);
+        }
     }
     let f = &shown.figures;
     out.figures = UploadFigures {
@@ -1594,6 +1760,7 @@ impl Uploading {
                 }
                 uploader.publishing().set_rewound(publishes.rewound);
                 let mut told = publishes.told;
+                let mut encryption = publishes.encryption;
                 let end = runtime.block_on(async {
                     let asked = async {
                         let _ = stopped.wait_for(Option::is_some).await;
@@ -1615,9 +1782,14 @@ impl Uploading {
                             }
                             if !posted.closed() {
                                 let mut shown = shown_of(&s, &holder);
-                                shown.bytes =
-                                    meter.as_ref().map(|meter| bytes_shown(&meter.figures()));
+                                let figures = meter.as_ref().map(|meter| meter.figures());
+                                shown.bytes = figures.as_ref().map(bytes_shown);
                                 publish(shown);
+                                if let Some(encryption) = encryption.as_mut() {
+                                    let crypto =
+                                        figures.as_ref().map(|f| f.put_bytes_crypto).unwrap_or(0);
+                                    encryption.post(&s.figures, crypto);
+                                }
                             }
                         })
                         .await;

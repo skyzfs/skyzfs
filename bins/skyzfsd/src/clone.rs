@@ -411,7 +411,7 @@ where
         size,
         source.id,
         commit,
-        engine_config(0),
+        engine_config(0, skynbd_engine::Encryption::Plain),
     )
     .await;
     // A refusal past the pin of a name that is not a clone of this
@@ -865,9 +865,15 @@ where
     R: RefStore + Clone,
 {
     use skyzfs_uberblock::{Labels, LABELS, LABEL_SIZE};
-    let engine = Engine::open_at_commit(store, refs, id, cloned.base, engine_config(0))
-        .await
-        .map_err(|e| format!("opening the clone at its first commit: {e}"))?;
+    let engine = Engine::open_at_commit(
+        store,
+        refs,
+        id,
+        cloned.base,
+        engine_config(0, skynbd_engine::Encryption::Plain),
+    )
+    .await
+    .map_err(|e| format!("opening the clone at its first commit: {e}"))?;
     let labels = Labels::for_size(cloned.size);
     let mut read = Vec::with_capacity(LABELS);
     for label in 0..LABELS {
@@ -913,7 +919,7 @@ pub fn place_within(
 ) -> Result<(Cloned, Labels), NotCloned> {
     let holder = pin_holder(&remote.name);
     within_placing(crate::upload::PLACE_LIMIT, &holder, |placed| async move {
-        let (objects, refs) = crate::upload::connect(remote).await;
+        let (objects, refs) = crate::upload::connect(remote, None).await;
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         let done = match kill_at {
             Some(step) => {

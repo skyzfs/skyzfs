@@ -91,7 +91,7 @@ impl World {
                 self.store.clone(),
                 self.refs(),
                 source_remote().id,
-                engine_config(0),
+                engine_config(0, skynbd_engine::Encryption::Plain),
             )
             .await
             .expect("the source");
@@ -105,9 +105,14 @@ impl World {
 
     pub(super) fn read(&self, vol: VolumeId) -> Vec<u8> {
         block_on(async {
-            let engine = Engine::open(self.store.clone(), self.refs(), vol, engine_config(0))
-                .await
-                .expect("opened");
+            let engine = Engine::open(
+                self.store.clone(),
+                self.refs(),
+                vol,
+                engine_config(0, skynbd_engine::Encryption::Plain),
+            )
+            .await
+            .expect("opened");
             engine.read(0, SIZE).await.expect("read")
         })
     }
@@ -359,7 +364,7 @@ fn a_clone_cut_off_part_way_is_made_by_the_same_command() {
         SIZE,
         source_remote().id,
         world.commit,
-        engine_config(0),
+        engine_config(0, skynbd_engine::Encryption::Plain),
     ))
     .expect("the objects");
     assert_eq!(world.head(vol), None);
@@ -395,7 +400,7 @@ fn a_clone_refuses_a_name_that_is_another_volumes() {
             world.store.clone(),
             world.refs(),
             written.id,
-            engine_config(0),
+            engine_config(0, skynbd_engine::Encryption::Plain),
         )
         .await
         .expect("opened");
@@ -494,7 +499,7 @@ fn begun(world: &World, name: &str, commit: skynbd_types::CommitHash, size: u64)
         size,
         source_remote().id,
         commit,
-        engine_config(0),
+        engine_config(0, skynbd_engine::Encryption::Plain),
     ))
     .expect("the objects");
     assert_eq!(world.head(vol), None);
@@ -891,7 +896,7 @@ fn a_clone_that_loses_the_head_swap_takes_the_others() {
                     world.store.clone(),
                     world.refs(),
                     remote.id,
-                    engine_config(0),
+                    engine_config(0, skynbd_engine::Encryption::Plain),
                 )
                 .await
                 .expect("opened");
@@ -1441,7 +1446,7 @@ fn a_clones_pin_holds_its_commit_against_a_retire() {
         world.store.clone(),
         world.refs(),
         source_remote().id,
-        engine_config(0),
+        engine_config(0, skynbd_engine::Encryption::Plain),
     );
     assert_eq!(
         block_on(remote.retire("t", world.commit)),
@@ -1756,7 +1761,7 @@ fn a_clones_labels_never_come_from_an_emap() {
             world.store.clone(),
             world.refs(),
             source_remote().id,
-            engine_config(0),
+            engine_config(0, skynbd_engine::Encryption::Plain),
         )
         .await
         .expect("the source");
@@ -1776,7 +1781,7 @@ fn a_clones_labels_never_come_from_an_emap() {
         cloned.base,
         skynbd_engine::EngineConfig {
             use_emap: true,
-            ..engine_config(0)
+            ..engine_config(0, skynbd_engine::Encryption::Plain)
         },
     ))
     .expect("opened");

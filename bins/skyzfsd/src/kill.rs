@@ -764,6 +764,7 @@ pub fn maker_publishing<S, F>(
     holder: String,
     vol: VolumeId,
     base_pin: bool,
+    encryption: skynbd_engine::Encryption,
     kill: Option<KillAt>,
     die: Die,
     carry: Option<Arc<Carry>>,
@@ -781,6 +782,7 @@ where
         holder,
         vol,
         base_pin,
+        encryption,
     );
     move |epoch| KillRemote::new(make(epoch), kill, Arc::clone(&die)).carrying(carry.clone())
 }
@@ -847,17 +849,7 @@ impl<S> KillStore<S> {
 impl<S: ObjectStore> ObjectStore for KillStore<S> {
     async fn put(&self, key: &str, data: Bytes) -> Result<()> {
         self.inner.put(key, data).await?;
-        if let Some((counted, at)) = self.at {
-            if counted.counts(key) {
-                let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == at {
-                    (self.die)(&counted.reached(n, key));
-                }
-            }
-        }
-        if let Some(carry) = &self.carry {
-            carry.put_landed(key);
-        }
+        self.landed(key);
         Ok(())
     }
 
@@ -889,8 +881,32 @@ impl<S: ObjectStore> ObjectStore for KillStore<S> {
         self.inner.get_versioned(key).await
     }
 
+    /// A conditional PUT that lands counts as a PUT does (M4.5f, D-T21):
+    /// an encrypted volume PUTs its segments conditionally, so that
+    /// `put:N` and `carry-put:N` fire on it too. One refused by its
+    /// condition did not land, and counts nothing.
     async fn put_if(&self, key: &str, data: Bytes, pre: Precondition) -> Result<String> {
-        self.inner.put_if(key, data, pre).await
+        let version = self.inner.put_if(key, data, pre).await?;
+        self.landed(key);
+        Ok(version)
+    }
+}
+
+impl<S> KillStore<S> {
+    /// A PUT of `key` landed, conditional or not: counted where it is
+    /// one of `put:N` or `manifest:N`, and told to the carry.
+    fn landed(&self, key: &str) {
+        if let Some((counted, at)) = self.at {
+            if counted.counts(key) {
+                let n = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == at {
+                    (self.die)(&counted.reached(n, key));
+                }
+            }
+        }
+        if let Some(carry) = &self.carry {
+            carry.put_landed(key);
+        }
     }
 }
 

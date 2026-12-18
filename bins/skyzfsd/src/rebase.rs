@@ -90,7 +90,7 @@ pub struct Looked {
 /// [`look`] on a runtime of its own, ended at [`LOOK_LIMIT`].
 pub fn look_within(remote: &Remote) -> Result<Looked, String> {
     crate::upload::within(LOOK_LIMIT, async {
-        let (objects, refs) = crate::upload::connect(remote).await;
+        let (objects, refs) = crate::upload::connect(remote, None).await;
         look(objects, refs, remote).await
     })
 }
@@ -107,7 +107,12 @@ where
         .lease_get(remote.id)
         .await
         .map_err(|e| format!("reading the lease of {}: {e}", remote.name))?;
-    let mut engine = EngineRemote::new(store, refs, remote.id, crate::upload::engine_config(0));
+    let mut engine = EngineRemote::new(
+        store,
+        refs,
+        remote.id,
+        crate::upload::engine_config(0, skynbd_engine::Encryption::Plain),
+    );
     let seen = engine
         .observe()
         .await
@@ -162,11 +167,15 @@ pub fn chain_within(
     base: CommitHash,
 ) -> Result<Option<Ancestor>, String> {
     crate::upload::within(LOOK_LIMIT, async {
-        let (objects, refs) = crate::upload::connect(remote).await;
-        let engine =
-            skynbd_engine::Engine::open(objects, refs, remote.id, crate::upload::engine_config(0))
-                .await
-                .map_err(|e| format!("opening {}: {e}", remote.name))?;
+        let (objects, refs) = crate::upload::connect(remote, None).await;
+        let engine = skynbd_engine::Engine::open(
+            objects,
+            refs,
+            remote.id,
+            crate::upload::engine_config(0, skynbd_engine::Encryption::Plain),
+        )
+        .await
+        .map_err(|e| format!("opening {}: {e}", remote.name))?;
         let mut lines = Vec::new();
         for first in [head, base] {
             let mut line = vec![first];
@@ -232,7 +241,7 @@ impl Storage for InStorage {
         let volume = remote.id;
         skyzfs_fetch::Fetcher::connect(
             async move {
-                let (store, refs) = crate::upload::connect(&remote).await;
+                let (store, refs) = crate::upload::connect(&remote, None).await;
                 (
                     store as std::sync::Arc<dyn ObjectStore>,
                     refs as std::sync::Arc<dyn RefStore>,

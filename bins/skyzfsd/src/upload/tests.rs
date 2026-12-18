@@ -84,7 +84,10 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 #[test]
 fn the_daemons_engine_never_takes_an_emap() {
     for epoch in [0, 1, u64::MAX] {
-        assert!(!engine_config(epoch).use_emap, "at epoch {epoch}");
+        assert!(
+            !engine_config(epoch, skynbd_engine::Encryption::Plain).use_emap,
+            "at epoch {epoch}"
+        );
     }
 }
 
@@ -125,7 +128,7 @@ fn a_create_refuses_a_name_that_is_another_volumes() {
         Arc::clone(&world.store),
         world.refs(),
         vol,
-        engine_config(0),
+        engine_config(0, skynbd_engine::Encryption::Plain),
     ))
     .expect("opened");
     engine.write(0, &[7u8; 4096]).expect("written");
@@ -178,7 +181,7 @@ fn another(world: &World, name: &str, data: bool) -> (skynbd_types::VolumeId, Co
         world.refs(),
         vol,
         SIZE,
-        engine_config(0),
+        engine_config(0, skynbd_engine::Encryption::Plain),
     ))
     .expect("made");
     if data {
@@ -218,7 +221,7 @@ fn a_create_refuses_a_clone_under_the_name() {
             SIZE,
             base,
             head.commit,
-            engine_config(0),
+            engine_config(0, skynbd_engine::Encryption::Plain),
         ))
         .expect("the clone");
         let (first, commit) = world.head(vol);
@@ -282,7 +285,7 @@ fn the_head_of_a_volume_is_taken_as_a_cache_volumes_base() {
         SIZE,
         base,
         at.commit,
-        engine_config(0),
+        engine_config(0, skynbd_engine::Encryption::Plain),
     ))
     .expect("the clone");
     let refused = block_on(super::head_of(
@@ -533,7 +536,7 @@ fn a_create_that_loses_the_heads_swap_refuses_a_volume_served_or_written_since()
                 Arc::clone(&world.store),
                 world.refs(),
                 vol,
-                engine_config(0),
+                engine_config(0, skynbd_engine::Encryption::Plain),
             ))
             .expect("opened");
             engine.write(0, &[7u8; 4096]).expect("written");
@@ -588,7 +591,7 @@ fn a_create_that_stopped_before_its_head_counts_as_a_volume_of_its_size() {
         (world, left)
     };
 
-    let (world, left) = stopped(engine_config(0));
+    let (world, left) = stopped(engine_config(0, skynbd_engine::Encryption::Plain));
     let refused = world.place(2 * SIZE).expect_err("another size");
     assert!(
         refused.contains(&format!(
@@ -1287,6 +1290,10 @@ fn the_status_shows_the_uploader_as_it_is() {
         eviction: Some(false),
         discard_saved_blocks: 16,
         discard_holes: 17,
+        // The encryption's, in a part of the status of their own
+        // (`crate::encrypted`, M4.5f).
+        auth_failures: Default::default(),
+        segment_id_reused: 0,
     };
     let s = shown(State::Idle, held.clone(), figures);
     let f = s.figures;
@@ -1435,6 +1442,7 @@ fn uploading_with(world: &World, take: bool, before: impl FnOnce(&Runtime)) -> U
         meter: None,
         sweeps: None,
         base_pin: false,
+        encryption: None,
     };
     uploading_from(world, take, before, publishes)
 }
@@ -1797,6 +1805,7 @@ fn the_thread_answers_the_channel_for_its_attachment_and_state() {
         meter: None,
         sweeps: None,
         base_pin: false,
+        encryption: None,
     };
     let (up, posts, queue, _) = uploading_from(&world, true, |_| {}, publishes);
     idle_and_held(&posts);
@@ -1896,6 +1905,7 @@ fn the_carry_hook_passes_the_channel_on_and_counts_the_publishes_accepted() {
         meter: None,
         sweeps: None,
         base_pin: false,
+        encryption: None,
     };
     let carry = crate::kill::Carry::new(
         Some(crate::cli::KillAt::CarrySwap(1)),
@@ -2071,6 +2081,7 @@ fn the_plant_no_start_check_makes_no_start_check() {
             meter: None,
             sweeps: None,
             base_pin: false,
+            encryption: None,
         };
         let around = Planted::new(Plain, start_check);
         let (up, posts, queue, _) =
@@ -2219,7 +2230,7 @@ fn the_views_count_on_one_meter_each_as_its_own() {
         let s3 =
             skynbd_store::S3Store::new(&endpoint, "volumes", "key", "secret", "us-east-1", true)
                 .await;
-        views_of(&s3)
+        views_of(&s3, None)
     });
     let segment = format!("{}seg/the-segment", keys::volume_prefix(vol));
     let manifest = format!("skyzfs/manifest/{vol}/t");
@@ -2412,4 +2423,162 @@ fn the_sweeps_are_shown_each_under_its_key() {
     let shown = crate::upload::sweeps_shown(Some(&failed));
     assert_eq!(shown.last_ended, SweepEndShown::Failed);
     assert_eq!(shown.get("sweep_last_took_ms"), 0);
+}
+
+/// A key of the tests of M4.5f.
+fn sealing_key() -> Arc<skyzfs_crypt::LineageKey> {
+    Arc::new(skyzfs_crypt::LineageKey::new(
+        skyzfs_crypt::VolumeKey::from_bytes(&[7; 32]),
+        [0x50; 16],
+        skyzfs_crypt::KeyId(1),
+        skyzfs_crypt::Suite::One,
+        skyzfs_crypt::FrameSize::K64,
+    ))
+}
+
+/// D-T16 of the daemon's encryption plan (M4.5f), the daemon's views:
+/// every view `views_of` builds with a key expects the refs it seals
+/// (the cut's, the lease's, the publishes'), and with none plain ones,
+/// as `connect` does.
+fn check_views_expect_the_volumes() -> Result<(), String> {
+    let key = sealing_key();
+    let sealed = skynbd_refs::RefExpectation::of_key(&key);
+    let (with, without, connected) = block_on(async {
+        let s3 = skynbd_store::S3Store::new(
+            "http://127.0.0.1:9",
+            "volumes",
+            "key",
+            "secret",
+            "us-east-1",
+            true,
+        )
+        .await;
+        let remote = Remote::new("http://127.0.0.1:9", "volumes", "pg-data").expect("a place");
+        let (_, connected) = connect(&remote, Some(Arc::clone(&key))).await;
+        (
+            views_of(&s3, Some(Arc::clone(&key))),
+            views_of(&s3, None),
+            connected,
+        )
+    });
+    for (what, views, want) in [
+        ("sealed", &with, sealed),
+        ("plain", &without, skynbd_refs::RefExpectation::Plain),
+    ] {
+        for (view, refs) in [
+            ("cut", &views.cut.1),
+            ("lease", &views.lease),
+            ("publish", &views.publish.1),
+        ] {
+            let got = refs.expectation();
+            if got != want {
+                return Err(format!(
+                    "the {what} {view} view expects {got:?}, not {want:?}"
+                ));
+            }
+        }
+    }
+    if connected.expectation() != sealed {
+        return Err(format!(
+            "connect's refs expect {:?}",
+            connected.expectation()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_store_agrees_with_its_volume() {
+    check_views_expect_the_volumes().expect("the views");
+}
+
+/// D-T16, the lease's keeper in the daemon: an encrypted volume's uploads
+/// given no key (plain views) are refused before any request, at the
+/// start's take: the endpoint is one that answers nothing, so a request
+/// would read as not reached. A plain volume's take is made (and not
+/// reached).
+#[test]
+fn a_keeper_of_the_other_kind_is_refused_before_any_request() {
+    let plain = Remote::new("http://127.0.0.1:9", "volumes", "pg-data").expect("a place");
+    let encrypted = plain.clone().encrypted(crate::remote::Encryption {
+        suite: skyzfs_crypt::Suite::One,
+        frame: skyzfs_crypt::FrameSize::K64,
+        expect: skyzfs_crypt::Expectation {
+            lineage: [0x50; 16],
+            key_id: skyzfs_crypt::KeyId(1),
+            kcv: sealing_key().kcv().expect("a KCV"),
+        },
+    });
+    let mut uploads =
+        Uploads::new(&encrypted, "node-a".into(), 5, false, None).expect("the uploads");
+    uploads
+        .start()
+        .take()
+        .expect("not refused as another holder's");
+    match uploads.started().found() {
+        Some((AtStart::Refused(why), _)) => {
+            assert!(why.contains("no request made"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
+    let shown = uploads.started().shown().expect("shown");
+    assert_eq!(shown.state, UploadStateShown::Stopped);
+
+    let mut uploads = Uploads::new(&plain, "node-a".into(), 5, false, None).expect("the uploads");
+    uploads.start().take().expect("taken or not reached");
+    assert!(
+        matches!(uploads.started().found(), Some((AtStart::Unreached(_), _))),
+        "{:?}",
+        uploads.started().found()
+    );
+}
+
+/// M4.5f: the meter of sealed views counts what encryption adds to a
+/// segment PUT (`put_bytes_crypto`, the engine's function, M4.5e6); that
+/// of plain views counts none.
+#[test]
+fn the_meter_counts_what_encryption_adds() {
+    let vol = skynbd_types::VolumeId(ulid::Ulid::from(7u128));
+    let segment = format!("{}seg/the-segment", keys::volume_prefix(vol));
+    for (key, crypto) in [(Some(sealing_key()), true), (None, false)] {
+        let (endpoint, _sent) = flaky_bucket();
+        let views = block_on(async {
+            let s3 = skynbd_store::S3Store::new(
+                &endpoint,
+                "volumes",
+                "key",
+                "secret",
+                "us-east-1",
+                true,
+            )
+            .await;
+            views_of(&s3, key)
+        });
+        block_on(views.cut.0.put(&segment, Bytes::from(vec![7u8; 200_000]))).expect("the PUT");
+        let f = views.meter.figures();
+        assert_eq!(f.put_bytes_crypto > 0, crypto, "{:?}", f.put_bytes_crypto);
+    }
+}
+
+mod plants {
+    //! The plant of step f3 in this module (the plan's §5.2): set, and
+    //! the check the plan names must fail under it.
+
+    use crate::encrypted::plant::{plant, Plant};
+
+    /// P-D5 `plain-view`, caught by D-T16: `view_of` builds a plain refs
+    /// store for an encrypted volume.
+    #[test]
+    fn p_d5_plain_view_is_caught_by_d_t16() {
+        let planted = plant(Plant::PlainView);
+        let got = super::check_views_expect_the_volumes();
+        drop(planted);
+        match got {
+            Err(why) => assert!(
+                why.contains("the sealed cut view expects Plain"),
+                "not as expected: {why}"
+            ),
+            Ok(()) => panic!("P-D5 was not caught"),
+        }
+    }
 }

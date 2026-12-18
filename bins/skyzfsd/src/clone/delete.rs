@@ -996,7 +996,7 @@ pub fn delete_within(
         remote,
         source,
         crate::upload::PLACE_LIMIT,
-        || crate::upload::connect(remote),
+        || crate::upload::connect(remote, None),
         &reached,
     )
 }

@@ -1087,7 +1087,15 @@ fn the_test_hooks_are_parsed_in_a_test_build() {
             kill_at_freeze: false,
             kill_at_sweep: None,
             sweep_plants: SweepPlants::default(),
+            pause_after_unlock: None,
         }
+    );
+    // M4.5f (Q16): the pause after the start's unlock.
+    assert_eq!(
+        serve("serve --dir /v/a --pause-after-unlock /tmp/paused")
+            .hooks
+            .pause_after_unlock,
+        Some("/tmp/paused".into())
     );
     let kill = |spec: &str| hooked(&format!("serve --dir /v/a --kill-at-upload {spec}"));
     for (spec, want) in [

@@ -104,6 +104,9 @@ fn sample() -> Status {
                 hung_up: Some(82),
             }),
             cache: Some(sample_cache()),
+            encryption: Some(EncryptionShown {
+                fields: std::array::from_fn(|i| 400 + i as u64),
+            }),
             discards: Some(DiscardsShown {
                 ops: 230,
                 blocks: 231,
@@ -252,8 +255,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 2328);
-    assert_eq!(&bytes[..8], b"SKYZST31");
+    assert_eq!(bytes.len(), 2488);
+    assert_eq!(&bytes[..8], b"SKYZST32");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -413,6 +416,8 @@ fn the_file_has_the_documented_layout() {
         };
         (2048 + 8 * i as usize, value)
     }));
+    // The encryption (version 32): field i is 400 + i.
+    fields.extend((0..20u64).map(|i| (2328 + 8 * i as usize, 400 + i)));
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
     }
@@ -521,6 +526,7 @@ fn as_of(version: u32) -> Status {
     status.shown.channel = None;
     status.shown.cache = None;
     status.shown.discards = None;
+    status.shown.encryption = None;
     status.counters.stop_left = 0;
     status.counters.in_flight_max = 0;
     if version < 10 {
@@ -609,7 +615,8 @@ fn files_of_the_eighth_to_the_tenth_version_are_read_without_the_log_store() {
 fn a_magic_at_another_versions_length_is_an_error() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join(STATUS);
-    let versions: [(&[u8; 8], usize); 24] = [
+    let versions: [(&[u8; 8], usize); 25] = [
+        (b"SKYZST32", 2488),
         (b"SKYZST31", 2328),
         (b"SKYZST30", 2048),
         (b"SKYZST29", 2016),
@@ -818,6 +825,7 @@ fn without_cache(status: &mut Status) {
     without_m39_prep(status);
     status.shown.cache = None;
     status.shown.discards = None;
+    status.shown.encryption = None;
 }
 
 /// What a file of the twenty-fourth version does not say, and reads as
@@ -880,8 +888,117 @@ fn without_m39_prep(status: &mut Status) {
 /// (M4.4), which read as none, so that `status` prints none of their
 /// keys.
 fn without_sweeps(status: &mut Status) {
+    without_encryption(status);
     if let Some(upload) = &mut status.shown.upload {
         upload.sweeps = None;
+    }
+}
+
+/// What a file of the thirty-first version does not say: the
+/// encryption (M4.5f), which reads as none, so that `status` prints none
+/// of its keys.
+fn without_encryption(status: &mut Status) {
+    status.shown.encryption = None;
+}
+
+/// A file of the thirty-first version (2328 bytes, `SKYZST31`): this
+/// version's fields up to the sweeps, at the same places.
+fn thirty_first_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..2328].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST31");
+    bytes
+}
+
+/// A file of the thirty-first version is read with no encryption, and
+/// `status` prints none of its keys; the metrics read them as 0.
+#[test]
+fn a_file_of_the_thirty_first_version_is_read_with_no_encryption() {
+    let read = decode(&thirty_first_file()).expect("read");
+    let mut expected = sample();
+    expected.version = 31;
+    without_encryption(&mut expected);
+    assert_eq!(read, expected);
+    let lines = report(None, Some(&read), Noted::Nothing, &read.boot, 251);
+    for key in ENCRYPTION_KEYS {
+        assert_eq!(value(&lines, key), None, "{key}");
+    }
+    let keys = keys(&read);
+    for key in ENCRYPTION_KEYS {
+        assert_eq!(
+            keys.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()),
+            Some(Value::Number(0)),
+            "{key}"
+        );
+    }
+}
+
+/// The encryption's twenty keys (M4.5f, version 32; D-T17) are written
+/// and read back, `status` prints each of them after the cache's, the
+/// metrics carry each with its kind, and a plain volume's file says 0
+/// for every one. Counted: the plan's §1.12 names twenty keys, 8 bytes
+/// each, from 2328: 2328 + 160 = 2488.
+#[test]
+fn the_encryption_keys_are_written_read_and_printed() {
+    assert_eq!(ENCRYPTION_KEYS.len(), 20);
+    assert_eq!(LEN, 2328 + 8 * ENCRYPTION_KEYS.len());
+    let status = sample();
+    let read = decode(&encode(&status)).expect("read");
+    assert_eq!(read, status);
+    let lines = report(None, Some(&read), Noted::Nothing, &read.boot, 251);
+    for (i, key) in ENCRYPTION_KEYS.iter().enumerate() {
+        let said = (400 + i).to_string();
+        assert_eq!(value(&lines, key), Some(said.as_str()), "{key}");
+    }
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    for pair in ENCRYPTION_KEYS.windows(2) {
+        assert_eq!(at(pair[1]), at(pair[0]) + 1, "{pair:?}");
+    }
+    let keys = keys(&read);
+    for (i, key) in ENCRYPTION_KEYS.iter().enumerate() {
+        assert_eq!(
+            keys.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()),
+            Some(Value::Number(400 + i as u64)),
+            "{key}"
+        );
+        assert!(kind_of(key).is_some(), "{key} not in KINDS");
+    }
+    for key in [
+        "encryption",
+        "key_id",
+        "refs_seq_high",
+        "refs_seq_mark",
+        "refs_refused",
+        "sb_generation",
+        "sb_refused",
+        "kdf_unlocked",
+    ] {
+        assert_eq!(kind_of(key), Some(Kind::Gauge), "{key}");
+    }
+    for key in ENCRYPTION_KEYS.iter().filter(|k| {
+        k.starts_with("auth_failures_")
+            || k.starts_with("refs_replay_refusals_")
+            || [
+                "put_bytes_crypto",
+                "segment_id_reused",
+                "refs_walk_missing",
+                "accept_refs_refused",
+            ]
+            .contains(k)
+    }) {
+        assert_eq!(kind_of(key), Some(Kind::Counter), "{key}");
+    }
+    let plain = Status {
+        shown: StoreShown {
+            encryption: Some(EncryptionShown::default()),
+            ..status.shown
+        },
+        ..status
+    };
+    let bytes = encode(&plain);
+    assert!(bytes[2328..2488].iter().all(|b| *b == 0));
+    let lines = report(None, Some(&plain), Noted::Nothing, &plain.boot, 251);
+    for key in ENCRYPTION_KEYS {
+        assert_eq!(value(&lines, key), Some("0"), "{key}");
     }
 }
 
@@ -1017,11 +1134,11 @@ fn a_file_of_the_twenty_ninth_version_is_read_with_no_discards() {
     assert!(lines.iter().all(|(_, v)| v != &0xfeed_u64.to_string()));
 
     let bytes = encode(&sample());
-    assert_eq!((bytes.len(), &bytes[..8]), (2328, &b"SKYZST31"[..]));
+    assert_eq!((bytes.len(), &bytes[..8]), (2488, &b"SKYZST32"[..]));
     let thirtieth = decode(&bytes).expect("a status");
     assert_eq!(thirtieth, sample());
     let lines = lines_of(&thirtieth);
-    assert_eq!(value(&lines, "status_version"), Some("31"));
+    assert_eq!(value(&lines, "status_version"), Some("32"));
     for (key, said) in DISCARD_KEYS {
         assert_eq!(value(&lines, key), Some(said), "{key}");
     }
@@ -1426,7 +1543,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
     );
 
     let current = decode(&encode(&sample())).expect("a status");
-    assert_eq!(current.version, 31);
+    assert_eq!(current.version, 32);
     let lines = lines_of(&current);
     let keys: Vec<&str> = lines
         .iter()
@@ -1531,7 +1648,8 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
     }
     let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
     assert_eq!(at("cache_volume"), at("control_hung_up") + 1);
-    assert_eq!(at("pid"), at("cache_since_cut") + 1);
+    assert_eq!(at("encryption"), at("cache_since_cut") + 1);
+    assert_eq!(at("pid"), at("accept_refs_refused") + 1);
 
     // A `complete` volume's daemon writes zeros, and no line of the
     // regions since the cut.
@@ -1644,7 +1762,7 @@ fn a_file_of_the_twenty_second_version_is_read_without_the_base_or_the_eviction(
     assert_eq!(UploadStateShown::of(11), UploadStateShown::NoDescent);
     assert_eq!(UploadStateShown::NoDescent.code(), 11);
     assert_eq!(UploadStateShown::NoDescent.said(), "no_descent");
-    assert_eq!(UploadStateShown::of(12), UploadStateShown::Unsaid);
+    assert_eq!(UploadStateShown::of(14), UploadStateShown::Unsaid);
     assert_eq!(CheckedShown::of(7), CheckedShown::NoDescent);
     assert_eq!(CheckedShown::NoDescent.code(), 7);
     assert_eq!(CheckedShown::NoDescent.said(), "no_descent");
@@ -1943,7 +2061,50 @@ fn status_prints_the_whole_cuts_lost_and_the_wait_after_one() {
     );
     assert_eq!(UploadStateShown::of(10), UploadStateShown::WholeLost);
     assert_eq!(UploadStateShown::WholeLost.code(), 10);
-    assert_eq!(UploadStateShown::of(12), UploadStateShown::Unsaid);
+    assert_eq!(UploadStateShown::of(14), UploadStateShown::Unsaid);
+}
+
+/// The uploader's two states of the encryption (M4.5f, version 32): a
+/// superblock refused at the start's step 8, and refs refused by
+/// `refs.mark` (f4), each with its code, its word and its sentence.
+#[test]
+fn status_prints_a_refused_superblock_and_refused_refs() {
+    for (state, code, word, sentence) in [
+        (
+            UploadStateShown::SbRefused,
+            12,
+            "sb_refused",
+            "superblock refused: sb/0 is older than sb.copy; nothing is uploaded by this \
+             instance, and the pool is still served",
+        ),
+        (
+            UploadStateShown::RefsRefused,
+            13,
+            "refs_refused",
+            "refs refused: sb/0 is older than sb.copy; nothing is uploaded until skyzfsd \
+             accept-refs",
+        ),
+    ] {
+        let mut status = sample();
+        status.shown.upload = Some(UploadShown {
+            state,
+            why: Text::new("sb/0 is older than sb.copy"),
+            ..UploadShown::default()
+        });
+        let lines = report(
+            Some(&located(DeviceState::Live, Whose::Ours)),
+            Some(&status),
+            Noted::Nothing,
+            &[7; 16],
+            5,
+        );
+        assert_eq!(value(&lines, "upload_state"), Some(word));
+        assert_eq!(value(&lines, "upload"), Some(sentence));
+        assert_eq!(UploadStateShown::of(code), state);
+        assert_eq!(state.code(), code);
+        let read = decode(&encode(&status)).expect("read");
+        assert_eq!(read.shown.upload.map(|u| u.state), Some(state));
+    }
 }
 
 /// A file of the seventeenth version (1032 bytes, `SKYZST17`): this
@@ -2496,6 +2657,7 @@ fn a_file_of_the_twelfth_version_is_read_without_held_cuts() {
     expected.shown.intent = None;
     expected.shown.cache = None;
     expected.shown.discards = None;
+    expected.shown.encryption = None;
     expected.counters.stop_left = 0;
     expected.counters.in_flight_max = 0;
     assert_eq!(read, expected);
@@ -2613,6 +2775,7 @@ fn a_file_of_the_eleventh_version_is_read_without_whether_the_cut_opens_as_itsel
     expected.shown.intent = None;
     expected.shown.cache = None;
     expected.shown.discards = None;
+    expected.shown.encryption = None;
     expected.counters.stop_left = 0;
     expected.counters.in_flight_max = 0;
     if let Some(CutsShown {
@@ -3238,6 +3401,26 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "cache_fetching_bytes",
             "cache_fetching_bytes_max",
             "cache_since_cut",
+            "encryption",
+            "key_id",
+            "put_bytes_crypto",
+            "auth_failures_frame",
+            "auth_failures_object",
+            "auth_failures_superblock",
+            "auth_failures_hash",
+            "refs_seq_high",
+            "refs_seq_mark",
+            "refs_replay_refusals_seq",
+            "refs_replay_refusals_body",
+            "refs_replay_refusals_head",
+            "refs_replay_refusals_rows",
+            "refs_refused",
+            "sb_generation",
+            "sb_refused",
+            "kdf_unlocked",
+            "segment_id_reused",
+            "refs_walk_missing",
+            "accept_refs_refused",
             "pid",
             "counters"
         ]
@@ -3674,6 +3857,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("29", b"SKYZST29"),
         ("30", b"SKYZST30"),
         ("31", b"SKYZST31"),
+        ("32", b"SKYZST32"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3699,6 +3883,7 @@ fn status_prints_the_version_of_the_file_it_read() {
             "28" => twenty_eighth_file(),
             "29" => twenty_ninth_file(),
             "30" => thirtieth_file(),
+            "31" => thirty_first_file(),
             _ => std::mem::take(&mut current),
         };
         bytes[..8].copy_from_slice(magic);
@@ -3714,7 +3899,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 31);
+    assert_eq!(VERSION, 32);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

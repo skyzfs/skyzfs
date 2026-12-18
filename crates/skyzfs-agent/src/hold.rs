@@ -18,8 +18,10 @@
 //! preparation: the ENOSPC pass-through's counts and G2's figures,
 //! after these), its twenty-ninth (`SKYZST29`, 2016 bytes, M4.1: the
 //! bytes PUT, after these), its thirtieth (`SKYZST30`, 2048 bytes,
-//! M4.2: the discards, after these) and its thirty-first (`SKYZST31`,
-//! 2328 bytes, M4.4: the sweeps, after these), which keep these fields
+//! M4.2: the discards, after these), its thirty-first (`SKYZST31`,
+//! 2328 bytes, M4.4: the sweeps, after these) and its thirty-second
+//! (`SKYZST32`, 2488 bytes, M4.5f: the encryption, after these), which
+//! keep these fields
 //! at the same places, each 8 bytes little endian:
 //!
 //! | Offset | Field |
@@ -82,7 +84,7 @@ pub const STATUS: &str = "status";
 const MAGIC_STEM: &[u8; 6] = b"SKYZST";
 
 /// The versions read, by magic and length.
-const READ: [(&[u8; 8], usize); 8] = [
+const READ: [(&[u8; 8], usize); 9] = [
     (b"SKYZST24", 1664),
     (b"SKYZST25", 1680),
     (b"SKYZST26", 1704),
@@ -91,6 +93,7 @@ const READ: [(&[u8; 8], usize); 8] = [
     (b"SKYZST29", 2016),
     (b"SKYZST30", 2048),
     (b"SKYZST31", 2328),
+    (b"SKYZST32", 2488),
 ];
 
 /// The places of the fields read ([module docs](self)).

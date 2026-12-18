@@ -233,6 +233,8 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--plant sweep-bottom-up|sweep-lost-ignored|sweep-unsure-ignored]...
                  [--plant sweep-basepin-not-rooted|sweep-known-not-rooted]...
                  [--plant sweep-ready-not-rooted|sweep-per-round]... (with --sweep, M4.4)
+                 [--pause-after-unlock FILE] (M4.5f: pid written to FILE once the start
+                 is done, the serve going on once FILE is removed)
   skyzfsd rebase ... [--kill-at-rebase record|begun|token|slots|map|punch|removed]
                  (with --discard-local)
   skyzfsd rebase ... [--kill-at-rebase record|begun|fetch:N|firm|batch:N|copies|token]
@@ -1304,6 +1306,12 @@ pub struct Hooks {
     pub kill_at_freeze: bool,
     /// `--kill-at-sweep PREFIX:N` (M4.4).
     pub kill_at_sweep: Option<KillAtSweep>,
+    /// `--pause-after-unlock FILE` (M4.5f, the plan's Q16): once the
+    /// start's unlock is done (memory locked, the process not dumpable),
+    /// the daemon writes its pid to `FILE` and goes on only once `FILE`
+    /// is removed (`crate::serve`'s `pause_after_unlock`), so that a rig
+    /// may look at it from outside.
+    pub pause_after_unlock: Option<PathBuf>,
     /// The rules of the sweep broken on purpose (M4.4 test tooling,
     /// `crate::serve`'s `sweeps_of`): each `--plant sweep-NAME` given,
     /// each once; only with `--sweep`. Empty with none.
@@ -2025,6 +2033,7 @@ const SERVE: &[Opt] = &[
     opt("--kill-at-promote", true, true),
     opt("--kill-at-freeze", true, true),
     opt("--kill-at-sweep", true, true),
+    opt("--pause-after-unlock", true, true),
     repeated("--plant", true),
 ];
 
@@ -2902,6 +2911,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         Some(text) => Some(kill_at_sweep(text)?),
                         None => None,
                     },
+                    pause_after_unlock: given.get("--pause-after-unlock").map(PathBuf::from),
                 },
             }))
         }

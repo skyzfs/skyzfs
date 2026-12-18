@@ -154,7 +154,7 @@ use skynbd_store::Meter;
 use crate::backoff::{self, Backoff};
 use crate::check::Rule;
 use crate::driver::{Doing, Driver, Figures, Step};
-use crate::lease::{Keeper, LeaseState};
+use crate::lease::{Keeper, LeaseState, Refused};
 use crate::local::Local;
 use crate::publish::{Answer, Progress, PublishFigures, Publishing, Request};
 use crate::remote::{Remote, RemoteError, Retired};
@@ -275,6 +275,15 @@ pub enum State {
     /// ([`Step::NoDescent`], M3.1c): nothing is uploaded nor evicted by
     /// this instance. Why, as [`no_descent_why`] says it.
     NoDescent(String),
+    /// The start check before the lease's first take refused (M4.5f: an
+    /// encrypted volume's step 8, the superblock in the bucket against
+    /// `sb.copy`; [`crate::lease::Refused::StartCheck`]): nothing is
+    /// uploaded by this instance, and the pool is still served. Why.
+    SbRefused(String),
+    /// An encrypted volume's refs were refused by its mark (M4.5f step
+    /// f4): nothing is uploaded until they are accepted. Why. Not entered
+    /// before f4.
+    RefsRefused(String),
 }
 
 /// The uploader as the status shows it.
@@ -836,7 +845,10 @@ where
         // instance, so the store holds no write over the bound for one
         // (M3.8, step 5). A driver that stopped itself has told the
         // store already, and telling it again changes nothing.
-        if matches!(self.state, State::LeaseLost { .. } | State::Stopped(_)) {
+        if matches!(
+            self.state,
+            State::LeaseLost { .. } | State::Stopped(_) | State::SbRefused(_)
+        ) {
             if let Some(driver) = self.driver.as_mut() {
                 driver.no_check_to_come().await;
             }
@@ -853,6 +865,17 @@ where
         if now >= self.lease_at {
             self.lease_at = Self::keep_lease(&mut self.lease, &mut self.lease_backoff, now).await;
             now = Instant::now();
+        }
+        // The keeper refused before any request (M4.5f): a refs store of
+        // the other expectation, or the start check (step 8). Nothing is
+        // uploaded by this instance.
+        if let Some(refused) = self.lease.refused() {
+            self.state = match refused {
+                Refused::StartCheck(why) => State::SbRefused(why.clone()),
+                Refused::Expectation(why) => State::Stopped(why.clone()),
+            };
+            self.publishing().stop();
+            return AT_REST;
         }
         let epoch = match self.lease.state() {
             LeaseState::Lost { holder, epoch } => {
@@ -1114,6 +1137,24 @@ where
                 self.state = State::Stopped(e.to_string());
                 driver.publishing().stop();
                 AT_REST
+            }
+            // A segment id reused (M4.5f, the daemon plan's §1.13): the
+            // driver redoes the cut under new ids at once, with no wait;
+            // a second in a row on the same cut stopped it, and the
+            // uploads stop as for no random bytes.
+            Err(e @ RemoteError::SegmentIdReused(_)) => {
+                if doing == Doing::Stopped {
+                    let on = driver
+                        .reused_on()
+                        .map(|number| format!(" on cut {number}"))
+                        .unwrap_or_default();
+                    self.state = State::Stopped(format!("{e}: twice in a row{on}"));
+                    driver.publishing().stop();
+                    AT_REST
+                } else {
+                    self.state = State::Working(doing, under_way);
+                    Duration::ZERO
+                }
             }
             // A commit refused: the next step reads the row and head
             // again at once, and the wait comes at its give-up. Only at

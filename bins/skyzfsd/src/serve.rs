@@ -629,10 +629,12 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
         held: Some(held_shown(store)),
         intent: Some(intent_shown(store)),
         // The uploader's thread posts its own (`Board::post_upload`),
-        // and the channel its own (`Board::post_channel`), which the
+        // the channel its own (`Board::post_channel`) and serve and the
+        // uploader the encryption (`Board::post_encryption`), which the
         // board keeps.
         upload: None,
         channel: None,
+        encryption: None,
         cache: Some(hydration_shown(
             cache_shown_of(store.cache_figures(), store.space_figures()),
             store.hydrate_figures(),
@@ -1052,6 +1054,17 @@ pub fn serve(serve: &Serve) -> Exit {
             return refused.exit;
         }
     };
+    // The test build's `--pause-after-unlock FILE` (M4.5f, Q16).
+    #[cfg(feature = "test-hooks")]
+    if let Some(file) = &serve.hooks.pause_after_unlock {
+        if let Err(e) = pause_after_unlock(file, Duration::from_millis(20)) {
+            say(format_args!(
+                "test hook --pause-after-unlock {}: {e}",
+                file.display()
+            ));
+            return Exit::Error;
+        }
+    }
     if !serve.allow_any_filesystem {
         // The volume's directory exists and is judged as itself; the
         // run directory is judged here by where it will be made, and
@@ -1080,6 +1093,25 @@ pub fn serve(serve: &Serve) -> Exit {
     }
 }
 
+/// The test build's `--pause-after-unlock FILE` (M4.5f, the plan's Q16):
+/// once the start is done (the unlock, memory locked, the process not
+/// dumpable), the daemon's pid is written to `file`, a line says so, and
+/// the serve goes on once `file` is removed, looked for every `poll`.
+#[cfg(feature = "test-hooks")]
+fn pause_after_unlock(file: &Path, poll: Duration) -> io::Result<()> {
+    let pid = std::process::id();
+    std::fs::write(file, format!("{pid}\n"))?;
+    crate::to_stderr(&format!(
+        "skyzfsd: test hook --pause-after-unlock: paused after the start (pid {pid}) until {} \
+         is removed\n",
+        file.display()
+    ));
+    while std::fs::symlink_metadata(file).is_ok() {
+        std::thread::sleep(poll);
+    }
+    Ok(())
+}
+
 /// The start's steps as `serve` takes them (`crate::start::Steps`): the
 /// process made not dumpable, `sb/0` read from object storage within
 /// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT), memory locked, and the
@@ -1093,7 +1125,8 @@ impl crate::start::Steps for Start {
 
     fn superblock(&mut self, remote: &Remote) -> Result<Option<Vec<u8>>, String> {
         crate::upload::within(crate::upload::PLACE_LIMIT, async {
-            let (store, _) = crate::upload::connect(remote).await;
+            // Before the unlock: no key yet, and only the objects are read.
+            let (store, _) = crate::upload::connect(remote, None).await;
             let key = skynbd_engine::keys::superblock(remote.id, 0);
             match skynbd_store::ObjectStore::get(&*store, &key, None).await {
                 Ok(bytes) => Ok(Some(bytes.to_vec())),
@@ -1183,7 +1216,16 @@ fn default_holder(hostname: &Path, machine_id: &Path) -> Result<String, String> 
 /// storage (the file `remote`, M2.4c): read before anything is touched,
 /// so that a file that cannot be read, or options of a lease for a
 /// volume with no place, refuse the serve with nothing to undo.
-fn uploads_of(serve: &Serve, remote: Option<&Remote>) -> Result<Option<Uploads>, String> {
+///
+/// An encrypted volume's uploads take its key (M4.5f step f3): the
+/// views, the engine and step 8 are sealed under it. One whose key could
+/// not be had is served with no upload (`--serve-without-upload`,
+/// `crate::start`).
+fn uploads_of(
+    serve: &Serve,
+    remote: Option<&Remote>,
+    key: &crate::start::Key,
+) -> Result<Option<Uploads>, String> {
     let Some(remote) = remote else {
         if serve.holder.is_some() || serve.lease_ttl_s.is_some() || serve.serve_without_upload {
             return Err(format!(
@@ -1203,9 +1245,33 @@ fn uploads_of(serve: &Serve, remote: Option<&Remote>) -> Result<Option<Uploads>,
     let ttl = serve
         .lease_ttl_s
         .unwrap_or(crate::upload::DEFAULT_LEASE_TTL_S);
-    Uploads::new(remote, holder_of(serve)?, ttl, serve.serve_without_upload)
-        .map(Some)
-        .map_err(|e| format!("the uploader's runtime: {e}"))
+    let key = match key {
+        crate::start::Key::Plain => None,
+        crate::start::Key::Unavailable => return Ok(None),
+        crate::start::Key::Unlocked {
+            key,
+            superblock,
+            kdf_unlocked,
+        } => Some(crate::upload::UploadKey {
+            crypto: crate::encrypted::Crypto::new(
+                Arc::clone(key),
+                superblock.generation(),
+                *kdf_unlocked,
+            ),
+            sb_copy: superblock.bytes().to_vec(),
+            dir: serve.dir.clone(),
+            kdf: Arc::new(skyzfs_crypt::Argon2id),
+        }),
+    };
+    Uploads::new(
+        remote,
+        holder_of(serve)?,
+        ttl,
+        serve.serve_without_upload,
+        key,
+    )
+    .map(Some)
+    .map_err(|e| format!("the uploader's runtime: {e}"))
 }
 
 /// How the uploader of `serve` sweeps the volume's objects (M4.4): by
@@ -1282,9 +1348,13 @@ fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
 /// whether a clone's base lives in its own place or in its source's
 /// (M3.2's clone settles it); this is the conservative reading, which
 /// reads nothing the volume was not created with.
+///
+/// An encrypted `cache` volume's fetcher reads with its `key` (M4.5f
+/// step f3): its refs sealed under it, and its engine's encryption.
 fn fetch_of(
     serve: &Serve,
     remote: Option<&Remote>,
+    key: Option<Arc<skyzfs_crypt::LineageKey>>,
 ) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
     let volume = volume_of(serve);
     // The plants of eviction and the bound: they change nothing where no
@@ -1399,16 +1469,18 @@ fn fetch_of(
         ));
     };
     let volume = remote.id;
+    let mut config = skyzfs_fetch::FetchConfig::default();
+    config.engine.encryption = crate::upload::encryption_of(key.as_ref());
     skyzfs_fetch::Fetcher::connect(
         async move {
-            let (store, refs) = crate::upload::connect(&remote).await;
+            let (store, refs) = crate::upload::connect(&remote, key).await;
             (
                 store as Arc<dyn skynbd_store::ObjectStore>,
                 refs as Arc<dyn skynbd_refs::RefStore>,
             )
         },
         volume,
-        skyzfs_fetch::FetchConfig::default(),
+        config,
     )
     .map(Some)
     .map_err(|e| format!("the fetcher's runtime: {e}"))
@@ -1443,8 +1515,15 @@ fn depth_of(serve: &Serve, vdev_max_active: Option<u64>) -> u16 {
 }
 
 /// Why the channel answers `no-upload`: the volume has no place in
-/// object storage, or another holder has its lease.
-fn no_upload_why(uploads: Option<&Uploads>) -> String {
+/// object storage, or another holder has its lease, or it is encrypted
+/// and its key could not be had at the start (`key_unavailable`).
+fn no_upload_why(uploads: Option<&Uploads>, key_unavailable: bool) -> String {
+    if key_unavailable {
+        return "the volume is encrypted and its key could not be had at the start (no \
+                sb.copy, and object storage gave no sb/0): this daemon serves it with no \
+                upload (--serve-without-upload)"
+            .into();
+    }
     why_no_upload(uploads.map(|u| u.started().found().map(|(found, _)| found)))
 }
 
@@ -1463,14 +1542,23 @@ fn why_no_upload(found: Option<Option<&AtStart>>) -> String {
     }
 }
 
+/// What the channel answers with where the uploader runs: the
+/// attachment it serves, the volume's place, and its key where it is
+/// encrypted (the `look`'s refs are sealed under it, M4.5f).
+type Answering = ([u8; 16], Remote, Option<Arc<skyzfs_crypt::LineageKey>>);
+
 /// Where the channel's figures go: the board (`Board::post_channel`).
 type ChannelPost = Arc<dyn Fn(ChannelShown) + Send + Sync>;
 
 /// What the channel's `look` reads (M2.6a): the refs of the served
 /// volume's place in object storage, through a client of the channel's
-/// own. The client asks nothing of object storage until a `look`.
-async fn lookup_of(remote: Remote) -> handler::Lookup<crate::upload::Refs> {
-    let (_, refs) = crate::upload::connect(&remote).await;
+/// own, sealed under the volume's `key` where it has one (M4.5f). The
+/// client asks nothing of object storage until a `look`.
+async fn lookup_of(
+    remote: Remote,
+    key: Option<Arc<skyzfs_crypt::LineageKey>>,
+) -> handler::Lookup<crate::upload::Refs> {
+    let (_, refs) = crate::upload::connect(&remote, key).await;
     handler::Lookup {
         vol: remote.id,
         refs,
@@ -1495,7 +1583,7 @@ async fn lookup_of(remote: Remote) -> handler::Lookup<crate::upload::Refs> {
 fn open_channel(
     path: &Path,
     served: handler::Served,
-    answers: Result<([u8; 16], Remote), String>,
+    answers: Result<Answering, String>,
     requests: tokio::sync::mpsc::Sender<skyzfs_upload::Control>,
     post: ChannelPost,
     record: impl FnOnce(control::Handler) -> control::Handler,
@@ -1503,8 +1591,8 @@ fn open_channel(
     let no_upload = ChannelStateShown::NoUpload;
     let limit = control::ANSWER_LIMIT;
     let (handler, state) = match answers {
-        Ok((attachment, remote)) => {
-            let lookup = move || lookup_of(remote);
+        Ok((attachment, remote, key)) => {
+            let lookup = move || lookup_of(remote, key);
             let again = handler::Served {
                 volume: served.volume,
                 desk: Arc::clone(&served.desk),
@@ -1587,22 +1675,15 @@ fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
     // since M3.1c (the delta rule): a cut of it holds only present
     // blocks, and goes onto head only where head descends from its base.
     let remote = started.remote.as_ref();
-    // An encrypted volume gets no plain uploader and no plain fetcher: one
-    // whose key could not be had is served with no upload
-    // (`--serve-without-upload`, `crate::start`), and an unlocked one the
-    // same until step f3 of M4.5f gives the uploads and the fetcher the
-    // key (a `cache` volume is refused). Failing closed here keeps a
-    // plain lease or a plain read from ever reaching an encrypted place.
-    let cache = volume_of(serve).map(|volume| volume.policy) == Some(Policy::Cache);
-    let plain = crate::start::plain_services(&started.key, cache)?;
-    // The refusals that build nothing stay first (`--read-ahead-kib`): a
-    // `cache` volume with no plain service was refused above.
-    let mut fetch = fetch_of(serve, remote)?;
-    let mut uploads = if plain {
-        uploads_of(serve, remote)?
-    } else {
-        None
-    };
+    // An encrypted volume's uploads and fetcher take the key the start
+    // unlocked (M4.5f step f3): sealed views, a sealed engine, step 8
+    // before the lease. One whose key could not be had is served with no
+    // upload (`--serve-without-upload`), and never as a `cache` volume
+    // (`crate::start`).
+    let key = started.key.lineage_key();
+    let key_unavailable = matches!(started.key, crate::start::Key::Unavailable);
+    let mut fetch = fetch_of(serve, remote, key.clone())?;
+    let mut uploads = uploads_of(serve, remote, &started.key)?;
     // The test build's record of the requests (`--request-log`): opened
     // before the volume or a device is touched, so that a path that
     // cannot be written refuses the serve with nothing to undo.
@@ -1974,7 +2055,13 @@ fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
     if let Some(shown) = uploads.as_ref().and_then(|u| u.started().shown()) {
         board.post_upload(shown);
     }
-    let no_upload = no_upload_why(uploads.as_ref());
+    // The encryption (M4.5f, version 32), before the uploader's first
+    // turn, which posts it after each of its own: 0 on a plain volume.
+    board.post_encryption(match uploads.as_ref().and_then(|u| u.crypto()) {
+        Some(crypto) => crypto.shown(None, 0),
+        None => crate::encrypted::shown_without_key(key_unavailable),
+    });
+    let no_upload = no_upload_why(uploads.as_ref(), key_unavailable);
     let mut uploads = uploads.filter(|u| u.started().found().is_some_and(|(f, _)| f.uploads()));
     // The uploader's calls on the store, answered on the queue's thread
     // between its turns (M2.4c, decision 8), and the channel's `cuts` and
@@ -2291,6 +2378,14 @@ fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
                 meter: None,
                 sweeps: sweeps_of(serve),
                 base_pin: volume_file.policy == Policy::Cache,
+                // `begin` gives the key; the posts go to the board.
+                encryption: Some(crate::upload::EncryptionPost {
+                    crypto: None,
+                    post: {
+                        let board = board.clone();
+                        Box::new(move |shown| board.post_encryption(shown))
+                    },
+                }),
             };
             // The channel looks snapshots up in the volume's place.
             let remote = begun.remote().clone();
@@ -2303,7 +2398,7 @@ fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
             ) {
                 Ok(thread) => {
                     uploading = Some(thread);
-                    answers = attachment.clone().map(|a| (a, remote));
+                    answers = attachment.clone().map(|a| (a, remote, key.clone()));
                 }
                 Err(e) => {
                     say(format_args!(
@@ -3306,12 +3401,16 @@ mod tests {
 
     /// [`uploads_of`] with the file `remote` read as the start reads it.
     fn uploads_read(serve: &Serve) -> Result<Option<Uploads>, String> {
-        uploads_of(serve, crate::remote::read(&serve.dir)?.as_ref())
+        uploads_of(
+            serve,
+            crate::remote::read(&serve.dir)?.as_ref(),
+            &crate::start::Key::Plain,
+        )
     }
 
     /// [`fetch_of`] with the file `remote` read as the start reads it.
     fn fetch_read(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
-        fetch_of(serve, crate::remote::read(&serve.dir)?.as_ref())
+        fetch_of(serve, crate::remote::read(&serve.dir)?.as_ref(), None)
     }
 
     fn serving(dir: &Path, extra: &str) -> Serve {
@@ -3832,7 +3931,7 @@ mod tests {
         ] {
             let serve = serving(keep.path(), extra);
             let mut uploads =
-                Uploads::new(&remote, "node-a".into(), 5, false).expect("the uploads");
+                Uploads::new(&remote, "node-a".into(), 5, false, None).expect("the uploads");
             plant_uploader(&mut uploads, &serve);
             assert_eq!(uploads.makes_start_check(), want, "{extra:?}");
         }
@@ -3876,7 +3975,7 @@ mod tests {
                 "{option}"
             );
         }
-        assert!(!no_upload_why(None).contains("cache"));
+        assert!(!no_upload_why(None, false).contains("cache"));
     }
 
     /// The lease's holder is `--holder`, or else the host's name and the
@@ -5762,7 +5861,8 @@ mod tests {
         let planted = plant(&mut served, &serve);
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
-        let mut uploads = Uploads::new(&remote, "node-a".into(), 5, false).expect("the uploads");
+        let mut uploads =
+            Uploads::new(&remote, "node-a".into(), 5, false, None).expect("the uploads");
         plant_uploader(&mut uploads, &serve);
         (planted, served.planted(), uploads.makes_start_check())
     }
@@ -7556,7 +7656,7 @@ mod tests {
             ..placed()
         };
         let lookup = runtime
-            .block_on(lookup_of(remote.clone()))
+            .block_on(lookup_of(remote.clone(), None))
             .expect("the runtime");
         assert_eq!(lookup.vol, remote.id);
         assert_ne!(lookup.vol, placed().id);
@@ -7575,7 +7675,7 @@ mod tests {
             Arc::new(move |shown| posts.lock().expect("posts").push(shown))
         };
         let taken = || std::mem::take(&mut *posts.lock().expect("posts"));
-        let why = no_upload_why(None);
+        let why = no_upload_why(None, false);
         assert!(why.contains("no place in object storage"), "{why}");
         let volume = skyzfs_control::VolumeReply {
             id: [7; 16],
@@ -7633,7 +7733,7 @@ mod tests {
         let channel = open_channel(
             &path,
             served(),
-            Ok(([1; 16], placed())),
+            Ok(([1; 16], placed(), None)),
             requests.clone(),
             post.clone(),
             |h| h,
@@ -7652,7 +7752,7 @@ mod tests {
         assert!(open_channel(
             &nowhere,
             served(),
-            Ok(([1; 16], placed())),
+            Ok(([1; 16], placed(), None)),
             requests,
             post,
             |h| h
@@ -7696,5 +7796,32 @@ mod tests {
                 hung_up: Some(4),
             }
         );
+    }
+
+    /// The test build's `--pause-after-unlock FILE` (M4.5f, Q16): the
+    /// pid in `FILE`, and the serve held until `FILE` is removed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_pause_after_unlock_holds_until_its_file_is_removed() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("paused");
+        let paused = file.clone();
+        let thread =
+            std::thread::spawn(move || pause_after_unlock(&paused, Duration::from_millis(2)));
+        let began = Instant::now();
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                if text.ends_with('\n') {
+                    break text;
+                }
+            }
+            assert!(began.elapsed() < Duration::from_secs(10), "no pid written");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(pid, format!("{}\n", std::process::id()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!thread.is_finished(), "held while the file is there");
+        std::fs::remove_file(&file).expect("removed");
+        thread.join().expect("the pause").expect("ended");
     }
 }
