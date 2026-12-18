@@ -1187,6 +1187,122 @@ pub(crate) fn check_accept_refs_proves_the_key() -> Result<(), String> {
     })
 }
 
+/// The answer to `c` that `key` makes, as the client makes it.
+fn answer_to(vol: VolumeId, key: &LineageKey, c: &Challenge) -> Result<Answer, String> {
+    Ok(Answer {
+        challenge: c.challenge,
+        seq: c.view.seq,
+        digest: c.view.digest,
+        mac: key
+            .accept_refs_mac(&vol.0.to_bytes(), &c.challenge, c.view.seq, &c.view.digest)
+            .map_err(|e| e.to_string())?,
+    })
+}
+
+/// Neither the mark in memory nor its file holds a refusal.
+fn nothing_recorded(v: &Vol, what: &str) -> Result<(), String> {
+    if let Some(r) = v.mark.refused() {
+        return Err(format!("{what}: the mark records {r:?}"));
+    }
+    if let Some(r) = v.files.mark().and_then(|f| f.refused) {
+        return Err(format!("{what}: refs.mark records {r:?}"));
+    }
+    Ok(())
+}
+
+/// D-T14 (l), the mark moving under an answer, on a served volume with no
+/// refusal: an answer reads the bucket's version, then writes the mark
+/// from it. A commit that lands between that read and the write is not
+/// undone (the answer is refused as moved, and the next commit, made on
+/// the one that landed, is admitted with nothing recorded); a commit
+/// admitted in that gap whose reply is lost stays in H′ (the next commit,
+/// made on it, admitted).
+pub(crate) fn check_accept_refs_while_the_mark_moves() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(41).await?;
+        v.started().await?;
+        let a = v.guarded();
+        admitted(v.commit(&a).await, "C1")?;
+        let desk = AcceptOn {
+            mark: Arc::clone(&v.mark),
+            refs: Arc::new(v.writer()),
+            objects: v.store.clone(),
+            vol: v.vol,
+            key: Arc::clone(&v.key),
+        };
+        // A commit lands between the answer's read and its write.
+        let c = desk.begin().await?;
+        let right = answer_to(v.vol, &v.key, &c)?;
+        let pending = v
+            .mark
+            .take_challenge(Instant::now(), &right.challenge)
+            .map_err(|e| format!("the challenge: {e}"))?;
+        let current = v.view().await?;
+        admitted(v.commit(&a).await, "C2, landing in the gap")?;
+        match v.mark.finish_accept(&pending, &right, &v.key, &current) {
+            Err(AcceptRefused::Moved(_)) => {}
+            other => return Err(format!("an answer over a commit that landed: {other:?}")),
+        }
+        admitted(v.commit(&a).await, "the commit after the answer")?;
+        nothing_recorded(&v, "a commit landed under an answer")?;
+        // A commit admitted in the gap, its reply lost, applied.
+        let c = desk.begin().await?;
+        let right = answer_to(v.vol, &v.key, &c)?;
+        let pending = v
+            .mark
+            .take_challenge(Instant::now(), &right.challenge)
+            .map_err(|e| format!("the challenge: {e}"))?;
+        let current = v.view().await?;
+        v.store.lose_next(Lost::Applied);
+        if let Ok(c) = v.commit(&a).await {
+            return Err(format!("the commit whose reply is lost answered {c:?}"));
+        }
+        v.mark
+            .finish_accept(&pending, &right, &v.key, &current)
+            .map_err(|e| format!("an answer with a commit in flight: {e}"))?;
+        admitted(v.commit(&a).await, "the commit made on the lost one")?;
+        nothing_recorded(&v, "a commit in flight under an answer")?;
+        let f = v.figures();
+        if f.refusals.iter().any(|&n| n != 0) {
+            return Err(format!("refs_replay_refusals {:?}", f.refusals));
+        }
+        Ok(())
+    })
+}
+
+/// D-T14 (i), no refs object: a guarded write finds the object absent
+/// (deleted by a bucket writer). Nothing was read that could be
+/// authenticated, so the write is refused, nothing is recorded, and no
+/// refs object is made anew; once the object is back, the write is
+/// admitted.
+pub(crate) fn check_no_refs_object_records_nothing() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(22).await?;
+        v.started().await?;
+        let a = v.guarded();
+        admitted(v.commit(&a).await, "C1")?;
+        let held = v.bytes().await?;
+        v.store
+            .inner
+            .delete(&refs_key(v.vol))
+            .await
+            .map_err(|e| e.to_string())?;
+        match v.renew(&a, 1).await {
+            Err(RefError::Refused(_)) => {}
+            other => return Err(format!("a renewal with no refs object: {other:?}")),
+        }
+        nothing_recorded(&v, "no refs object")?;
+        match v.store.inner.get(&refs_key(v.vol), None).await {
+            Err(StoreError::NotFound(_)) => {}
+            other => return Err(format!("the refs object after the renewal: {other:?}")),
+        }
+        v.replay(held).await?;
+        admitted(v.renew(&a, 2).await, "the renewal with the object back")?;
+        admitted(v.commit(&a).await, "C2")?;
+        nothing_recorded(&v, "the object back")
+    })
+}
+
 /// The mark is written: at the start's acceptance, at a refusal, at each
 /// S′, and lazily; and read back as it was written.
 pub(crate) fn check_the_file_is_written() -> Result<(), String> {
@@ -1365,6 +1481,16 @@ fn a_commits_lost_reply_is_accepted() {
 #[test]
 fn accept_refs_proves_the_key() {
     check_accept_refs_proves_the_key().expect("D-T14 (l)");
+}
+
+#[test]
+fn accept_refs_does_not_undo_a_moving_mark() {
+    check_accept_refs_while_the_mark_moves().expect("D-T14 (l), the mark moving");
+}
+
+#[test]
+fn no_refs_object_records_nothing() {
+    check_no_refs_object_records_nothing().expect("D-T14 (i), no refs object");
 }
 
 #[test]

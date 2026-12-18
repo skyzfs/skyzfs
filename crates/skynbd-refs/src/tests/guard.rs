@@ -306,11 +306,47 @@ fn check_no_admit_without_an_authentic_version() -> Result<(), String> {
     })
 }
 
+/// No refs object: nothing was read to judge, so the guard is not asked
+/// (it would record a verdict on no version) and the write is refused:
+/// a guarded store never makes a refs object anew.
+fn check_no_object_is_refused_unasked() -> Result<(), String> {
+    run(async {
+        let bucket = MemoryStore::new();
+        let recorder = Arc::new(Recorder::default());
+        let guarded =
+            ObjectRefStore::sealed(bucket.clone(), key()).with_guard(Arc::clone(&recorder) as _);
+        match guarded.transact(vol(), vec![cas("head", None, 1)]).await {
+            Err(RefError::Refused(why)) if why.contains("no refs object") => {}
+            other => return Err(format!("a write with no refs object gave {other:?}")),
+        }
+        match guarded.lease_acquire(vol(), "a", 30_000).await {
+            Err(RefError::Refused(_)) => {}
+            other => return Err(format!("a take with no refs object gave {other:?}")),
+        }
+        if bucket
+            .exists(&refs_key(vol()))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("a guarded store made a refs object anew".into());
+        }
+        if !recorder.told().is_empty() {
+            return Err(format!("told {:?}", recorder.told()));
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn a_guarded_store_tells_its_guard_of_every_write() {
     check_every_write_is_admitted_and_landed().expect("admitted and landed");
     check_a_refusal_sends_nothing().expect("nothing sent");
     check_no_admit_without_an_authentic_version().expect("no admit");
+}
+
+#[test]
+fn a_guarded_store_writes_no_refs_object_anew() {
+    check_no_object_is_refused_unasked().expect("refused, the guard not asked");
 }
 
 /// `version_view` of no object is `None`.
