@@ -2574,30 +2574,42 @@ fn ms(d: Duration) -> u64 {
 
 /// The volume's id from the bytes of its file `remote` ([module
 /// docs](self)): the ULID of its line `id`, as 16 bytes, most
-/// significant first.
+/// significant first. Version 1 is five lines; version 2 (`skyzfsd`'s
+/// since M4.5f step f5) is six, the last `encryption` and a value (`none`,
+/// or the key's expectation, which the agent does not read).
 pub fn volume_id(remote: &[u8]) -> Result<[u8; 16], String> {
     let text = std::str::from_utf8(remote).map_err(|_| "not UTF-8".to_string())?;
     let body = text
         .strip_suffix('\n')
         .ok_or("its last line has no line feed")?;
     let lines: Vec<&str> = body.split('\n').collect();
-    let keys = ["endpoint", "bucket", "volume", "id"];
-    match lines.split_first() {
-        Some((&"skyzfs-remote 1", rest)) if rest.len() == keys.len() => {
-            let mut id = "";
-            for (line, key) in rest.iter().zip(keys) {
-                match line.strip_prefix(key).and_then(|v| v.strip_prefix(' ')) {
-                    Some(value) if !value.is_empty() => id = value,
-                    _ => return Err(format!("{line:?} where the line {key:?} belongs")),
+    let v1 = ["endpoint", "bucket", "volume", "id"];
+    let v2 = ["endpoint", "bucket", "volume", "id", "encryption"];
+    let (first, rest) = lines.split_first().ok_or("an empty file")?;
+    let keys: &[&str] = match *first {
+        "skyzfs-remote 1" => &v1,
+        "skyzfs-remote 2" => &v2,
+        _ => {
+            return Err(format!(
+                "its first line is {first:?}, not \"skyzfs-remote 1\" or \"skyzfs-remote 2\""
+            ))
+        }
+    };
+    if rest.len() != keys.len() {
+        return Err(format!("not the {} lines of {first:?}", keys.len() + 1));
+    }
+    let mut id = "";
+    for (line, key) in rest.iter().zip(keys) {
+        match line.strip_prefix(key).and_then(|v| v.strip_prefix(' ')) {
+            Some(value) if !value.is_empty() => {
+                if *key == "id" {
+                    id = value;
                 }
             }
-            ulid(id).map(u128::to_be_bytes)
+            _ => return Err(format!("{line:?} where the line {key:?} belongs")),
         }
-        Some((first, _)) if *first != "skyzfs-remote 1" => Err(format!(
-            "its first line is {first:?}, not \"skyzfs-remote 1\""
-        )),
-        _ => Err("not the five lines of \"skyzfs-remote 1\"".into()),
     }
+    ulid(id).map(u128::to_be_bytes)
 }
 
 /// A ULID's 26 characters of Crockford's base 32 (upper or lower case),

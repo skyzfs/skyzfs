@@ -411,7 +411,7 @@ pub fn create<D: Dir>(dir: &D, config: &VolumeConfig) -> Result<Volume, OpenErro
 /// or failed among them leaves no volume. With a base every block is
 /// written anyway, and this is [`create`].
 pub fn create_zero_filled<D: Dir>(dir: &D, config: &VolumeConfig) -> Result<Volume, OpenError> {
-    make(dir, config, true, None, Mutants::default())
+    make(dir, config, true, None, &|_| false, Mutants::default())
 }
 
 /// [`create`], of a `cache` volume (design §5.1; M3 notes N1): one that
@@ -440,6 +440,7 @@ pub fn create_cache<D: Dir>(
             beside: &|_| false,
             bound: None,
         }),
+        &|_| false,
         Mutants::default(),
     )
 }
@@ -505,6 +506,7 @@ pub fn create_cache_bounded<D: Dir>(
             beside,
             bound,
         }),
+        &|_| false,
         Mutants::default(),
     )
 }
@@ -519,31 +521,49 @@ struct Cache<'a> {
     bound: Option<crate::volume::Bound>,
 }
 
+/// [`create`], and with `zero_fill` [`create_zero_filled`], with the
+/// files `beside` kept as [`create_cache_given`] keeps them: a directory
+/// that holds them and no volume is not refused as holding a stranger's
+/// file, and the creation neither removes nor touches them. `skyzfsd
+/// create` of an encrypted volume gives its superblock's copy, its refs
+/// mark and the recovery key file where it is put in the directory
+/// (M4.5f step f5), which it writes before the volume.
+pub fn create_beside<D: Dir>(
+    dir: &D,
+    config: &VolumeConfig,
+    zero_fill: bool,
+    beside: &dyn Fn(&str) -> bool,
+) -> Result<Volume, OpenError> {
+    make(dir, config, zero_fill, None, beside, Mutants::default())
+}
+
 /// [`create`], with defects planted for the tests.
 pub(crate) fn create_with<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
-    make(dir, config, false, None, mutants)
+    make(dir, config, false, None, &|_| false, mutants)
 }
 
 /// [`create`], and with `zero_fill` [`create_zero_filled`], and with
 /// `cache` the base commit and the blocks given of
-/// [`create_cache_given`].
+/// [`create_cache_given`]; with no `cache`, the files `plain_beside`
+/// kept as [`create_beside`] keeps them (a `cache` volume's are its
+/// own).
 fn make<D: Dir>(
     dir: &D,
     config: &VolumeConfig,
     zero_fill: bool,
     cache: Option<Cache<'_>>,
+    plain_beside: &dyn Fn(&str) -> bool,
     mutants: Mutants,
 ) -> Result<Volume, OpenError> {
     if cache.is_some() && (zero_fill || config.base != Base::Empty) {
         return Err(OpenError::InvalidConfig);
     }
     let given = cache.map_or(&[][..], |cache| cache.given);
-    let none = |_: &str| false;
-    let beside: &dyn Fn(&str) -> bool = cache.map_or(&none, |cache| cache.beside);
+    let beside: &dyn Fn(&str) -> bool = cache.map_or(plain_beside, |cache| cache.beside);
     // The names a creation does not refuse: its own leftovers, and what
     // the caller keeps beside the volume.
     let stranger = |names: &[String]| {

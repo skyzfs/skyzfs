@@ -3490,17 +3490,19 @@ mod tests {
         assert!(refused.contains(crate::remote::REMOTE), "{refused}");
         assert!(refused.contains("version"), "{refused}");
 
-        // Version 2 is read (M4.5f, the plan's §1.3): with `encryption
-        // none` it is a plain volume's place, uploaded as version 1's.
+        // Version 1 is read (M4.5f, the plan's §1.3): a plain volume's
+        // place from before step f5, uploaded as version 2's with
+        // `encryption none`, which this daemon writes since f5.
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
-        let v2 = remote
-            .encode()
-            .replace("skyzfs-remote 1", "skyzfs-remote 2")
-            + "encryption none\n";
-        std::fs::write(dir.join(crate::remote::REMOTE), v2).expect("written");
+        let v2 = remote.encode();
+        assert!(v2.ends_with("\nencryption none\n"), "{v2}");
+        let v1 = v2
+            .replace("skyzfs-remote 2", "skyzfs-remote 1")
+            .replace("encryption none\n", "");
+        std::fs::write(dir.join(crate::remote::REMOTE), v1).expect("written");
         let uploads = uploads_read(&serving(dir, "--holder node-a"))
-            .expect("version 2 read")
+            .expect("version 1 read")
             .expect("uploads");
         assert_eq!(uploads.remote(), &remote);
         crate::remote::write(dir, &remote).expect("written");

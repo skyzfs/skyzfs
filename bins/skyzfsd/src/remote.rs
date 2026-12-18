@@ -45,10 +45,13 @@
 //! id in decimal and the KCV as 32 lowercase hexadecimal digits, each
 //! as this module writes it and no other spelling. A version 1 file is
 //! read as `encryption none`: a volume made before M4.5f stays plain.
-//! This daemon writes version 1 for a plain volume and version 2 for an
-//! encrypted one ([`Remote::encode`]); version 2 with `encryption none`
-//! is read (M4.5f step f2: the plan's §1.3 has a plain `create` write it,
-//! which waits for the readers of the file outside this daemon).
+//! Since M4.5f step f5 this daemon writes version 2 for every volume
+//! ([`Remote::encode`]), `encryption none` for a plain one; the other
+//! readers of the file (`skyzfs-agent`'s `volume_id` and the clone rig's
+//! `clone_check.py`) read version 2 from the same step, and
+//! `tests/fixtures/remote` holds a file of each version that every
+//! reader's tests read. A daemon from before f5 refuses a version 2 file:
+//! going back to one past a create of f5 is not supported.
 //!
 //! The first line names the version; a file of another version, or that
 //! is not exactly its version's lines in this order, is refused, and
@@ -200,20 +203,19 @@ impl Remote {
         self.encryption.as_ref().map(|e| &e.expect)
     }
 
-    /// The file's bytes: version 1 for a plain volume, version 2 with its
-    /// line `encryption` for an encrypted one (the module's docs).
+    /// The file's bytes: version 2, with the line `encryption none` for
+    /// a plain volume and the key's expectation for an encrypted one (the
+    /// module's docs).
     pub fn encode(&self) -> String {
         let place = format!(
             "endpoint {}\nbucket {}\nvolume {}\nid {}\n",
             self.endpoint, self.bucket, self.name, self.id.0
         );
-        match &self.encryption {
-            None => format!("{FIRST_LINE}\n{place}"),
-            Some(e) => format!(
-                "{FIRST_LINE_V2}\n{place}encryption {}\n",
-                encryption_line(e)
-            ),
-        }
+        let encryption = self
+            .encryption
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), encryption_line);
+        format!("{FIRST_LINE_V2}\n{place}encryption {encryption}\n")
     }
 
     /// The file's bytes, read back: refused unless they are exactly what
@@ -747,8 +749,14 @@ mod tests {
             .iter()
             .filter(|rel| !a_test(rel) && rel.as_str() != "bins/skyzfsd/src/remote.rs")
             .filter(|rel| {
-                std::fs::read_to_string(root().join(rel.as_str()))
-                    .is_ok_and(|text| text.contains("skyzfs-remote "))
+                std::fs::read_to_string(root().join(rel.as_str())).is_ok_and(|text| {
+                    // A Rust file's own tests may write any shape on
+                    // purpose: only the code above them reads.
+                    let code = text
+                        .split_once("\n#[cfg(test)]\nmod tests")
+                        .map_or(text.as_str(), |(code, _)| code);
+                    code.contains("skyzfs-remote ")
+                })
             })
             .cloned()
             .collect();

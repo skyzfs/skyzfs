@@ -197,7 +197,7 @@ pub struct Output {
 }
 
 impl Output {
-    fn error(why: impl std::fmt::Display) -> Self {
+    pub(crate) fn error(why: impl std::fmt::Display) -> Self {
         Self {
             exit: Exit::Error,
             out: String::new(),
@@ -512,7 +512,7 @@ pub fn detach(
 /// asked for: the volume is unbounded, as before (Q8). A parameter that
 /// cannot be read refuses the command with exit 1, naming the file
 /// (Q6), before anything is made.
-fn asked_bound(
+pub(crate) fn asked_bound(
     asked: Option<u64>,
     file: &Path,
     done: &str,
@@ -539,7 +539,7 @@ fn asked_bound(
 
 /// The refusal of a bound under the least ([`crate::bound::under_least`]'s
 /// `words`): exit 2, as a usage error, since nothing was done.
-fn under_least(words: &str) -> Output {
+pub(crate) fn under_least(words: &str) -> Output {
     Output {
         exit: Exit::Usage,
         out: String::new(),
@@ -547,7 +547,7 @@ fn under_least(words: &str) -> Output {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
         let _ = write!(text, "{byte:02x}");
         text
@@ -624,7 +624,7 @@ fn create_with(
         _ => None,
     };
     let made = in_directory(&create.dir, |dir| {
-        let made = make(create, dir, id, cache, bound)?;
+        let made = make(create, dir, id, cache, bound, &|_| false)?;
         if let Some((remote, _)) = placed {
             write(&create.dir, remote).map_err(|e| {
                 Output::error(format_args!(
@@ -1827,7 +1827,7 @@ fn write_unit_on(block: io::Result<u64>) -> Result<u32, String> {
 /// not the system's page size: the volume records the larger unit, and
 /// whoever made it should know why. Nothing for the usual
 /// case, so that the line `created ...` stays all there is to read.
-fn write_unit_note(unit: u32, page: u32) -> Option<String> {
+pub(crate) fn write_unit_note(unit: u32, page: u32) -> Option<String> {
     (unit != page).then(|| {
         format!(
             "the volume's write unit is {unit} bytes, the block size of the directory's file \
@@ -1839,13 +1839,16 @@ fn write_unit_note(unit: u32, page: u32) -> Option<String> {
 /// Make the volume of `create` in `dir`; its identity and the write
 /// unit it was given. With `cache`, a `cache` volume whose base is that
 /// commit (test hook `--cache-of-head`), with `bound` where one was
-/// asked for and checked.
-fn make(
+/// asked for and checked. The files `beside` (an encrypted create's,
+/// M4.5f step f5) are kept beside the volume, as
+/// [`inplace::create_beside`] keeps them.
+pub(crate) fn make(
     create: &Create,
     dir: FsDir,
     id: [u8; 16],
     cache: Option<[u8; 32]>,
     bound: Option<Bound>,
+    beside: &dyn Fn(&str) -> bool,
 ) -> Result<([u8; 16], u32), Output> {
     use skyzfs_local::io::Dir as _;
     let shown = create.dir.display();
@@ -1863,11 +1866,9 @@ fn make(
     let zero_fill = create.zero_fill && create.base_pattern.is_none();
     let began = std::time::Instant::now();
     let made = if let Some(base) = cache {
-        inplace::create_cache_bounded(&dir, &config, base, &[], &|_| false, bound)
-    } else if zero_fill {
-        inplace::create_zero_filled(&dir, &config)
+        inplace::create_cache_bounded(&dir, &config, base, &[], beside, bound)
     } else {
-        inplace::create(&dir, &config)
+        inplace::create_beside(&dir, &config, zero_fill, beside)
     };
     match made {
         Ok(made) => {
@@ -1879,7 +1880,7 @@ fn make(
             }
             Ok((made.identity, write_unit))
         }
-        Err(e) => Err(refusal(e, &create.dir, &|_| false)),
+        Err(e) => Err(refusal(e, &create.dir, beside)),
     }
 }
 
@@ -1926,7 +1927,7 @@ fn beside(name: &str) -> bool {
 
 /// What `create` or `clone` says when the store did not make a volume in
 /// the directory `path`, where the files `beside` are the caller's.
-fn refusal(e: OpenError, path: &Path, beside: &dyn Fn(&str) -> bool) -> Output {
+pub(crate) fn refusal(e: OpenError, path: &Path, beside: &dyn Fn(&str) -> bool) -> Output {
     let shown = path.display();
     match e {
         OpenError::Exists => Output::error(format_args!(

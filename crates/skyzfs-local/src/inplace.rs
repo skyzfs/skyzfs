@@ -281,9 +281,9 @@ pub use evict::{EvictDie, EvictPoint};
 pub use plant::Plant;
 pub use space::{Hold, SpaceFigures};
 pub use start::{
-    create, create_cache, create_cache_bounded, create_cache_given, create_zero_filled,
-    identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions, Opened, Under, VolumeConfig,
-    DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP, MAX_READ_AHEAD,
+    create, create_beside, create_cache, create_cache_bounded, create_cache_given,
+    create_zero_filled, identity_of, lock, CutRegion, HoldCuts, OpenError, OpenOptions, Opened,
+    Under, VolumeConfig, DEFAULT_READ_AHEAD, DEFAULT_READ_AHEAD_CAP, MAX_READ_AHEAD,
 };
 
 /// Defects, for the tests that show each rule is tested.

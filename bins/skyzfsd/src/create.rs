@@ -25,7 +25,7 @@
 //!    recovery slot at 1, each made under the node's KDF lock; S, the
 //!    superblock of generation 1. The recovery key file is written (made
 //!    with `O_EXCL`, mode 0400), then `sb.copy` = S; only then, within
-//!    [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT), `sb/0` = S where there
+//!    [`PLACE_LIMIT`], `sb/0` = S where there
 //!    is none (`IfNoneMatch`), read back on a 412: S itself is this
 //!    attempt's own reply lost.
 //! 3. **A retry** (an `sb.copy` in the directory, or the recovery key
@@ -52,6 +52,18 @@
 //! never an `sb.copy` whose recovery slot opens under a passphrase nobody
 //! holds.
 //!
+//! `--generate-passphrase-file PATH` writes its passphrase (52 base32
+//! characters and a newline, `O_EXCL`, mode 0400) after the directory's
+//! check and before anything else; a file there already is an earlier
+//! run's, cut off, and is read as the passphrase. Its slot is made with
+//! `SlotParams::GENERATED`, as the recovery key's: 256 random bits need
+//! no costly KDF. A refused create removes it with its other files.
+//!
+//! A `refs.mark` in the directory that is not this volume's (another
+//! volume, lineage or KCV, or not a mark) is removed before `sb/0` is
+//! asked, and said; this create writes its own once its refs land. A
+//! plain create removes any mark, which is never a plain volume's.
+//!
 //! # `--cache-of-head` (test hook)
 //!
 //! With a passphrase source, the head volume's `sb/0` is read and opened
@@ -60,16 +72,26 @@
 //! volume made with `sb.copy`, `remote` pinning that key and `refs.mark`
 //! at the version read.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use skyzfs_crypt::{Kdf, LineageKey};
-use skyzfs_upload::mark::MarkFile;
+use skynbd_format::{NewSuperblock, Superblock};
+use skynbd_store::{ObjectStore as _, StoreError};
+use skyzfs_crypt::{
+    make_passphrase_slot, Expectation, FrameSize, Kdf, KeyId, LineageKey, Passphrase, Secret, Slot,
+    SlotParams, SlotPosition, Suite, VolumeKey, SLOT_POSITIONS,
+};
+use skyzfs_keys::{Holder, Lock, Opening, RecoveryFile, Source, Unlocking};
+use skyzfs_local::inplace::OpenError;
+use skyzfs_upload::mark::{keep_or_replace, Kept, MarkFile, MarkFiles as _, MARK_FILE};
 
-use crate::cli::{Create, Exit};
-use crate::commands::Output;
-use crate::remote::Remote;
-use crate::upload::Placed;
+use crate::cli::{Create, CreatePassphrase, Exit};
+use crate::commands::{self, Output};
+use crate::encrypted::{DirFiles, SB_COPY};
+use crate::remote::{Encryption, Remote};
+use crate::upload::{Placed, PLACE_LIMIT, SHARD_BYTES};
+use plant::{planted, Plant};
 
 /// A step of an encrypted create right after which the test hook
 /// `--kill-at-create` kills it, as `kill -9` would.
@@ -169,40 +191,64 @@ pub trait Storage {
 }
 
 /// Object storage itself: each call on a runtime of its own, within
-/// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT).
+/// [`PLACE_LIMIT`].
 #[derive(Debug, Default)]
 pub struct InStorage;
 
 impl Storage for InStorage {
     fn reserve(
         &mut self,
-        _: &Remote,
-        _: &[u8],
-        _: &Arc<LineageKey>,
+        remote: &Remote,
+        superblock: &[u8],
+        key: &Arc<LineageKey>,
     ) -> Result<Vec<u8>, PlaceError> {
-        Err(PlaceError::Failed("not built".into()))
+        crate::upload::within(PLACE_LIMIT, async {
+            let (objects, _) = crate::upload::connect(remote, Some(Arc::clone(key))).await;
+            Ok(crate::upload::reserve_sealed(&objects, remote.id, superblock, key).await)
+        })
+        .unwrap_or_else(|why| Err(PlaceError::Failed(why)))
     }
 
     fn make(
         &mut self,
-        _: &Remote,
-        _: &[u8],
-        _: &Arc<LineageKey>,
+        remote: &Remote,
+        there: &[u8],
+        key: &Arc<LineageKey>,
     ) -> Result<(Placed, MarkFile), PlaceError> {
-        Err(PlaceError::Failed("not built".into()))
+        crate::upload::within(PLACE_LIMIT, async {
+            let (objects, refs) = crate::upload::connect(remote, Some(Arc::clone(key))).await;
+            Ok(crate::upload::make_sealed(objects, refs, remote, there, key).await)
+        })
+        .unwrap_or_else(|why| Err(PlaceError::Failed(why)))
     }
 
-    fn superblock(&mut self, _: &Remote) -> Result<Option<Vec<u8>>, String> {
-        Err("not built".into())
+    fn superblock(&mut self, remote: &Remote) -> Result<Option<Vec<u8>>, String> {
+        crate::upload::within(PLACE_LIMIT, async {
+            let (objects, _) = crate::upload::connect(remote, None).await;
+            match objects
+                .get(&skynbd_engine::keys::superblock(remote.id, 0), None)
+                .await
+            {
+                Ok(bytes) => Ok(Some(bytes.to_vec())),
+                Err(StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(format!(
+                    "reading the superblock of the volume {} in object storage: {e}",
+                    remote.name
+                )),
+            }
+        })
     }
 
     fn head(
         &mut self,
-        _: &Remote,
-        _: u64,
-        _: &Arc<LineageKey>,
+        remote: &Remote,
+        size: u64,
+        key: &Arc<LineageKey>,
     ) -> Result<(Placed, MarkFile), String> {
-        Err("not built".into())
+        crate::upload::within(PLACE_LIMIT, async {
+            let (objects, refs) = crate::upload::connect(remote, Some(Arc::clone(key))).await;
+            crate::upload::head_sealed(objects, refs, remote, size, key).await
+        })
     }
 }
 
@@ -213,8 +259,8 @@ pub struct Run<'a> {
     /// Object storage.
     pub storage: &'a mut dyn Storage,
     /// `PR_SET_DUMPABLE` 0 (`skyzfs_keys::not_dumpable`; the tests' own
-    /// process is left as it is but where a test asks).
-    pub not_dumpable: &'a dyn Fn() -> std::io::Result<()>,
+    /// process is left as it is).
+    pub not_dumpable: &'a dyn Fn() -> io::Result<()>,
     /// Told each step ([`reached`]).
     pub reached: &'a dyn Fn(CreateStep),
 }
@@ -222,7 +268,8 @@ pub struct Run<'a> {
 /// `create`, plain or encrypted by its options: an encrypted volume as
 /// the module's documentation says; a plain one, by
 /// [`crate::commands::create_placed`] with `place`, its file `remote` of
-/// version 2 with `encryption none`; with neither choice, plain with the
+/// version 2 with `encryption none`, a `refs.mark` of another volume in
+/// the directory removed first; with neither choice, plain with the
 /// plan's §6.1 warning.
 pub fn create(
     create: &Create,
@@ -231,23 +278,781 @@ pub fn create(
     run: &mut Run<'_>,
     place: impl FnOnce(&Remote, u64) -> Result<Placed, String>,
 ) -> Output {
-    let _ = (id, boot, &run.kdf, Path::new(""));
-    let _ = [
-        plant::Plant::UnconditionalSb,
-        plant::Plant::LoserKeepsFiles,
-        plant::Plant::RetryNewVk,
-        plant::Plant::MarkForeignKept,
-        plant::Plant::PlaceFirst,
-    ]
-    .map(plant::planted);
-    if create.key.encrypts() {
-        return Output {
-            exit: Exit::Error,
-            out: String::new(),
-            err: "skyzfsd: an encrypted create: not built\n".into(),
-        };
+    let Some(remote) = &create.remote else {
+        return commands::create_placed(create, id, boot, place);
+    };
+    match &create.key.passphrase {
+        None => plain(create, id, boot, place),
+        Some(CreatePassphrase::Source(source)) if create.cache_of_head => {
+            cache_of_head(create, remote, source, id, boot, run)
+        }
+        Some(passphrase) => Encrypted {
+            create,
+            remote,
+            passphrase,
+            id,
+            boot,
+        }
+        .run(run),
     }
-    crate::commands::create_placed(create, id, boot, place)
+}
+
+/// The plain create in object storage: a `refs.mark` in a directory that
+/// holds no volume is another volume's (a plain volume has none), and is
+/// removed, and said, first; then today's create.
+fn plain(
+    create: &Create,
+    id: [u8; 16],
+    boot: Option<[u8; 16]>,
+    place: impl FnOnce(&Remote, u64) -> Result<Placed, String>,
+) -> Output {
+    let shown = create.dir.display();
+    let mut said = String::new();
+    if create.key.neither() {
+        said.push_str(&format!(
+            "skyzfsd: warning: {shown}: neither a passphrase nor --no-encryption was given: the \
+             volume in object storage is plain, and a later version refuses a create with \
+             neither: give --no-encryption for a plain volume\n"
+        ));
+    }
+    if holds_no_volume(&create.dir) && !planted(Plant::MarkForeignKept) {
+        match keep_or_replace(&DirFiles(create.dir.clone()), None) {
+            Ok(Kept::Replaced(why)) => said.push_str(&format!(
+                "skyzfsd: {shown}: the file {MARK_FILE} was removed: {why}\n"
+            )),
+            Ok(Kept::None | Kept::Own) => {}
+            Err(e) => {
+                return Output::error(format_args!(
+                    "{shown}: not created: its {MARK_FILE} could not be read or removed: {e}. \
+                     Nothing was made"
+                ))
+            }
+        }
+    }
+    let mut output = commands::create_placed(create, id, boot, place);
+    output.err.insert_str(0, &said);
+    output
+}
+
+/// Whether `dir` exists and holds no volume file.
+fn holds_no_volume(dir: &Path) -> bool {
+    dir.is_dir() && !dir.join(skyzfs_local::volume::VOLUME_NAME).exists()
+}
+
+/// The exit of a status `skyzfs_keys` gives: 2, 19, else 1.
+fn exit_of(status: u8) -> Exit {
+    match status {
+        skyzfs_keys::exit::USAGE => Exit::Usage,
+        skyzfs_keys::exit::DOES_NOT_OPEN => Exit::DoesNotOpen,
+        _ => Exit::Error,
+    }
+}
+
+/// A refusal with `exit` and its words.
+fn said(exit: Exit, why: impl std::fmt::Display) -> Output {
+    Output {
+        exit,
+        out: String::new(),
+        err: format!("skyzfsd: {why}\n"),
+    }
+}
+
+/// Whether `name` is `file`'s, or the name it is written under first.
+fn named(name: &str, file: &str) -> bool {
+    name == file
+        || name
+            .strip_prefix(file)
+            .is_some_and(|rest| rest == skyzfs_keys::NEW_SUFFIX)
+}
+
+/// The directory `dir` made where it is missing (its last part only,
+/// mode 0700); whether it was made here.
+fn make_dir(dir: &Path) -> Result<bool, Output> {
+    use std::os::unix::fs::DirBuilderExt;
+    let shown = dir.display();
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Output::error(format_args!(
+            "{shown}: its parent directory does not exist: create makes only the last part"
+        ))),
+        Err(e) => Err(Output::error(format_args!("{shown}: {e}"))),
+    }
+}
+
+/// The step 1 check of the directory, before anything is written: no
+/// volume, and no file but what an interrupted create leaves and the
+/// files `beside`. A directory that is missing is made later.
+fn check_dir(dir: &Path, beside: &dyn Fn(&str) -> bool) -> Result<(), Output> {
+    let names: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Output::error(format_args!("{}: {e}", dir.display()))),
+    };
+    let leftover = |name: &str| skyzfs_local::store::CREATE_LEFTOVERS.contains(&name);
+    if names
+        .iter()
+        .any(|name| name == skyzfs_local::volume::VOLUME_NAME)
+    {
+        return Err(commands::refusal(OpenError::Exists, dir, beside));
+    }
+    if names.iter().any(|name| !leftover(name) && !beside(name)) {
+        return Err(commands::refusal(OpenError::NotEmpty, dir, beside));
+    }
+    Ok(())
+}
+
+/// The bound of `create`, read and checked before anything is made
+/// (M3.8, step 1), as `commands::create_placed` checks it.
+fn bound_of(create: &Create) -> Result<Option<skyzfs_local::volume::Bound>, Output> {
+    let bound =
+        commands::asked_bound(create.bound, &create.dirty_data_max, "created", &create.dir)?;
+    if let Some(bound) = bound {
+        if let Err(words) = crate::bound::fit("create", create.size, bound) {
+            return Err(commands::under_least(&words));
+        }
+    }
+    Ok(bound)
+}
+
+/// What `remote` pins of `key`.
+fn pinned(key: &LineageKey) -> Result<Encryption, Output> {
+    let kcv = key
+        .kcv()
+        .map_err(|e| Output::error(format_args!("the key's check value: {e}")))?;
+    Ok(Encryption {
+        suite: key.suite(),
+        frame: key.frame(),
+        expect: Expectation {
+            lineage: *key.lineage(),
+            key_id: key.key_id(),
+            kcv,
+        },
+    })
+}
+
+/// The line `created ...` and the warnings of a create done, as
+/// `commands::create_placed` prints them.
+fn done(
+    create: &Create,
+    id: [u8; 16],
+    boot: Option<[u8; 16]>,
+    made: ([u8; 16], u32),
+    in_storage: String,
+    mut warning: String,
+) -> Output {
+    use std::fmt::Write as _;
+    let shown = create.dir.display();
+    let (identity, write_unit) = made;
+    if let Some(note) =
+        boot.and_then(|boot| commands::create_warning(&create.dir, &create.run_dir, &boot))
+    {
+        let _ = writeln!(warning, "skyzfsd: {note}");
+    }
+    if let Some(note) =
+        commands::write_unit_note(write_unit, skyzfs_local::volume::system_write_unit())
+    {
+        let _ = writeln!(warning, "skyzfsd: {shown}: {note}");
+    }
+    Output {
+        exit: Exit::Done,
+        out: format!(
+            "created {shown}: {} bytes, volume {}, identity {}{in_storage}\n",
+            create.size,
+            commands::hex(&id),
+            commands::hex(&identity)
+        ),
+        err: warning,
+    }
+}
+
+/// The operator's passphrase of an encrypted create, and whether it was
+/// generated by this run.
+fn read_passphrase(passphrase: &CreatePassphrase) -> Result<(Unlocking, bool), Output> {
+    let refused = |e: skyzfs_keys::SourceError| said(exit_of(e.exit_status()), e);
+    match passphrase {
+        CreatePassphrase::Source(source) => skyzfs_keys::read(source)
+            .map(|u| (u, false))
+            .map_err(refused),
+        CreatePassphrase::Generate(path) => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                // An earlier run of this create wrote it, and was cut
+                // off: its passphrase opens the files that run left.
+                return skyzfs_keys::read(&Source::File(path.clone()))
+                    .map(|u| (u, false))
+                    .map_err(refused);
+            }
+            let generated = skyzfs_keys::generate_passphrase()
+                .map_err(|e| Output::error(format_args!("a passphrase to generate: {e}")))?;
+            let mut line = Secret::with_capacity(skyzfs_keys::GENERATED_LEN + 1);
+            let bytes = generated.as_bytes();
+            let filled = line.spare_mut().get_mut(..bytes.len()).map(|spare| {
+                spare.copy_from_slice(bytes);
+            });
+            let mut ok = filled.is_some() && line.mark_filled(bytes.len());
+            if ok {
+                if let Some(spare) = line.spare_mut().first_mut() {
+                    *spare = b'\n';
+                    ok = line.mark_filled(1);
+                } else {
+                    ok = false;
+                }
+            }
+            if !ok {
+                return Err(Output::error("a generated passphrase past its page"));
+            }
+            skyzfs_keys::write_new(path, line.as_bytes(), 0o400).map_err(|e| {
+                Output::error(format_args!(
+                    "{}: the generated passphrase could not be written: {e}. Nothing was made",
+                    path.display()
+                ))
+            })?;
+            Ok((Unlocking::new(generated, None), true))
+        }
+    }
+}
+
+/// An encrypted create in object storage (the module's documentation).
+struct Encrypted<'a> {
+    create: &'a Create,
+    remote: &'a Remote,
+    passphrase: &'a CreatePassphrase,
+    id: [u8; 16],
+    boot: Option<[u8; 16]>,
+}
+
+/// What a first attempt or a retry holds before `sb/0`: S, its key, and
+/// what the directory and the recovery key file hold of it.
+struct Keyed {
+    superblock: Vec<u8>,
+    key: Arc<LineageKey>,
+}
+
+impl Encrypted<'_> {
+    fn dir(&self) -> &Path {
+        &self.create.dir
+    }
+
+    fn sb_copy(&self) -> PathBuf {
+        self.dir().join(SB_COPY)
+    }
+
+    fn recovery(&self) -> Option<&Path> {
+        self.create.key.recovery.as_deref()
+    }
+
+    fn generated(&self) -> Option<&Path> {
+        match self.passphrase {
+            CreatePassphrase::Generate(path) => Some(path),
+            CreatePassphrase::Source(_) => None,
+        }
+    }
+
+    /// Whether `name`, in the directory, is one of this create's files.
+    fn beside(&self, name: &str) -> bool {
+        let in_dir = |path: Option<&Path>| {
+            path.is_some_and(|path| {
+                path.parent() == Some(self.dir())
+                    && path.file_name().is_some_and(|file| file == name)
+            })
+        };
+        named(name, SB_COPY)
+            || named(name, MARK_FILE)
+            || in_dir(self.recovery())
+            || in_dir(self.generated())
+    }
+
+    fn holder(&self) -> Holder<'_> {
+        Holder {
+            command: "create",
+            volume: &self.remote.name,
+        }
+    }
+
+    fn run(&self, run: &mut Run<'_>) -> Output {
+        match self.steps(run) {
+            Ok(output) | Err(output) => output,
+        }
+    }
+
+    fn steps(&self, run: &mut Run<'_>) -> Result<Output, Output> {
+        let shown = self.dir().display();
+        let remote = self.remote;
+        (run.not_dumpable)().map_err(|e| {
+            Output::error(format_args!(
+                "the process could not be made not dumpable: {e}"
+            ))
+        })?;
+        let bound = bound_of(self.create)?;
+        check_dir(self.dir(), &|name| self.beside(name))?;
+        let (unlocking, _) = read_passphrase(self.passphrase)?;
+        let mut notes = String::new();
+        let mut say = |line: &str| notes.push_str(&format!("skyzfsd: {line}\n"));
+        let mut sb_copy = match std::fs::read(self.sb_copy()) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(Output::error(format_args!(
+                    "{}: {e}",
+                    self.sb_copy().display()
+                )))
+            }
+        };
+        let mut recovery_left = self
+            .recovery()
+            .is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
+        if (sb_copy.is_some() || recovery_left) && planted(Plant::RetryNewVk) {
+            let _ = std::fs::remove_file(self.sb_copy());
+            if let Some(path) = self.recovery() {
+                let _ = std::fs::remove_file(path);
+            }
+            sb_copy = None;
+            recovery_left = false;
+        }
+        let made_dir;
+        let mut placed_first = None;
+        let keyed = if sb_copy.is_some() || recovery_left {
+            let keyed = self.retry(run, unlocking, sb_copy.as_deref(), &mut say)?;
+            made_dir = make_dir(self.dir())?;
+            if sb_copy.is_none() {
+                self.write_sb_copy(&keyed.superblock)?;
+                (run.reached)(CreateStep::SbCopy);
+            }
+            keyed
+        } else {
+            let (keyed, recovery) = self.first(run, unlocking, &mut say)?;
+            made_dir = make_dir(self.dir())?;
+            if planted(Plant::PlaceFirst) {
+                placed_first = Some(self.reserve(run, &keyed, made_dir)?);
+            }
+            if let (Some(path), Some(pass)) = (self.recovery(), recovery) {
+                RecoveryFile {
+                    volume: remote.name.clone(),
+                    id: remote.id,
+                    position: RECOVERY_SLOT,
+                    superblock: keyed.superblock.clone(),
+                }
+                .write(path, &pass)
+                .map_err(|e| {
+                    Output::error(format_args!(
+                        "{}: the recovery key file could not be made: {e}. Nothing was made in \
+                         object storage",
+                        path.display()
+                    ))
+                })?;
+                (run.reached)(CreateStep::Recovery);
+            }
+            self.write_sb_copy(&keyed.superblock)?;
+            (run.reached)(CreateStep::SbCopy);
+            keyed
+        };
+        // A refs.mark of another volume: replaced once this one's
+        // lands, and removed now, so that a create that fails below
+        // leaves none (D-T14 (g)).
+        if !planted(Plant::MarkForeignKept) {
+            let identity = crate::encrypted::identity_of(remote.id, &keyed.key)
+                .map_err(|e| Output::error(format_args!("the key's identity: {e}")))?;
+            match keep_or_replace(&DirFiles(self.dir().to_path_buf()), Some(&identity)) {
+                Ok(Kept::Replaced(why)) => say(&format!(
+                    "{shown}: the file {MARK_FILE} was replaced: {why}"
+                )),
+                Ok(Kept::None | Kept::Own) => {}
+                Err(e) => {
+                    return Err(Output::error(format_args!(
+                        "{shown}: not created: its {MARK_FILE} could not be read or removed: {e}"
+                    )))
+                }
+            }
+        }
+        let there = match placed_first {
+            Some(there) => there,
+            None => self.reserve(run, &keyed, made_dir)?,
+        };
+        if there != keyed.superblock {
+            // A successor `key add` wrote since: it is the volume's now.
+            self.write_sb_copy(&there)?;
+        }
+        let (placed, mark) = match run.storage.make(remote, &there, &keyed.key) {
+            Ok(made) => made,
+            Err(e) => return Err(self.not_placed(e, &keyed, made_dir)),
+        };
+        (run.reached)(CreateStep::Reserved);
+        let beside = |name: &str| self.beside(name);
+        let made = commands::in_directory(self.dir(), |dir| {
+            let made = commands::make(self.create, dir, self.id, None, bound, &beside)?;
+            let encrypted = remote.clone().encrypted(pinned(&keyed.key)?);
+            crate::remote::write(self.dir(), &encrypted).map_err(|e| {
+                Output::error(format_args!(
+                    "{shown}: the volume was made, but its place in object storage could not be \
+                     written in {} ({e}). Remove {shown}'s volume and run the same create again",
+                    self.dir().join(crate::remote::REMOTE).display()
+                ))
+            })?;
+            DirFiles(self.dir().to_path_buf())
+                .write(&mark.encode())
+                .map_err(|e| {
+                    Output::error(format_args!(
+                        "{shown}: the volume was made, but {MARK_FILE} could not be written: {e}"
+                    ))
+                })?;
+            Ok::<_, Output>(made)
+        })?;
+        let recovery = match self.recovery() {
+            Some(path) => format!(", its recovery key in {}", path.display()),
+            None => ", with no recovery key".to_owned(),
+        };
+        let in_storage = format!(
+            ", in object storage {remote} ({}), encrypted{recovery}",
+            placed.said()
+        );
+        Ok(done(
+            self.create,
+            self.id,
+            self.boot,
+            made,
+            in_storage,
+            notes,
+        ))
+    }
+
+    /// Step 2's key: a new volume key, its slots made under the KDF lock
+    /// (the operator's at 0, the recovery key's at 1), S; and the
+    /// recovery passphrase where one is asked for.
+    fn first(
+        &self,
+        run: &Run<'_>,
+        unlocking: Unlocking,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<(Keyed, Option<Passphrase>), Output> {
+        let remote = self.remote;
+        let failed = |what: &str, e: &dyn std::fmt::Display| {
+            Output::error(format_args!("{what}: {e}. Nothing was made"))
+        };
+        let vk = VolumeKey::generate().map_err(|e| failed("a new volume key", &e))?;
+        let key = Arc::new(LineageKey::new(
+            vk,
+            remote.id.0.to_bytes(),
+            KeyId::FIRST,
+            Suite::One,
+            FrameSize::K64,
+        ));
+        let floor = self.create.key.floor_slots;
+        let operator = if floor {
+            SlotParams::FLOOR
+        } else if self.generated().is_some() {
+            SlotParams::GENERATED
+        } else {
+            SlotParams::DEFAULT
+        };
+        let recovery_params = if floor {
+            SlotParams::FLOOR
+        } else {
+            SlotParams::GENERATED
+        };
+        let recovery = match self.recovery() {
+            Some(_) => Some(
+                skyzfs_keys::generate_passphrase()
+                    .map_err(|e| failed("a recovery passphrase", &e))?,
+            ),
+            None => None,
+        };
+        let mut slots: [Option<Slot>; SLOT_POSITIONS] = Default::default();
+        {
+            let lock = skyzfs_keys::acquire(&self.create.key.lock, &self.holder(), say)
+                .map_err(|e| said(exit_of(e.exit_status()), e))?;
+            if let Lock::Unlocked { why } = &lock {
+                say(why);
+            }
+            let slot = |pass: &Passphrase, at: SlotPosition, params: SlotParams| {
+                make_passphrase_slot(run.kdf, pass, &key, at, params)
+                    .map_err(|e| failed("a slot", &e))
+            };
+            slots[0] = Some(slot(unlocking.passphrase(), OPERATOR_SLOT, operator)?);
+            if let Some(pass) = &recovery {
+                slots[usize::from(RECOVERY_SLOT.get())] =
+                    Some(slot(pass, RECOVERY_SLOT, recovery_params)?);
+            }
+            drop(unlocking);
+            drop(lock);
+        }
+        let created_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        let superblock = NewSuperblock {
+            plain: Superblock {
+                vol_id: remote.id,
+                size: self.create.size,
+                format_major: 1,
+                created_at_ms,
+                shard_bytes: SHARD_BYTES,
+            },
+            generation: 1,
+            slots,
+        }
+        .encode(&key, remote.id)
+        .map_err(|e| failed("the superblock", &e))?;
+        Ok((Keyed { superblock, key }, recovery))
+    }
+
+    /// Step 3's key: S from `sb.copy`, or from the recovery key file,
+    /// opened with the operator's passphrase (each slot in turn), no new
+    /// volume key. A file that does not open is refused and left.
+    fn retry(
+        &self,
+        run: &Run<'_>,
+        unlocking: Unlocking,
+        sb_copy: Option<&[u8]>,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<Keyed, Output> {
+        let shown = self.dir().display();
+        let remote = self.remote;
+        let from_file = match self.recovery() {
+            Some(path) if std::fs::symlink_metadata(path).is_ok() => {
+                let (file, _) =
+                    RecoveryFile::read(path).map_err(|e| said(exit_of(e.exit_status()), e))?;
+                if file.id != remote.id || file.volume != remote.name {
+                    return Err(said(
+                        Exit::Usage,
+                        format_args!(
+                            "{}: the recovery key file of the volume {} ({}), not of {}. It is \
+                             left as it is",
+                            path.display(),
+                            file.volume,
+                            file.id,
+                            remote.name
+                        ),
+                    ));
+                }
+                Some(file.superblock)
+            }
+            Some(path) => {
+                return Err(Output::error(format_args!(
+                    "{shown} holds {SB_COPY} of an earlier run of this create, and the recovery \
+                     key file {} it wrote first is missing: its recovery slot would open under a \
+                     passphrase nobody holds. Nothing was done",
+                    path.display()
+                )))
+            }
+            None => None,
+        };
+        let superblock = match (sb_copy, &from_file) {
+            (Some(copy), _) => copy.to_vec(),
+            (None, Some(file)) => file.clone(),
+            (None, None) => {
+                return Err(Output::error("a retry with no file to go on from"));
+            }
+        };
+        let opened = Opening {
+            kdf: run.kdf,
+            lock: &self.create.key.lock,
+            holder: self.holder(),
+            volume: remote.id,
+            slot: None,
+            expect: None,
+        }
+        .unlock(unlocking, &superblock, say)
+        .map_err(|e| said(exit_of(e.exit_status()), e))?;
+        if from_file.is_some_and(|file| file != superblock) {
+            return Err(Output::error(format_args!(
+                "{shown}: {SB_COPY} and the recovery key file hold two superblocks: they are not \
+                 of one run of this create. Nothing was done"
+            )));
+        }
+        if opened.superblock.plain().size != self.create.size {
+            return Err(Output::error(format_args!(
+                "{shown}: the files an earlier run of this create left are of a volume of {} \
+                 bytes, not {}. Nothing was done",
+                opened.superblock.plain().size,
+                self.create.size
+            )));
+        }
+        Ok(Keyed {
+            superblock,
+            key: Arc::new(opened.key),
+        })
+    }
+
+    fn write_sb_copy(&self, superblock: &[u8]) -> Result<(), Output> {
+        skyzfs_keys::write_replacing(self.dir(), SB_COPY, superblock).map_err(|e| {
+            Output::error(format_args!(
+                "{}: {SB_COPY} could not be written: {e}",
+                self.dir().display()
+            ))
+        })
+    }
+
+    /// `sb/0` = S where there is none; the bytes there, S or a successor.
+    fn reserve(&self, run: &mut Run<'_>, keyed: &Keyed, made_dir: bool) -> Result<Vec<u8>, Output> {
+        match run
+            .storage
+            .reserve(self.remote, &keyed.superblock, &keyed.key)
+        {
+            Ok(there) => {
+                (run.reached)(CreateStep::Put);
+                Ok(there)
+            }
+            Err(e) => Err(self.not_placed(e, keyed, made_dir)),
+        }
+    }
+
+    /// A place refused: another create's name, and this create's files
+    /// removed (each read back first, and found this create's); or a
+    /// failure, and the files kept for the same command.
+    fn not_placed(&self, e: PlaceError, keyed: &Keyed, made_dir: bool) -> Output {
+        let shown = self.dir().display();
+        let remote = self.remote;
+        match e {
+            PlaceError::Taken(why) => {
+                let removed = if planted(Plant::LoserKeepsFiles) {
+                    String::new()
+                } else {
+                    self.remove_files(&keyed.superblock, made_dir)
+                };
+                Output::error(format_args!(
+                    "{shown}: not created: {remote}: {why}. This create's files were removed{removed}; \
+                     nothing was made in {shown}"
+                ))
+            }
+            PlaceError::Failed(why) => Output::error(format_args!(
+                "{shown}: not created: {remote}: {why}. The files this create wrote are kept: \
+                 the same command goes on from them"
+            )),
+        }
+    }
+
+    /// Remove `sb.copy`, the recovery key file and the generated
+    /// passphrase file, each only where it is this create's (S, or the
+    /// passphrase that opened S), and the directory where this run made
+    /// it and it is empty. What could not be removed, in words.
+    fn remove_files(&self, superblock: &[u8], made_dir: bool) -> String {
+        let mut kept = Vec::new();
+        let mut remove = |path: &Path| match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => kept.push(format!("{} ({e})", path.display())),
+        };
+        if std::fs::read(self.sb_copy()).is_ok_and(|bytes| bytes == superblock) {
+            remove(&self.sb_copy());
+        }
+        if let Some(path) = self.recovery() {
+            if RecoveryFile::read(path).is_ok_and(|(file, _)| file.superblock == superblock) {
+                remove(path);
+            }
+        }
+        if let Some(path) = self.generated() {
+            remove(path);
+        }
+        if made_dir {
+            let _ = std::fs::remove_dir(self.dir());
+        }
+        if kept.is_empty() {
+            String::new()
+        } else {
+            format!(" but {}", kept.join(", "))
+        }
+    }
+}
+
+/// The operator's slot of a new volume.
+const OPERATOR_SLOT: SlotPosition = match SlotPosition::new(0) {
+    Some(at) => at,
+    None => panic!("position 0"),
+};
+
+/// The recovery key's slot of a new volume.
+const RECOVERY_SLOT: SlotPosition = match SlotPosition::new(1) {
+    Some(at) => at,
+    None => panic!("position 1"),
+};
+
+/// Test hook `--cache-of-head` of an encrypted volume (the module's
+/// documentation).
+fn cache_of_head(
+    create: &Create,
+    remote: &Remote,
+    source: &Source,
+    id: [u8; 16],
+    boot: Option<[u8; 16]>,
+    run: &mut Run<'_>,
+) -> Output {
+    let shown = create.dir.display();
+    let mut steps = || -> Result<Output, Output> {
+        (run.not_dumpable)().map_err(|e| {
+            Output::error(format_args!(
+                "the process could not be made not dumpable: {e}"
+            ))
+        })?;
+        let bound = bound_of(create)?;
+        let beside = |name: &str| named(name, SB_COPY) || named(name, MARK_FILE);
+        check_dir(&create.dir, &beside)?;
+        let unlocking = skyzfs_keys::read(source).map_err(|e| said(exit_of(e.exit_status()), e))?;
+        let refused = |why: String| {
+            Output::error(format_args!(
+                "{shown}: not created: {remote}: {why}. Nothing was made in {shown}"
+            ))
+        };
+        let superblock = run
+            .storage
+            .superblock(remote)
+            .map_err(&refused)?
+            .ok_or_else(|| refused("it has no superblock: there is no base to take".into()))?;
+        let mut notes = String::new();
+        let mut say = |line: &str| notes.push_str(&format!("skyzfsd: {line}\n"));
+        let opened = Opening {
+            kdf: run.kdf,
+            lock: &create.key.lock,
+            holder: Holder {
+                command: "create --cache-of-head",
+                volume: &remote.name,
+            },
+            volume: remote.id,
+            slot: create.key.slot,
+            expect: None,
+        }
+        .unlock(unlocking, &superblock, &mut say)
+        .map_err(|e| said(exit_of(e.exit_status()), e))?;
+        let key = Arc::new(opened.key);
+        let (placed, mark) = run
+            .storage
+            .head(remote, create.size, &key)
+            .map_err(refused)?;
+        let Placed::Head(head) = placed else {
+            return Err(Output::error("--cache-of-head found no head"));
+        };
+        let encrypted = remote.clone().encrypted(pinned(&key)?);
+        let made = commands::in_directory(&create.dir, |dir| {
+            skyzfs_keys::write_replacing(&create.dir, SB_COPY, &superblock).map_err(|e| {
+                Output::error(format_args!("{shown}: {SB_COPY} could not be written: {e}"))
+            })?;
+            let made = commands::make(create, dir, id, Some(head), bound, &beside)?;
+            crate::remote::write(&create.dir, &encrypted).map_err(|e| {
+                Output::error(format_args!(
+                    "{shown}: the volume was made, but its place could not be written: {e}"
+                ))
+            })?;
+            DirFiles(create.dir.clone())
+                .write(&mark.encode())
+                .map_err(|e| {
+                    Output::error(format_args!(
+                        "{shown}: the volume was made, but {MARK_FILE} could not be written: {e}"
+                    ))
+                })?;
+            Ok::<_, Output>(made)
+        })?;
+        let in_storage = format!(
+            ", in object storage {remote} ({}), encrypted",
+            placed.said()
+        );
+        Ok(done(create, id, boot, made, in_storage, notes))
+    };
+    match steps() {
+        Ok(output) | Err(output) => output,
+    }
 }
 
 /// The plants of step f5 (the plan's §5.2), each caught by a named test
