@@ -11,10 +11,15 @@ name: skyzfs-sweep-rig
 # it (`objects`, `fsck`, `fsck --exact`, `rows`). The judge is
 # tests/kernel/sweep_check.py, with its table EXPECTED of controls.
 #
-# The course: srestart (S0): a restart's first forced sweep, with no
+# The courses: srestart (S0): a restart's first forced sweep, with no
 # write, after the quiet premise, must leave the store exact at rest
 # (`fsck --exact`: no extra and no missing key). Its answer is recorded
-# either way (the line s0_answer).
+# either way (the line s0_answer). splain (S1 and S2): t1 and t2
+# published, t1 retired, a forced sweep: t1's snap/ and
+# skyzfs/manifest/ keys are DELETEd and gone, t2's kept, the status's
+# deleted counts are the proxy's, and nothing a live ref reaches is
+# deleted (no DELETE of a ref's commit, fsck with nothing missing, node B
+# reads snap/t2 and head whole, imports them and checks every copy).
 #
 # Exit 1 is a verdict against the daemon (or a control that differs from
 # EXPECTED), exit 2 the rig's own error, a premise not met included.
@@ -30,7 +35,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       courses:
-        description: "courses, separated by spaces (srestart); empty: all"
+        description: "courses, separated by spaces (srestart splain); empty: all"
         default: ""
       daemon_ref:
         description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -42,6 +47,8 @@ on:
       - tests/kernel/cut-record.sh
       - tests/kernel/test_cut_record.sh
       - tests/kernel/put_count.py
+      - tests/kernel/publish_agent.py
+      - tests/kernel/nodeb_check.py
       - tests/kernel/cut_summary.py
       - tests/lib/**
       - bins/skyzfsd/**
@@ -156,7 +163,7 @@ jobs:
         env:
           COURSES: ${{ inputs.courses || '' }}
         run: |
-          read -r -a recs <<< "${COURSES:-srestart}"
+          read -r -a recs <<< "${COURSES:-srestart splain}"
           for r in "${recs[@]}"; do [[ $r =~ ^s[a-z]+$ ]] || { echo "::error::not a sweep course: $r"; exit 64; }; done
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \

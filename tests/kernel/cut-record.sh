@@ -110,7 +110,7 @@
 # publish_check.py (their CUT_CHECK).
 # The sweep rig's courses (skyzfs-sweep-rig.yml, M4.T0's sweep courses;
 # in sweep-record.sh, which says what they do) are made then too, by name
-# only: srestart, with sweep_check.py as their CUT_CHECK. They alone
+# only: srestart and splain, with sweep_check.py as their CUT_CHECK. They alone
 # serve with --sweep.
 # The agent rig's courses (skyzfs-agent-rig.yml, M2.T5 stage 1; in
 # agent-record.sh, which says what they do) are made then too, by name
@@ -263,7 +263,7 @@ CHYDB_NAMED="chydm chydl chydu"
 BUSY_NAMED="busy"
 # The sweep rig's courses (skyzfs-sweep-rig.yml; sweep-record.sh), by
 # name only: the only courses that serve with --sweep.
-SWEEP_NAMED="srestart"
+SWEEP_NAMED="srestart splain"
 KNOWN="$ALL $BUSY_NAMED"
 [ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $SWEEP_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CKEEP_NAMED $CHYD_NAMED $CHYDB_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
@@ -2898,6 +2898,7 @@ record() {
         pkillpub) SERVE_ARGS=(--kill-at-upload publish:1) ;;
         pkillret) SERVE_ARGS=(--kill-at-upload retire:1) ;;
         srestart) PRE_CREATE=sweep_proxy_start ;;
+        splain) PRE_CREATE=sw_pre_splain ;;
         pchannel) PRE_SERVE=ulease_other ;;
         aplain|adaemon|arare|arun|afail|aretain|rlater) SERVE_ARGS=("${AGENT_SERVE[@]}") ;;
         abound) SERVE_ARGS=("${AGENT_SERVE[@]}"); CREATE_ARGS=(--zero-fill) ;;

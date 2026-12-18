@@ -1363,8 +1363,8 @@ is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "
 # --sweep (docs/skyzfs-sweep-courses-plan.md §1: every existing course's
 # table was fixed on a daemon that never deletes).
 SWEEP=$KDIR/sweep-record.sh
-is "srestart is a sweep course by name, known where the daemon uploads" \
-    "$(grep -c '^SWEEP_NAMED="srestart"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
+is "srestart and splain are the sweep courses by name, known where the daemon uploads" \
+    "$(grep -c '^SWEEP_NAMED="srestart splain"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
 is "cut-record.sh sources sweep-record.sh" "$(grep -c '^\. "\$HERE/sweep-record.sh"$' "$SCRIPT")" 1
 # Every line of the rig's scripts that names --sweep, by file and the
 # function it is in.
@@ -1376,11 +1376,25 @@ sweep_users() {
             /--sweep([ )"]|$)/ && !/^ *#/ { print f ":" (fn == "" ? "top" : fn) }' "$f"
     done | sort -u | tr '\n' ' '
 }
-is "only the s* courses of sweep-record.sh put --sweep on a serve" "$(sweep_users)" "sweep-record.sh:rec_srestart() "
+is "only the s* courses of sweep-record.sh put --sweep on a serve" "$(sweep_users)" \
+    "sweep-record.sh:rec_srestart() sweep-record.sh:sw_pre_splain() "
 is "record() gives no course --sweep" \
     "$(sed -n '/^record() {$/,/^}$/p' "$SCRIPT" | grep -c -e '--sweep')" 0
 is "srestart: the proxy before the create, and nothing else from record()" \
     "$(grep -cx '        srestart) PRE_CREATE=sweep_proxy_start ;;' "$SCRIPT")" 1
+is "splain: its PRE_CREATE, and nothing else from record()" \
+    "$(grep -cx '        splain) PRE_CREATE=sw_pre_splain ;;' "$SCRIPT")" 1
+is "splain's PRE_CREATE: the proxy, then its one serve with --sweep and no sweep but the one asked" \
+    "$(sed -n '/^sw_pre_splain() {$/,/^}$/p' "$SWEEP" | sed '1d; $d; s/^ *//' | tr '\n' '|')" \
+    'sweep_proxy_start|SERVE_ARGS=(--sweep --sweep-first-s 86400)|'
+is "splain: load, t1 and t2 published, their rows, t1 retired, export, rest, the quiet wait, one forced sweep, the refs, the serve stopped, detached, the proxy stopped, the store at rest" \
+    "$(sed -n '/^rec_splain() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (create_pool|load 1|pflow t[12] t[12] --sync --limit-s 300|sw_snap_row t[12]|pask t1-retire retire t1 "\$\(pcommit t1\)"|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs [a-z-]+\.txt|sw_stop 1|timeout 60 "\$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_fsck fsck( --exact)?|sw_fsck fsck-exact --exact)' \
+        | sed 's/^ *//' | tr '\n' '|')" \
+    'create_pool|load 1|pflow t1 t1 --sync --limit-s 300|pflow t2 t2 --sync --limit-s 300|sw_snap_row t1|sw_snap_row t2|pask t1-retire retire t1 "$(pcommit t1)"|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs refs-after-sweep.txt|sw_stop 1|timeout 60 "$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_refs refs-rest.txt|sw_fsck fsck|sw_fsck fsck-exact --exact|'
+is "sw_sweep: the reader rows, the status, the listing before, the ask, the status until a sweep ended, the listing after" \
+    "$(sed -n '/^sw_sweep() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (nodeb [a-z]+( --prefix [^ ]+)? > "\$RDIR/[^"]*"|ustatus "[^"]*"|ask=\$\(sw_now\))|^        ustatus "[^"]*"' \
+        | sed 's/^ *//' | tr '\n' '|')" \
+    'nodeb rows --prefix skyzfs/reader/ > "$RDIR/sweep-$k-readers.txt"|ustatus "sweep-$k-before.txt"|nodeb objects > "$RDIR/sweep-$k-objects-before.tsv"|ask=$(sw_now)|ustatus "sweep-$k-status.txt"|nodeb objects > "$RDIR/sweep-$k-objects.tsv"|'
 bd=$(sed -n '/^begin_daemon() {$/,/^}$/p' "$SCRIPT")
 is "begin_daemon: the bucket, the course's PRE_CREATE, then the create with DAEMON_ENDPOINT where set" \
     "$(grep -oE '^        nodeb bucket|^        \[ -z "\$\{PRE_CREATE:-\}" \] \|\| "\$PRE_CREATE"$|--endpoint "\$\{DAEMON_ENDPOINT:-\$S3_ENDPOINT\}"|"\$SKYZFSD" create' <<< "$bd" | sed 's/^ *//' | tr '\n' '|')" \
