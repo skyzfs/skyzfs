@@ -19,6 +19,11 @@ pub(crate) enum Plant {
     /// P-D4 `slot-hint-ignored`: `--slot N` read and `Each` used. Caught
     /// by D-T2 (eight KDFs).
     SlotHintIgnored,
+    /// Not one of the plan's: the review of step f1 found that
+    /// `write_replacing` wrote into a leftover `name.new` as it was (its
+    /// owner, its mode, its other names). This puts that back. Caught by
+    /// the files' check (a leftover of mode 644 gives `sb.copy` mode 644).
+    NewFileReused,
 }
 
 #[cfg(test)]

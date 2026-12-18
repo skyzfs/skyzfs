@@ -284,6 +284,70 @@ pub(super) fn check_files_are_written_whole() -> Result<(), String> {
     Ok(())
 }
 
+/// A `name.new` left by an earlier write (the review of step f1) is not
+/// written into: `write_replacing` makes the file new, mode 0600, of
+/// this process's user, whatever the leftover's mode, its owner (as
+/// root, a leftover of uid 65534) or its other names (a hard link to a
+/// file of mode 644, which keeps its bytes).
+#[cfg(unix)]
+pub(super) fn check_a_leftover_new_file_is_not_reused() -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempdir()?;
+    let at = |name: &str| dir.path().join(name);
+    let new = at(&format!("sb.copy{NEW_SUFFIX}"));
+    let leftover = |mode: u32| -> Result<(), String> {
+        std::fs::write(&new, b"stale").map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| e.to_string())
+    };
+    let written = |case: &str| -> Result<(), String> {
+        write_replacing(dir.path(), "sb.copy", case.as_bytes())
+            .map_err(|e| format!("{case}: {e}"))?;
+        let got = std::fs::read(at("sb.copy")).map_err(|e| e.to_string())?;
+        ensure(got == case.as_bytes(), || {
+            format!("{case}: sb.copy holds {got:?}")
+        })?;
+        let mode = mode_of(&at("sb.copy"))?;
+        ensure(mode == 0o600, || {
+            format!("{case}: sb.copy has mode {mode:o}")
+        })?;
+        let owner = std::fs::metadata(at("sb.copy"))
+            .map_err(|e| e.to_string())?
+            .uid();
+        let user = crate::source::effective_user();
+        ensure(owner == user, || {
+            format!("{case}: sb.copy is owned by uid {owner}, not {user}")
+        })?;
+        ensure(!new.exists(), || format!("{case}: sb.copy.new left"))
+    };
+    leftover(0o644)?;
+    written("a leftover of mode 644")?;
+    leftover(0o400)?;
+    written("a leftover of mode 400")?;
+    let victim = at("victim");
+    std::fs::write(&victim, b"victim").map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())?;
+    std::fs::hard_link(&victim, &new).map_err(|e| e.to_string())?;
+    written("a leftover that is a hard link")?;
+    let kept = std::fs::read(&victim).map_err(|e| e.to_string())?;
+    ensure(kept == b"victim", || {
+        format!("a leftover that is a hard link: the file it names holds {kept:?}")
+    })?;
+    if crate::source::effective_user() == 0 {
+        leftover(0o644)?;
+        std::os::unix::fs::chown(&new, Some(65534), Some(65534)).map_err(|e| e.to_string())?;
+        written("a leftover of uid 65534")?;
+    }
+    Ok(())
+}
+
+/// Not built where the checks are not.
+#[cfg(not(unix))]
+pub(super) fn check_a_leftover_new_file_is_not_reused() -> Result<(), String> {
+    Ok(())
+}
+
 #[test]
 fn the_recovery_key_file_and_the_files_written_whole() {
     run_all(
@@ -293,6 +357,7 @@ fn the_recovery_key_file_and_the_files_written_whole() {
             ("written and read", check_the_file_is_written_and_read),
             ("malformed", check_a_malformed_file_is_refused),
             ("written whole", check_files_are_written_whole),
+            ("a leftover .new", check_a_leftover_new_file_is_not_reused),
         ],
     );
 }

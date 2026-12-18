@@ -45,6 +45,15 @@ skynbd-types = { workspace = true }
 skynbd-format = { workspace = true }
 skynbd-refs = { workspace = true }
 skynbd-store = { workspace = true, features = ["s3"] }
+# The passphrase sources, the node's KDF lock and the unlock of
+# `sb.copy` at serve's start, before memory is locked; `PR_SET_DUMPABLE`
+# (M4.5f, `docs/skyzfs-m4-encryption-daemon-plan.md` §1.4, §3: the edge
+# `skyzfsd -> skyzfs-keys`, step f2).
+skyzfs-keys = { workspace = true }
+# `Expectation`, `LineageKey`, `Kdf` and the suite and F in skyzfsd's own
+# types (`remote` v2): already in its closure through skynbd-format; the
+# plan's §3 table makes the edge direct.
+skyzfs-crypt = { workspace = true }
 # A volume's id is the hash of its name (the `remote` file).
 blake3 = { workspace = true }
 ulid = { workspace = true }

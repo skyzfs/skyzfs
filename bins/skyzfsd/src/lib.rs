@@ -51,5 +51,7 @@ pub mod refuse;
 pub mod remote;
 #[cfg(target_os = "linux")]
 pub mod serve;
+#[cfg(target_os = "linux")]
+pub mod start;
 pub mod timing;
 pub mod upload;

@@ -13,6 +13,9 @@
 //!                [--holder NAME] [--lease-ttl-s N] [--serve-without-upload]
 //!                [--read-ahead-kib N] [--stop-limit-s N] [--hydrate[=MIB]]
 //!                [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
+//!                [--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+//!                 | --recovery-key-file PATH] [--slot N]
+//!                [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
 //! skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
 //! skyzfsd demote --dir DIR [--bound BYTES] [--run-dir DIR] [--dry-run]
 //! skyzfsd status --dir DIR [--run-dir DIR]
@@ -173,6 +176,9 @@ pub const USAGE: &str = "usage:
                  [--sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
                  [--hydrate[=MIB]] [--kernel-has-async-delete]
                  [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
+                 [--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+                  | --recovery-key-file PATH] [--slot N]
+                 [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
                  (one queue is all this version serves)
   skyzfsd detach --dir DIR [--run-dir DIR] [--kernel-has-async-delete]
   skyzfsd rebase --dir DIR --discard-local --pool-exported[=agent] [--onto HEAD --yes]
@@ -444,6 +450,9 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
                 [--sweep] [--sweep-first-s N] [--sweep-floor-s N] [--sweep-limit-s N]
                 [--hydrate[=MIB]] [--kernel-has-async-delete]
                 [--metrics-listen IP:PORT | --metrics-socket[=PATH]]
+                [--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+                 | --recovery-key-file PATH] [--slot N]
+                [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
       Serve the volume until SIGTERM. When the device serves, one line
       is printed: ready /dev/ublkbN.
       If another instance holds the volume, serve tries again for 2 s
@@ -551,6 +560,36 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       any other end keeps it until its time runs out. status shows the
       upload. The three options are refused (status 1) for a volume
       with no file remote.
+      An encrypted volume (its file remote, version 2, names the
+      encryption and pins its key) is unlocked before memory is
+      locked: its passphrase is read from one source, never the
+      command line: --passphrase-file PATH (a regular file of the
+      daemon's user with no group or other permission, opened as
+      itself and not through a link), --passphrase-env NAME (weak: the
+      process's environment keeps it), --passphrase-stdin, or
+      --recovery-key-file PATH (the slot the file names); one trailing
+      newline is stripped, and an empty passphrase is refused (status
+      2). The volume's superblock, the file sb.copy in DIR, is opened
+      with it: each slot in turn, or the one --slot N (0 to 7) names,
+      under the node's KDF lock, the file kdf.lock in --kdf-lock-dir
+      DIR (/run/skyzfs unless given; made 0700 where missing, and
+      refused, status 2, where it or its file is a link, another
+      user's, or open to its group or others), for which a start waits
+      --kdf-lock-wait-s N (1 to 3600, 300 unless given) and then is
+      refused (status 2) naming who holds it; where the directory
+      cannot be made, the KDF runs without the lock, with a warning.
+      A passphrase that does not open it, a damaged superblock, or one
+      that is not the key remote pins, is refused with status 19 and
+      the same words for each. With no sb.copy, the superblock is read
+      from object storage (within 30 s) and written as sb.copy; where
+      storage does not answer or holds none, serve is refused (status
+      1), unless --serve-without-upload serves the volume with no
+      upload (a cache volume is refused all the same). The source and
+      --slot are refused (status 2) for a volume that is not
+      encrypted, and so is a file sb.copy beside such a volume's
+      remote. Every serve makes itself not dumpable (PR_SET_DUMPABLE
+      0) first: no core dump holds a key, and its /proc/PID files
+      belong to root.
       --sweep has the uploader sweep the volume's objects in object
       storage (M4.4): it deletes what no ref, pin, base pin, reader pin
       or publish under way keeps, at rest between two cuts, under the
@@ -887,7 +926,10 @@ and while it fetched the record is kept (run it again, or --abort);
 18 rebase --keep-local: not enough free space for the volume with
 every block present: before the keep began nothing was changed, and
 where the disk filled while it fetched the record is kept (make space
-and run it again, or --abort).
+and run it again, or --abort);
+19 the passphrase does not open this volume, or its header is damaged
+(serve of an encrypted volume): the same words for every cause, and
+nothing was locked or served.
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -963,6 +1005,12 @@ pub enum Exit {
     /// while the keep ran, its record is kept, for a run again once
     /// space is made, or `--abort`.
     NoSpace,
+    /// 19: the passphrase does not open this volume, or its header is
+    /// damaged: every failure of steps 3 to 5 of an unlock, with the same
+    /// words (M4.5f, `docs/skyzfs-m4-encryption-daemon-plan.md` §1.2, Q7).
+    /// Nothing was locked, and nothing asked of object storage but `sb/0`
+    /// where the volume has no `sb.copy`.
+    DoesNotOpen,
 }
 
 impl Exit {
@@ -985,6 +1033,7 @@ impl Exit {
             Exit::RebaseBegun => 13,
             Exit::OldBase => 17,
             Exit::NoSpace => 18,
+            Exit::DoesNotOpen => 19,
         }
     }
 
@@ -1183,8 +1232,29 @@ pub struct Serve {
     pub allow_unlocked_memory: bool,
     /// Take a volume directory on any file system. For tests.
     pub allow_any_filesystem: bool,
+    /// How an encrypted volume's key is unlocked (M4.5f): its passphrase
+    /// source, `--slot` and the node's KDF lock. Boxed: the command line
+    /// of the test-hooks build is large enough without it.
+    pub key: Box<KeyOptions>,
     /// The fault hooks.
     pub hooks: Hooks,
+}
+
+/// How an encrypted volume's key is unlocked (M4.5f,
+/// `docs/skyzfs-m4-encryption-daemon-plan.md` §1.1, §1.2): at most one
+/// passphrase source, never a value on the command line; `--slot N`; and
+/// where the node's KDF lock is and how long a start waits for it. Each
+/// but the source is taken only with a source.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyOptions {
+    /// `--passphrase-file PATH`, `--passphrase-env NAME`,
+    /// `--passphrase-stdin` or `--recovery-key-file PATH`.
+    pub source: Option<skyzfs_keys::Source>,
+    /// `--slot N` (0 to 7): the one slot tried.
+    pub slot: Option<skyzfs_crypt::SlotPosition>,
+    /// `--kdf-lock-dir DIR` (`/run/skyzfs` unless given) and
+    /// `--kdf-lock-wait-s N` (1 to 3600, 300 unless given).
+    pub lock: skyzfs_keys::LockConfig,
 }
 
 /// The fault hooks of `serve`: all off in a default build.
@@ -1932,6 +2002,13 @@ const SERVE: &[Opt] = &[
     flag_with_value("--hydrate"),
     opt("--metrics-listen", true, false),
     flag_with_value("--metrics-socket"),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
     opt("--fail-log-after", true, true),
@@ -2137,6 +2214,63 @@ fn kill_at_sweep(text: &str) -> Result<KillAtSweep, UsageError> {
     let phase = skynbd_engine::sweep::Phase::named(prefix).ok_or_else(bad)?;
     let n = n.parse::<u64>().ok().filter(|n| *n >= 1).ok_or_else(bad)?;
     Ok(KillAtSweep { phase, n })
+}
+
+/// The key's options ([`KeyOptions`]): at most one source; `--slot`,
+/// `--kdf-lock-dir` and `--kdf-lock-wait-s` only with one.
+fn key_options(given: &Given) -> Result<KeyOptions, UsageError> {
+    use skyzfs_keys::Source;
+    let mut sources = Vec::new();
+    if let Some(path) = given.get("--passphrase-file") {
+        sources.push(("--passphrase-file", Source::File(PathBuf::from(path))));
+    }
+    if let Some(name) = given.get("--passphrase-env") {
+        if name.is_empty() || name.contains('=') {
+            return Err(UsageError::Value(
+                "--passphrase-env".into(),
+                "the name of an environment variable",
+            ));
+        }
+        sources.push(("--passphrase-env", Source::Env(name.into())));
+    }
+    if given.flag("--passphrase-stdin") {
+        sources.push(("--passphrase-stdin", Source::Stdin));
+    }
+    if let Some(path) = given.get("--recovery-key-file") {
+        sources.push(("--recovery-key-file", Source::Recovery(PathBuf::from(path))));
+    }
+    if let [(one, _), (other, _), ..] = &sources[..] {
+        return Err(UsageError::Refused(format!(
+            "{one} and {other}: give one passphrase source"
+        )));
+    }
+    let source = sources.pop().map(|(_, source)| source);
+    if source.is_none() {
+        for name in ["--slot", "--kdf-lock-dir", "--kdf-lock-wait-s"] {
+            if given.get(name).is_some() {
+                return Err(UsageError::Value(
+                    name.into(),
+                    "only with a passphrase source (--passphrase-file, --passphrase-env, \
+                     --passphrase-stdin or --recovery-key-file)",
+                ));
+            }
+        }
+    }
+    let slot = match given.number("--slot")? {
+        None => None,
+        Some(n) => Some(
+            u8::try_from(n)
+                .ok()
+                .and_then(skyzfs_crypt::SlotPosition::new)
+                .ok_or(UsageError::Value("--slot".into(), "0 to 7"))?,
+        ),
+    };
+    let lock = skyzfs_keys::LockConfig::new(
+        given.get("--kdf-lock-dir").map(PathBuf::from),
+        given.number("--kdf-lock-wait-s")?,
+    )
+    .map_err(|_| UsageError::Value("--kdf-lock-wait-s".into(), "1 to 3600"))?;
+    Ok(KeyOptions { source, slot, lock })
 }
 
 /// A decimal number: digits only, no sign, no unit.
@@ -2732,6 +2866,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 metrics,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
+                key: Box::new(key_options(&given)?),
                 hooks: Hooks {
                     fail_log_after: given.number("--fail-log-after")?,
                     hold: given.get("--hold-one-request").map(hold).transpose()?,

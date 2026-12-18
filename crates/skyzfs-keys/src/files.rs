@@ -7,18 +7,26 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+use crate::plant::{planted, Plant};
+
 /// What a file written by [`write_replacing`] is written under before it
 /// is renamed: its name and this.
 pub const NEW_SUFFIX: &str = ".new";
 
-/// Write `bytes` as `dir/name`: whole into `dir/name.new` (made, or
-/// emptied, mode 0600, not through a link), synced, renamed over
+/// Write `bytes` as `dir/name`: whole into `dir/name.new`, made new
+/// (`O_EXCL`, mode 0600, not through a link), synced, renamed over
 /// `dir/name`, and `dir` synced. A crash leaves `dir/name` as it was or
 /// as it is now, never a part of either.
+///
+/// **A leftover `dir/name.new`** (a crash between its making and the
+/// rename) is never written into: a regular file there is removed and
+/// the file made new, so that its owner, its mode and any other name of
+/// it (a hard link) are not this write's (the review of step f1); a
+/// link, a directory or anything else there is refused and left.
 pub fn write_replacing(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let new = dir.join(format!("{name}{NEW_SUFFIX}"));
     {
-        let mut file = open(&new, false, 0o600)?;
+        let mut file = open_replacing(&new)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -42,6 +50,32 @@ pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
         _ => Path::new("."),
     };
     sync_dir(dir)
+}
+
+/// `new` made new to write ([`write_replacing`]): a regular file left
+/// there removed first, anything else refused.
+fn open_replacing(new: &Path) -> io::Result<File> {
+    if planted(Plant::NewFileReused) {
+        return open(new, false, 0o600);
+    }
+    match open(new, true, 0o600) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(new)?;
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{}: left by an earlier write and not a regular file (a link, a \
+                         directory): not removed",
+                        new.display()
+                    ),
+                ));
+            }
+            std::fs::remove_file(new)?;
+            open(new, true, 0o600)
+        }
+        opened => opened,
+    }
 }
 
 /// `path` opened to write: made new (`O_EXCL`) where `new`, else made
