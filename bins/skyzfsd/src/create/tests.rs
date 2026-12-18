@@ -3,7 +3,11 @@
 //! `a_generated_passphrase`, `no_encryption_is_today_s_create`); D-T12
 //! (`two_creates_race`, `a_retry_before_the_put`,
 //! `a_retry_after_the_put`, `a_retry_after_another_won`,
-//! `damaged_files_are_refused_and_left`); D-T14 (g)'s create half
+//! `damaged_files_are_refused_and_left`,
+//! `a_foreign_file_at_the_generated_path`,
+//! `a_generated_file_of_an_earlier_run`,
+//! `a_lost_race_removes_only_its_own_file`); a stale `sb.copy` named
+//! (`a_stale_sb_copy_names_its_volume`); D-T14 (g)'s create half
 //! (`a_foreign_mark_is_replaced`); D-T9's create half
 //! (`secrets_are_nowhere`); the encrypted `--cache-of-head`
 //! (`a_cache_of_an_encrypted_head`); and the plants P9, P24, P25, P35
@@ -476,6 +480,67 @@ fn mode_of(path: &Path) -> Option<u32> {
         .map(|m| m.permissions().mode() & 0o7777)
 }
 
+/// The parameters of the slot at `at` of `superblock`, which `pass`
+/// opens there, for the volume `name`.
+fn slot_params(superblock: &[u8], pass: &[u8], at: u8, name: &str) -> Result<SlotParams, String> {
+    let parsed = UnverifiedSuperblock::parse(superblock).map_err(|e| format!("S: {e}"))?;
+    let position = SlotPosition::new(at).ok_or("a position")?;
+    let (verified, _) = parsed
+        .unlock(
+            &Stub::default(),
+            &Passphrase::new(pass.to_vec()),
+            place_of(name).id,
+            SlotChoice::At(position),
+            None,
+        )
+        .map_err(|e| format!("does not open at {at}: {e}"))?;
+    verified.key_header().slots[usize::from(at)]
+        .as_ref()
+        .map(|slot| slot.params)
+        .ok_or_else(|| format!("no slot at {at}"))
+}
+
+/// A generated passphrase as `--generate-passphrase-file` writes it: 52
+/// base32 characters and a newline.
+fn generated_text() -> Result<Vec<u8>, String> {
+    let pass = skyzfs_keys::generate_passphrase().map_err(|e| e.to_string())?;
+    let mut text = pass.as_bytes().to_vec();
+    text.push(b'\n');
+    Ok(text)
+}
+
+/// The file `path` made with `bytes` and `mode`.
+fn file_with(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The create of [`NAME`] by `node` with `--generate-passphrase-file`
+/// at the node's path and the recovery key file.
+fn generating(node: &Node) -> Create {
+    let mut key = node.encrypted();
+    key.passphrase = Some(CreatePassphrase::Generate(node.generated()));
+    node.create_as(NAME, key)
+}
+
+/// Slot 0 of `sb/0` at `SlotParams::DEFAULT`, the operator's however
+/// the passphrase came, and the recovery slot at `GENERATED` (the plan's
+/// §1.6).
+fn slots_as_planned(node: &Node, bucket: &Bucket, pass: &[u8], what: &str) -> Result<(), String> {
+    let s = bucket.sb(NAME).ok_or(format!("{what}: no sb/0"))?;
+    let operator = slot_params(&s, pass, 0, NAME).map_err(|e| format!("{what}: {e}"))?;
+    ensure(operator == SlotParams::DEFAULT, || {
+        format!("{what}: slot 0 is made at {operator:?}, not SlotParams::DEFAULT")
+    })?;
+    let (_, recovery) = recovery_of(&node.recovery())?;
+    let recovery = slot_params(&s, &recovery, 1, NAME).map_err(|e| format!("{what}: {e}"))?;
+    ensure(recovery == SlotParams::GENERATED, || {
+        format!("{what}: slot 1 is made at {recovery:?}, not SlotParams::GENERATED")
+    })
+}
+
 /// What a finished encrypted create of [`NAME`] by `node` left, as
 /// D-T11 asks: `sb/0` an SSUP v3 that the operator's passphrase opens at
 /// 0, `sb.copy` equal to it, `remote` of version 2 pinning its key, and
@@ -619,9 +684,10 @@ fn an_encrypted_create() {
 }
 
 /// D-T11, `--generate-passphrase-file PATH`: a new file, mode 0400, of
-/// 52 base32 characters and a newline, whose passphrase opens slot 0;
-/// one there already (an earlier run of the same create, cut off after
-/// it wrote it) is read as the passphrase, never replaced.
+/// 52 base32 characters and a newline, whose passphrase opens slot 0,
+/// made at `SlotParams::DEFAULT` as any operator's slot; one there
+/// already (an earlier run of the same create, cut off after it wrote
+/// it) is read as the passphrase, never replaced.
 pub(super) fn check_a_generated_passphrase() -> Result<(), String> {
     let node = Node::new();
     let bucket = Bucket::default();
@@ -650,6 +716,22 @@ pub(super) fn check_a_generated_passphrase() -> Result<(), String> {
     )?;
     as_created(&node, &bucket, pass)?;
     recovery_as_created(&node, &bucket)?;
+    slots_as_planned(&node, &bucket, pass, "a generated passphrase")?;
+    // A first attempt that generates its file: slot 0 at DEFAULT too.
+    let node = Node::new();
+    let bucket = Bucket::default();
+    let ran = run(&generating(&node), &bucket);
+    ended(&ran, Exit::Done, "a generated passphrase, first attempt")?;
+    let bytes = std::fs::read(node.generated()).map_err(|e| e.to_string())?;
+    let pass = bytes
+        .get(..skyzfs_keys::GENERATED_LEN)
+        .ok_or("the generated file is short")?;
+    slots_as_planned(
+        &node,
+        &bucket,
+        pass,
+        "a generated passphrase, first attempt",
+    )?;
     Ok(())
 }
 
@@ -1054,6 +1136,284 @@ pub(super) fn check_damaged_files_are_refused_and_left() -> Result<(), String> {
 #[test]
 fn damaged_files_are_refused_and_left() {
     if let Err(why) = check_damaged_files_are_refused_and_left() {
+        panic!("{why}");
+    }
+}
+
+/// D-T12, a file at `--generate-passphrase-file`'s path on a first
+/// attempt that is not in the form this create writes (52 base32
+/// characters and a newline, a regular file of mode 0400): an operator's
+/// own passphrase, a generated one at another mode, without its newline,
+/// with a carriage return, in lower case or a character longer, or a
+/// link to a generated file. Each is refused (exit 2) before any slot is
+/// made or anything is asked of object storage, and left byte for byte
+/// with its mode.
+pub(super) fn check_a_foreign_file_at_the_generated_path() -> Result<(), String> {
+    let generated = generated_text()?;
+    let line = generated
+        .get(..skyzfs_keys::GENERATED_LEN)
+        .ok_or("a generated passphrase is short")?
+        .to_vec();
+    let with = |tail: &[u8]| {
+        let mut bytes = line.clone();
+        bytes.extend_from_slice(tail);
+        bytes
+    };
+    let cases: [(&str, Vec<u8>, u32); 7] = [
+        (
+            "an operator's own passphrase",
+            b"an operator's own passphrase\n".to_vec(),
+            0o400,
+        ),
+        (
+            "a generated passphrase at mode 0600",
+            generated.clone(),
+            0o600,
+        ),
+        (
+            "a generated passphrase at mode 0200",
+            generated.clone(),
+            0o200,
+        ),
+        ("no newline", line.clone(), 0o400),
+        ("a carriage return", with(b"\r\n"), 0o400),
+        ("53 characters", with(b"A\n"), 0o400),
+        ("lower case", generated.to_ascii_lowercase(), 0o400),
+    ];
+    let left = |node: &Node, ran: &Ran, what: &str| {
+        ensure(ran.calls.is_empty() && ran.kdf == 0, || {
+            format!(
+                "{what}: storage asked ({:?}) or the KDF run ({})",
+                ran.calls, ran.kdf
+            )
+        })?;
+        ensure(
+            node.sb_copy().is_none() && !node.recovery().exists(),
+            || format!("{what}: sb.copy or the recovery key file written"),
+        )
+    };
+    for (what, bytes, mode) in cases {
+        let what = format!("a first attempt with {what} at the generated path");
+        let node = Node::new();
+        let bucket = Bucket::default();
+        file_with(&node.generated(), &bytes, mode)?;
+        let ran = run(&generating(&node), &bucket);
+        ended(&ran, Exit::Usage, &what)?;
+        ensure(
+            std::fs::read(node.generated()).ok() == Some(bytes)
+                && mode_of_link(&node.generated()) == Some(mode),
+            || format!("{what}: the file was changed or removed"),
+        )?;
+        left(&node, &ran, &what)?;
+        ensure(bucket.sb(NAME).is_none(), || format!("{what}: sb/0 put"))?;
+    }
+    // A link to a file in the generated form: neither followed nor
+    // removed.
+    let what = "a first attempt with a link at the generated path";
+    let node = Node::new();
+    let bucket = Bucket::default();
+    let target = node.keep.path().join("target");
+    file_with(&target, &generated, 0o400)?;
+    std::os::unix::fs::symlink(&target, node.generated()).map_err(|e| e.to_string())?;
+    let ran = run(&generating(&node), &bucket);
+    ended(&ran, Exit::Usage, what)?;
+    ensure(
+        std::fs::read(&target).ok() == Some(generated.clone())
+            && std::fs::symlink_metadata(node.generated())
+                .is_ok_and(|m| m.file_type().is_symlink()),
+        || format!("{what}: the link or its target was changed"),
+    )?;
+    left(&node, &ran, what)?;
+    Ok(())
+}
+
+/// The mode of `path` itself, a link not followed.
+fn mode_of_link(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o7777)
+}
+
+#[test]
+fn a_foreign_file_at_the_generated_path() {
+    if let Err(why) = check_a_foreign_file_at_the_generated_path() {
+        panic!("{why}");
+    }
+}
+
+/// D-T12, a generated passphrase file an earlier run wrote, in the form
+/// this create writes: before anything else (that run cut off right
+/// after it), and with the files of a run cut off after `sb.copy`. The
+/// same command takes it as its passphrase, leaves it as it was, and
+/// makes the volume; slot 0 is at `SlotParams::DEFAULT`.
+pub(super) fn check_a_generated_file_of_an_earlier_run() -> Result<(), String> {
+    let what = "a generated file written before a cut";
+    let node = Node::new();
+    let bucket = Bucket::default();
+    let generated = generated_text()?;
+    file_with(&node.generated(), &generated, 0o400)?;
+    let ran = run(&generating(&node), &bucket);
+    ended(&ran, Exit::Done, what)?;
+    ensure(
+        std::fs::read(node.generated()).ok() == Some(generated.clone())
+            && mode_of(&node.generated()) == Some(0o400),
+        || format!("{what}: the file was changed"),
+    )?;
+    let pass = &generated[..skyzfs_keys::GENERATED_LEN];
+    as_created(&node, &bucket, pass).map_err(|e| format!("{what}: {e}"))?;
+    recovery_as_created(&node, &bucket)?;
+    slots_as_planned(&node, &bucket, pass, what)?;
+    let what = "a generated file of a run cut off after sbcopy";
+    let node = Node::new();
+    let bucket = Bucket::default();
+    cut_off(&generating(&node), &bucket, CreateStep::SbCopy)?;
+    let generated = std::fs::read(node.generated()).map_err(|e| format!("{what}: {e}"))?;
+    let ran = run(&generating(&node), &bucket);
+    ended(&ran, Exit::Done, what)?;
+    ensure(
+        std::fs::read(node.generated()).ok() == Some(generated.clone()),
+        || format!("{what}: the file was changed"),
+    )?;
+    let pass = generated
+        .get(..skyzfs_keys::GENERATED_LEN)
+        .ok_or("the generated file is short")?;
+    as_created(&node, &bucket, pass).map_err(|e| format!("{what}: {e}"))?;
+    slots_as_planned(&node, &bucket, pass, what)?;
+    Ok(())
+}
+
+#[test]
+fn a_generated_file_of_an_earlier_run() {
+    if let Err(why) = check_a_generated_file_of_an_earlier_run() {
+        panic!("{why}");
+    }
+}
+
+/// D-T12, a lost race with `--generate-passphrase-file`: the generated
+/// passphrase file is removed with the loser's other files only where
+/// this run wrote it. A file an earlier run wrote (found before the run,
+/// or left by a run cut off after `sb.copy` and retried after another
+/// won) is kept byte for byte, and the refusal names it; `sb.copy` and
+/// the recovery key file are removed as ever.
+pub(super) fn check_a_lost_race_removes_only_its_own_file() -> Result<(), String> {
+    // The loser runs `prepare`, then its create with another create of
+    // the name run before its put.
+    let lose =
+        |prepare: &dyn Fn(&Node, &Bucket) -> Result<(), String>| -> Result<(Node, Ran), String> {
+            let bucket = Bucket::default();
+            let node = Node::new();
+            prepare(&node, &bucket)?;
+            let winner = Rc::new(Node::new());
+            let other = Rc::clone(&winner);
+            let other_bucket = bucket.clone();
+            let mut mem = Mem::new(&bucket);
+            mem.before = Some((
+                Call::Reserve,
+                Box::new(move || {
+                    let _ = run(&other.create(), &other_bucket);
+                }),
+            ));
+            let ran = run_with(&generating(&node), &mut mem, None);
+            ensure(
+                bucket.sb(NAME).is_some_and(|s| winner.sb_copy() == Some(s)),
+                || "the other create did not win".into(),
+            )?;
+            Ok((node, ran))
+        };
+    let files_removed = |node: &Node, what: &str| {
+        ensure(
+            node.sb_copy().is_none() && !node.recovery().exists(),
+            || format!("{what}: the loser's sb.copy or recovery key file left"),
+        )
+    };
+    // This run wrote it: removed.
+    let what = "a lost race, the file this run wrote";
+    let (node, ran) = lose(&|_, _| Ok(()))?;
+    ended(&ran, Exit::Error, what)?;
+    files_removed(&node, what)?;
+    ensure(std::fs::symlink_metadata(node.generated()).is_err(), || {
+        format!("{what}: the generated passphrase file left")
+    })?;
+    // An earlier run wrote it: kept.
+    let kept = |node: &Node, ran: &Ran, bytes: &[u8], what: &str| {
+        let out = ended(ran, Exit::Error, what)?;
+        files_removed(node, what)?;
+        ensure(
+            std::fs::read(node.generated()).ok().as_deref() == Some(bytes),
+            || format!("{what}: a generated passphrase file this run did not write was removed"),
+        )?;
+        ensure(
+            out.err.contains(&node.generated().display().to_string()),
+            || {
+                format!(
+                    "{what}: the refusal does not name the file it kept: {:?}",
+                    out.err
+                )
+            },
+        )
+    };
+    let what = "a lost race, a file found before the run";
+    let generated = generated_text()?;
+    let (node, ran) = lose(&|node, _| file_with(&node.generated(), &generated, 0o400))?;
+    kept(&node, &ran, &generated, what)?;
+    // A run cut off after sb.copy, retried after another won.
+    let what = "retried after another won, the file of the run cut off";
+    let node = Node::new();
+    let bucket = Bucket::default();
+    cut_off(&generating(&node), &bucket, CreateStep::SbCopy)?;
+    let bytes = std::fs::read(node.generated()).map_err(|e| format!("{what}: {e}"))?;
+    ended(
+        &run(&Node::new().create(), &bucket),
+        Exit::Done,
+        "the winner",
+    )?;
+    let ran = run(&generating(&node), &bucket);
+    kept(&node, &ran, &bytes, what)?;
+    Ok(())
+}
+
+#[test]
+fn a_lost_race_removes_only_its_own_file() {
+    if let Err(why) = check_a_lost_race_removes_only_its_own_file() {
+        panic!("{why}");
+    }
+}
+
+/// An `sb.copy` of another volume left in the directory: refused (exit
+/// 19), left, and the refusal names the volume it is of.
+pub(super) fn check_a_stale_sb_copy_names_its_volume() -> Result<(), String> {
+    let node = Node::new();
+    let bucket = Bucket::default();
+    let alone = || {
+        let mut key = node.encrypted();
+        key.recovery = None;
+        key.no_recovery_key = true;
+        key
+    };
+    cut_off(
+        &node.create_as("another", alone()),
+        &bucket,
+        CreateStep::SbCopy,
+    )?;
+    let left = node.sb_copy();
+    let ran = run(&node.create_as(NAME, alone()), &bucket);
+    let out = ended(&ran, Exit::DoesNotOpen, "a stale sb.copy")?;
+    ensure(node.sb_copy() == left, || {
+        "a stale sb.copy was not left".into()
+    })?;
+    let id = place_of("another").id.to_string();
+    ensure(out.err.contains(&id), || {
+        format!(
+            "a stale sb.copy: the refusal does not name {id}: {:?}",
+            out.err
+        )
+    })
+}
+
+#[test]
+fn a_stale_sb_copy_names_its_volume() {
+    if let Err(why) = check_a_stale_sb_copy_names_its_volume() {
         panic!("{why}");
     }
 }
