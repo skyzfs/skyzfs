@@ -49,6 +49,7 @@ use crate::plant::{planted, Plant};
 pub mod index;
 pub mod keys;
 pub mod maintenance;
+pub mod manifests;
 mod plant;
 pub mod prepared;
 pub mod sweep;
@@ -58,6 +59,7 @@ pub use maintenance::{
     commit_extents, fsck, fsck_with, has_history, rebuild_refs, recover_head, recover_head_with,
     FsckReport, GcReport, RebuildReport,
 };
+pub use manifests::{snapshot_manifest_bytes, zfs_manifest_bytes};
 
 /// `LeaseLost` (design D-M3) is the same I2 self-fence as a lost head
 /// CAS — drop the overlay, `NBD_ESHUTDOWN` — whether the head moved

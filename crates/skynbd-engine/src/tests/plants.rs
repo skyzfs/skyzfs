@@ -1,4 +1,4 @@
-//! The plants of steps e2 to e4 (the engine plan's §5.2): each set in turn, and
+//! The plants of steps e2 to e5 (the engine plan's §5.2): each set in turn, and
 //! the check the plan names must fail under it, with the failure named
 //! here. The same checks pass with no plant set (their own tests), so
 //! each failure here is the plant's.
@@ -7,11 +7,17 @@ use super::clones::{
     check_a_clone_reads_its_bases_segments_in_the_bases_namespace,
     check_a_clones_superblock_and_base_are_its_own,
 };
+use super::emap_cas::{check_no_cas_on_an_encrypted_volume, check_no_emap_on_an_encrypted_volume};
 use super::encrypted::{
     check_a_chain_is_one_lineage_all_plain_or_all_encrypted,
     check_an_encrypted_create_takes_the_superblock_there,
     check_an_encrypted_open_reads_nothing_before_the_mac, check_the_expectation_is_the_configs,
 };
+use super::manifests::{
+    check_every_manifest_an_encrypted_engine_writes_is_sealed,
+    check_the_old_gc_is_refused_on_an_encrypted_engine,
+};
+use super::rebuild::check_rebuild_and_recover_refuse_an_encrypted_volume;
 use super::refusals::check_the_plain_only_functions_check_the_refs_store;
 use super::segments::{
     check_a_frame_is_fetched_once_per_read, check_encrypted_reads_equal_the_model,
@@ -203,5 +209,63 @@ fn pe10_clone_sb_copied_is_caught_by_e_t16() {
         Plant::CloneSbCopied,
         check_a_clones_superblock_and_base_are_its_own,
         "the clone's sb/0 under the clone's id: Crypt(Auth(Superblock))",
+    );
+}
+
+/// P12 `rebuild-allowed`, caught by E-T19: `rebuild_refs` with no key
+/// goes on past an encrypted volume's superblock, adopts a head by
+/// listing its plaintext commits and writes it into an SREF v1, the
+/// stray writer the formats plan's §3.3 names.
+#[test]
+fn p12_rebuild_allowed_is_caught_by_e_t19() {
+    caught(
+        Plant::RebuildAllowed,
+        check_rebuild_and_recover_refuse_an_encrypted_volume,
+        "RebuildRefs with no refs object: Ok(RebuildReport { head_rebuilt: true",
+    );
+}
+
+/// P13 `emap-taken` (the encrypted half), caught by E-T17: a sealed open
+/// with `use_emap` asks for the emap planted at its head.
+#[test]
+fn p13_emap_taken_is_caught_by_e_t17() {
+    caught(
+        Plant::EmapTaken,
+        check_no_emap_on_an_encrypted_volume,
+        "a sealed open with use_emap true asked for an emap: [\"GET skynbd/v1/",
+    );
+}
+
+/// P14 `cas-allowed`, caught by E-T18: an encrypted volume's read GETs a
+/// CAS piece and gives its bytes.
+#[test]
+fn p14_cas_allowed_is_caught_by_e_t18() {
+    caught(
+        Plant::CasAllowed,
+        check_no_cas_on_an_encrypted_volume,
+        "a CAS leaf's read on an encrypted volume: Ok(8192 bytes); requests of obj/ [\"GET skynbd/v1/",
+    );
+}
+
+/// P-E11 `manifest-plain`, caught by E-T20: `snapshot_alias` writes an
+/// SSNP v1 on an encrypted engine.
+#[test]
+fn pe11_manifest_plain_is_caught_by_e_t20() {
+    caught(
+        Plant::ManifestPlain,
+        check_every_manifest_an_encrypted_engine_writes_is_sealed,
+        "snapshot_alias's manifest: PlainWhereSealed",
+    );
+}
+
+/// P-E12 `old-gc-allowed`, caught by E-T21: `Engine::gc` runs on an
+/// encrypted engine; it meets the snapshot's sealed manifest, which it
+/// would have skipped and so deleted before e5.
+#[test]
+fn pe12_old_gc_allowed_is_caught_by_e_t21() {
+    caught(
+        Plant::OldGcAllowed,
+        check_the_old_gc_is_refused_on_an_encrypted_engine,
+        "Engine::gc on an encrypted engine: Err(Format(SealedWherePlain",
     );
 }
