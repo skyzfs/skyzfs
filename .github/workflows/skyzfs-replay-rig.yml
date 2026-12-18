@@ -100,6 +100,7 @@ on:
       - crates/skyzfs-local/**
       - crates/skyzfs-fetch/**
       - crates/skyzfs-control/**
+      - crates/skyzfs-keys/**
       - crates/skyzfs-ublk/**
       - crates/skyzfs-ublk-sys/**
       - bins/skyzfsd/**

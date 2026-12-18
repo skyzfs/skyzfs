@@ -52,6 +52,9 @@ UPLOAD_PATHS = (
     'crates/skynbd-format/',
     # The sealed formats' crypto (M4.5d): skynbd-format depends on it.
     'crates/skyzfs-crypt/',
+    # The passphrase sources, the KDF lock and the unlock (M4.5f): the
+    # daemon, node B and the agent depend on it.
+    'crates/skyzfs-keys/',
     'crates/skynbd-tree/',
     'crates/skynbd-types/',
     'Cargo.toml',
