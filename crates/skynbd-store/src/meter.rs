@@ -43,6 +43,26 @@
 //! [`Meter::new`], since this crate knows no key scheme (the daemon gives
 //! `skynbd_engine::keys::kind_of`, which reads the engine's keys and the
 //! refs object's).
+//!
+//! **Crypto bytes** (M4.5e6, the engine plan's §1.10): on an encrypted
+//! volume `put_bytes` counts stored bytes, ciphertext and tags. The bytes
+//! that encryption adds within them (a segment's tags, a sealed object's
+//! salt and tag) are counted beside them in [`Figures::put_bytes_crypto`],
+//! by a function of the key and the stored length that the caller gives
+//! ([`Meter::with_crypto`]; `skynbd_engine::keys::crypto_bytes` for a
+//! volume's expectation): this crate cannot tell them from a key and a
+//! length alone. A meter made by [`Meter::new`] counts 0. They are inside
+//! `put_bytes`, not a bucket of the partition.
+//!
+//! **A segment's 412 is a resend.** An encrypted volume's segments are
+//! PUT with `IfNoneMatch`. A segment is written once by its id, so a
+//! `put_if` of a [`KeyKind::Segment`] refused `PreconditionFailed` met an
+//! earlier attempt's bytes (its reply lost; or a reused id, which fails
+//! the cut): it lost no race to another writer. Its bytes stay with its
+//! key's attempts, as a `put` made again does, and the close charges them
+//! as it charges any key's (every attempt but the last `lost_resent`, the
+//! last to the outcome). A `put_if` of any other kind that is refused
+//! (the refs object's, which other writers swap) is a lost race.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -106,6 +126,10 @@ pub const KINDS: usize = 5;
 
 /// Tells a key's kind by its name.
 pub type Classify = fn(&str) -> KeyKind;
+
+/// Tells the bytes encryption added to a PUT, by its key and the length
+/// stored ([module docs](self)): the tags, salts and envelopes within it.
+pub type CryptoBytes = Arc<dyn Fn(&str, u64) -> u64 + Send + Sync>;
 
 /// Whose PUTs a [`MeteredStore`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +227,10 @@ pub struct Figures {
     pub last_cut: u64,
     /// That cut's committed bytes, by kind.
     pub last_cut_bytes: [u64; KINDS],
+    /// The bytes encryption added within `put_bytes` (the tags, salts and
+    /// envelopes), every view, offered as `put_bytes` is: 0 on a plain
+    /// volume, and outside the partition ([module docs](self)).
+    pub put_bytes_crypto: u64,
     /// The bytes of the open ledger: PUT for the attempt under way, and
     /// not charged yet.
     pub in_flight: u64,
@@ -271,17 +299,34 @@ struct State {
 }
 
 /// The counters of one serve, shared by its views ([module docs](self)).
-#[derive(Debug)]
 pub struct Meter {
     classify: Classify,
+    crypto: Option<CryptoBytes>,
     state: Mutex<State>,
 }
 
+impl std::fmt::Debug for Meter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meter")
+            .field("crypto", &self.crypto.is_some())
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Meter {
-    /// A meter that tells a key's kind with `classify`.
+    /// A meter that tells a key's kind with `classify`, and counts no
+    /// crypto bytes (a plain volume's).
     pub fn new(classify: Classify) -> Arc<Self> {
+        Self::with_crypto(classify, None)
+    }
+
+    /// A meter that tells a key's kind with `classify` and the crypto
+    /// bytes of each PUT with `crypto`, where given ([module docs](self)).
+    pub fn with_crypto(classify: Classify, crypto: Option<CryptoBytes>) -> Arc<Self> {
         Arc::new(Self {
             classify,
+            crypto,
             state: Mutex::new(State::default()),
         })
     }

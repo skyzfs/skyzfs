@@ -1,4 +1,4 @@
-//! The plants of steps e2 to e5 (the engine plan's §5.2): each set in turn, and
+//! The plants of steps e2 to e6 (the engine plan's §5.2): each set in turn, and
 //! the check the plan names must fail under it, with the failure named
 //! here. The same checks pass with no plant set (their own tests), so
 //! each failure here is the plant's.
@@ -17,6 +17,7 @@ use super::manifests::{
     check_every_manifest_an_encrypted_engine_writes_is_sealed,
     check_the_old_gc_is_refused_on_an_encrypted_engine,
 };
+use super::meter::check_the_meter_counts_crypto_bytes;
 use super::rebuild::check_rebuild_and_recover_refuse_an_encrypted_volume;
 use super::refusals::check_the_plain_only_functions_check_the_refs_store;
 use super::segments::{
@@ -269,5 +270,29 @@ fn pe12_old_gc_allowed_is_caught_by_e_t21() {
         Plant::OldGcAllowed,
         check_the_old_gc_is_refused_on_an_encrypted_engine,
         "Engine::gc on an encrypted engine: Err(Format(SealedWherePlain",
+    );
+}
+
+/// P-E13 `crypto-by-kind-off`, caught by E-T22 at a plain volume: the
+/// engine's crypto function, given a plain volume's expectation, counts
+/// its bytes as an encrypted volume's.
+#[test]
+fn pe13_crypto_by_kind_off_is_caught_by_e_t22_on_a_plain_volume() {
+    caught(
+        Plant::CryptoByKindOff,
+        check_the_meter_counts_crypto_bytes,
+        "a plain volume: put_bytes_crypto 96, want 0",
+    );
+}
+
+/// P-E13 `crypto-by-kind-off`, caught by E-T22 at an SSNP: the function
+/// counts an `SZMN`'s 56 for a SkyNBD snapshot manifest, and the
+/// encrypted volume's meter is off by 8 for each of its three.
+#[test]
+fn pe13_crypto_by_kind_off_is_caught_by_e_t22_at_an_ssnp() {
+    caught(
+        Plant::CryptoByKindOff,
+        check_the_meter_counts_crypto_bytes,
+        "an SSNP: 56 crypto bytes, want 48",
     );
 }

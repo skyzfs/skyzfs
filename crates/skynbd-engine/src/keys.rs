@@ -1,7 +1,10 @@
 //! S3 key scheme (design §5.1). All keys live under `skynbd/v1/{vol}/`.
 
-use skynbd_store::KeyKind;
+use skynbd_store::{CryptoBytes, KeyKind};
 use skynbd_types::{NodeHash, SegmentId, VolumeId};
+use skyzfs_crypt::FrameSize;
+
+use crate::Encryption;
 
 pub const PREFIX: &str = "skynbd/v1";
 
@@ -94,6 +97,24 @@ pub fn kind_of(key: &str) -> KeyKind {
     } else {
         KeyKind::Other
     }
+}
+
+/// The bytes encryption adds to a PUT of `stored` bytes at `key` of an
+/// encrypted volume of frame size `frame` (the engine plan's §1.10, the
+/// note's §6). Not built yet: 0.
+pub fn sealed_crypto_bytes(frame: FrameSize, key: &str, stored: u64) -> u64 {
+    let _ = (frame, key, stored);
+    0
+}
+
+/// The function a meter of a volume of `enc` counts its crypto bytes
+/// with (`skynbd_store::Meter::with_crypto`). Not built yet: none.
+pub fn crypto_bytes(enc: &Encryption) -> Option<CryptoBytes> {
+    let _ = (
+        enc,
+        crate::plant::planted(crate::plant::Plant::CryptoByKindOff),
+    );
+    None
 }
 
 #[cfg(test)]
