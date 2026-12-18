@@ -1,5 +1,3 @@
-//! NOT BUILT: the pages are not mapped yet; every secret is on the heap.
-//!
 //! The secret page (M4.5f1; `docs/skyzfs-m4-encryption-daemon-plan.md`
 //! §1.5, Q2 = (a)): bytes kept where a core dump leaves them out.
 //!
@@ -21,6 +19,8 @@
 //! A mapping costs a page or more per secret; a process holds a few (a
 //! volume key, a passphrase while it is read and used).
 
+#![allow(unsafe_code)]
+
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Bytes of a fixed capacity, kept on a page left out of a core dump
@@ -36,6 +36,9 @@ pub struct Secret {
 
 /// Where a secret's bytes are.
 enum Store {
+    /// Pages of their own, marked `MADV_DONTDUMP`.
+    #[cfg(target_os = "linux")]
+    Pages(pages::Pages),
     /// The heap: on other systems, or where no page could be had.
     Heap(Zeroizing<Box<[u8]>>),
 }
@@ -44,12 +47,16 @@ impl Store {
     /// The whole store: at least the secret's capacity, zeroed when made.
     fn whole(&self) -> &[u8] {
         match self {
+            #[cfg(target_os = "linux")]
+            Store::Pages(p) => p.bytes(),
             Store::Heap(b) => b,
         }
     }
 
     fn whole_mut(&mut self) -> &mut [u8] {
         match self {
+            #[cfg(target_os = "linux")]
+            Store::Pages(p) => p.bytes_mut(),
             Store::Heap(b) => b,
         }
     }
@@ -59,6 +66,14 @@ impl Secret {
     /// An empty secret that can hold `cap` bytes, on a page of its own
     /// where the system has one.
     pub fn with_capacity(cap: usize) -> Secret {
+        #[cfg(target_os = "linux")]
+        if let Some(p) = pages::Pages::map(cap) {
+            return Secret {
+                store: Store::Pages(p),
+                cap,
+                len: 0,
+            };
+        }
         Secret {
             store: Store::Heap(Zeroizing::new(vec![0u8; cap].into_boxed_slice())),
             cap,
@@ -135,6 +150,8 @@ impl Secret {
     /// where the mapping and the advice were had; never elsewhere.
     pub fn dont_dump(&self) -> bool {
         match &self.store {
+            #[cfg(target_os = "linux")]
+            Store::Pages(p) => p.marked(),
             Store::Heap(_) => false,
         }
     }
@@ -160,5 +177,90 @@ impl ZeroizeOnDrop for Secret {}
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Secret(..)")
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod pages {
+    use std::ptr::NonNull;
+
+    use rustix::mm::{madvise, mmap_anonymous, munmap, Advice, MapFlags, ProtFlags};
+    use zeroize::Zeroize;
+
+    /// An anonymous private mapping of whole pages, readable and
+    /// writable, that this value alone reaches; unmapped on drop.
+    pub(super) struct Pages {
+        at: NonNull<u8>,
+        len: usize,
+        marked: bool,
+    }
+
+    // SAFETY: the mapping belongs to this value alone, as a `Box<[u8]>`'s
+    // memory belongs to it: nothing else holds its address, and it is
+    // reached only through `&self` (read) and `&mut self` (write), so the
+    // borrow rules order every access across threads.
+    unsafe impl Send for Pages {}
+    // SAFETY: as above; `&Pages` gives only shared reads of plain bytes.
+    unsafe impl Sync for Pages {}
+
+    impl Pages {
+        /// Pages for `cap` bytes (at least one page), marked
+        /// `MADV_DONTDUMP`; `None` where the mapping cannot be had.
+        pub(super) fn map(cap: usize) -> Option<Pages> {
+            let len = cap
+                .max(1)
+                .checked_next_multiple_of(rustix::param::page_size())?;
+            // SAFETY: a new anonymous private mapping with no address
+            // asked for: the kernel places it where nothing of this
+            // process is mapped, so it aliases no memory Rust knows of.
+            // Its pages are zero-filled, so every byte is initialised.
+            let at = unsafe {
+                mmap_anonymous(
+                    std::ptr::null_mut(),
+                    len,
+                    ProtFlags::READ | ProtFlags::WRITE,
+                    MapFlags::PRIVATE,
+                )
+            }
+            .ok()?;
+            let at = NonNull::new(at.cast::<u8>())?;
+            // SAFETY: the advice is given on the whole of the mapping just
+            // made, which nothing else reaches; MADV_DONTDUMP changes what
+            // a core dump holds and nothing of the memory's content.
+            let marked = unsafe { madvise(at.as_ptr().cast(), len, Advice::LinuxDontDump) }.is_ok();
+            Some(Pages { at, len, marked })
+        }
+
+        /// Whether `MADV_DONTDUMP` was taken.
+        pub(super) fn marked(&self) -> bool {
+            self.marked
+        }
+
+        pub(super) fn bytes(&self) -> &[u8] {
+            // SAFETY: `at` is the start of a live mapping of `len` bytes,
+            // readable and initialised (zero-filled when made, written
+            // only through `bytes_mut`), unmapped only by `drop`; the
+            // shared borrow of `self` keeps any `&mut` away for the
+            // slice's life.
+            unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.len) }
+        }
+
+        pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: as in `bytes`, and the mapping is writable; the
+            // exclusive borrow of `self` makes this the only reference to
+            // it for the slice's life.
+            unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr(), self.len) }
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            self.bytes_mut().zeroize();
+            // SAFETY: the mapping made in `map`, of `len` bytes, unmapped
+            // once: this value is its only owner, and no reference to its
+            // bytes outlives the value. An error leaves it mapped (and
+            // cleared), which is a leak and not unsound.
+            let _ = unsafe { munmap(self.at.as_ptr().cast(), self.len) };
+        }
     }
 }

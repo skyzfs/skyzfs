@@ -47,8 +47,22 @@
 //! `hmac::Key`) are not, as the note's §3.2 says: their copies lie in
 //! freed memory until it is reused, bounded by the daemon's dump settings
 //! and locked memory (§4.1).
+//!
+//! Since M4.5f1 the volume key and a passphrase are kept on a [`Secret`]:
+//! on Linux pages of their own marked `MADV_DONTDUMP`, left out of a core
+//! dump even where `fs.suid_dumpable` 2 still makes one of a process that
+//! is not dumpable (the daemon plan's §1.5, Q2 = (a)); elsewhere the heap.
+//!
+//! # `unsafe`
+//!
+//! The crate denies `unsafe` code but in one module, `secret`, its only
+//! `unsafe`: the mapping, the advice and the unmapping of a secret's
+//! pages, through `rustix`, each block with why it is sound (the daemon
+//! plan's Q2 = (a); `Cargo.toml` says so beside the dependency). Until
+//! M4.5f1 the crate forbade it.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
 mod error;

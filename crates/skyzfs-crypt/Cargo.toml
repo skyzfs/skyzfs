@@ -14,5 +14,13 @@ subtle = { workspace = true }
 getrandom = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The secret page (M4.5f1, `docs/skyzfs-m4-encryption-daemon-plan.md`
+# §1.5, Q2 = (a)): an anonymous mapping per secret, marked MADV_DONTDUMP,
+# and the page size. Its `mmap`, `madvise` and `munmap` are the crate's
+# only `unsafe`, in the module `secret` alone; the crate denies `unsafe`
+# everywhere else. Already in the lock through skyzfs-mapped and others.
+rustix = { version = "1", features = ["mm", "param"] }
+
 [dev-dependencies]
 proptest = { workspace = true }

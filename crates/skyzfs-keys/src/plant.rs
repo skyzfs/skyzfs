@@ -8,6 +8,7 @@
 pub(crate) enum Plant {
     /// P37 `kdf-lock-open`: the lock file made 0644, opened without
     /// `O_NOFOLLOW`, and its mode not checked. Caught by D-T3.
+    #[cfg_attr(not(unix), allow(dead_code))]
     KdfLockOpen,
     /// P-D1 `passphrase-vec-grows`: a source read with `read_to_end` into
     /// a growing `Vec`. Caught by D-T1 (the capacity changed).

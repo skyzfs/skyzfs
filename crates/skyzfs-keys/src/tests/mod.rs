@@ -6,6 +6,11 @@
 //! Each property a plant must break is a `check_*` function that says
 //! what failed; its test calls it with no plant set, and `plants` calls
 //! it with one, where it must fail as the plan says.
+//!
+//! Where the file sources and the lock are not built (not Unix), their
+//! checks are not either, and what only they use is left unused.
+
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;

@@ -69,15 +69,27 @@ pub(super) fn check_the_slots_tried() -> Result<(), String> {
     let dir = tempdir()?;
     let kdf = Counting::default();
     let sb = ceiling_then_seven(&kdf);
-    let (got, runs) = attempt(&kdf, dir.path(), None, unlocking(RIGHT), &sb);
+    let (got, runs) = attempt(&kdf, &dir.path().join("lock"), None, unlocking(RIGHT), &sb);
     ensure(got.is_ok() && runs == 8, || {
         format!("each slot: {got:?} with {runs} KDF runs, not opened with 8")
     })?;
-    let (got, runs) = attempt(&kdf, dir.path(), Some(7), unlocking(RIGHT), &sb);
+    let (got, runs) = attempt(
+        &kdf,
+        &dir.path().join("lock"),
+        Some(7),
+        unlocking(RIGHT),
+        &sb,
+    );
     ensure(got.is_ok() && runs == 1, || {
         format!("--slot 7: {runs} KDF runs, {got:?}; not opened with 1")
     })?;
-    let (got, runs) = attempt(&kdf, dir.path(), Some(3), unlocking(RIGHT), &sb);
+    let (got, runs) = attempt(
+        &kdf,
+        &dir.path().join("lock"),
+        Some(3),
+        unlocking(RIGHT),
+        &sb,
+    );
     ensure(
         matches!(got, Err(UnlockError::DoesNotOpen)) && runs == 1,
         || format!("--slot 3: {runs} KDF runs, {got:?}; not refused with 1"),
@@ -170,7 +182,7 @@ pub(super) fn check_every_failure_says_the_same() -> Result<(), String> {
     let dir = tempdir()?;
     let kdf = Counting::default();
     let sb = ceiling_then_seven(&kdf);
-    let lock = lock_in(dir.path(), 2000);
+    let lock = lock_in(&dir.path().join("lock"), 2000);
     let expect = expectation();
     let mut other_expect = expect;
     other_expect.kcv[0] ^= 1;
@@ -292,7 +304,7 @@ pub(super) fn check_the_lock_is_released() -> Result<(), String> {
     let dir = tempdir()?;
     let kdf = Counting::default();
     let sb = ceiling_then_seven(&kdf);
-    let lock = lock_in(dir.path(), 2000);
+    let lock = lock_in(&dir.path().join("lock"), 2000);
     let expect = expectation();
     let opening = Opening {
         kdf: &kdf,

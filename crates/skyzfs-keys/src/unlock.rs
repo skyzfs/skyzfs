@@ -1,5 +1,3 @@
-//! NOT BUILT (step f1, first commit): the bodies below say "not built".
-//!
 //! The unlock (the plan's §1.2, the note's §3.1): which slot a passphrase
 //! is tried on, and steps 3 to 5 under the node's KDF lock.
 //!
@@ -58,13 +56,28 @@ impl UnlockError {
     }
 }
 
-/// Which slot to try (not built).
+/// Which slot to try: `--slot N` (`slot`), or the position the source
+/// names (the recovery key file's), each alone `At` it; both, `At` it
+/// where they agree and refused where they do not; neither, `Each`, in
+/// position order (the note's §3.1).
 pub fn slot_choice(
     slot: Option<SlotPosition>,
     unlocking: &Unlocking,
 ) -> Result<SlotChoice, UnlockError> {
-    let _ = (slot, unlocking, planted(Plant::SlotHintIgnored));
-    Err(UnlockError::Kdf("not built".into()))
+    let choice = match (slot, unlocking.position()) {
+        (Some(s), Some(f)) if s != f => {
+            return Err(UnlockError::SlotDisagrees {
+                file: f.get(),
+                slot: s.get(),
+            })
+        }
+        (Some(s), _) | (None, Some(s)) => SlotChoice::At(s),
+        (None, None) => SlotChoice::Each,
+    };
+    if planted(Plant::SlotHintIgnored) {
+        return Ok(SlotChoice::Each);
+    }
+    Ok(choice)
 }
 
 /// What an unlock is for: the KDF, the lock, the volume (as the reader
@@ -98,22 +111,42 @@ pub struct Unlocked {
 }
 
 impl Opening<'_> {
-    /// Steps 3 to 5 of `superblock` with `unlocking` (not built).
+    /// Steps 3 to 5 of `superblock` (an SSUP v3's bytes: `sb.copy`, or
+    /// `sb/0`) with `unlocking`, in the module's order. `say` is given the
+    /// lock's warning (no directory to be made) and its waiter's line.
+    /// The passphrase is cleared, and the lock released, before this
+    /// returns, whatever it returns.
     pub fn unlock(
         &self,
         unlocking: Unlocking,
         superblock: &[u8],
         say: &mut dyn FnMut(&str),
     ) -> Result<Unlocked, UnlockError> {
-        let _ = (
-            unlocking,
-            superblock,
-            say,
-            acquire,
-            Lock::unlocked,
-            UnverifiedSuperblock::parse,
+        let choice = slot_choice(self.slot, &unlocking)?;
+        let parsed =
+            UnverifiedSuperblock::parse(superblock).map_err(|_| UnlockError::DoesNotOpen)?;
+        let lock = acquire(self.lock, &self.holder, say)?;
+        if let Lock::Unlocked { why } = &lock {
+            say(why);
+        }
+        let kdf_unlocked = lock.unlocked();
+        let opened = parsed.unlock(
+            self.kdf,
+            unlocking.passphrase(),
+            self.volume,
+            choice,
+            self.expect,
         );
-        let _: Option<(FormatError, CryptError)> = None;
-        Err(UnlockError::Kdf("not built".into()))
+        drop(unlocking);
+        drop(lock);
+        match opened {
+            Ok((superblock, key)) => Ok(Unlocked {
+                superblock,
+                key,
+                kdf_unlocked,
+            }),
+            Err(FormatError::Crypt(CryptError::Kdf(why))) => Err(UnlockError::Kdf(why)),
+            Err(_) => Err(UnlockError::DoesNotOpen),
+        }
     }
 }

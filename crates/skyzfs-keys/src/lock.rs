@@ -1,5 +1,3 @@
-//! NOT BUILT (step f1, first commit): the bodies below say "not built".
-//!
 //! The node's KDF lock (the plan's §1.2, the note's Q5): one KDF at a
 //! time on a node, so that N starts take N KDFs' time and one KDF's
 //! memory. An exclusive `flock` on [`LOCK_FILE`] in the lock directory
@@ -26,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::exit;
+#[cfg(unix)]
 use crate::plant::{planted, Plant};
 
 /// The node's lock directory by default (the note's Q5): a run directory
@@ -49,9 +48,11 @@ pub const WAIT_S_MAX: u64 = 3600;
 pub const SAY_AFTER: Duration = Duration::from_secs(5);
 
 /// How often a waiter tries the lock again.
+#[cfg(unix)]
 const POLL: Duration = Duration::from_millis(20);
 
 /// The most bytes of the holder's record a waiter reads.
+#[cfg(unix)]
 const RECORD_MAX: usize = 512;
 
 /// Where the lock is and how long a waiter waits.
@@ -254,22 +255,169 @@ pub fn acquire(
 }
 
 /// [`acquire`] with `user` as the owner the directory and file must have.
+#[cfg(unix)]
 pub(crate) fn acquire_as(
     cfg: &LockConfig,
     holder: &Holder<'_>,
     say: &mut dyn FnMut(&str),
     user: u32,
 ) -> Result<Lock, LockError> {
-    let _ = (
-        holder,
-        say,
-        user,
-        planted(Plant::KdfLockOpen),
-        POLL,
-        RECORD_MAX,
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let dir = &cfg.dir;
+    let io = |path: &Path, e: std::io::Error| LockError::Io {
+        path: path.to_owned(),
+        why: e.to_string(),
+    };
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Ok(Lock::Unlocked {
+                        why: format!(
+                            "{}: the KDF lock's directory cannot be made ({e}); the KDF runs without the node's lock",
+                            dir.display()
+                        ),
+                    })
+                }
+            }
+        }
+        Err(e) => return Err(io(dir, e)),
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| io(dir, e))?;
+    if meta.file_type().is_symlink() {
+        return Err(LockError::DirLink { path: dir.clone() });
+    }
+    if !meta.is_dir() {
+        return Err(LockError::DirNotDir { path: dir.clone() });
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_fd = match rustix::fs::open(dir, dir_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => return Err(LockError::DirLink { path: dir.clone() }),
+        Err(Errno::NOTDIR) => return Err(LockError::DirNotDir { path: dir.clone() }),
+        Err(e) => return Err(io(dir, e.into())),
+    };
+    let dir_stat = rustix::fs::fstat(&dir_fd).map_err(|e| io(dir, e.into()))?;
+    if dir_stat.st_uid != user {
+        return Err(LockError::DirOwner {
+            path: dir.clone(),
+            owner: dir_stat.st_uid,
+            user,
+        });
+    }
+    if dir_stat.st_mode & 0o077 != 0 {
+        return Err(LockError::DirMode {
+            path: dir.clone(),
+            mode: dir_stat.st_mode & 0o7777,
+        });
+    }
+
+    let path = cfg.file();
+    let planted_open = planted(Plant::KdfLockOpen);
+    let mut flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if !planted_open {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let mode = if planted_open { 0o644 } else { 0o600 };
+    let fd = match rustix::fs::openat(&dir_fd, LOCK_FILE, flags, Mode::from_raw_mode(mode)) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => return Err(LockError::FileLink { path }),
+        Err(e) => return Err(io(&path, e.into())),
+    };
+    if planted_open {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o644)).map_err(|e| io(&path, e.into()))?;
+    }
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(|e| io(&path, e))?;
+    if !meta.file_type().is_file() {
+        return Err(LockError::FileNotRegular { path });
+    }
+    if meta.uid() != user {
+        return Err(LockError::FileOwner {
+            path,
+            owner: meta.uid(),
+            user,
+        });
+    }
+    if meta.mode() & 0o077 != 0 && !planted_open {
+        return Err(LockError::FileMode {
+            path,
+            mode: meta.mode() & 0o7777,
+        });
+    }
+
+    let start = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(Errno::WOULDBLOCK) | Err(Errno::INTR) => {}
+            Err(e) => return Err(io(&path, e.into())),
+        }
+        let waited = start.elapsed();
+        if waited >= cfg.wait {
+            return Err(LockError::TimedOut {
+                holder: holder_of(&file),
+                path,
+                waited_s: waited.as_secs(),
+            });
+        }
+        if !said && waited >= cfg.say_after {
+            said = true;
+            say(&format!(
+                "{}: waiting for the KDF lock, held by {}",
+                path.display(),
+                holder_of(&file)
+            ));
+        }
+        std::thread::sleep(POLL);
+    }
+    let record = format!(
+        "pid {} command {} volume {}\n",
+        std::process::id(),
+        holder.command,
+        holder.volume
     );
-    Err(LockError::Io {
-        path: cfg.file(),
-        why: "not built".into(),
+    let written = file
+        .set_len(0)
+        .and_then(|()| rustix::io::pwrite(&file, record.as_bytes(), 0).map_err(Into::into));
+    if let Err(e) = written {
+        return Err(io(&path, e));
+    }
+    Ok(Lock::Held(HeldLock { file, path }))
+}
+
+/// Not built where there is no `flock` and no Unix owner and mode: the
+/// KDF runs unlocked, with the warning.
+#[cfg(not(unix))]
+pub(crate) fn acquire_as(
+    cfg: &LockConfig,
+    _: &Holder<'_>,
+    _: &mut dyn FnMut(&str),
+    _: u32,
+) -> Result<Lock, LockError> {
+    Ok(Lock::Unlocked {
+        why: format!(
+            "{}: the KDF lock is not built on this system; the KDF runs without the node's lock",
+            cfg.dir.display()
+        ),
     })
+}
+
+/// What the holder wrote into the lock file, for a waiter to name it.
+#[cfg(unix)]
+fn holder_of(file: &std::fs::File) -> String {
+    let mut buf = [0u8; RECORD_MAX];
+    let n = rustix::io::pread(file, &mut buf, 0).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    match text.lines().next().map(str::trim) {
+        Some(line) if !line.is_empty() => line.to_owned(),
+        _ => "a process that has not written its name".to_owned(),
+    }
 }
