@@ -448,9 +448,6 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     /// (M4.5f): `None` where there is no object. Refused as the other
     /// reads are. Not guarded: a read changes nothing.
     pub async fn version_view(&self, vol: VolumeId) -> Result<Option<VersionView>> {
-        if not_built() {
-            return Err(RefError::Backend("not built".into()));
-        }
         let bytes = match self.store.get(&refs_key(vol), None).await {
             Ok(bytes) => bytes,
             Err(StoreError::NotFound(_)) => return Ok(None),
@@ -915,9 +912,4 @@ fn tuple_to_lease((holder, epoch, expires_at_ms): &(String, u64, u64)) -> Lease 
         epoch: *epoch,
         expires_at_ms: *expires_at_ms,
     }
-}
-
-/// Not built (M4.5f step f4, its red commit).
-fn not_built() -> bool {
-    true
 }

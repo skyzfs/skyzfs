@@ -1105,17 +1105,8 @@ impl Mark {
     }
 }
 
-/// Not built (M4.5f step f4, its red commit): the guard and the start
-/// check pass everything.
-fn not_built() -> bool {
-    true
-}
-
 impl RefsGuard for Mark {
     fn admit(&self, _: VolumeId, read: &VersionView, after: &RefsRows) -> Result<(), Refused> {
-        if not_built() {
-            return Ok(());
-        }
         let mut inner = self.inner();
         if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
             if !planted(Plant::RefusalNotSticky) {
@@ -1187,9 +1178,6 @@ impl RefsGuard for Mark {
     }
 
     fn landed(&self, _: VolumeId, written: &VersionView) {
-        if not_built() {
-            return;
-        }
         let mut inner = self.inner();
         let Some(file) = inner.file.clone() else {
             return;
@@ -1346,9 +1334,6 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
 
     /// The check, once.
     pub async fn run(&mut self) -> StartChecked {
-        if not_built() {
-            return StartChecked::Passed;
-        }
         if let Some(refusal) = self.mark.refused() {
             return StartChecked::Retry(refusal.said());
         }

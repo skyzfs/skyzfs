@@ -316,12 +316,12 @@ impl LineageKey {
         seq: u64,
         digest: &[u8; 32],
     ) -> Result<[u8; MAC_LEN], CryptError> {
-        let _ = (
-            accept_refs_message(volume, challenge, seq, digest),
-            self.accept_refs_key()?,
+        let tag = hmac::sign(
+            &self.accept_refs_key()?,
+            &accept_refs_message(volume, challenge, seq, digest),
         );
-        // Not built (M4.5f step f4, its red commit).
-        let mac = [0u8; MAC_LEN];
+        let mut mac = [0u8; MAC_LEN];
+        mac.copy_from_slice(tag.as_ref());
         Ok(mac)
     }
 
@@ -336,13 +336,12 @@ impl LineageKey {
         digest: &[u8; 32],
         mac: &[u8],
     ) -> Result<bool, CryptError> {
-        let _ = (
-            accept_refs_message(volume, challenge, seq, digest),
+        Ok(hmac::verify(
+            &self.accept_refs_key()?,
+            &accept_refs_message(volume, challenge, seq, digest),
             mac,
-            self.accept_refs_key()?,
-        );
-        // Not built (M4.5f step f4, its red commit).
-        Ok(false)
+        )
+        .is_ok())
     }
 
     /// Whether `kcv` is this key's, in constant time.
