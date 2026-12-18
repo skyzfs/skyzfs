@@ -56,6 +56,7 @@ mod frames;
 mod keys;
 mod object;
 mod plant;
+mod secret;
 mod slots;
 
 pub use error::{AuthKind, CryptError};
@@ -64,6 +65,7 @@ pub use keys::{
     Kcv, KeyId, LineageKey, SegmentId, Suite, VolumeId, VolumeKey, KCV_LEN, KEY_LEN, MAC_LEN,
 };
 pub use object::{ObjectKind, OBJECT_OVERHEAD, SALT_LEN};
+pub use secret::Secret;
 pub use slots::{
     make_passphrase_slot, open_slot, unlock, verify_header, Argon2id, Expectation, HeaderMac, Kdf,
     KeyHeader, Passphrase, Slot, SlotChoice, SlotKind, SlotParams, SlotPosition, CHECK_LEN,

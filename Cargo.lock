@@ -4320,6 +4320,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "skyzfs-keys"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "getrandom 0.4.3",
+ "rustix 1.1.4",
+ "skynbd-format",
+ "skynbd-types",
+ "skyzfs-crypt",
+ "tempfile",
+ "thiserror 2.0.19",
+ "zeroize",
+]
+
+[[package]]
 name = "skyzfs-local"
 version = "0.0.1"
 dependencies = [

@@ -16,6 +16,7 @@ members = [
     "crates/skyzfs-control",
     "crates/skyzfs-crypt",
     "crates/skyzfs-fetch",
+    "crates/skyzfs-keys",
     "crates/skyzfs-local",
     "crates/skyzfs-mapped",
     "crates/skyzfs-nvlist",

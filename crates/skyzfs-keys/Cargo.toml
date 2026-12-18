@@ -1,0 +1,38 @@
+[package]
+name = "skyzfs-keys"
+description = "What the programs do around the encryption's unlock (M4.5f): the passphrase sources, the node's KDF lock, the unlock with its slot choice, the recovery key file, the files written whole, and a process that is not dumpable"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+# A new crate of M4.5f (`docs/skyzfs-m4-encryption-daemon-plan.md` §3,
+# Q1 = (a)): one reader of a passphrase, one KDF lock and one unlock for
+# skyzfsd, skyzfs-nodeb and the agent. Every edge below is the plan's §3
+# table; none goes from a `skynbd-*` crate to a `skyzfs-*` one.
+[dependencies]
+# The key slots, `Passphrase` and the secret page it keeps its bytes on
+# (§1.1, §1.5), `SlotChoice`, `Expectation`.
+skyzfs-crypt = { workspace = true }
+# `UnverifiedSuperblock`: steps 3 to 5 run on its parse (§1.2, §1.4), and
+# `SSUP_V3_LEN` for the recovery key file's superblock (§1.6).
+skynbd-format = { workspace = true }
+# `VolumeId`, the volume an unlock is for and the recovery file's `id`.
+skynbd-types = { workspace = true }
+# The generated passphrases' 32 random bytes (§1.6: the recovery key and
+# `--generate-passphrase-file`). Already in skyzfs-crypt's closure.
+getrandom = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# A passphrase file and the KDF lock opened with O_NOFOLLOW, checked by
+# fstat on the descriptor (§1.1, §1.2), the lock's flock, the effective
+# user, and PR_SET_DUMPABLE (§1.5). Already in the lock through
+# skyzfs-agent and the daemon.
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+# The tests' stand-in KDF, as the other crates' tests have one.
+blake3 = { workspace = true }
+tempfile = { workspace = true }
