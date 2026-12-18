@@ -1363,8 +1363,8 @@ is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "
 # --sweep (docs/skyzfs-sweep-courses-plan.md §1: every existing course's
 # table was fixed on a daemon that never deletes).
 SWEEP=$KDIR/sweep-record.sh
-is "srestart is a sweep course by name, known where the daemon uploads" \
-    "$(grep -c '^SWEEP_NAMED="srestart"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
+is "srestart and splain are the sweep courses by name, known where the daemon uploads" \
+    "$(grep -c '^SWEEP_NAMED="srestart splain"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
 is "cut-record.sh sources sweep-record.sh" "$(grep -c '^\. "\$HERE/sweep-record.sh"$' "$SCRIPT")" 1
 # Every line of the rig's scripts that names --sweep, by file and the
 # function it is in.
@@ -1376,11 +1376,25 @@ sweep_users() {
             /--sweep([ )"]|$)/ && !/^ *#/ { print f ":" (fn == "" ? "top" : fn) }' "$f"
     done | sort -u | tr '\n' ' '
 }
-is "only the s* courses of sweep-record.sh put --sweep on a serve" "$(sweep_users)" "sweep-record.sh:rec_srestart() "
+is "only the s* courses of sweep-record.sh put --sweep on a serve" "$(sweep_users)" \
+    "sweep-record.sh:rec_srestart() sweep-record.sh:sw_pre_splain() "
 is "record() gives no course --sweep" \
     "$(sed -n '/^record() {$/,/^}$/p' "$SCRIPT" | grep -c -e '--sweep')" 0
 is "srestart: the proxy before the create, and nothing else from record()" \
     "$(grep -cx '        srestart) PRE_CREATE=sweep_proxy_start ;;' "$SCRIPT")" 1
+is "splain: its PRE_CREATE, and nothing else from record()" \
+    "$(grep -cx '        splain) PRE_CREATE=sw_pre_splain ;;' "$SCRIPT")" 1
+is "splain's PRE_CREATE: the proxy, then its one serve with --sweep and no sweep but the one asked" \
+    "$(sed -n '/^sw_pre_splain() {$/,/^}$/p' "$SWEEP" | sed '1d; $d; s/^ *//' | tr '\n' '|')" \
+    'sweep_proxy_start|SERVE_ARGS=(--sweep --sweep-first-s 86400)|'
+is "splain: load, t1 and t2 published, their rows, t1 retired, export, rest, the quiet wait, one forced sweep, the refs, the serve stopped, detached, the proxy stopped, the store at rest" \
+    "$(sed -n '/^rec_splain() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (create_pool|load 1|pflow t[12] t[12] --sync --limit-s 300|sw_snap_row t[12]|pask t1-retire retire t1 "\$\(pcommit t1\)"|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs [a-z-]+\.txt|sw_stop 1|timeout 60 "\$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_fsck fsck( --exact)?|sw_fsck fsck-exact --exact)' \
+        | sed 's/^ *//' | tr '\n' '|')" \
+    'create_pool|load 1|pflow t1 t1 --sync --limit-s 300|pflow t2 t2 --sync --limit-s 300|sw_snap_row t1|sw_snap_row t2|pask t1-retire retire t1 "$(pcommit t1)"|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs refs-after-sweep.txt|sw_stop 1|timeout 60 "$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_refs refs-rest.txt|sw_fsck fsck|sw_fsck fsck-exact --exact|'
+is "sw_sweep: the reader rows, the status, the listing before, the ask, the status until a sweep ended, the listing after" \
+    "$(sed -n '/^sw_sweep() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (nodeb [a-z]+( --prefix [^ ]+)? > "\$RDIR/[^"]*"|ustatus "[^"]*"|ask=\$\(sw_now\))|^        ustatus "[^"]*"' \
+        | sed 's/^ *//' | tr '\n' '|')" \
+    'nodeb rows --prefix skyzfs/reader/ > "$RDIR/sweep-$k-readers.txt"|ustatus "sweep-$k-before.txt"|nodeb objects > "$RDIR/sweep-$k-objects-before.tsv"|ask=$(sw_now)|ustatus "sweep-$k-status.txt"|nodeb objects > "$RDIR/sweep-$k-objects.tsv"|'
 bd=$(sed -n '/^begin_daemon() {$/,/^}$/p' "$SCRIPT")
 is "begin_daemon: the bucket, the course's PRE_CREATE, then the create with DAEMON_ENDPOINT where set" \
     "$(grep -oE '^        nodeb bucket|^        \[ -z "\$\{PRE_CREATE:-\}" \] \|\| "\$PRE_CREATE"$|--endpoint "\$\{DAEMON_ENDPOINT:-\$S3_ENDPOINT\}"|"\$SKYZFSD" create' <<< "$bd" | sed 's/^ *//' | tr '\n' '|')" \
@@ -1434,8 +1448,46 @@ is "the trim courses' pool and tunable" \
 is "ptrim_hole: written, freed and trimmed, the hole's commit awaited, the ring, the status, the rewind, q1" \
     "$(order_of ptrim_hole '^    (ptrim_write|ptrim_free|out=|c=|row_past|ptrim_ring|ustatus|ptrim_rewind|ptrim_publish)')" \
     "ptrim_write ptrim_free out=\$(pagent c=\$(sed row_past ptrim_ring ustatus ptrim_rewind ptrim_publish "
-is "ptrim_hole's commit awaited past the cut count after the trim" \
-    "$(sed -n '/^ptrim_hole() {$/,/^}$/p' "$SCRIPT" | grep -c '^    row_past a-holed-row.txt "\$c" 0 180 nudge || true$')" 1
+# ptrim_hole waits for the row past C + 1, C the count at the ask after
+# the trim (run 50150417168: the trim's cut was C + 2, and a row past C
+# named C + 1), and a row not there by the bound is the rig's error,
+# named, with what the last look read.
+ph_fn=$(sed -n '/^ptrim_hole() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_hole's commit awaited past the cut count after the trim and one, 180 s, nudged" \
+    "$(grep -c '^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge \\$' <<< "$ph_fn")" 1
+# shellcheck disable=SC2034,SC2317,SC2329  # the stubs and names are ptrim_hole's, run through eval
+ptrim_hole_trace() { ( # FN COUNT ROWS: ptrim_hole (FN) with the ask's count and the rows each look reads ("N")
+    RDIR=$(mktemp -d); NAME=ptrimnw; MNT=$RDIR; POOL=p; looks=0
+    read -r -a rows <<< "$3"
+    ptrim_write() { :; }; ptrim_free() { :; }; ptrim_ring() { echo ring; }; ustatus() { :; }
+    ptrim_rewind() { :; }; ptrim_publish() { :; }
+    eval "pagent() { echo 'cuts count=$2 group=40 head=x'; }"
+    # Each look moves the clock 60 s: the third is the last in 180 s.
+    SECONDS=0
+    nbrow() { local i=$looks; [ "$i" -lt "${#rows[@]}" ] || i=$((${#rows[@]} - 1)); looks=$((looks + 1))
+        SECONDS=$((looks * 60)); printf 'row\tS\t%s\t40\n' "${rows[$i]}" > "$RDIR/$1"; }
+    rowcut() { awk -F '\t' '$1 == "row" && NF == 4 { print $2, $3, $4 }' "$RDIR/$1"; }
+    dd() { :; }; z() { :; }; sleep() { :; }; log() { :; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$rp_fn"
+    eval "$1"
+    ptrim_hole; echo "rc $? looks=$looks"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_hole: a row past C alone (the trim's cut C + 2) is waited past" \
+    "$(ptrim_hole_trace "$ph_fn" 9 "10 10 11")" "ring
+rc 0 looks=3"
+is "ptrim_hole: a row never past C + 1 by the bound is the rig's error, named, with the last look" \
+    "$(ptrim_hole_trace "$ph_fn" 9 "10")" \
+    "rig_error premise_q1_hole_committed: node B's row did not pass cut 10 (the count at the ask after a's trim, 9, and one) in 180 s: node B's row names cut 10 of group 40 (S), not one after 10 of group 0 or later, 180 s on"
+# The planted faults: the old wait (past C), and the bound's passing
+# swallowed. Each is caught by the two tests above.
+ph_old=$(printf '%s\n' "$ph_fn" | sed 's/^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge \\$/    row_past a-holed-row.txt "$c" 0 180 nudge \\/')
+is "planted: a wait past C alone is caught" \
+    "$(grep -c 'row_past a-holed-row.txt "\$c"' <<< "$ph_old") $([ "$(ptrim_hole_trace "$ph_old" 9 "10 10 11")" = "ring
+rc 0 looks=3" ] && echo missed || echo caught)" "1 caught"
+ph_true=$(printf '%s\n' "$ph_fn" | sed 's/^        || rig_error "premise_q1_hole_committed: .*$/        || true/')
+is "planted: the bound's passing swallowed is caught" \
+    "$(grep -c '^        || true$' <<< "$ph_true") $(ptrim_hole_trace "$ph_true" 9 "10" | grep -c '^rig_error premise_q1_hole_committed')" "1 0"
 is "ptrim_stall: the store down before the files, held through the import, then back, then q2" \
     "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_ring|ptrim_rewind|rm -f|ptrim_publish)')" \
     "touch bash mark ustatus ptrim_write ptrim_free ptrim_ring ustatus ptrim_rewind ustatus bash rm ptrim_publish "

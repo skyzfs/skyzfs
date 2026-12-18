@@ -27,6 +27,25 @@
 #             rows and head. Last, the rig PUTs one key under the
 #             volume's prefix that nothing reaches, straight to MinIO,
 #             and fsck --exact runs again: the control on the real store.
+#   splain    S1 and S2: a retired snapshot's keys are collected, and
+#             nothing a root reaches is deleted. One serve, with --sweep
+#             from its start (sw_pre_splain, the course's PRE_CREATE) and
+#             --sweep-first-s 86400 (no sweep but the one asked, as
+#             srestart's second instance, and a departure from the plan's
+#             setup line for the same reason), loads a pool, publishes t1
+#             and t2 (publish_agent.py's flow, as pretire's), reads both
+#             snapshot rows (node B snap-row: each names its SnapId,
+#             whose keys snap/<SnapId> and skyzfs/manifest/<SnapId> the
+#             judge then looks for), retires t1, exports the pool and lets
+#             the uploader come to rest. The quiet premise's wait (35 s
+#             with no PUT but of refs: more than the plan's 20 s, since
+#             the sweep's reference can lag it by a third of the lease)
+#             stands for the plan's wait past the 15 s age margin; then
+#             one forced sweep, node B's refs, the serve ended on SIGTERM,
+#             and at rest node B's listing, refs, fsck and fsck --exact.
+#             Node B's whole reads of snap/t2 and head (E4) are the
+#             judge's (sweep_check.py), as the publish rig's check makes
+#             them.
 #
 # The daemon talks to MinIO through the counting proxy put_count.py, E1
 # (DIR/proxy/put-log.tsv: every request it sends, DELETEs included, on
@@ -128,7 +147,8 @@ sw_ended() {
 
 # K: the Kth forced sweep, judged by its try line in DIR/sweep-tries.tsv:
 # `K ASK_NS ANSWER QUIET` (QUIET: yes or no, the check after it; - where
-# it was not made). Before the ask: the reader rows and the status;
+# it was not made). Before the ask: the reader rows, the status and node
+# B's listing (sweep-K-objects-before.tsv, splain's ctl_keep_all);
 # after an `accepted`, the status once one more sweep has ended (up to
 # 300 s) and node B's listing. 1 when the answer was not `accepted`:
 # asking again is of no use, and the judge's pin says it.
@@ -139,6 +159,8 @@ sw_sweep() {
     ustatus "sweep-$k-before.txt"
     ended=$(sw_ended "sweep-$k-before.txt")
     [ -n "$ended" ] || rig_error "the status has no sweeps_* counts: a daemon from before M4.4?"
+    nodeb objects > "$RDIR/sweep-$k-objects-before.tsv" 2> "$RDIR/sweep-$k-objects-before.err" \
+        || rig_error "node B objects failed: $(tail -n 2 "$RDIR/sweep-$k-objects-before.err")"
     ask=$(sw_now)
     ans=$(timeout 60 "$SKYZFSD" sweep --dir "$VOL" --run-dir "$RUN" --force 2> "$RDIR/sweep-$k.err") || rc=$?
     ans=$(printf '%s' "${ans:-none (exit $rc)}" | tr '\t\n' '  ')
@@ -228,4 +250,50 @@ rec_srestart() {
     DAEMON_GONE=1
     sweep_proxy_stop
     sw_at_rest
+}
+
+# T: node B's snap-row of T into DIR/T-row.txt, the SnapId splain's judge
+# names T's keys by.
+sw_snap_row() {
+    nodeb snap-row --snapshot "$1" > "$RDIR/$1-row.txt" 2> "$RDIR/$1-row.err" \
+        || rig_error "node B snap-row $1 failed: $(tail -n 2 "$RDIR/$1-row.err")"
+}
+# FILE: node B's refs into DIR/FILE.
+sw_refs() {
+    nodeb refs > "$RDIR/$1" 2> "$RDIR/$1.err" || rig_error "node B refs failed: $(tail -n 2 "$RDIR/$1.err")"
+}
+
+# splain's PRE_CREATE (record()): the proxy before the create, and the
+# course's one serve with --sweep from its start.
+sw_pre_splain() {
+    sweep_proxy_start
+    SERVE_ARGS=(--sweep --sweep-first-s 86400)
+}
+
+rec_splain() {
+    create_pool
+    load 1
+    pflow t1 t1 --sync --limit-s 300
+    pflow t2 t2 --sync --limit-s 300
+    sw_snap_row t1
+    sw_snap_row t2
+    pask t1-retire retire t1 "$(pcommit t1)"
+    export_pool
+    end_row
+    watcher_stop
+    : > "$RDIR/sweep-tries.tsv"
+    sw_quiet_wait
+    sw_sweep 1 || log "$NAME: the forced sweep was not accepted: $(cut -f3 "$RDIR/sweep-tries.tsv")"
+    sw_refs refs-after-sweep.txt
+    sw_stop 1
+    timeout 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN" > "$RDIR/detach.log" 2>&1 \
+        || rig_error "skyzfsd detach failed: $(tail -n 2 "$RDIR/detach.log")"
+    rm -rf "${VOL:?}" "$VOL.ready"
+    DAEMON_GONE=1
+    sweep_proxy_stop
+    nodeb objects > "$RDIR/objects-rest.tsv" 2> "$RDIR/objects-rest.err" \
+        || rig_error "node B objects failed: $(tail -n 2 "$RDIR/objects-rest.err")"
+    sw_refs refs-rest.txt
+    sw_fsck fsck
+    sw_fsck fsck-exact --exact
 }

@@ -86,6 +86,14 @@ the design note's item 1, points 3, 4.2 and 8):
   words (none, bound, free_space, enospc), not a number. ERROR, the
   rig's, where the most is 0 after the work: the writer did not take
   the volume past its bound by the count.
+- premise_past (rig): the count's pin rests on the writer taking the
+  volume past its bound. Where work.tsv says past no and the most is 0
+  after the work, the touched set stayed under the bound: ERROR, the
+  rig's, with the bytes written and the last line of work-trail.tsv
+  (one line a status the writer read: TRAIL_COLUMNS), and the count
+  reads ERROR, not judged. Nothing is said where the premise held: the
+  count is judged as it is. Run 50130180188 wrote 25.97 GB with the
+  volume's image at 188 MB under a bound of 320 MB.
 - count_files: at rest after the export (sizes-a.txt, status-sizes.txt,
   sizes-b.txt), cache_used_copies is copies.img's length,
   cache_used_state present.map's and intent.map's lengths and 64 KiB,
@@ -663,8 +671,9 @@ HOLD_WORDS = ('none', 'bound', 'free_space', 'enospc')
 COUNT_KEYS = ('cache_used_image', 'cache_used_copies', 'cache_used_state', 'cache_overshoot', 'cache_overshoot_max')
 
 
-def judge_count(work, end, bound):
-    """count: the count of step 2 in the status after the work (WORK) and after the export (END)."""
+def judge_count(work, end, bound, premise=True):
+    """count: the count of step 2 in the status after the work (WORK) and after the export (END). PREMISE
+    false: premise_past does not hold, and a most of 0 is not judged."""
     if not any(k in st for st in (work, end) for k in COUNT_KEYS + ('cache_hold',)):
         return 'count', NOT_BUILT, 'the status has none of the count\'s keys (step 2)'
     wrong, said = [], []
@@ -693,8 +702,63 @@ def judge_count(work, end, bound):
     if wrong:
         return 'count', 'FAILED', '; '.join(wrong)
     if int(work['cache_overshoot_max']) == 0:
+        if not premise:
+            return 'count', 'ERROR', (f'not judged: its premise does not hold (premise_past): the writer did not '
+                                      f'take the volume past its bound by the count: {said[0]}')
         return 'count', 'ERROR', f'the writer did not take the volume past its bound by the count: {said[0]}'
     return 'count', 'ok', '; '.join(said)
+
+
+# work-trail.tsv's columns, its first line (cache-under-record.sh's UNDER_TRAIL_COLUMNS): the second from
+# the store's going down, the files written, four of the status's figures and the pool's alloc and frag.
+TRAIL_COLUMNS = ('seconds', 'files', 'used_image', 'used_copies', 'evicted', 'passes', 'alloc', 'frag')
+
+
+def read_trail(text):
+    """work-trail.tsv -> its lines after the first, each {column: value}. RigError where the first line is
+    not TRAIL_COLUMNS or a line has not one field a column."""
+    lines = (text or '').splitlines()
+    if not lines:
+        return []
+    if tuple(lines[0].split('\t')) != TRAIL_COLUMNS:
+        raise RigError(f'work-trail.tsv\'s first line is {lines[0]!r}, not the columns {" ".join(TRAIL_COLUMNS)}')
+    rows = []
+    for ln in lines[1:]:
+        f = ln.split('\t')
+        if len(f) != len(TRAIL_COLUMNS):
+            raise RigError(f'work-trail.tsv has a line of {len(f)} fields, not {len(TRAIL_COLUMNS)}: {ln!r}')
+        rows.append(dict(zip(TRAIL_COLUMNS, f)))
+    return rows
+
+
+def trail_said(text):
+    """The last line of work-trail.tsv (TEXT, None where there is none) in words, or what is wrong with it:
+    the premise's line says it rather than end the check."""
+    if text is None:
+        return 'no work-trail.tsv'
+    try:
+        rows = read_trail(text)
+    except RigError as e:
+        return str(e)
+    if not rows:
+        return 'work-trail.tsv has no status read'
+    return (f'the trail\'s last line ({len(rows)} status reads): '
+            + ', '.join(f'{k} {v}' for k, v in rows[-1].items()))
+
+
+def judge_premise_past(work, st, trail):
+    """premise_past: None where it held (work.tsv's past not no, or the status after the work ST with a most
+    above 0), else the rig's ERROR, with the bytes written and the trail's last line (TRAIL: work-trail.tsv,
+    or None)."""
+    if work.get('past') != 'no':
+        return None
+    most = st.get('cache_overshoot_max', '')
+    if most.isdigit() and int(most) > 0:
+        return None
+    return 'premise_past', 'ERROR', (
+        f'the touched set stayed under the bound after {work.get("written", "?")} bytes written '
+        f'({work.get("files", "?")} files, {work.get("checks", "?")} status reads, {work.get("seconds", "?")} s): '
+        f'the status not past the bound at UNDER_PAST_S, the count\'s premise; {trail_said(trail)}')
 
 
 STATE_FILES = ('copies.img', 'present.map', 'intent.map')
@@ -795,11 +859,15 @@ def judge_pins(rdir, rep):
     if work_t is None:
         rep.put('workload', 'ERROR', 'not run: no work.tsv after serve 2 came ready')
         return
-    rep.put(*judge_work(read_work(work_t), bound))
+    work = read_work(work_t)
+    rep.put(*judge_work(work, bound))
     rep.put(*judge_pool(cc.text(cdir, 'pool-status.txt', must=False)))
     work_st = cc.read_status(cc.text(cdir, 'status-work.txt', must=False) or '')
     rep.put(*judge_past(work_st))
-    rep.put(*judge_count(work_st, cc.read_status(cc.text(cdir, 'end-status.txt') or ''), bound))
+    premise = judge_premise_past(work, work_st, cc.text(cdir, 'work-trail.tsv', must=False))
+    if premise is not None:
+        rep.put(*premise)
+    rep.put(*judge_count(work_st, cc.read_status(cc.text(cdir, 'end-status.txt') or ''), bound, premise is None))
     rep.put(*judge_count_files(read_sizes(cc.text(cdir, 'sizes-a.txt', must=False)),
                                cc.read_status(cc.text(cdir, 'status-sizes.txt', must=False) or ''),
                                read_sizes(cc.text(cdir, 'sizes-b.txt', must=False))))
