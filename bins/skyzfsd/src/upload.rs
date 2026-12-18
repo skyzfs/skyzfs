@@ -191,9 +191,7 @@ pub fn encryption_of(key: Option<&Arc<LineageKey>>) -> Encryption {
 /// A new meter of the bytes PUT, which counts what `encryption` adds to
 /// them (`put_bytes_crypto`, M4.5e6) by the engine's function.
 fn meter_of(encryption: &Encryption) -> Arc<Meter> {
-    // Not built.
-    let _ = encryption;
-    Meter::new(keys::kind_of)
+    Meter::with_crypto(keys::kind_of, keys::crypto_bytes(encryption))
 }
 
 /// A runtime of one thread, for `create`, the lease at the start and the
@@ -248,7 +246,7 @@ impl Drop for Runtime {
 /// the refs object, as each of [`connect_views`]'s; nothing reads that
 /// meter but a caller that takes it from the objects. The refs object
 /// is sealed under `key` where one is given, and plain otherwise
-/// (M4.5f, [`view_of`]).
+/// (M4.5f, `view_of`).
 pub async fn connect(remote: &Remote, key: Option<Arc<LineageKey>>) -> (Objects, Refs) {
     let meter = meter_of(&encryption_of(key.as_ref()));
     view_of(&client(remote).await, &meter, View::Cut, key)
@@ -307,12 +305,11 @@ fn view_of(
     key: Option<Arc<LineageKey>>,
 ) -> (Objects, Refs) {
     let objects = Arc::new(meter.view(s3.counting_resends(Arc::clone(meter), view), view));
-    // Sealed views: not built.
-    let _ = (
-        key,
-        crate::encrypted::plant::planted(crate::encrypted::plant::Plant::PlainView),
-    );
-    let refs = ObjectRefStore::new(Arc::clone(&objects));
+    let refs = if crate::encrypted::plant::planted(crate::encrypted::plant::Plant::PlainView) {
+        ObjectRefStore::new(Arc::clone(&objects))
+    } else {
+        ObjectRefStore::expecting(Arc::clone(&objects), key)
+    };
     (objects, Arc::new(refs))
 }
 

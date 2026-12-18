@@ -486,7 +486,11 @@ impl Figures {
     pub fn count_error(&mut self, e: &RemoteError) {
         self.errors += 1;
         self.last_error = Some(e.clone());
-        // By kind: not built.
+        match e {
+            RemoteError::Auth { kind, .. } => self.auth_failures.count(*kind),
+            RemoteError::SegmentIdReused(_) => self.segment_id_reused += 1,
+            _ => {}
+        }
     }
 }
 
@@ -879,8 +883,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
     /// stops the driver: the uploads stop, as for no random bytes, and
     /// the pool is still served. Any other result leaves `stage` as it is.
     fn after_reuse(&mut self, stage: Stage, result: &Result<Step, RemoteError>) -> Stage {
-        // Not built.
-        if !matches!(result, Err(RemoteError::SegmentIdReused(_))) || !self.reuse_kept {
+        if !matches!(result, Err(RemoteError::SegmentIdReused(_))) || self.reuse_kept {
             return stage;
         }
         let number = match &stage {

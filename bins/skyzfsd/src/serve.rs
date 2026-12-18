@@ -1099,10 +1099,6 @@ pub fn serve(serve: &Serve) -> Exit {
 /// the serve goes on once `file` is removed, looked for every `poll`.
 #[cfg(feature = "test-hooks")]
 fn pause_after_unlock(file: &Path, poll: Duration) -> io::Result<()> {
-    // Not built.
-    if !poll.is_zero() {
-        return Ok(());
-    }
     let pid = std::process::id();
     std::fs::write(file, format!("{pid}\n"))?;
     crate::to_stderr(&format!(

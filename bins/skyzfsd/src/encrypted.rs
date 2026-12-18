@@ -15,7 +15,7 @@
 //!   (`sb_refused`), and the pool is still served. An error of object
 //!   storage records nothing, and the check is made again before the
 //!   next take.
-//! - **The status** ([`shown`]): the twenty keys of status version 32,
+//! - **The status** ([`Crypto::shown`]): the twenty keys of status version 32,
 //!   0 on a plain volume; the `refs_*` keys are 0 until step f4.
 
 use std::future::Future;
@@ -87,10 +87,6 @@ impl Crypto {
     /// where it has made its driver, and the bytes encryption added to
     /// what was PUT (`put_bytes_crypto`, the meter's).
     pub fn shown(&self, figures: Option<&Figures>, put_bytes_crypto: u64) -> EncryptionShown {
-        // Not built.
-        if self.sb_generation() < u64::MAX {
-            return EncryptionShown::default();
-        }
         let mut shown = EncryptionShown::default();
         shown.set("encryption", 1);
         shown.set("key_id", u64::from(self.key.key_id().0));
@@ -116,9 +112,9 @@ impl Crypto {
 /// every key 0 on a plain volume; `encryption` 1 alone on an encrypted
 /// one whose key could not be had (served with no upload).
 pub fn shown_without_key(encrypted: bool) -> EncryptionShown {
-    // Not built.
-    let _ = encrypted;
-    EncryptionShown::default()
+    let mut shown = EncryptionShown::default();
+    shown.set("encryption", u64::from(encrypted));
+    shown
 }
 
 /// What the refs of the volume of `remote` are: sealed under the
@@ -126,10 +122,6 @@ pub fn shown_without_key(encrypted: bool) -> EncryptionShown {
 /// without an engine compares its refs store's expectation with before
 /// its first request (the engine plan's B2; [`skyzfs_upload::Keeper::expecting`]).
 pub fn ref_expectation(remote: &Remote) -> RefExpectation {
-    // Not built.
-    if remote.encryption.is_some() {
-        return RefExpectation::Plain;
-    }
     match &remote.encryption {
         Some(encryption) => RefExpectation::Sealed {
             lineage: VolumeId(ulid::Ulid::from_bytes(encryption.expect.lineage)),
@@ -180,10 +172,6 @@ impl<S: ObjectStore> SbCheck<S> {
 
     /// Step 8, once.
     pub async fn run(&mut self) -> StartChecked {
-        // Not built.
-        if !self.copy.is_empty() {
-            return StartChecked::Retry("step 8: not built".into());
-        }
         let key = skynbd_engine::keys::superblock(self.vol, 0);
         let bytes = match self.store.get(&key, None).await {
             Ok(bytes) => bytes.to_vec(),

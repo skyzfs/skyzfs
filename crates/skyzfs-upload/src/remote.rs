@@ -159,13 +159,6 @@ fn auth_of_format(e: &skynbd_format::FormatError) -> Option<AuthFailure> {
 /// (the daemon plan's §1.10). A refs object this daemon could not encode
 /// or seal (`RefError::Encode`) is not: nothing was read.
 pub fn auth_of(e: &EngineError) -> Option<AuthFailure> {
-    // Not built.
-    let _ = (e, auth_of_format);
-    None
-}
-
-#[allow(dead_code)]
-fn auth_of_built(e: &EngineError) -> Option<AuthFailure> {
     match e {
         EngineError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => Some((*kind).into()),
         EngineError::Format(f) => auth_of_format(f),
@@ -188,6 +181,7 @@ impl From<EngineError> for RemoteError {
             EngineError::Fenced { holder, epoch } => RemoteError::Fenced { holder, epoch },
             EngineError::Corrupt(why) => RemoteError::Volume(why),
             EngineError::NoRandomness(why) => RemoteError::NoRandomness(why),
+            EngineError::SegmentIdReused(id) => RemoteError::SegmentIdReused(id.to_string()),
             other => RemoteError::Store(other.to_string()),
         }
     }

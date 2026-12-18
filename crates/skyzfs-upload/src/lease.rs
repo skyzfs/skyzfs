@@ -265,10 +265,6 @@ impl<R: RefStore> Keeper<R> {
     /// Before a take: the expectation compared, and the start check made.
     /// `Some` where the take must not be made now: the state to stand.
     async fn before_take(&mut self) -> Option<LeaseState> {
-        // Not built.
-        if self.refused.is_none() {
-            return None;
-        }
         if let Some(expect) = &self.expect {
             let refs = self.refs.expectation();
             if refs != *expect {

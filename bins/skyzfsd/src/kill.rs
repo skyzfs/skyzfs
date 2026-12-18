@@ -886,8 +886,9 @@ impl<S: ObjectStore> ObjectStore for KillStore<S> {
     /// `put:N` and `carry-put:N` fire on it too. One refused by its
     /// condition did not land, and counts nothing.
     async fn put_if(&self, key: &str, data: Bytes, pre: Precondition) -> Result<String> {
-        // Counted: not built.
-        self.inner.put_if(key, data, pre).await
+        let version = self.inner.put_if(key, data, pre).await?;
+        self.landed(key);
+        Ok(version)
     }
 }
 

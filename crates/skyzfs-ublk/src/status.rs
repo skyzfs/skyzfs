@@ -2254,8 +2254,11 @@ fn encode(status: &Status) -> [u8; LEN] {
         let at = SWEEPS_AT + 8 * i;
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
-    // The encryption's fields (M4.5f): not built.
-    let _ = (shown.encryption, ENCRYPTION_AT);
+    let encryption = shown.encryption.unwrap_or_default();
+    for (i, field) in encryption.fields.iter().enumerate() {
+        let at = ENCRYPTION_AT + 8 * i;
+        bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
+    }
     bytes
 }
 
@@ -3580,8 +3583,11 @@ pub fn report(
         }
         // The volume's encryption, from a file of the thirty-second
         // version on (M4.5f): every key, 0 on a plain volume.
-        // Not built.
-        let _ = shown.encryption;
+        if let Some(encryption) = shown.encryption {
+            for (key, value) in ENCRYPTION_KEYS.iter().zip(encryption.fields) {
+                lines.push((key, value.to_string()));
+            }
+        }
         let live = ours.is_some_and(|l| l.state == DeviceState::Live);
         if live {
             lines.push(("pid", s.pid.to_string()));
@@ -4280,7 +4286,10 @@ pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
             },
         ));
     }
-    // The encryption's keys (M4.5f): not built.
+    let encryption = shown.encryption.unwrap_or_default();
+    for (key, value) in ENCRYPTION_KEYS.iter().zip(encryption.fields) {
+        n(&mut keys, key, value);
+    }
     keys
 }
 

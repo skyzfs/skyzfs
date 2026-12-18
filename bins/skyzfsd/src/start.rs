@@ -129,9 +129,10 @@ impl Key {
     /// (M4.5f step f3): an unlocked volume's, and none for a plain volume
     /// or one whose key could not be had.
     pub fn lineage_key(&self) -> Option<Arc<LineageKey>> {
-        // Not built.
-        let _ = self;
-        None
+        match self {
+            Key::Unlocked { key, .. } => Some(Arc::clone(key)),
+            Key::Plain | Key::Unavailable => None,
+        }
     }
 }
 
