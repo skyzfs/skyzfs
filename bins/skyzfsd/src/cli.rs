@@ -963,6 +963,12 @@ pub enum Exit {
     /// while the keep ran, its record is kept, for a run again once
     /// space is made, or `--abort`.
     NoSpace,
+    /// 19: the passphrase does not open this volume, or its header is
+    /// damaged: every failure of steps 3 to 5 of an unlock, with the same
+    /// words (M4.5f, `docs/skyzfs-m4-encryption-daemon-plan.md` §1.2, Q7).
+    /// Nothing was locked, and nothing asked of object storage but `sb/0`
+    /// where the volume has no `sb.copy`.
+    DoesNotOpen,
 }
 
 impl Exit {
@@ -985,6 +991,7 @@ impl Exit {
             Exit::RebaseBegun => 13,
             Exit::OldBase => 17,
             Exit::NoSpace => 18,
+            Exit::DoesNotOpen => 19,
         }
     }
 
@@ -1183,8 +1190,29 @@ pub struct Serve {
     pub allow_unlocked_memory: bool,
     /// Take a volume directory on any file system. For tests.
     pub allow_any_filesystem: bool,
+    /// How an encrypted volume's key is unlocked (M4.5f): its passphrase
+    /// source, `--slot` and the node's KDF lock. Boxed: the command line
+    /// of the test-hooks build is large enough without it.
+    pub key: Box<KeyOptions>,
     /// The fault hooks.
     pub hooks: Hooks,
+}
+
+/// How an encrypted volume's key is unlocked (M4.5f,
+/// `docs/skyzfs-m4-encryption-daemon-plan.md` §1.1, §1.2): at most one
+/// passphrase source, never a value on the command line; `--slot N`; and
+/// where the node's KDF lock is and how long a start waits for it. Each
+/// but the source is taken only with a source.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyOptions {
+    /// `--passphrase-file PATH`, `--passphrase-env NAME`,
+    /// `--passphrase-stdin` or `--recovery-key-file PATH`.
+    pub source: Option<skyzfs_keys::Source>,
+    /// `--slot N` (0 to 7): the one slot tried.
+    pub slot: Option<skyzfs_crypt::SlotPosition>,
+    /// `--kdf-lock-dir DIR` (`/run/skyzfs` unless given) and
+    /// `--kdf-lock-wait-s N` (1 to 3600, 300 unless given).
+    pub lock: skyzfs_keys::LockConfig,
 }
 
 /// The fault hooks of `serve`: all off in a default build.
@@ -1932,6 +1960,13 @@ const SERVE: &[Opt] = &[
     flag_with_value("--hydrate"),
     opt("--metrics-listen", true, false),
     flag_with_value("--metrics-socket"),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
     opt("--unsafe-allow-unlocked-memory", false, false),
     opt("--unsafe-allow-any-filesystem", false, false),
     opt("--fail-log-after", true, true),
@@ -2732,6 +2767,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 metrics,
                 allow_unlocked_memory: given.flag("--unsafe-allow-unlocked-memory"),
                 allow_any_filesystem: given.flag("--unsafe-allow-any-filesystem"),
+                key: Box::default(),
                 hooks: Hooks {
                     fail_log_after: given.number("--fail-log-after")?,
                     hold: given.get("--hold-one-request").map(hold).transpose()?,

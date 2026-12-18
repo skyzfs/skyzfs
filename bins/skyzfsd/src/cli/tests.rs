@@ -49,6 +49,7 @@ fn the_exit_statuses_are_the_agreed_numbers() {
         (Exit::RebaseBegun, 13),
         (Exit::OldBase, 17),
         (Exit::NoSpace, 18),
+        (Exit::DoesNotOpen, 19),
     ];
     let table = HELP
         .split_once("Exit statuses:")
@@ -70,6 +71,12 @@ fn the_exit_statuses_are_the_agreed_numbers() {
     assert!(HELP.contains("13 serve refused: a rebase of the volume has begun"));
     assert!(HELP.contains("17 rebase --keep-local: the old base cannot be read"));
     assert!(HELP.contains("18 rebase --keep-local: not enough free space"));
+    assert!(HELP.contains("19 the passphrase does not open this volume, or its header is damaged"));
+    assert_eq!(
+        Exit::DoesNotOpen.status(),
+        skyzfs_keys::exit::DOES_NOT_OPEN,
+        "the status skyzfs-keys gives node B and the agent"
+    );
 }
 
 /// `rebase` (M3.8 Q8): `--discard-local` and `--pool-exported` are
@@ -518,6 +525,7 @@ fn serve_has_the_agreed_defaults_and_options() {
         allow_unlocked_memory: false,
         allow_any_filesystem: false,
         sweep: SweepOptions::default(),
+        key: Box::default(),
         hooks: Hooks::default(),
     };
     assert_eq!(
@@ -2810,4 +2818,93 @@ fn sweep_asks_for_a_sweep_forced_or_not() {
     }
     assert!(USAGE.contains("skyzfsd sweep  --dir DIR [--force] [--run-dir DIR]"));
     assert!(HELP.contains("skyzfsd sweep --dir DIR [--force] [--run-dir DIR]"));
+}
+
+/// M4.5f step f2 (`docs/skyzfs-m4-encryption-daemon-plan.md` §1.1,
+/// §1.2): `serve` takes one passphrase source, never a value; `--slot N`
+/// (0 to 7), `--kdf-lock-dir` and `--kdf-lock-wait-s` (1 to 3600), each
+/// only with a source; the lock is `/run/skyzfs`, 300 s, unless given.
+/// The usage and the help name each.
+#[test]
+fn serve_takes_a_passphrase_source_the_slot_and_the_kdf_lock() {
+    use skyzfs_keys::Source;
+    let none = serve("serve --dir /v/a").key;
+    assert_eq!(*none, KeyOptions::default());
+    assert_eq!(none.lock.dir, Path::new("/run/skyzfs"));
+    assert_eq!(none.lock.wait, std::time::Duration::from_secs(300));
+    for (option, source) in [
+        ("--passphrase-file /k/p", Source::File("/k/p".into())),
+        (
+            "--passphrase-env SKYZFS_PASS",
+            Source::Env("SKYZFS_PASS".into()),
+        ),
+        ("--passphrase-stdin", Source::Stdin),
+        ("--recovery-key-file /k/r", Source::Recovery("/k/r".into())),
+    ] {
+        let key = serve(&format!("serve --dir /v/a {option}")).key;
+        assert_eq!(key.source, Some(source), "{option}");
+        assert_eq!(key.slot, None, "{option}");
+    }
+    let key = serve(
+        "serve --dir /v/a --passphrase-file /k/p --slot 7 --kdf-lock-dir /t/l --kdf-lock-wait-s 1",
+    )
+    .key;
+    assert_eq!(key.slot, skyzfs_crypt::SlotPosition::new(7));
+    assert_eq!(key.lock.dir, Path::new("/t/l"));
+    assert_eq!(key.lock.wait, std::time::Duration::from_secs(1));
+    let key = serve("serve --dir /v/a --passphrase-stdin --slot 0 --kdf-lock-wait-s 3600").key;
+    assert_eq!(key.slot, skyzfs_crypt::SlotPosition::new(0));
+    assert_eq!(key.lock.wait, std::time::Duration::from_secs(3600));
+
+    let refused = plain("serve --dir /v/a --passphrase-file /k/p --passphrase-stdin");
+    assert_eq!(
+        refused,
+        Err(UsageError::Refused(
+            "--passphrase-file and --passphrase-stdin: give one passphrase source".into()
+        ))
+    );
+    for bad in [
+        "--passphrase-file /k/p --slot 8",
+        "--passphrase-file /k/p --slot -1",
+        "--passphrase-file /k/p --slot 256",
+        "--passphrase-file /k/p --kdf-lock-wait-s 0",
+        "--passphrase-file /k/p --kdf-lock-wait-s 3601",
+        "--slot 1",
+        "--kdf-lock-dir /t/l",
+        "--kdf-lock-wait-s 5",
+        "--passphrase-env A=B",
+        "--passphrase-env=",
+        "--passphrase-stdin=yes",
+    ] {
+        assert!(
+            matches!(
+                plain(&format!("serve --dir /v/a {bad}")),
+                Err(UsageError::Value(..))
+            ),
+            "{bad}: {:?}",
+            plain(&format!("serve --dir /v/a {bad}"))
+        );
+    }
+    let only = plain("serve --dir /v/a --slot 1");
+    assert!(
+        matches!(&only, Err(UsageError::Value(name, why)) if name == "--slot" && why.contains("only with a passphrase source")),
+        "{only:?}"
+    );
+    for words in [
+        "[--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin",
+        "| --recovery-key-file PATH] [--slot N]",
+        "[--kdf-lock-dir DIR] [--kdf-lock-wait-s N]",
+    ] {
+        assert!(USAGE.contains(words), "{words}");
+        assert!(HELP.contains(words), "{words}");
+    }
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for words in [
+        "--kdf-lock-dir DIR (/run/skyzfs unless given",
+        "--kdf-lock-wait-s N (1 to 3600, 300 unless given)",
+        "is refused with status 19",
+        "Every serve makes itself not dumpable (PR_SET_DUMPABLE 0) first",
+    ] {
+        assert!(help.contains(words), "{words}");
+    }
 }

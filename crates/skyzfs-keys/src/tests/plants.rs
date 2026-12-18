@@ -4,6 +4,7 @@
 //! failure here is the plant's.
 
 use super::lock::{check_the_lock_is_made_for_its_owner_alone, check_what_the_lock_refuses};
+use super::recovery::check_a_leftover_new_file_is_not_reused;
 use super::source::{
     check_an_empty_passphrase_is_refused_before_the_lock, check_the_buffer_is_sized_once,
 };
@@ -78,5 +79,18 @@ fn p_d4_slot_hint_ignored_is_caught_by_d_t2() {
         Plant::SlotHintIgnored,
         check_the_slots_tried,
         "--slot 7: 8 KDF runs",
+    );
+}
+
+/// The review of step f1's finding, which has no number of the plan's:
+/// `write_replacing` writing into a leftover `name.new` as it is, caught
+/// by the files' check (`sb.copy` keeps the leftover's mode 644).
+#[cfg(unix)]
+#[test]
+fn new_file_reused_is_caught_by_the_files_check() {
+    caught(
+        Plant::NewFileReused,
+        check_a_leftover_new_file_is_not_reused,
+        "a leftover of mode 644: sb.copy has mode 644",
     );
 }

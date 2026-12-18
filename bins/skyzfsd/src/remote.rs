@@ -17,7 +17,7 @@
 //!
 //! # The file
 //!
-//! UTF-8 text, five lines, each ending in a line feed:
+//! UTF-8 text, each line ending in a line feed. Version 1, five lines:
 //!
 //! ```text
 //! skyzfs-remote 1
@@ -27,9 +27,32 @@
 //! id 4C8DB5WVJ4ZQ9Q5N3V2M1T0R8S
 //! ```
 //!
+//! Version 2 (M4.5f, `docs/skyzfs-m4-encryption-daemon-plan.md` §1.3,
+//! the encryption note's §4.1) adds a sixth line, the **expectation**
+//! node A pins outside the bucket (B1):
+//!
+//! ```text
+//! skyzfs-remote 2
+//! endpoint https://objects.example:9000
+//! bucket volumes
+//! volume pg-data
+//! id 4C8DB5WVJ4ZQ9Q5N3V2M1T0R8S
+//! encryption 1 64k 01JF8Z4C8DB5WVJ4ZQ9Q5N3V2M 1 9b2c0d4e5f60718293a4b5c6d7e8f901
+//! ```
+//!
+//! `encryption none`, or `encryption SUITE F LINEAGE KEYID KCV`: the
+//! suite (1), the frame size (`64k`), the lineage id as a ULID, the key
+//! id in decimal and the KCV as 32 lowercase hexadecimal digits, each
+//! as this module writes it and no other spelling. A version 1 file is
+//! read as `encryption none`: a volume made before M4.5f stays plain.
+//! This daemon writes version 1 for a plain volume and version 2 for an
+//! encrypted one ([`Remote::encode`]); version 2 with `encryption none`
+//! is read (M4.5f step f2: the plan's §1.3 has a plain `create` write it,
+//! which waits for the readers of the file outside this daemon).
+//!
 //! The first line names the version; a file of another version, or that
-//! is not exactly these lines in this order, is refused, and the daemon
-//! does not guess. The id is the volume's in object storage, derived from
+//! is not exactly its version's lines in this order, is refused, and
+//! the daemon does not guess. The id is the volume's in object storage, derived from
 //! the name as `skynbd-api`'s provisioner and node B derive it
 //! ([`volume_id`]); it is written so that whoever reads the file sees it,
 //! and a file whose id is not its name's is refused (one line edited by
@@ -45,6 +68,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use skynbd_types::VolumeId;
+use skyzfs_crypt::{Expectation, FrameSize, Suite};
 
 /// The file's name in the volume's directory.
 pub const REMOTE: &str = "remote";
@@ -52,8 +76,24 @@ pub const REMOTE: &str = "remote";
 /// What the file is written under before it is renamed.
 pub const REMOTE_NEW: &str = "remote.new";
 
-/// The first line of the version this daemon writes and reads.
+/// The first line of version 1: a plain volume, five lines.
 const FIRST_LINE: &str = "skyzfs-remote 1";
+
+/// The first line of version 2: the line `encryption` after the id.
+const FIRST_LINE_V2: &str = "skyzfs-remote 2";
+
+/// What an encrypted volume's `remote` pins (the plan's §1.3): the
+/// suite, the frame size and the [`Expectation`] (lineage id, key id,
+/// KCV), which every open of the volume compares with its superblock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Encryption {
+    /// The suite.
+    pub suite: Suite,
+    /// The frame size F.
+    pub frame: FrameSize,
+    /// The lineage id, the key id and the KCV.
+    pub expect: Expectation,
+}
 
 /// The longest endpoint or bucket, in bytes.
 const MAX_VALUE: usize = 255;
@@ -69,6 +109,10 @@ pub struct Remote {
     pub name: String,
     /// Its id there: [`volume_id`] of the name.
     pub id: VolumeId,
+    /// What its key must be, where the volume is encrypted (version 2's
+    /// line `encryption`); `None`: plain (version 1, or `encryption
+    /// none`).
+    pub encryption: Option<Encryption>,
 }
 
 /// A value of the file or of `create`'s options that is refused.
@@ -138,10 +182,26 @@ impl Remote {
             bucket: bucket.into(),
             name: name.into(),
             id: volume_id(name),
+            encryption: None,
         })
     }
 
-    /// The file's bytes.
+    /// The same place, encrypted with `encryption`.
+    pub fn encrypted(self, encryption: Encryption) -> Self {
+        Self {
+            encryption: Some(encryption),
+            ..self
+        }
+    }
+
+    /// What every open of the volume expects of its key: `None` for a
+    /// plain volume.
+    pub fn expectation(&self) -> Option<&Expectation> {
+        self.encryption.as_ref().map(|e| &e.expect)
+    }
+
+    /// The file's bytes: version 1 for a plain volume, version 2 with its
+    /// line `encryption` for an encrypted one (not built: version 1).
     pub fn encode(&self) -> String {
         format!(
             "{FIRST_LINE}\nendpoint {}\nbucket {}\nvolume {}\nid {}\n",
@@ -150,7 +210,8 @@ impl Remote {
     }
 
     /// The file's bytes, read back: refused unless they are exactly what
-    /// [`Remote::encode`] writes for values [`Remote::new`] takes.
+    /// [`Remote::encode`] writes for values [`Remote::new`] takes, or
+    /// version 2 with `encryption none`.
     pub fn decode(bytes: &[u8]) -> Result<Self, RemoteError> {
         let unreadable = |why: &str| RemoteError::Unreadable(why.to_string());
         let text = std::str::from_utf8(bytes).map_err(|_| unreadable("not UTF-8"))?;
@@ -158,15 +219,20 @@ impl Remote {
             .strip_suffix('\n')
             .ok_or_else(|| unreadable("its last line has no line feed"))?;
         let mut lines = body.split('\n');
-        match lines.next() {
-            Some(FIRST_LINE) => {}
+        let v2 = match lines.next() {
+            Some(FIRST_LINE) => false,
+            Some(FIRST_LINE_V2) => return Err(unreadable("version 2: not built")),
             Some(first) if first.starts_with("skyzfs-remote ") => {
                 return Err(RemoteError::Unreadable(format!(
                     "a version this daemon does not know ({first:?})"
                 )))
             }
-            _ => return Err(unreadable("its first line is not \"skyzfs-remote 1\"")),
-        }
+            _ => {
+                return Err(unreadable(
+                    "its first line is not \"skyzfs-remote 1\" or \"skyzfs-remote 2\"",
+                ))
+            }
+        };
         let mut value = |key: &str| {
             let line = lines
                 .next()
@@ -183,8 +249,13 @@ impl Remote {
             value("volume")?,
             value("id")?,
         );
+        let encryption = if v2 { Some(value("encryption")?) } else { None };
         if lines.next().is_some() {
-            return Err(unreadable("a line after the id"));
+            return Err(unreadable(if v2 {
+                "a line after the encryption"
+            } else {
+                "a line after the id"
+            }));
         }
         let remote = Self::new(endpoint, bucket, name)
             .map_err(|e| RemoteError::Unreadable(e.to_string()))?;
@@ -193,6 +264,9 @@ impl Remote {
                 "the id {id} is not the volume {name:?}'s ({})",
                 remote.id.0
             )));
+        }
+        if let Some(line) = encryption {
+            return Err(RemoteError::Unreadable(format!("{line}: not built")));
         }
         Ok(remote)
     }
@@ -241,6 +315,7 @@ pub fn write(dir: &Path, remote: &Remote) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skyzfs_crypt::KeyId;
 
     fn sample() -> Remote {
         Remote::new("http://127.0.0.1:9000", "volumes", "pg-data").expect("a place")
@@ -289,8 +364,12 @@ mod tests {
         let other = volume_id("other").0.to_string();
         let cases: Vec<(String, &str)> = vec![
             (
-                good.replace("skyzfs-remote 1", "skyzfs-remote 2"),
+                good.replace("skyzfs-remote 1", "skyzfs-remote 3"),
                 "version",
+            ),
+            (
+                good.replace("skyzfs-remote 1", "skyzfs-remote 2"),
+                "no line \"encryption\"",
             ),
             (good.replace("skyzfs-remote 1", "remote 1"), "first line"),
             (good.trim_end().to_string(), "line feed"),
@@ -339,6 +418,106 @@ mod tests {
                 "bucket {value:?}"
             );
         }
+    }
+
+    /// The expectation of an encrypted volume, for D-T4.
+    fn encryption() -> Encryption {
+        Encryption {
+            suite: Suite::One,
+            frame: FrameSize::K64,
+            expect: Expectation {
+                lineage: u128::from(
+                    ulid::Ulid::from_string("01JF8Z4C8DB5WVJ4ZQ9Q5N3V2M").expect("a ULID"),
+                )
+                .to_be_bytes(),
+                key_id: KeyId(1),
+                kcv: [
+                    0x9b, 0x2c, 0x0d, 0x4e, 0x5f, 0x60, 0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7,
+                    0xe8, 0xf9, 0x01,
+                ],
+            },
+        }
+    }
+
+    /// D-T4 `remote_v2_pins_the_expectation` (M4.5f step f2, the plan's
+    /// §1.3): an encrypted volume's file is version 2, six lines, the
+    /// last its expectation, and reads back as written; version 1 reads
+    /// as plain, and so does version 2 with `encryption none`; a plain
+    /// place is still written as version 1 (the plan's §7 item 18 waits
+    /// for the readers outside the daemon); every malformed line
+    /// `encryption`, a line missing or added, and an id not its name's
+    /// are refused, saying what.
+    #[test]
+    fn remote_v2_pins_the_expectation() {
+        let remote = sample().encrypted(encryption());
+        let text = remote.encode();
+        let id = volume_id("pg-data").0;
+        assert_eq!(
+            text,
+            format!(
+                "skyzfs-remote 2\nendpoint http://127.0.0.1:9000\nbucket volumes\nvolume \
+                 pg-data\nid {id}\nencryption 1 64k 01JF8Z4C8DB5WVJ4ZQ9Q5N3V2M 1 \
+                 9b2c0d4e5f60718293a4b5c6d7e8f901\n"
+            )
+        );
+        assert_eq!(Remote::decode(text.as_bytes()), Ok(remote.clone()));
+        assert_eq!(remote.expectation(), Some(&encryption().expect));
+        let v1 = sample().encode();
+        assert!(v1.starts_with("skyzfs-remote 1\n"), "{v1}");
+        assert_eq!(Remote::decode(v1.as_bytes()), Ok(sample()));
+        assert_eq!(sample().expectation(), None);
+        let none = v1.replace("skyzfs-remote 1", "skyzfs-remote 2") + "encryption none\n";
+        assert_eq!(Remote::decode(none.as_bytes()), Ok(sample()));
+
+        let line = "encryption 1 64k 01JF8Z4C8DB5WVJ4ZQ9Q5N3V2M 1 9b2c0d4e5f60718293a4b5c6d7e8f901";
+        let with = |new: &str| text.replace(line, new);
+        let other = volume_id("other").0.to_string();
+        let cases: Vec<(String, &str)> = vec![
+            (with("encryption"), "where the line \"encryption\" belongs"),
+            (with("encryption "), "not \"none\" or five words"),
+            (with("encryption None"), "not \"none\" or five words"),
+            (with(&line.replace(" 1 64k", " 2 64k")), "suite \"2\""),
+            (with(&line.replace(" 1 64k", " 01 64k")), "suite \"01\""),
+            (with(&line.replace("64k", "128k")), "F \"128k\""),
+            (with(&line.replace("64k", "65536")), "F \"65536\""),
+            (
+                with(&line.replace("01JF8Z4C8DB5WVJ4ZQ9Q5N3V2M", "01jf8z4c8db5wvj4zq9q5n3v2m")),
+                "lineage",
+            ),
+            (
+                with(&line.replace("01JF8Z4C8DB5WVJ4ZQ9Q5N3V2M", "01JF8Z")),
+                "lineage",
+            ),
+            (with(&line.replace("V2M 1 9b", "V2M 0 9b")), "key id \"0\""),
+            (
+                with(&line.replace("V2M 1 9b", "V2M 01 9b")),
+                "key id \"01\"",
+            ),
+            (
+                with(&line.replace("V2M 1 9b", "V2M -1 9b")),
+                "key id \"-1\"",
+            ),
+            (with(&line.replace("9b2c", "9B2C")), "KCV"),
+            (with(&line.replace("f901", "f9")), "KCV"),
+            (with(&line.replace("f901", "f9010")), "KCV"),
+            (with(&line.replace("f901", "f90g")), "KCV"),
+            (with(&format!("{line} 7")), "five words"),
+            (with(&line.replace(" 1 64k", "  1 64k")), "five words"),
+            (
+                text.replace(&format!("{line}\n"), ""),
+                "no line \"encryption\"",
+            ),
+            (format!("{text}more\n"), "a line after the encryption"),
+            (text.replace(&id.to_string(), &other), "is not the volume"),
+            (text.trim_end().to_string(), "line feed"),
+        ];
+        for (bad, said) in cases {
+            let refused = Remote::decode(bad.as_bytes()).expect_err(&bad);
+            assert!(refused.to_string().contains(said), "{bad:?}: {refused}");
+        }
+        let dir = tempfile::tempdir().expect("a directory");
+        write(dir.path(), &remote).expect("written");
+        assert_eq!(read(dir.path()), Ok(Some(remote)));
     }
 
     /// The file is written whole and read back; a directory with none

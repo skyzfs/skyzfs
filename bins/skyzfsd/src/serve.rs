@@ -210,7 +210,7 @@ use skyzfs_local::inplace::{
     SpaceFigures, StartError, SCRUB_EXPIRES,
 };
 use skyzfs_local::store::{FailureObserver, Waker, Zeroes};
-use skyzfs_local::volume::{Policy, VolumeError, LEGACY_NAME, VOLUME_NAME};
+use skyzfs_local::volume::Policy;
 use skyzfs_ublk::lifecycle::{self, Control, Reason, Records, Stop, Undeleted, Wanted};
 use skyzfs_ublk::pump::{Pump, Stopped, STOP_LOOK};
 use skyzfs_ublk::records::{self, Files};
@@ -1041,30 +1041,17 @@ fn post<Q: skyzfs_ublk::pump::Queue>(board: &Board, pump: &mut Pump<Delayed<Q>, 
 /// Run `serve`. Prints for itself: the ready line has to be out when
 /// the device serves, not when the daemon ends.
 pub fn serve(serve: &Serve) -> Exit {
-    // A quick look before anything else; the open under the lock reads
-    // and checks the volume file itself.
-    if !serve.dir.join(VOLUME_NAME).is_file() {
-        if serve.dir.join(LEGACY_NAME).is_file() {
-            say(format_args!(
-                "{}: {}",
-                serve.dir.display(),
-                VolumeError::Legacy
-            ));
-        } else {
-            say(format_args!("{} holds no volume", serve.dir.display()));
+    // Not dumpable, a quick look at the volume file (the open under the
+    // lock reads and checks it itself), the file `remote`, and an
+    // encrypted volume's unlock, all before memory is locked; then the
+    // lock (M4.5f, `crate::start`).
+    let started = match crate::start::prepare(serve, &mut Start, &skyzfs_crypt::Argon2id) {
+        Ok(started) => started,
+        Err(refused) => {
+            say(refused.why);
+            return refused.exit;
         }
-        return Exit::Error;
-    }
-    match skyzfs_ublk_sys::lock_all_memory() {
-        Ok(()) => {}
-        Err(e) if serve.allow_unlocked_memory => {
-            say(format_args!("warning: memory is not locked ({e})"));
-        }
-        Err(e) => {
-            say(format_args!("the daemon's memory cannot be locked: {e}"));
-            return Exit::Error;
-        }
-    }
+    };
     if !serve.allow_any_filesystem {
         // The volume's directory exists and is judged as itself; the
         // run directory is judged here by where it will be made, and
@@ -1084,12 +1071,46 @@ pub fn serve(serve: &Serve) -> Exit {
         say(format_args!("blocking signals: {e}"));
         return Exit::Error;
     }
-    match run(serve) {
+    match run(serve, started) {
         Ok(exit) => exit,
         Err(why) => {
             say(why);
             Exit::Error
         }
+    }
+}
+
+/// The start's steps as `serve` takes them (`crate::start::Steps`): the
+/// process made not dumpable, `sb/0` read from object storage within
+/// [`PLACE_LIMIT`](crate::upload::PLACE_LIMIT), memory locked, and the
+/// lines said on standard error.
+struct Start;
+
+impl crate::start::Steps for Start {
+    fn not_dumpable(&mut self) -> io::Result<()> {
+        skyzfs_keys::not_dumpable()
+    }
+
+    fn superblock(&mut self, remote: &Remote) -> Result<Option<Vec<u8>>, String> {
+        crate::upload::within(crate::upload::PLACE_LIMIT, async {
+            let (store, _) = crate::upload::connect(remote).await;
+            let key = skynbd_engine::keys::superblock(remote.id, 0);
+            match skynbd_store::ObjectStore::get(&*store, &key, None).await {
+                Ok(bytes) => Ok(Some(bytes.to_vec())),
+                Err(skynbd_store::StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    }
+
+    fn lock_all_memory(&mut self) -> io::Result<()> {
+        skyzfs_ublk_sys::lock_all_memory()
+    }
+
+    fn done(&mut self, _: crate::start::Step) {}
+
+    fn say(&mut self, line: &str) {
+        say(line);
     }
 }
 
@@ -1162,8 +1183,8 @@ fn default_holder(hostname: &Path, machine_id: &Path) -> Result<String, String> 
 /// storage (the file `remote`, M2.4c): read before anything is touched,
 /// so that a file that cannot be read, or options of a lease for a
 /// volume with no place, refuse the serve with nothing to undo.
-fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
-    let Some(remote) = crate::remote::read(&serve.dir)? else {
+fn uploads_of(serve: &Serve, remote: Option<&Remote>) -> Result<Option<Uploads>, String> {
+    let Some(remote) = remote else {
         if serve.holder.is_some() || serve.lease_ttl_s.is_some() || serve.serve_without_upload {
             return Err(format!(
                 "{} has no place in object storage (it was created without --endpoint): \
@@ -1182,7 +1203,7 @@ fn uploads_of(serve: &Serve) -> Result<Option<Uploads>, String> {
     let ttl = serve
         .lease_ttl_s
         .unwrap_or(crate::upload::DEFAULT_LEASE_TTL_S);
-    Uploads::new(&remote, holder_of(serve)?, ttl, serve.serve_without_upload)
+    Uploads::new(remote, holder_of(serve)?, ttl, serve.serve_without_upload)
         .map(Some)
         .map_err(|e| format!("the uploader's runtime: {e}"))
 }
@@ -1261,7 +1282,10 @@ fn volume_of(serve: &Serve) -> Option<skyzfs_local::volume::Volume> {
 /// whether a clone's base lives in its own place or in its source's
 /// (M3.2's clone settles it); this is the conservative reading, which
 /// reads nothing the volume was not created with.
-fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
+fn fetch_of(
+    serve: &Serve,
+    remote: Option<&Remote>,
+) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
     let volume = volume_of(serve);
     // The plants of eviction and the bound: they change nothing where no
     // bound is, a `complete` volume or a `cache` one whose file records
@@ -1367,7 +1391,7 @@ fn fetch_of(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
             ));
         }
     }
-    let Some(remote) = crate::remote::read(&serve.dir)? else {
+    let Some(remote) = remote.cloned() else {
         return Err(format!(
             "{} is a cache volume with no place in object storage (no file remote): its \
              absent blocks could not be read",
@@ -1555,15 +1579,22 @@ fn upload_ended_said(ended: &Ended) -> String {
     }
 }
 
-fn run(serve: &Serve) -> Result<Exit, String> {
+fn run(serve: &Serve, started: crate::start::Started) -> Result<Exit, String> {
     let boot = boot(serve).map_err(|e| format!("reading the boot id: {e}"))?;
     // The refusal that builds nothing comes first: `--read-ahead-kib` on
     // a volume that is not a cache volume, before the uploader's runtime
     // is started. A cache volume takes cuts and uploads like any other
     // since M3.1c (the delta rule): a cut of it holds only present
     // blocks, and goes onto head only where head descends from its base.
-    let mut fetch = fetch_of(serve)?;
-    let mut uploads = uploads_of(serve)?;
+    let remote = started.remote.as_ref();
+    let mut fetch = fetch_of(serve, remote)?;
+    // An encrypted volume whose key could not be had is served with no
+    // upload (`--serve-without-upload`, `crate::start`). The key itself
+    // reaches the uploads and the fetcher in step f3 of M4.5f.
+    let mut uploads = match started.key {
+        crate::start::Key::Unavailable => None,
+        crate::start::Key::Plain | crate::start::Key::Unlocked { .. } => uploads_of(serve, remote)?,
+    };
     // The test build's record of the requests (`--request-log`): opened
     // before the volume or a device is touched, so that a path that
     // cannot be written refuses the serve with nothing to undo.
@@ -3265,6 +3296,16 @@ fn not_served(why: &skyzfs_ublk::features::Unsupported) -> String {
 mod tests {
     use super::*;
 
+    /// [`uploads_of`] with the file `remote` read as the start reads it.
+    fn uploads_read(serve: &Serve) -> Result<Option<Uploads>, String> {
+        uploads_of(serve, crate::remote::read(&serve.dir)?.as_ref())
+    }
+
+    /// [`fetch_of`] with the file `remote` read as the start reads it.
+    fn fetch_read(serve: &Serve) -> Result<Option<skyzfs_fetch::Fetcher>, String> {
+        fetch_of(serve, crate::remote::read(&serve.dir)?.as_ref())
+    }
+
     fn serving(dir: &Path, extra: &str) -> Serve {
         let line = format!("serve --dir {} {extra}", dir.display());
         match crate::cli::parse(line.split_whitespace().map(String::from)) {
@@ -3328,41 +3369,52 @@ mod tests {
     fn the_uploads_come_from_the_file_remote_and_the_lease_options_need_one() {
         let keep = tempfile::tempdir().expect("a directory");
         let dir = keep.path();
-        assert!(uploads_of(&serving(dir, "")).expect("no place").is_none());
+        assert!(uploads_read(&serving(dir, "")).expect("no place").is_none());
         for extra in [
             "--holder node-a",
             "--lease-ttl-s 5",
             "--serve-without-upload",
         ] {
-            let refused = uploads_of(&serving(dir, extra))
+            let refused = uploads_read(&serving(dir, extra))
                 .err()
                 .expect("refused with no place");
             assert!(refused.contains("no place in object storage"), "{refused}");
         }
         #[cfg(feature = "test-hooks")]
         {
-            let refused = uploads_of(&serving(dir, "--kill-at-upload put:1"))
+            let refused = uploads_read(&serving(dir, "--kill-at-upload put:1"))
                 .err()
                 .expect("a kill point never reached");
             assert!(refused.contains("--kill-at-upload"), "{refused}");
         }
-        std::fs::write(dir.join(crate::remote::REMOTE), "skyzfs-remote 2\n").expect("written");
-        let refused = uploads_of(&serving(dir, ""))
+        std::fs::write(dir.join(crate::remote::REMOTE), "skyzfs-remote 3\n").expect("written");
+        let refused = uploads_read(&serving(dir, ""))
             .err()
             .expect("an unreadable place");
         assert!(refused.contains(crate::remote::REMOTE), "{refused}");
         assert!(refused.contains("version"), "{refused}");
 
+        // Version 2 is read (M4.5f, the plan's §1.3): with `encryption
+        // none` it is a plain volume's place, uploaded as version 1's.
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
+        let v2 = remote
+            .encode()
+            .replace("skyzfs-remote 1", "skyzfs-remote 2")
+            + "encryption none\n";
+        std::fs::write(dir.join(crate::remote::REMOTE), v2).expect("written");
+        let uploads = uploads_read(&serving(dir, "--holder node-a"))
+            .expect("version 2 read")
+            .expect("uploads");
+        assert_eq!(uploads.remote(), &remote);
         crate::remote::write(dir, &remote).expect("written");
-        let uploads = uploads_of(&serving(dir, "--holder node-a --lease-ttl-s 5"))
+        let uploads = uploads_read(&serving(dir, "--holder node-a --lease-ttl-s 5"))
             .expect("read")
             .expect("uploads");
         assert!(uploads.started().found().is_none(), "nothing taken yet");
         assert!(uploads.started().shown().is_none());
         assert_eq!(uploads.started().ttl_ms(), 5_000, "--lease-ttl-s");
-        let uploads = uploads_of(&serving(dir, "--holder node-a"))
+        let uploads = uploads_read(&serving(dir, "--holder node-a"))
             .expect("read")
             .expect("uploads");
         assert_eq!(
@@ -3387,8 +3439,8 @@ mod tests {
         use skyzfs_local::volume::Volume;
         let keep = tempfile::tempdir().expect("a directory");
         let dir = keep.path();
-        assert!(fetch_of(&serving(dir, "")).expect("no volume").is_none());
-        let refused = fetch_of(&serving(dir, "--read-ahead-kib 128"))
+        assert!(fetch_read(&serving(dir, "")).expect("no volume").is_none());
+        let refused = fetch_read(&serving(dir, "--read-ahead-kib 128"))
             .err()
             .expect("no cache volume");
         assert!(refused.contains("not a cache volume"), "{refused}");
@@ -3403,12 +3455,12 @@ mod tests {
         };
         let fs = FsDir::new(dir).expect("a directory");
         complete.create(&fs).expect("a volume file");
-        assert!(fetch_of(&serving(dir, "")).expect("complete").is_none());
-        let refused = fetch_of(&serving(dir, "--read-ahead-kib 128"))
+        assert!(fetch_read(&serving(dir, "")).expect("complete").is_none());
+        let refused = fetch_read(&serving(dir, "--read-ahead-kib 128"))
             .err()
             .expect("a complete volume");
         assert!(refused.contains("not a cache volume"), "{refused}");
-        let refused = fetch_of(&serving(dir, "--read-ahead-cap-mib 64"))
+        let refused = fetch_read(&serving(dir, "--read-ahead-cap-mib 64"))
             .err()
             .expect("a complete volume");
         assert!(refused.contains("not a cache volume"), "{refused}");
@@ -3417,7 +3469,7 @@ mod tests {
         // eviction would never be reached.
         #[cfg(feature = "test-hooks")]
         {
-            let refused = fetch_of(&serving(dir, "--kill-at-evict punch:1"))
+            let refused = fetch_read(&serving(dir, "--kill-at-evict punch:1"))
                 .err()
                 .expect("a kill point never reached");
             assert!(refused.contains("--kill-at-evict"), "{refused}");
@@ -3425,14 +3477,14 @@ mod tests {
             // The plants of eviction and the bound would change nothing
             // there; those of the holds are served.
             for name in ["no-fallback", "no-evict", "punch-first", "no-start-check"] {
-                let refused = fetch_of(&serving(dir, &format!("--plant {name}")))
+                let refused = fetch_read(&serving(dir, &format!("--plant {name}")))
                     .err()
                     .expect("a plant that changes nothing");
                 assert!(refused.contains(&format!("--plant {name}")), "{refused}");
                 assert!(refused.contains("not a cache volume"), "{refused}");
             }
             for name in ["hold-error", "no-wake"] {
-                let served = fetch_of(&serving(dir, &format!("--plant {name}")));
+                let served = fetch_read(&serving(dir, &format!("--plant {name}")));
                 assert!(matches!(served, Ok(None)), "{name}");
             }
         }
@@ -3446,12 +3498,12 @@ mod tests {
         }
         .create(&fs)
         .expect("a volume file");
-        let refused = fetch_of(&serving(dir, "")).err().expect("no place");
+        let refused = fetch_read(&serving(dir, "")).err().expect("no place");
         assert!(refused.contains("no place in object storage"), "{refused}");
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
         crate::remote::write(dir, &remote).expect("written");
-        let fetcher = fetch_of(&serving(
+        let fetcher = fetch_read(&serving(
             dir,
             "--read-ahead-kib 128 --read-ahead-cap-mib 64",
         ))
@@ -3462,7 +3514,7 @@ mod tests {
             Default::default(),
             "nothing asked"
         );
-        assert!(fetch_of(&serving(dir, "")).expect("read").is_some());
+        assert!(fetch_read(&serving(dir, "")).expect("read").is_some());
     }
 
     /// The store's options from `serve` (M3.8, step 7): the read-ahead
@@ -3585,7 +3637,7 @@ mod tests {
             let remote = crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1")
                 .expect("a place");
             crate::remote::write(dir, &remote).expect("written");
-            let served = fetch_of(&serving(dir, "--kill-at-evict punch:1"));
+            let served = fetch_read(&serving(dir, "--kill-at-evict punch:1"));
             if volume.bound.is_some() {
                 assert!(matches!(served, Ok(Some(_))), "a bounded volume");
             } else {
@@ -3631,7 +3683,7 @@ mod tests {
         let remote =
             crate::remote::Remote::new("http://127.0.0.1:1", "volumes", "pg-1").expect("a place");
         crate::remote::write(dir, &remote).expect("written");
-        fetch_of(&serving(dir, extra))
+        fetch_read(&serving(dir, extra))
     }
 
     /// A bound for [`planted_on_a_cache_volume`].
@@ -3812,7 +3864,7 @@ mod tests {
             "--serve-without-upload",
         ] {
             assert!(
-                uploads_of(&serving(dir, option)).expect(option).is_some(),
+                uploads_read(&serving(dir, option)).expect(option).is_some(),
                 "{option}"
             );
         }
@@ -5575,8 +5627,8 @@ mod tests {
         }
         .create(&fs)
         .expect("a volume file");
-        assert!(matches!(fetch_of(&serving(dir, "--hydrate")), Ok(None)));
-        let refused = fetch_of(&serving(dir, "--hydrate --kill-at-promote sync"))
+        assert!(matches!(fetch_read(&serving(dir, "--hydrate")), Ok(None)));
+        let refused = fetch_read(&serving(dir, "--hydrate --kill-at-promote sync"))
             .err()
             .expect("refused");
         assert!(
@@ -5584,7 +5636,7 @@ mod tests {
             "{refused}"
         );
         for name in ["promote-map-first", "hydrate-evicts", "hydrate-overwrites"] {
-            let refused = fetch_of(&serving(dir, &format!("--hydrate --plant {name}")))
+            let refused = fetch_read(&serving(dir, &format!("--hydrate --plant {name}")))
                 .err()
                 .expect("refused");
             assert!(
@@ -5870,7 +5922,7 @@ mod tests {
                 assert!(refused.contains("--serve-without-upload"), "{refused}");
             }
             let keep = tempfile::tempdir().expect("a directory");
-            let refused = fetch_of(&serving(&complete_volume(keep.path()), &extra))
+            let refused = fetch_read(&serving(&complete_volume(keep.path()), &extra))
                 .err()
                 .expect("not a cache volume");
             assert!(refused.contains("--plant no-start-check"), "{refused}");
@@ -5933,7 +5985,7 @@ mod tests {
                 assert!(refused.contains(&format!("--plant {first} ")), "{refused}");
                 assert!(refused.contains("cache volume with no bound"), "{refused}");
                 let keep = tempfile::tempdir().expect("a directory");
-                let refused = fetch_of(&serving(&complete_volume(keep.path()), &extra))
+                let refused = fetch_read(&serving(&complete_volume(keep.path()), &extra))
                     .err()
                     .expect("not a cache volume");
                 assert!(refused.contains(&format!("--plant {first} ")), "{refused}");
@@ -5961,7 +6013,7 @@ mod tests {
                 assert!(refused.contains(&format!("--plant {name} ")), "{refused}");
                 assert!(refused.contains("cache volume with no bound"), "{refused}");
                 let keep = tempfile::tempdir().expect("a directory");
-                let refused = fetch_of(&serving(&complete_volume(keep.path()), &extra))
+                let refused = fetch_read(&serving(&complete_volume(keep.path()), &extra))
                     .err()
                     .expect("not a cache volume");
                 assert!(refused.contains(&format!("--plant {name} ")), "{refused}");
@@ -7480,6 +7532,7 @@ mod tests {
             bucket: "bucket".into(),
             name: "vol".into(),
             id: crate::remote::volume_id("vol"),
+            encryption: None,
         }
     }
 
