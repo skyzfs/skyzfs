@@ -2150,8 +2150,9 @@ def course_wants(name, rdir, status, rings=None):
             # still judges; the note says what the log showed.
             top, cut = (rings or {}).get('top'), (rings or {}).get('cut')
             if top is not None and (cut is None or top > cut):
-                notes.append(f'the request log has an uberblock of group {top} applied before the take-over and the '
-                             f'newest cut stored was group {cut}: the log shows an uberblock group above the newest '
+                stored = 'no cut was stored before it' if cut is None else f'the newest cut stored was group {cut}'
+                notes.append(f'the request log has an uberblock of group {top} applied before the take-over and '
+                             f'{stored}: the log shows an uberblock group above the newest '
                              'stored cut and the start did not count the rule (status-start-2.txt: '
                              f"discard_start_whole {st2.get('discard_start_whole', 'absent')}, cuts_abandoned "
                              f"{st2.get('cuts_abandoned', 'absent')}); judged by rule (1)")
