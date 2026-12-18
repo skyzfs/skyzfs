@@ -39,6 +39,7 @@ pub mod cut_commands;
 pub mod delay;
 pub mod demote;
 pub mod depth;
+pub mod encrypted;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod kill;
 #[cfg(unix)]

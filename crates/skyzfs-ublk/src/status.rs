@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2328
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2488
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,14 +18,29 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's thirty-first version (M4.4, garbage collection;
+//! This is the file's thirty-second version (M4.5f, the encryption in
+//! the daemon; `docs/skyzfs-m4-encryption-daemon-plan.md` §1.12). It
+//! appends twenty fields of 8 bytes from 2328 to 2488: whether the volume
+//! is encrypted and its key's id, the bytes encryption added to what was
+//! PUT, the authentication failures by kind, the refs mark's figures
+//! (`refs_*`, which step f4 of the plan fills and which read 0 until it),
+//! `sb.copy`'s generation and step 8's refusal, whether the start ran its
+//! KDF without the node's lock, the segment ids found reused, the walks
+//! that met a commit not found, and the `accept-refs` answers refused.
+//! Every one is 0 on a plain volume. Nothing else is moved; the uploader
+//! gains two states, `sb_refused` (12) and `refs_refused` (13). The
+//! thirty-first (`SKYZST31`, 2328 bytes) and every version back to the
+//! eighth are still read, with the twenty as absent, and `status` prints
+//! their lines only for a file of this version.
+//!
+//! The thirty-first version (M4.4, garbage collection;
 //! `docs/skyzfs-m4-gc-design.md` §7, what the soak records per sweep).
-//! It appends thirty-five fields of 8 bytes from 2048 to 2328: the
+//! It appended thirty-five fields of 8 bytes from 2048 to 2328: the
 //! uploader's sweeps since this daemon started serving, and the last
-//! sweep's figures (`sweep_*`, `sweeps*`). Nothing else is moved. The
+//! sweep's figures (`sweep_*`, `sweeps*`). Nothing else was moved. The
 //! thirtieth (`SKYZST30`, 2048 bytes) and every version back to the
 //! eighth are still read, with the sweeps as absent, and `status`
-//! prints their lines only for a file of this version.
+//! prints their lines only for a file of the thirty-first version on.
 //!
 //! The thirtieth version (M4.2, discard tracking;
 //! `docs/skyzfs-m4-discard-plan.md`, "Status and how the harness sees
@@ -251,7 +266,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST30` |
+//! | 0 | 8 | magic `SKYZST32` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -407,6 +422,26 @@
 //! | 2304 | 8 | `sweep_last_segment_bytes`: the segments' bytes left after the last sweep, as listed (Σ Tₛ) |
 //! | 2312 | 8 | `sweep_last_unsized_segments`: the live segments listed with no size, not in D |
 //! | 2320 | 8 | `sweep_last_stray`: the stray pins the last sweep reported (Q7) |
+//! | 2328 | 8 | `encryption`: 1 where the volume is encrypted (suite 1), 0 plain (M4.5f): every key below is 0 on a plain volume |
+//! | 2336 | 8 | `key_id`: the volume key's id in its lineage; 0 plain |
+//! | 2344 | 8 | `put_bytes_crypto`: the bytes encryption added within the bytes PUT (`put_bytes_*`): frames' tags, sealed objects' salt, tag and envelope, by the meter's function (M4.5e6), every view |
+//! | 2352 | 8 | `auth_failures_frame`: the steps of the uploader that failed on a segment's frame that did not authenticate |
+//! | 2360 | 8 | `auth_failures_object`: those that failed on a sealed object that did not authenticate (the refs object, a manifest, a clone base), or a plain one where a sealed one was expected |
+//! | 2368 | 8 | `auth_failures_superblock`: the superblocks that failed their MAC: at step 8 of the start, and at an open of the uploader's engine |
+//! | 2376 | 8 | `auth_failures_hash`: the steps that failed on a commit or a node whose bytes are not of its hash |
+//! | 2384 | 8 | `refs_seq_high`: the highest refs `seq` accepted this serve (step f4; 0 until then) |
+//! | 2392 | 8 | `refs_seq_mark`: the `seq` in `refs.mark` on disk (step f4; 0 until then) |
+//! | 2400 | 8 | `refs_replay_refusals_seq`: refs versions refused by the mark's rule 1, `seq` below the mark (step f4) |
+//! | 2408 | 8 | `refs_replay_refusals_body`: by rule 2, the mark's `seq` with another body (step f4) |
+//! | 2416 | 8 | `refs_replay_refusals_head`: by rule 3, a head that does not descend from the mark's (step f4) |
+//! | 2424 | 8 | `refs_replay_refusals_rows`: by rule 4, snapshot rows not the mark's (step f4) |
+//! | 2432 | 8 | `refs_refused`: 1 while a refusal is recorded in `refs.mark`: nothing is uploaded until `accept-refs` (step f4) |
+//! | 2440 | 8 | `sb_generation`: `sb.copy`'s generation: at the start, and as step 8 takes a verified successor |
+//! | 2448 | 8 | `sb_refused`: 1 where step 8 of the start stopped the uploads: `sb/0` neither `sb.copy` nor a verified successor of a higher generation; the pool is still served |
+//! | 2456 | 8 | `kdf_unlocked`: 1 where this start ran its KDF without the node's lock (its directory could not be made) |
+//! | 2464 | 8 | `segment_id_reused`: the times a segment's id was found taken by other bytes (`SegmentIdReused`): each redoes the cut under new ids; a second in a row on one cut stops the uploads |
+//! | 2472 | 8 | `refs_walk_missing`: the start's walks from head to the mark that met a commit not found: no verdict, the uploads wait (step f4) |
+//! | 2480 | 8 | `accept_refs_refused`: `accept-refs` answers on the channel refused for a wrong MAC (step f4) |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -471,10 +506,46 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST31";
+const MAGIC: &[u8; 8] = b"SKYZST32";
 /// The version this crate writes.
-pub const VERSION: u32 = 31;
-const LEN: usize = 2328;
+pub const VERSION: u32 = 32;
+const LEN: usize = 2488;
+
+/// Where the encryption's fields begin (version 32): [`ENCRYPTION_FIELDS`]
+/// of 8 bytes, in the order of [`ENCRYPTION_KEYS`].
+const ENCRYPTION_AT: usize = 2328;
+/// The encryption's fields (M4.5f, `docs/skyzfs-m4-encryption-daemon-plan.md`
+/// §1.12).
+pub const ENCRYPTION_FIELDS: usize = 20;
+/// The thirty-first version, still read: up to the sweeps, at the same
+/// places.
+const THIRTY_FIRST_MAGIC: &[u8; 8] = b"SKYZST31";
+const THIRTY_FIRST_LEN: usize = 2328;
+
+/// The encryption's keys, in the file's order (version 32; the plan's
+/// §1.12 table, its order).
+pub const ENCRYPTION_KEYS: [&str; ENCRYPTION_FIELDS] = [
+    "encryption",
+    "key_id",
+    "put_bytes_crypto",
+    "auth_failures_frame",
+    "auth_failures_object",
+    "auth_failures_superblock",
+    "auth_failures_hash",
+    "refs_seq_high",
+    "refs_seq_mark",
+    "refs_replay_refusals_seq",
+    "refs_replay_refusals_body",
+    "refs_replay_refusals_head",
+    "refs_replay_refusals_rows",
+    "refs_refused",
+    "sb_generation",
+    "sb_refused",
+    "kdf_unlocked",
+    "segment_id_reused",
+    "refs_walk_missing",
+    "accept_refs_refused",
+];
 
 /// Where the sweeps' fields begin (version 31): [`SWEEP_FIELDS`] of 8
 /// bytes, in the order of [`SWEEP_KEYS`].
@@ -774,6 +845,38 @@ pub struct StoreShown {
     /// The store's discards (M4.2). `None` in a file of a version before
     /// the thirtieth.
     pub discards: Option<DiscardsShown>,
+    /// The volume's encryption (M4.5f). `None` in a file of a version
+    /// before the thirty-second. Posted by serve and the uploader's
+    /// thread ([`Board::post_encryption`]), not with the rest.
+    pub encryption: Option<EncryptionShown>,
+}
+
+/// The volume's encryption, its key and the uploader's checks with it
+/// (M4.5f, version 32): the fields of [`ENCRYPTION_KEYS`], in their
+/// order. Every one is 0 on a plain volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EncryptionShown {
+    /// The fields, in the order of [`ENCRYPTION_KEYS`].
+    pub fields: [u64; ENCRYPTION_FIELDS],
+}
+
+impl EncryptionShown {
+    /// The field `key` of [`ENCRYPTION_KEYS`]; 0 for a key that is not
+    /// one.
+    pub fn get(&self, key: &str) -> u64 {
+        ENCRYPTION_KEYS
+            .iter()
+            .position(|k| *k == key)
+            .map_or(0, |i| self.fields[i])
+    }
+
+    /// Set the field `key` of [`ENCRYPTION_KEYS`]; a key that is not one
+    /// sets nothing.
+    pub fn set(&mut self, key: &str, value: u64) {
+        if let Some(i) = ENCRYPTION_KEYS.iter().position(|k| *k == key) {
+            self.fields[i] = value;
+        }
+    }
 }
 
 /// The store's discards since this daemon started serving (M4.2,
@@ -916,6 +1019,13 @@ coded! {
         /// A `cache` volume's head does not descend from its base
         /// (M3.1c): nothing is uploaded nor evicted by this instance.
         NoDescent = 11, "no_descent";
+        /// An encrypted volume's `sb/0` is neither `sb.copy` nor a
+        /// verified successor of it (step 8 of the start, M4.5f): nothing
+        /// is uploaded by this instance; the pool is still served.
+        SbRefused = 12, "sb_refused";
+        /// An encrypted volume's refs were refused by `refs.mark` (M4.5f
+        /// step f4): nothing is uploaded until `accept-refs`.
+        RefsRefused = 13, "refs_refused";
     }
 }
 
@@ -1645,6 +1755,15 @@ impl UploadShown {
                 self.why.said(),
                 self.wait_ms.div_ceil(1000)
             ),
+            UploadStateShown::SbRefused => format!(
+                "superblock refused: {}; nothing is uploaded by this instance, and the pool is \
+                 still served",
+                self.why.said()
+            ),
+            UploadStateShown::RefsRefused => format!(
+                "refs refused: {}; nothing is uploaded until skyzfsd accept-refs",
+                self.why.said()
+            ),
             UploadStateShown::Unsaid => "unsaid".to_string(),
         }
     }
@@ -2135,6 +2254,8 @@ fn encode(status: &Status) -> [u8; LEN] {
         let at = SWEEPS_AT + 8 * i;
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
+    // The encryption's fields (M4.5f): not built.
+    let _ = (shown.encryption, ENCRYPTION_AT);
     bytes
 }
 
@@ -2266,6 +2387,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        32
+    } else if is(THIRTY_FIRST_LEN, THIRTY_FIRST_MAGIC) {
         31
     } else if is(THIRTIETH_LEN, THIRTIETH_MAGIC) {
         30
@@ -2487,6 +2610,9 @@ fn decode(bytes: &[u8]) -> Option<Status> {
                 blocks: field(DISCARDS_AT + 16),
                 start_whole: field(DISCARDS_AT + 24),
             }),
+            encryption: (version >= 32).then(|| EncryptionShown {
+                fields: std::array::from_fn(|i| field(ENCRYPTION_AT + 8 * i)),
+            }),
         };
         (field(112), field(120), field(128), shown)
     } else {
@@ -2507,6 +2633,7 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             channel: None,
             cache: None,
             discards: None,
+            encryption: None,
         };
         (
             field(tenth::FAILURES),
@@ -2789,6 +2916,7 @@ impl Board {
         let mut posted = self.lock();
         shown.upload = posted.store.upload;
         shown.channel = posted.store.channel;
+        shown.encryption = posted.store.encryption;
         if posted.store != shown {
             posted.store = shown;
             if posted.awaits_change || posted.every_post_wakes {
@@ -2816,6 +2944,19 @@ impl Board {
         let mut posted = self.lock();
         if posted.store.channel != Some(channel) {
             posted.store.channel = Some(channel);
+            if posted.awaits_change || posted.every_post_wakes {
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// Put the volume's encryption up (M4.5f, version 32), from serve at
+    /// the start or from the uploader's thread, as [`Board::post_upload`]
+    /// does the uploader's.
+    pub fn post_encryption(&self, encryption: EncryptionShown) {
+        let mut posted = self.lock();
+        if posted.store.encryption != Some(encryption) {
+            posted.store.encryption = Some(encryption);
             if posted.awaits_change || posted.every_post_wakes {
                 self.changed.notify_all();
             }
@@ -3437,6 +3578,10 @@ pub fn report(
                 lines.push(("cache_since_cut", since_cut.to_string()));
             }
         }
+        // The volume's encryption, from a file of the thirty-second
+        // version on (M4.5f): every key, 0 on a plain volume.
+        // Not built.
+        let _ = shown.encryption;
         let live = ours.is_some_and(|l| l.state == DeviceState::Live);
         if live {
             lines.push(("pid", s.pid.to_string()));
@@ -3746,6 +3891,26 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("cache_held_longest_ms", Kind::Gauge),
     ("cache_fetching_bytes", Kind::Gauge),
     ("cache_fetching_bytes_max", Kind::Gauge),
+    ("encryption", Kind::Gauge),
+    ("key_id", Kind::Gauge),
+    ("put_bytes_crypto", Kind::Counter),
+    ("auth_failures_frame", Kind::Counter),
+    ("auth_failures_object", Kind::Counter),
+    ("auth_failures_superblock", Kind::Counter),
+    ("auth_failures_hash", Kind::Counter),
+    ("refs_seq_high", Kind::Gauge),
+    ("refs_seq_mark", Kind::Gauge),
+    ("refs_replay_refusals_seq", Kind::Counter),
+    ("refs_replay_refusals_body", Kind::Counter),
+    ("refs_replay_refusals_head", Kind::Counter),
+    ("refs_replay_refusals_rows", Kind::Counter),
+    ("refs_refused", Kind::Gauge),
+    ("sb_generation", Kind::Gauge),
+    ("sb_refused", Kind::Gauge),
+    ("kdf_unlocked", Kind::Gauge),
+    ("segment_id_reused", Kind::Counter),
+    ("refs_walk_missing", Kind::Counter),
+    ("accept_refs_refused", Kind::Counter),
 ];
 
 /// What [`KINDS`] says of `key`; `None` for a key it does not name.
@@ -4115,6 +4280,7 @@ pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
             },
         ));
     }
+    // The encryption's keys (M4.5f): not built.
     keys
 }
 

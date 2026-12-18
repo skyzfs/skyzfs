@@ -169,7 +169,7 @@ use skyzfs_local::inplace::{BaseChange, PendingCut};
 use crate::check::{descent, judge, Descent, Mismatch, Rule, Verdict};
 use crate::local::{CacheBase, Local, Released, Uploadable};
 use crate::publish::{Known, Publishing, Refusal, Snapshot, Stage as PublishStage};
-use crate::remote::{Observed, Remote, RemoteError};
+use crate::remote::{AuthFailure, Observed, Remote, RemoteError};
 use crate::row::{Named, Row, Token};
 
 /// The blocks a slice reads, one turn of the queue's thread each: 256 KiB.
@@ -432,6 +432,13 @@ pub struct Figures {
     pub errors: u64,
     /// The last such failure.
     pub last_error: Option<RemoteError>,
+    /// Among the failures, what failed its authentication, by kind
+    /// (M4.5f, [`RemoteError::Auth`]).
+    pub auth_failures: AuthFailures,
+    /// The segment ids found reused (M4.5f, [`RemoteError::SegmentIdReused`]):
+    /// each a cut redone under new ids, or the uploads stopped at the
+    /// second in a row on one cut.
+    pub segment_id_reused: u64,
     /// What the last check found.
     pub checked: Checked,
     /// How the last cut uploaded was.
@@ -443,6 +450,44 @@ pub struct Figures {
     /// What the store was last told of a `cache` volume's eviction
     /// ([`Local::allow_eviction`]); `None` before a check of one.
     pub eviction: Option<bool>,
+}
+
+/// What failed its authentication, by kind (M4.5f, the status's
+/// `auth_failures_*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuthFailures {
+    /// A segment's frame.
+    pub frame: u64,
+    /// A sealed object.
+    pub object: u64,
+    /// A superblock.
+    pub superblock: u64,
+    /// A commit or node's hash.
+    pub hash: u64,
+}
+
+impl AuthFailures {
+    /// Count one failure of `kind`.
+    pub fn count(&mut self, kind: AuthFailure) {
+        let counter = match kind {
+            AuthFailure::Frame => &mut self.frame,
+            AuthFailure::Object => &mut self.object,
+            AuthFailure::Superblock => &mut self.superblock,
+            AuthFailure::Hash => &mut self.hash,
+        };
+        *counter += 1;
+    }
+}
+
+impl Figures {
+    /// Count a step that failed on object storage with `e`: in the
+    /// errors, the last error, and by its kind where it is one of
+    /// authentication or a segment id reused.
+    pub fn count_error(&mut self, e: &RemoteError) {
+        self.errors += 1;
+        self.last_error = Some(e.clone());
+        // By kind: not built.
+    }
 }
 
 /// A cut under way, from its check to its commit.
@@ -527,6 +572,14 @@ pub struct Driver<L, R> {
     /// Whether a volume with no base recorded has let its base pin row
     /// go, once a serve (M4.4: [`Remote::unpin_base`]).
     base_unpinned: bool,
+    /// The cut whose last attempt found a segment id reused (M4.5f,
+    /// [`RemoteError::SegmentIdReused`]), until a cut is committed: a
+    /// second in a row on it stops the driver.
+    reused_on: Option<u64>,
+    /// The plant P-D6 `reused-id-retried`: a reused segment id leaves
+    /// the stage and the engine as they were, so that the same id is PUT
+    /// again (the uploader before M4.5f). Never set outside a test.
+    reuse_kept: bool,
 }
 
 /// What a `cache` volume's check found of head and the base.
@@ -562,7 +615,24 @@ impl<L: Local, R: Remote> Driver<L, R> {
             landed: false,
             base_pinned: None,
             base_unpinned: false,
+            reused_on: None,
+            reuse_kept: false,
         }
+    }
+
+    /// The plant P-D6 `reused-id-retried` (M4.5f): the driver keeps its
+    /// engine and its stage after a reused segment id, as before M4.5f,
+    /// so that the test that pins the redo is shown to catch it. Not for
+    /// use outside a test.
+    #[doc(hidden)]
+    pub fn plant_reused_id_retried(&mut self) {
+        self.reuse_kept = true;
+    }
+
+    /// The cut whose last attempt found a segment id reused, until a cut
+    /// is committed (M4.5f): the words of the uploads' stop at a second.
+    pub fn reused_on(&self) -> Option<u64> {
+        self.reused_on
     }
 
     /// The driver, charging each attempt's bytes on `meter`'s ledger by
@@ -697,8 +767,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 }
             }
             Err(e) => {
-                self.figures.errors += 1;
-                self.figures.last_error = Some(e.clone());
+                self.figures.count_error(e);
             }
         }
         result
@@ -740,8 +809,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             // sweep, so that another holder's sweep keeps the base too.
             if self.base_pinned != Some(base.base) {
                 if let Err(e) = self.remote.pin_base(base.base).await {
-                    self.figures.errors += 1;
-                    self.figures.last_error = Some(e.clone());
+                    self.figures.count_error(&e);
                     return Err(e);
                 }
                 self.base_pinned = Some(base.base);
@@ -753,8 +821,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
             // A volume that reads no base (`complete`) lets a row left
             // from its days as `cache` go, once a serve (design note §5).
             if let Err(e) = self.remote.unpin_base().await {
-                self.figures.errors += 1;
-                self.figures.last_error = Some(e.clone());
+                self.figures.count_error(&e);
                 return Err(e);
             }
             self.base_unpinned = true;
@@ -767,8 +834,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         };
         let result = self.remote.sweep(&roots, params, gate).await;
         if let Err(e) = &result {
-            self.figures.errors += 1;
-            self.figures.last_error = Some(e.clone());
+            self.figures.count_error(e);
         }
         result.map(Some)
     }
@@ -797,12 +863,38 @@ impl<L: Local, R: Remote> Driver<L, R> {
             Stage::Stopped => (Stage::Stopped, Ok(Step::Idle)),
             Stage::NoDescent => (Stage::NoDescent, Ok(Step::Idle)),
         };
+        let stage = self.after_reuse(stage, &result);
         if stage.rests() {
             self.check_pending(false).await;
         }
         self.settle(&stage, &result);
         self.stage = stage;
         self.counted(result)
+    }
+
+    /// After a step that found a segment id reused (M4.5f, the daemon
+    /// plan's §1.13, decision Q10 (b)): the engine and its pending writes
+    /// are dropped, and the cut, still held, is checked and read again
+    /// into new segments under new ids. A second in a row on the same cut
+    /// stops the driver: the uploads stop, as for no random bytes, and
+    /// the pool is still served. Any other result leaves `stage` as it is.
+    fn after_reuse(&mut self, stage: Stage, result: &Result<Step, RemoteError>) -> Stage {
+        // Not built.
+        if !matches!(result, Err(RemoteError::SegmentIdReused(_))) || !self.reuse_kept {
+            return stage;
+        }
+        let number = match &stage {
+            Stage::Read(upload) | Stage::Sync(upload) | Stage::Commit { upload, .. } => {
+                upload.cut.number
+            }
+            Stage::Check | Stage::Stopped | Stage::NoDescent => return stage,
+        };
+        self.remote.reset();
+        if self.reused_on.replace(number) == Some(number) {
+            Stage::Stopped
+        } else {
+            Stage::Check
+        }
     }
 
     /// Where no cut is under way after a step (`stage`), charge the
@@ -846,8 +938,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
     /// A step's result, its error counted.
     fn counted(&mut self, result: Result<Step, RemoteError>) -> Result<Step, RemoteError> {
         if let Err(e) = &result {
-            self.figures.errors += 1;
-            self.figures.last_error = Some(e.clone());
+            self.figures.count_error(e);
         }
         result
     }
@@ -1328,6 +1419,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         // This attempt's own commit landed: what it PUT is committed,
         // whatever stops the driver after this.
         self.landed = true;
+        self.reused_on = None;
         self.committed(&upload.cut, commit);
         let number = upload.cut.number;
         self.figures.uploaded += 1;

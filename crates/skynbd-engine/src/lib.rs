@@ -636,6 +636,18 @@ impl Resolver {
 /// [`EngineConfig::walk_concurrency`].
 pub const WALK_CONCURRENCY: usize = 32;
 
+/// The words that end an [`EngineError::Corrupt`] of a commit or a node
+/// whose bytes are not those its content address names ([`named_by`]):
+/// what [`fails_its_hash`] reads (M4.5f, the uploader's
+/// `auth_failures_hash`).
+pub const ANOTHER_HASH: &str = "holds bytes of another hash";
+
+/// Whether `e` is a commit or a node that failed its hash: an
+/// [`EngineError::Corrupt`] of [`named_by`], and no other.
+pub fn fails_its_hash(e: &EngineError) -> bool {
+    matches!(e, EngineError::Corrupt(why) if why.ends_with(ANOTHER_HASH))
+}
+
 /// Whether `bytes` are the ones the content address `hash` names.
 fn named_by(bytes: &[u8], hash: &[u8; 32], what: &str) -> Result<()> {
     if blake3::hash(bytes).as_bytes() == hash {
@@ -643,7 +655,7 @@ fn named_by(bytes: &[u8], hash: &[u8; 32], what: &str) -> Result<()> {
     } else {
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         Err(EngineError::Corrupt(format!(
-            "the {what} {hex} holds bytes of another hash"
+            "the {what} {hex} {ANOTHER_HASH}"
         )))
     }
 }

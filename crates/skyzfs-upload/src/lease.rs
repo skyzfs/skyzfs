@@ -32,11 +32,21 @@
 //!   [`LeaseState::Unsure`]: the uploads go on, since a commit is fenced
 //!   by the epoch, and the next renewal decides.
 //! - **A commit refused by the fence** ([`Keeper::fenced`]) is lost too.
+//! - **Before the first request** (M4.5f, the daemon plan's §1.10 and
+//!   the engine plan's B2): a keeper told what the volume's refs are
+//!   ([`Keeper::expecting`]) compares its refs store's expectation with
+//!   it, and a store of the other expectation is refused with no request
+//!   made. A keeper given a start check ([`Keeper::with_start_check`],
+//!   the encrypted volume's step 8) makes it before the first take, and
+//!   again before each take until it passes; one that refuses ends the
+//!   keeper's work for the instance ([`Keeper::refused`]).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use skynbd_refs::{LeaseOutcome, RefStore, RenewOutcome};
+use skynbd_refs::{LeaseOutcome, RefExpectation, RefStore, RenewOutcome};
 use skynbd_types::VolumeId;
 use tokio::time::Instant;
 
@@ -159,6 +169,43 @@ impl LeaseWatch {
     }
 }
 
+/// What a start check found ([`StartCheck`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartChecked {
+    /// The volume may be uploaded to: the lease is taken.
+    Passed,
+    /// Nothing could be judged (the store did not answer): nothing is
+    /// recorded, and the check is made again before the next take.
+    Retry(String),
+    /// The volume must not be uploaded to by this instance, and why.
+    Refused(String),
+}
+
+/// A check made before the lease's first take (M4.5f: the encrypted
+/// volume's step 8, the superblock in the bucket against `sb.copy`).
+pub trait StartCheck: Send {
+    /// Make the check.
+    fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>>;
+}
+
+/// Why a keeper does nothing more ([`Keeper::refused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The refs store does not expect what the volume's refs are: no
+    /// request was made.
+    Expectation(String),
+    /// The start check refused ([`StartChecked::Refused`]).
+    StartCheck(String),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Expectation(why) | Refused::StartCheck(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The volume's lease for one holder.
 pub struct Keeper<R> {
     refs: R,
@@ -167,6 +214,13 @@ pub struct Keeper<R> {
     ttl_ms: u64,
     state: LeaseState,
     watch: LeaseWatch,
+    /// What the volume's refs are, where the keeper was told
+    /// ([`Keeper::expecting`]).
+    expect: Option<RefExpectation>,
+    /// The check before the first take, until it passes.
+    start_check: Option<Box<dyn StartCheck>>,
+    /// Why the keeper does nothing more, where it does not.
+    refused: Option<Refused>,
 }
 
 impl<R: RefStore> Keeper<R> {
@@ -180,7 +234,63 @@ impl<R: RefStore> Keeper<R> {
             ttl_ms,
             state: LeaseState::None("not tried yet".into()),
             watch: LeaseWatch::default(),
+            expect: None,
+            start_check: None,
+            refused: None,
         }
+    }
+
+    /// The keeper, its refs store compared with `expect`, what the
+    /// volume's refs are, before its first request ([module
+    /// docs](self)).
+    pub fn expecting(mut self, expect: RefExpectation) -> Self {
+        self.expect = Some(expect);
+        self
+    }
+
+    /// The keeper, making `check` before its first take ([module
+    /// docs](self)).
+    pub fn with_start_check(mut self, check: Box<dyn StartCheck>) -> Self {
+        self.start_check = Some(check);
+        self
+    }
+
+    /// Why the keeper does nothing more, where it does not: its refs
+    /// store expects other refs than the volume's, or its start check
+    /// refused. No request is made after.
+    pub fn refused(&self) -> Option<&Refused> {
+        self.refused.as_ref()
+    }
+
+    /// Before a take: the expectation compared, and the start check made.
+    /// `Some` where the take must not be made now: the state to stand.
+    async fn before_take(&mut self) -> Option<LeaseState> {
+        // Not built.
+        if self.refused.is_none() {
+            return None;
+        }
+        if let Some(expect) = &self.expect {
+            let refs = self.refs.expectation();
+            if refs != *expect {
+                let why = format!(
+                    "the refs store expects {refs:?} and the volume's refs are {expect:?}: \
+                     no request made"
+                );
+                self.refused = Some(Refused::Expectation(why.clone()));
+                return Some(LeaseState::None(why));
+            }
+        }
+        if let Some(check) = self.start_check.as_mut() {
+            match check.check().await {
+                StartChecked::Passed => self.start_check = None,
+                StartChecked::Retry(why) => return Some(LeaseState::None(why)),
+                StartChecked::Refused(why) => {
+                    self.refused = Some(Refused::StartCheck(why.clone()));
+                    return Some(LeaseState::None(why));
+                }
+            }
+        }
+        None
     }
 
     /// What the keeper knows of the time left, shared ([`LeaseWatch`]).
@@ -225,6 +335,16 @@ impl<R: RefStore> Keeper<R> {
     /// Take the lease, or renew it, by the module's rules. Nothing is done
     /// once it is lost.
     pub async fn keep(&mut self) -> &LeaseState {
+        if self.refused.is_some() {
+            return &self.state;
+        }
+        if matches!(self.state, LeaseState::None(_)) {
+            if let Some(state) = self.before_take().await {
+                self.state = state;
+                self.watched(None);
+                return &self.state;
+            }
+        }
         let sent = Instant::now();
         self.state = match &self.state {
             LeaseState::Lost { .. } => return &self.state,
@@ -319,7 +439,7 @@ mod tests {
     use std::sync::Arc;
 
     use skynbd_refs::ObjectRefStore;
-    use skynbd_store::{FaultOp, FaultStore, MemoryStore, ObjectStore};
+    use skynbd_store::{FaultOp, FaultStore, MemoryStore, ObjectStore, StoreError};
 
     use super::*;
 
@@ -782,5 +902,177 @@ mod tests {
         ));
         w.store.disarm().await;
         assert!(held(1)(k.keep().await));
+    }
+
+    /// Object storage that counts the requests made of it.
+    #[derive(Clone, Default)]
+    struct Counted {
+        inner: MemoryStore,
+        requests: Arc<AtomicU64>,
+    }
+
+    impl Counted {
+        fn requests(&self) -> u64 {
+            self.requests.load(Ordering::SeqCst)
+        }
+        fn one(&self) {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Counted {
+        async fn put(&self, key: &str, data: bytes::Bytes) -> Result<(), StoreError> {
+            self.one();
+            self.inner.put(key, data).await
+        }
+        async fn get(
+            &self,
+            key: &str,
+            range: Option<std::ops::Range<u64>>,
+        ) -> Result<bytes::Bytes, StoreError> {
+            self.one();
+            self.inner.get(key, range).await
+        }
+        async fn exists(&self, key: &str) -> Result<bool, StoreError> {
+            self.one();
+            self.inner.exists(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            self.one();
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.one();
+            self.inner.delete(key).await
+        }
+        async fn list_with_mtime(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<(String, Option<u64>)>, StoreError> {
+            self.one();
+            self.inner.list_with_mtime(prefix).await
+        }
+        async fn list_sized(&self, prefix: &str) -> Result<Vec<skynbd_store::Listed>, StoreError> {
+            self.one();
+            self.inner.list_sized(prefix).await
+        }
+        async fn get_versioned(&self, key: &str) -> Result<(bytes::Bytes, String), StoreError> {
+            self.one();
+            self.inner.get_versioned(key).await
+        }
+        async fn put_if(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            pre: skynbd_store::Precondition,
+        ) -> Result<String, StoreError> {
+            self.one();
+            self.inner.put_if(key, data, pre).await
+        }
+    }
+
+    fn a_key() -> Arc<skyzfs_crypt::LineageKey> {
+        Arc::new(skyzfs_crypt::LineageKey::new(
+            skyzfs_crypt::VolumeKey::from_bytes(&core::array::from_fn(|i| i as u8)),
+            core::array::from_fn(|i| 0x40 + i as u8),
+            skyzfs_crypt::KeyId(1),
+            skyzfs_crypt::Suite::One,
+            skyzfs_crypt::FrameSize::K64,
+        ))
+    }
+
+    /// D-T16 of the daemon's encryption plan (M4.5f), the lease's
+    /// keeper: a refs store of the other expectation than the volume's
+    /// is refused before any request, at every keep after; one of the
+    /// same expectation takes the lease (the control).
+    #[tokio::test]
+    async fn a_keeper_of_the_other_expectation_is_refused_before_any_request() {
+        let vol = VolumeId(ulid::Ulid::from(9u128));
+        let key = a_key();
+        let sealed = RefExpectation::of_key(&key);
+        for (refs_key, expect, refused) in [
+            (None, sealed, true),
+            (Some(Arc::clone(&key)), RefExpectation::Plain, true),
+            (None, RefExpectation::Plain, false),
+            (Some(Arc::clone(&key)), sealed, false),
+        ] {
+            let store = Counted::default();
+            let refs = ObjectRefStore::expecting(store.clone(), refs_key);
+            let mut k = Keeper::new(refs, vol, "a", TTL).expecting(expect);
+            let state = k.keep().await.clone();
+            if refused {
+                assert!(
+                    matches!(&state, LeaseState::None(why) if why.contains("no request made")),
+                    "{state:?}"
+                );
+                assert!(matches!(k.refused(), Some(Refused::Expectation(_))));
+                k.keep().await;
+                assert_eq!(store.requests(), 0, "{expect:?}");
+            } else {
+                assert!(held(1)(&state), "{expect:?}: {state:?}");
+                assert_eq!(k.refused(), None);
+                assert!(store.requests() > 0);
+            }
+        }
+    }
+
+    /// A start check that answers what it is told, counting its calls.
+    struct Told {
+        answers: Arc<Mutex<Vec<StartChecked>>>,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl StartCheck for Told {
+        fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answers.lock().expect("answers").remove(0);
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// The start check (step 8 of an encrypted volume) is made before the
+    /// first take, and again before each take while it cannot judge; once
+    /// passed it is not made again. Refused, the keeper makes no request,
+    /// at that keep or any after.
+    #[tokio::test]
+    async fn the_start_check_comes_before_the_first_take() {
+        let vol = VolumeId(ulid::Ulid::from(10u128));
+        let calls = Arc::new(AtomicU64::new(0));
+        let store = Counted::default();
+        let told = Told {
+            answers: Arc::new(Mutex::new(vec![
+                StartChecked::Retry("sb/0 not read".into()),
+                StartChecked::Passed,
+            ])),
+            calls: Arc::clone(&calls),
+        };
+        let mut k = Keeper::new(ObjectRefStore::new(store.clone()), vol, "a", TTL)
+            .with_start_check(Box::new(told));
+        assert_eq!(k.keep().await, &LeaseState::None("sb/0 not read".into()));
+        assert_eq!(store.requests(), 0);
+        assert!(held(1)(k.keep().await));
+        assert!(held(1)(k.keep().await));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(k.refused(), None);
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let store = Counted::default();
+        let told = Told {
+            answers: Arc::new(Mutex::new(vec![StartChecked::Refused(
+                "sb/0 older than sb.copy".into(),
+            )])),
+            calls: Arc::clone(&calls),
+        };
+        let mut k = Keeper::new(ObjectRefStore::new(store.clone()), vol, "a", TTL)
+            .with_start_check(Box::new(told));
+        k.keep().await;
+        k.keep().await;
+        assert_eq!(
+            k.refused(),
+            Some(&Refused::StartCheck("sb/0 older than sb.copy".into()))
+        );
+        assert_eq!(store.requests(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

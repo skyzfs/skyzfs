@@ -106,6 +106,32 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         .expect("the runtime runs")
 }
 
+/// D-T21 of the daemon's encryption plan (M4.5f): `put:N` counts an
+/// encrypted volume's segments, which are PUT conditionally: the Nth
+/// conditional segment PUT that lands kills, one refused by its condition
+/// counts nothing, and a plain PUT and a conditional one count together.
+#[test]
+fn the_kill_hooks_count_conditional_segment_puts() {
+    let (inner, said) = log();
+    let store = KillStore::new(inner, Some(KillAt::Put(3)), noted(&said));
+    let put_if = |key: &str| {
+        block_on(store.put_if(key, Bytes::from_static(b"x"), Precondition::IfNoneMatch))
+    };
+    put_if("vols/a/seg/1").expect("the first segment");
+    put_if("vols/a/refs").expect("refs");
+    assert!(put_if("vols/a/seg/1").is_err(), "another object at its key");
+    block_on(store.put("vols/a/seg/2", Bytes::from_static(b"x"))).expect("a plain PUT");
+    put_if("vols/a/seg/3").expect("the third segment to land");
+    put_if("vols/a/seg/4").expect("a fourth");
+    let said = taken(&said);
+    let kills: Vec<&String> = said.iter().filter(|s| s.starts_with("kill")).collect();
+    assert_eq!(
+        kills,
+        ["kill after segment PUT 3 landed (vols/a/seg/3)"],
+        "{said:?}"
+    );
+}
+
 /// `put:N` falls once the Nth PUT of a segment has landed: other PUTs
 /// are not counted, nor a PUT that failed, and it falls once.
 #[test]

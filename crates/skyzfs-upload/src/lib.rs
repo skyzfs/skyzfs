@@ -53,14 +53,17 @@ pub mod uploader;
 
 pub use backoff::Backoff;
 pub use check::{judge, Mismatch, Rule, Verdict};
-pub use driver::{Checked, Doing, Driver, Figures, Step, SLICE_BLOCKS};
+pub use driver::{AuthFailures, Checked, Doing, Driver, Figures, Step, SLICE_BLOCKS};
 pub use gc::{Cadence, CadenceConfig, InProcess, ReaderPin, Roots};
-pub use lease::{Keeper, LeaseState, LeaseWatch};
+pub use lease::{Keeper, LeaseState, LeaseWatch, Refused, StartCheck, StartChecked};
 pub use local::{CacheBase, CutsNow, Local, Released, Store, Uploadable};
 pub use look::{Seen, Unread};
 pub use publish::{Answer, Known, Progress, PublishFigures, Publishing, Refusal, Request};
 pub use queued::{Desk, Queued};
-pub use remote::{EngineRemote, Landed, Observed, Remote, RemoteError, Retired, RETIRE_TRIES};
+pub use remote::{
+    auth_of, AuthFailure, EngineRemote, Landed, Observed, Remote, RemoteError, Retired,
+    RETIRE_TRIES,
+};
 pub use row::{Named, Row, RowError, Token, ROW_KEY, ROW_VERSION, ROW_VERSION_TOKEN};
 pub use uploader::{
     no_descent_why, stopped_why, Control, PublishesShown, RetireRefused, Shown, State, SweepAsked,

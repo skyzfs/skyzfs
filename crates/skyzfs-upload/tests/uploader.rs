@@ -4664,3 +4664,54 @@ async fn a_retire_that_failed_leaves_the_publish_done() {
     );
     assert_eq!(up.publishing().progress("t"), Progress::Unknown);
 }
+
+/// A start check that answers what it is told (M4.5f, step 8 of an
+/// encrypted volume).
+struct Told(Vec<skyzfs_upload::StartChecked>);
+
+impl skyzfs_upload::StartCheck for Told {
+    fn check(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = skyzfs_upload::StartChecked> + Send + '_>>
+    {
+        let answer = self.0.remove(0);
+        Box::pin(async move { answer })
+    }
+}
+
+/// The start check (step 8, M4.5f) that cannot judge leaves the uploader
+/// with no lease and tries again; one that refuses stops it for good in
+/// `SbRefused` with its words, before any take of the lease and with no
+/// driver made, and its publishes stop. The pool is not the uploader's
+/// to stop.
+#[tokio::test(start_paused = true)]
+async fn a_start_check_that_refuses_stops_the_uploads_in_sb_refused() {
+    let mut fx = Fixture::new(155).await;
+    let store = one_cut(&mut fx);
+    let clock = Clock::new();
+    let keeper = keeper(&fx, &clock).with_start_check(Box::new(Told(vec![
+        skyzfs_upload::StartChecked::Retry("sb/0: object storage: unreachable".into()),
+        skyzfs_upload::StartChecked::Refused("sb/0 is generation 2, sb.copy 3".into()),
+    ])));
+    let mut up = Uploader::with_slices(store, keeper, fenced(&fx, &clock), 16);
+    let wait = up.turn().await;
+    assert_eq!(
+        up.shown().state,
+        State::NoLease("sb/0: object storage: unreachable".into())
+    );
+    tokio::time::advance(wait).await;
+    let wait = up.turn().await;
+    assert_eq!(
+        up.shown().state,
+        State::SbRefused("sb/0 is generation 2, sb.copy 3".into())
+    );
+    assert_eq!(wait, AT_REST);
+    assert!(up.driver().is_none(), "no driver");
+    assert!(up.publishing().stopped());
+    assert_eq!(fx.row_bytes().await, None, "no lease row, nothing up");
+    for _ in 0..3 {
+        up.turn().await;
+    }
+    assert!(matches!(up.shown().state, State::SbRefused(_)));
+    assert_eq!(fx.uploaded().await.group, None);
+}

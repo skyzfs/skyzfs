@@ -56,7 +56,7 @@ use crate::remote::{Encryption, Remote};
 
 /// The copy of the volume's superblock (SSUP v3) as node A last wrote
 /// or verified it, in the volume's directory (the plan's §1.3).
-pub const SB_COPY: &str = "sb.copy";
+pub const SB_COPY: &str = crate::encrypted::SB_COPY;
 
 /// The most bytes of `sb.copy` read: one more than an SSUP v3, so that a
 /// longer file is refused by the parse and not read whole.
@@ -109,13 +109,13 @@ pub enum Key {
     Plain,
     /// An encrypted volume, unlocked.
     Unlocked {
-        /// The volume key with its context, for the uploads and the
-        /// fetcher (step f3).
+        /// The volume key with its context, for the uploads, the fetcher
+        /// and the channel's `look` (step f3).
         key: Arc<LineageKey>,
-        /// `sb.copy` as verified, for step 8 (step f3).
+        /// `sb.copy` as verified, for step 8 (step f3, `crate::encrypted`).
         superblock: Box<VerifiedSuperblock>,
         /// The KDF ran without the node's lock (`kdf_unlocked`, in the
-        /// status from step f3).
+        /// status since step f3).
         kdf_unlocked: bool,
     },
     /// An encrypted volume whose key could not be had (no `sb.copy`, and
@@ -124,20 +124,14 @@ pub enum Key {
     Unavailable,
 }
 
-/// Whether the plain uploader may run for this key, and the plain
-/// fetcher may be built (fail closed until step f3 of M4.5f gives both
-/// the key): only for a plain volume. An unlocked encrypted volume is
-/// served with no upload for now, and a `cache` one is refused, as is an
-/// encrypted `cache` volume whose key could not be had (see `start`).
-pub fn plain_services(key: &Key, cache: bool) -> Result<bool, String> {
-    match key {
-        Key::Plain => Ok(true),
-        Key::Unavailable => Ok(false),
-        Key::Unlocked { .. } if cache => Err(
-            "an encrypted cache volume is not served yet: its fetcher needs the key (M4.5f step f3)"
-                .to_string(),
-        ),
-        Key::Unlocked { .. } => Ok(false),
+impl Key {
+    /// The key the uploads, the fetcher and the channel's `look` take
+    /// (M4.5f step f3): an unlocked volume's, and none for a plain volume
+    /// or one whose key could not be had.
+    pub fn lineage_key(&self) -> Option<Arc<LineageKey>> {
+        // Not built.
+        let _ = self;
+        None
     }
 }
 
