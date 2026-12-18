@@ -34,7 +34,7 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use skynbd_format::{
     CloneBase, Codec, Commit, CommitKind, FormatError, Node, SnapKind, SnapshotManifest,
-    Superblock, UnverifiedSuperblock,
+    Superblock, UnverifiedSuperblock, VerifiedSuperblock,
 };
 use skynbd_refs::{CasOutcome, RefExpectation, RefOp, RefStore, RefValue, TxnOutcome};
 use skynbd_store::ObjectStore;
@@ -224,17 +224,28 @@ pub(crate) async fn read_superblock<S: ObjectStore>(
 
 /// [`read_superblock`]'s decode of `bytes`, the superblock of `vol`.
 fn decode_superblock(bytes: &[u8], vol: VolumeId, enc: &Encryption) -> Result<Superblock> {
+    Ok(verify_superblock(bytes, vol, enc)?.0)
+}
+
+/// [`decode_superblock`], and on a sealed config the verified superblock
+/// the plain fields were read from (a clone's is made from its source's,
+/// [`VerifiedSuperblock::for_clone`]).
+fn verify_superblock(
+    bytes: &[u8],
+    vol: VolumeId,
+    enc: &Encryption,
+) -> Result<(Superblock, Option<VerifiedSuperblock>)> {
     // The plant: the decoder chosen by the version the bytes hold.
     let plain_version = bytes.get(4..6) == Some(&2u16.to_le_bytes()[..]);
     if planted(Plant::TrustBucketScheme) && plain_version {
-        return Ok(Superblock::decode(bytes)?);
+        return Ok((Superblock::decode(bytes)?, None));
     }
     match enc {
-        Encryption::Plain => Ok(Superblock::decode(bytes)?),
-        Encryption::Sealed(key) => Ok(UnverifiedSuperblock::parse(bytes)?
-            .verify(key, vol, None)?
-            .plain()
-            .clone()),
+        Encryption::Plain => Ok((Superblock::decode(bytes)?, None)),
+        Encryption::Sealed(key) => {
+            let verified = UnverifiedSuperblock::parse(bytes)?.verify(key, vol, None)?;
+            Ok((verified.plain().clone(), Some(verified)))
+        }
     }
 }
 
@@ -1133,6 +1144,22 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// head is there, [`EngineError::Conflict`]. The superblock is
     /// written and checked before the clone base, so a refusal over it
     /// writes no clone base.
+    ///
+    /// On a sealed config (the engine plan's §1.4) the source's superblock
+    /// is verified under the key for `base_vol`, and its chain link by
+    /// link, before anything else is read or written. The clone's
+    /// superblock is [`VerifiedSuperblock::for_clone`] of the source's:
+    /// its suite, F, lineage id, key id, KCV, generation and eight
+    /// positions byte for byte, the clone's plain fields, MACed for
+    /// `vol_id`. Its clone base is sealed for `vol_id`
+    /// ([`CloneBase::seal`]), so that it cannot be moved to another clone
+    /// of the lineage. A retried clone (Q12) takes a superblock there that
+    /// verifies under the key for `vol_id` with this clone's size, format
+    /// and shard size, whatever its slots and generation (the source's
+    /// slots may have changed between the attempts); anything else there
+    /// is [`EngineError::VolumeExists`]. A clone base there is taken where
+    /// it opens sealed for `vol_id` and names this base and commit. The
+    /// head goes into the clone's sealed refs object.
     pub async fn clone_volume_new(
         store: S,
         refs: R,
@@ -1169,18 +1196,10 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
         refs_agree(&cfg.encryption, &refs)?;
         // The source's superblock first, checked as the config expects:
         // a plain config refuses an encrypted source here (an SSUP v3 is
-        // `SealedWherePlain`), before anything is written.
-        let base_sb = read_superblock(&store, base_vol, &cfg.encryption).await?;
-        if cfg.encryption.is_sealed() {
-            // The source's chain, each superblock checked under the key,
-            // before the refusal: the clone's own objects (its superblock
-            // for its id with the lineage's slots, its sealed base) are
-            // step e4's (the engine plan's §1.4).
-            load_base_chain(&store, base_vol, &cfg.encryption).await?;
-            return Err(EngineError::Encrypted(
-                "a clone of an encrypted volume is not built yet (M4.5e step e4)",
-            ));
-        }
+        // `SealedWherePlain`), before anything is written; a sealed one
+        // verifies it under the key for the source.
+        let source = store.get(&keys::superblock(base_vol, 0), None).await?;
+        let (base_sb, base_verified) = verify_superblock(&source, base_vol, &cfg.encryption)?;
         if size < base_sb.size {
             return Err(EngineError::InvalidIo(format!(
                 "clone size {size} below source size {}; clones may only grow",
@@ -1191,7 +1210,8 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             return Err(EngineError::InvalidIo(format!("bad volume size {size}")));
         }
 
-        // The base may itself be a clone: the new chain is base + its chain.
+        // The base may itself be a clone: the new chain is base + its chain
+        // (on a sealed config, each link's superblock verified).
         let mut base_chain = vec![base_vol];
         base_chain.extend(load_base_chain(&store, base_vol, &cfg.encryption).await?);
         let base_resolver =
@@ -1215,10 +1235,44 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             base_commit: base_commit_hash,
             created_at_ms: now_ms(),
         };
+        // The bytes of both: plain, encoded; sealed (the engine plan's
+        // §1.4), the clone's superblock made from the source's for the
+        // clone's id and its base sealed for the clone.
+        let (sb_bytes, cb_bytes) = match (&cfg.encryption, &base_verified) {
+            (Encryption::Sealed(key), Some(source)) => {
+                let sb_bytes = if planted(Plant::CloneSbCopied) {
+                    source.bytes().to_vec()
+                } else {
+                    source.for_clone(key, sb.clone())?
+                };
+                (sb_bytes, cb.seal(key, vol_id)?)
+            }
+            (Encryption::Sealed(_), None) => {
+                return Err(EngineError::Encrypted(
+                    "a clone's source superblock that is not verified",
+                ))
+            }
+            (Encryption::Plain, _) => (sb.encode()?, cb.encode()?),
+        };
         if conditional {
             let key = keys::superblock(vol_id, 0);
-            if let Some(there) = put_where_none(&store, &key, sb.encode()?).await? {
-                let there = Superblock::decode(&there)?;
+            if let Some(there) = put_where_none(&store, &key, sb_bytes).await? {
+                let there = match &cfg.encryption {
+                    Encryption::Plain => Superblock::decode(&there)?,
+                    // Taken only where it verifies under the key for this
+                    // clone (Q12); its slots and generation may be other
+                    // than this attempt's.
+                    Encryption::Sealed(k) => match UnverifiedSuperblock::parse(&there)
+                        .and_then(|u| u.verify(k, vol_id, None))
+                    {
+                        Ok(verified) => verified.plain().clone(),
+                        Err(e) => {
+                            return Err(EngineError::VolumeExists(format!(
+                                "{key} is not this lineage's superblock for {vol_id}: {e}"
+                            )))
+                        }
+                    },
+                };
                 let same = (
                     there.vol_id,
                     there.size,
@@ -1233,8 +1287,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
                 }
             }
             let key = keys::clone_base(vol_id);
-            if let Some(there) = put_where_none(&store, &key, cb.encode()?).await? {
-                let there = CloneBase::decode(&there)?;
+            if let Some(there) = put_where_none(&store, &key, cb_bytes).await? {
+                let there = match &cfg.encryption {
+                    Encryption::Plain => CloneBase::decode(&there)?,
+                    Encryption::Sealed(k) => CloneBase::open_sealed(&there, k, vol_id)?,
+                };
                 if (there.base_vol, there.base_commit) != (cb.base_vol, cb.base_commit) {
                     return Err(EngineError::VolumeExists(format!(
                         "{key} names base volume {} at another commit, or another volume",
@@ -1244,10 +1301,10 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             }
         } else {
             store
-                .put(&keys::superblock(vol_id, 0), sb.encode()?.into())
+                .put(&keys::superblock(vol_id, 0), sb_bytes.into())
                 .await?;
             store
-                .put(&keys::clone_base(vol_id), cb.encode()?.into())
+                .put(&keys::clone_base(vol_id), cb_bytes.into())
                 .await?;
         }
 
@@ -2092,7 +2149,6 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
     /// or stored bytes that end before the plaintext asked, are
     /// [`EngineError::Crypt`], never other bytes (the engine plan's §1.6).
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>> {
-        use futures_util::stream::StreamExt;
         self.check_io(off, len)?;
         let mut out = vec![0u8; len as usize];
         let mut cold: Vec<ColdRange> = Vec::new();
@@ -2118,6 +2174,19 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
                 }
             }
         }
+        self.read_cold(cold, &mut out).await?;
+        Ok(out)
+    }
+
+    /// The second pass of [`Engine::read`]: the store-resident pieces
+    /// `cold` fetched (on an encrypted volume, widened to their frames,
+    /// merged where they share one, and opened, [`fetches`]) and each
+    /// copied into `out[dst..]`. On byte ranges: a piece's offset and
+    /// length are any bytes of its object, which is how the widened read
+    /// is tested at every byte about a frame's edge and a segment's end
+    /// (the engine's own I/O is in sectors).
+    async fn read_cold(&self, cold: Vec<ColdRange>, out: &mut [u8]) -> Result<()> {
+        use futures_util::stream::StreamExt;
         let (store, resolver) = (&self.store, &self.resolver);
         let (gets, enc) = (&self.read_gets, &self.cfg.encryption);
         let planned = fetches(cold, enc)?;
@@ -2133,6 +2202,11 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             let (namespace, bytes) = resolver
                 .get_in(store, &move |v| obj.key(v), Some(f.get))
                 .await?;
+            let namespace = if planted(Plant::NamespaceOwn) {
+                resolver.own_vol()
+            } else {
+                namespace
+            };
             // An encrypted segment's frames are opened under the namespace
             // the object was found in: a clone reads its base's segments
             // under the base's id, which they were sealed for.
@@ -2165,7 +2239,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
                 out[p.dst..p.dst + p.len as usize].copy_from_slice(&data[at..at + p.len as usize]);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// First pass of [`Engine::read`] for one already-rebased target:

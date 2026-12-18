@@ -1,6 +1,9 @@
-//! The encryption's engine, steps e2 and e3 (the engine plan's §5):
-//! E-T5 to E-T9 in `encrypted`, E-T10 to E-T14 in `segments`, the
-//! review of e2's items in `refusals`, the plants' meta-test in `plants`. Each property a
+//! The encryption's engine, steps e2 to e4 (the engine plan's §5):
+//! E-T5 to E-T9 in `encrypted`, E-T10 to E-T14 in `segments`, E-T15 and
+//! E-T16 in `clones`, the
+//! review of e2's items in `refusals`, the widened read at every byte
+//! about a frame's edge and a segment's end in `byte_edges` (the review
+//! of e3), the plants' meta-test in `plants`. Each property a
 //! plant must break is a `check_*` function that says what failed; its
 //! test calls it with no plant set and `plants` calls it with one, where
 //! it must fail with the failure it names. Each check runs on a
@@ -10,9 +13,11 @@
 //! The key and the ids are the crates' test constants (the formats
 //! plan's §4.1): VK 00..1f, lineage 40..4f, key id 1; volumes count up
 //! from 60..6f. Encrypted volumes are made here by hand, object by
-//! object, as M4.5f's create and e4's clone will make them: this step
-//! has no engine path that writes one but `create_reserved`.
+//! object, as M4.5f's create will make them; `segments` and `clones`
+//! make theirs by `create_reserved` and `clone_volume_new`.
 
+mod byte_edges;
+mod clones;
 mod encrypted;
 mod plants;
 mod refusals;
