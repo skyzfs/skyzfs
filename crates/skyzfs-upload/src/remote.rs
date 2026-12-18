@@ -15,7 +15,7 @@
 //! as the cut's. The engine's are the cut view's.
 
 use skynbd_engine::{Engine, EngineConfig, EngineError};
-use skynbd_format::{Codec, CommitKind, SnapKind, SnapshotManifest};
+use skynbd_format::{CommitKind, SnapKind, SnapshotManifest};
 use skynbd_refs::{RefError, RefOp, RefStore, TxnOutcome};
 use skynbd_store::{ObjectStore, StoreError};
 use skynbd_types::{CommitHash, VolumeId};
@@ -540,12 +540,15 @@ where
         let ref_name = snap_ref(snapshot.name);
         // The manifests first, as `Engine::snapshot_create` PUTs its own
         // before the ref: a ref never names a snapshot whose manifest is
-        // missing. A death between them leaves garbage, no ref.
+        // missing. A death between them leaves garbage, no ref. Both go
+        // through the engine's one function for each, with the volume's
+        // expectation: plain, the bytes as before; sealed, `SZMN` and SSNP
+        // v2 (the engine plan's §1.9; the uploader's key is M4.5f's).
+        let enc = &self.cfg.encryption;
+        let zfs = skynbd_engine::zfs_manifest_bytes(enc, snapshot.manifest, self.vol)
+            .map_err(|e| RemoteError::Volume(format!("the snapshot's ZFS manifest: {e}")))?;
         self.publish_store
-            .put(
-                &manifest_key(self.vol, snapshot.snap),
-                snapshot.manifest.to_vec().into(),
-            )
+            .put(&manifest_key(self.vol, snapshot.snap), zfs.into())
             .await?;
         let manifest = SnapshotManifest {
             snap_id: snapshot.snap,
@@ -556,8 +559,7 @@ where
             kind: SnapKind::Manual,
             created_at_ms: now_ms(),
         };
-        let encoded = manifest
-            .encode()
+        let encoded = skynbd_engine::snapshot_manifest_bytes(enc, &manifest)
             .map_err(|e| RemoteError::Volume(format!("the snapshot's manifest: {e}")))?;
         self.publish_store
             .put(
