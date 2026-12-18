@@ -22,6 +22,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cut_plan  # noqa: E402
 import rig_paths  # noqa: E402
 from rig_paths import (ROOT, WORKFLOWS, built_packages, cargo_closure, closure, matches,  # noqa: E402
                        workflow_file, workflow_paths, workspace_packages)
@@ -250,6 +251,8 @@ class RigPaths(unittest.TestCase):
         listed = [w for w, roots in sorted(PINNED.items()) if roots != ('bins/skyzfs-reguid-launch',)]
         listed += ['skyzfs-daemon-rig.yml', 'skyzfs-replay-rig.yml', 'skyzfs-cut-daemon.yml']
         self.assertEqual(len(set(listed)), len(listed))
+        # The uploader's own list (cut_plan.UPLOAD_PATHS) names the crate too.
+        self.assertTrue(cut_plan.touches_upload([path]))
         for w in listed:
             with self.subTest(workflow=w):
                 paths = workflow_paths(w)
