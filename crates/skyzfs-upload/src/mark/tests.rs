@@ -1177,10 +1177,22 @@ pub(crate) fn check_accept_refs_proves_the_key() -> Result<(), String> {
         if file.refused.is_some() || file.seq != c.view.seq || file.body != c.view.digest {
             return Err(format!("the mark after the right answer: {file:?}"));
         }
-        // The same answer again: no such challenge.
-        match desk.answer(right).await {
+        // Again on the mark of V, which an answer leaves as it is: the
+        // same right answer sent twice is refused by its challenge alone
+        // (the mark has not moved since the begin).
+        let c = desk.begin().await?;
+        let again = answer_with(&v.key, &c)?;
+        desk.answer(again)
+            .await
+            .map_err(|e| format!("the right answer on the mark of V: {e}"))?;
+        match desk.answer(again).await {
             Err(AcceptRefused::Unknown) => {}
             other => return Err(format!("the right answer sent twice: {other:?}")),
+        }
+        // The first answer again: no such challenge.
+        match desk.answer(right).await {
+            Err(AcceptRefused::Unknown) => {}
+            other => return Err(format!("the first right answer sent again: {other:?}")),
         }
         admitted(v.commit(&a).await, "a commit after accept-refs")?;
         Ok(())

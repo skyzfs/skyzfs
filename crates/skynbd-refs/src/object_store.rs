@@ -379,7 +379,9 @@ pub struct Refused(pub String);
 /// on has been read and opened (never on a store error, nor on an object
 /// that fails its tag) and before its PUT, and `landed` once the PUT has
 /// landed, with the version written. A write refused by `admit` sends
-/// nothing.
+/// nothing. Where no refs object is read, the store refuses the write
+/// itself and `admit` is not called: an absent object is no version, and
+/// a guard records verdicts on authenticated versions only.
 pub trait RefsGuard: Send + Sync {
     /// Whether a write may be made on `read`, the version just read of
     /// `vol`, whose rows the write makes `after`.
@@ -459,7 +461,11 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     }
 
     /// `state`'s write, as read: passed by the guard (M4.5f), encoded,
-    /// and PUT under `pre`; the guard told where it landed.
+    /// and PUT under `pre`; the guard told where it landed. `read` is the
+    /// version the write is made on, `None` where no refs object was read:
+    /// a guarded store then refuses the write without asking its guard,
+    /// since nothing was opened that it could judge, and never makes a
+    /// refs object anew.
     async fn put_guarded(
         &self,
         vol: VolumeId,
@@ -467,7 +473,13 @@ impl<S: ObjectStore> ObjectRefStore<S> {
         state: &VolumeState,
         pre: Precondition,
     ) -> Result<std::result::Result<(), StoreError>> {
-        if let (Some(guard), Some(read)) = (&self.guard, read) {
+        if let Some(guard) = &self.guard {
+            let Some(read) = read else {
+                return Err(RefError::Refused(format!(
+                    "no refs object for {vol} was read: a guarded store judges and \
+                     writes none"
+                )));
+            };
             guard
                 .admit(vol, read, &state.view_rows())
                 .map_err(|Refused(why)| RefError::Refused(why))?;
@@ -583,6 +595,16 @@ impl<S: ObjectStore> ObjectRefStore<S> {
         self.update_as(vol, holder, epoch, replace_rows(rows)).await
     }
 
+    /// The version a guarded write is made on: `None` with no guard, and
+    /// where no refs object was read (`IfNoneMatch`: [`Self::load`] made
+    /// an empty state, which is no version).
+    fn read_for_guard(&self, state: &VolumeState, pre: &Precondition) -> Option<VersionView> {
+        match pre {
+            Precondition::IfMatch(_) => self.guard.as_ref().map(|_| state.read_view()),
+            Precondition::IfNoneMatch => None,
+        }
+    }
+
     /// Current state + the precondition for replacing it. An absent
     /// object is an empty volume created with `IfNoneMatch`.
     async fn load(&self, vol: VolumeId) -> Result<(VolumeState, Precondition)> {
@@ -618,7 +640,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     ) -> Result<T> {
         for _ in 0..RACE_RETRIES {
             let (mut state, pre) = self.load(vol).await?;
-            let read = self.guard.as_ref().map(|_| state.read_view());
+            let read = self.read_for_guard(&state, &pre);
             // The D-M3 fence. A thief's steal bumped the object's etag, so
             // our next put_if fails, we land back here with fresh state,
             // and see the foreign owner. This is the moment the design
@@ -681,7 +703,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     ) -> Result<T> {
         for _ in 0..RACE_RETRIES {
             let (mut state, pre) = self.load(vol).await?;
-            let read = self.guard.as_ref().map(|_| state.read_view());
+            let read = self.read_for_guard(&state, &pre);
             let current = state.owner.as_ref().map(tuple_to_lease);
             lease::fence(current.as_ref(), vol, holder, epoch)?;
             let (out, events) = match mutate(&mut state) {

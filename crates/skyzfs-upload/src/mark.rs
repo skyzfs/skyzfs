@@ -685,6 +685,10 @@ pub struct Pending {
     pub made: Instant,
     /// The version V the daemon read at the begin.
     pub view: VersionView,
+    /// The mark in memory at the begin, `seq` and body digest: an answer
+    /// is refused as moved where the mark has moved since (a write of
+    /// this daemon landed), so that it never puts the mark back.
+    pub mark_at: Option<(u64, [u8; 32])>,
 }
 
 /// An answer to a challenge, as the client sends it.
@@ -1023,10 +1027,12 @@ impl Mark {
             view: view.clone(),
             descent,
         };
+        let mark_at = inner.file.as_ref().map(|f| (f.seq, f.body));
         inner.challenge = Some(Pending {
             challenge,
             made: now,
             view,
+            mark_at,
         });
         Ok(out)
     }
@@ -1055,8 +1061,13 @@ impl Mark {
 
     /// The rest of an answer, on the challenge `pending` taken out: the
     /// MAC checked under `key` (constant time), the answer of V, and
-    /// `current`, the bucket's version read now, still V. Then the mark
-    /// is written from V, the refusal cleared, and the guard armed on V.
+    /// `current`, the bucket's version read now, still V. Then, under the
+    /// mark's lock, the mark still as it was at the begin (a write of this
+    /// daemon that landed after `current` was read would otherwise be put
+    /// back: refused as moved), the mark is written from V, the refusal
+    /// cleared, and the guard armed on V. The commits in flight H′ are
+    /// kept where V's head is H (they were made on it and may still
+    /// land), and emptied where it is not (none of them can land).
     pub fn finish_accept(
         &self,
         pending: &Pending,
@@ -1093,13 +1104,24 @@ impl Mark {
         let file = MarkFile::of(self.identity, v)
             .ok_or_else(|| AcceptRefused::Failed("the refs object names no head".into()))?;
         let mut inner = self.inner();
+        let first_built = planted(Plant::AcceptOverAMovingMark);
+        let mark_now = inner.file.as_ref().map(|f| (f.seq, f.body));
+        if mark_now != pending.mark_at && !first_built {
+            return Err(AcceptRefused::Moved(format!(
+                "the mark moved to seq {} since the challenge",
+                mark_now.map_or(0, |(seq, _)| seq)
+            )));
+        }
+        let head_kept = inner.file.as_ref().map(|f| f.head) == Some(file.head);
         let previous = inner.file.replace(file);
         if let Err(e) = self.write(&mut inner) {
             inner.file = previous;
             return Err(AcceptRefused::Failed(format!("writing refs.mark: {e}")));
         }
         inner.armed = true;
-        inner.inflight_heads.clear();
+        if !head_kept || first_built {
+            inner.inflight_heads.clear();
+        }
         inner.figures.seq_high = inner.figures.seq_high.max(v.seq);
         Ok(())
     }

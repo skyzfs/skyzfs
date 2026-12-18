@@ -6,9 +6,9 @@
 use crate::mark::tests::{
     check_a_commits_reply_lost, check_a_foreign_mark, check_a_fork_past_the_mark,
     check_a_kill_between_s_prime_and_the_publish, check_a_refusal_is_sticky,
-    check_accept_refs_proves_the_key, check_below_the_mark, check_commits_since_the_mark,
-    check_no_verdict_records_nothing, check_pins_are_not_the_rows, check_same_seq_another_body,
-    check_undone_publish_and_retire, Lost,
+    check_accept_refs_proves_the_key, check_accept_refs_while_the_mark_moves, check_below_the_mark,
+    check_commits_since_the_mark, check_no_verdict_records_nothing, check_pins_are_not_the_rows,
+    check_same_seq_another_body, check_undone_publish_and_retire, Lost,
 };
 use crate::plant::{plant, Plant};
 
@@ -186,5 +186,16 @@ fn p_d13_accept_challenge_reused_is_caught_by_d_t14_l() {
         Plant::AcceptChallengeReused,
         check_accept_refs_proves_the_key,
         "the right answer sent twice: Ok(())",
+    );
+}
+
+/// P-D14 `accept-over-a-moving-mark`, caught by D-T14 (l), the mark
+/// moving: the answer puts the mark back over a commit that landed.
+#[test]
+fn p_d14_accept_over_a_moving_mark_is_caught_by_d_t14_l() {
+    caught(
+        Plant::AcceptOverAMovingMark,
+        check_accept_refs_while_the_mark_moves,
+        "an answer over a commit that landed: Ok(())",
     );
 }

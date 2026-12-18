@@ -50,6 +50,10 @@ pub(crate) enum Plant {
     /// P-D13 `accept-challenge-reused`: a challenge kept after its
     /// answer. Caught by D-T14 (l).
     AcceptChallengeReused,
+    /// P-D14 `accept-over-a-moving-mark`: an answer writes the mark from
+    /// V whatever the mark became since the begin, and empties H′, as
+    /// first built. Caught by D-T14 (l), the mark moving.
+    AcceptOverAMovingMark,
 }
 
 #[cfg(test)]
