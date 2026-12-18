@@ -93,6 +93,7 @@ on:
       - crates/skyzfs-local/**
       - crates/skyzfs-fetch/**
       - crates/skyzfs-control/**
+      - crates/skyzfs-keys/**
       - bins/skyzfsd/**
       # What decides the daemon's binary beside its sources, and what
       # the rig sources from outside tests/kernel/ (lim.sh, net-try.sh,

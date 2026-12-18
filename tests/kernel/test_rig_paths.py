@@ -22,6 +22,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cut_plan  # noqa: E402
 import rig_paths  # noqa: E402
 from rig_paths import (ROOT, WORKFLOWS, built_packages, cargo_closure, closure, matches,  # noqa: E402
                        workflow_file, workflow_paths, workspace_packages)
@@ -240,6 +241,27 @@ class RigPaths(unittest.TestCase):
         self.assertTrue({'crates/skynbd-format', 'crates/skyzfs-crypt', 'crates/skyzfs-ublk-sys',
                          'crates/skyzfs-upload'} <= closure(DAEMON_ROOTS))
         self.assertIn('crates/skyzfs-nvlist', closure(AGENT_ROOTS))
+
+    def test_the_planned_keys_crate_is_listed(self):
+        """M4.5f's crate `skyzfs-keys` (docs/skyzfs-m4-encryption-daemon-plan.md,
+        section 4) is in every rig whose closure will hold it, and in the
+        daemon and replay rigs' lists, before the crate exists. The control:
+        a list without the path does not match a file of the crate."""
+        path = 'crates/skyzfs-keys/src/lib.rs'
+        listed = [w for w, roots in sorted(PINNED.items()) if roots != ('bins/skyzfs-reguid-launch',)]
+        listed += ['skyzfs-daemon-rig.yml', 'skyzfs-replay-rig.yml', 'skyzfs-cut-daemon.yml']
+        self.assertEqual(len(set(listed)), len(listed))
+        # The uploader's own list (cut_plan.UPLOAD_PATHS) names the crate too.
+        self.assertTrue(cut_plan.touches_upload([path]))
+        for w in listed:
+            with self.subTest(workflow=w):
+                paths = workflow_paths(w)
+                self.assertTrue(matches(path, paths), w)
+                # A workflow that lists the crate by name (all but one that
+                # lists every crate) fails without that line.
+                if 'crates/skyzfs-keys/**' in paths:
+                    without = [p for p in paths if p != 'crates/skyzfs-keys/**']
+                    self.assertFalse(matches(path, without), w)
 
     def test_the_list_is_read_as_github_reads_it(self):
         """workflow_paths() reads the text; where PyYAML is at hand, it
