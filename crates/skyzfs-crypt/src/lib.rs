@@ -82,9 +82,9 @@ pub use keys::{
 pub use object::{ObjectKind, OBJECT_OVERHEAD, SALT_LEN};
 pub use secret::Secret;
 pub use slots::{
-    make_passphrase_slot, open_slot, unlock, verify_header, Argon2id, Expectation, HeaderMac, Kdf,
-    KeyHeader, Passphrase, Slot, SlotChoice, SlotKind, SlotParams, SlotPosition, CHECK_LEN,
-    KDF_OUT_LEN, SLOT_POSITIONS, WRAPPED_LEN,
+    make_passphrase_slot, open_slot, unlock, unlock_slot, verify_header, Argon2id, Expectation,
+    HeaderMac, Kdf, KeyHeader, Passphrase, Slot, SlotChoice, SlotKind, SlotParams, SlotPosition,
+    CHECK_LEN, KDF_OUT_LEN, SLOT_POSITIONS, WRAPPED_LEN,
 };
 
 #[cfg(test)]

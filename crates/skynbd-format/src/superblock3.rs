@@ -432,14 +432,29 @@ impl UnverifiedSuperblock {
         choice: SlotChoice,
         expect: Option<&Expectation>,
     ) -> Result<(VerifiedSuperblock, LineageKey), FormatError> {
+        self.unlock_slot(kdf, pass, vol, choice, expect)
+            .map(|(superblock, key, _)| (superblock, key))
+    }
+
+    /// [`UnverifiedSuperblock::unlock`], with the position whose slot the
+    /// passphrase opened (`skyzfs_crypt::unlock_slot`): the slot a `key
+    /// change` replaces (M4.5f step f6).
+    pub fn unlock_slot(
+        self,
+        kdf: &dyn Kdf,
+        pass: &Passphrase,
+        vol: VolumeId,
+        choice: SlotChoice,
+        expect: Option<&Expectation>,
+    ) -> Result<(VerifiedSuperblock, LineageKey, SlotPosition), FormatError> {
         let volume = mac_volume(&self.bytes, vol);
         let mac = HeaderMac {
             volume: &volume,
             signed: signed(&self.bytes),
             mac: mac_of(&self.bytes),
         };
-        let key = skyzfs_crypt::unlock(kdf, pass, &self.header, mac, choice, expect)?;
-        Ok((self.verified(vol)?, key))
+        let (key, at) = skyzfs_crypt::unlock_slot(kdf, pass, &self.header, mac, choice, expect)?;
+        Ok((self.verified(vol)?, key, at))
     }
 
     /// Step 8 of a start: the superblock checked with the key already

@@ -441,6 +441,7 @@ pub(super) fn check_the_start_order() -> Result<(), String> {
                     superblock,
                     key,
                     mark: None,
+                    ..
                 },
             remote: Some(r),
         }) => {

@@ -1219,6 +1219,7 @@ fn uploads_of(
             superblock,
             kdf_unlocked,
             mark,
+            ..
         } => Some(crate::upload::UploadKey {
             mark: mark.as_deref().cloned(),
             crypto: crate::encrypted::Crypto::new(

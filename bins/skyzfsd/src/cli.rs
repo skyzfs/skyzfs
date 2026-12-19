@@ -27,6 +27,14 @@
 //!                (--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
 //!                 | --recovery-key-file PATH) [--slot N]
 //!                [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
+//! skyzfsd key add --dir DIR SOURCE [--slot N]
+//!                (--new-passphrase-file PATH | --new-recovery-key-file PATH)
+//! skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]
+//! skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH
+//! skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]
+//!                (each key command also [--kdf-lock-dir DIR] [--kdf-lock-wait-s N];
+//!                 SOURCE: --passphrase-file PATH | --passphrase-env NAME
+//!                 | --passphrase-stdin | --recovery-key-file PATH)
 //! skyzfsd help
 //! ```
 //!
@@ -220,6 +228,14 @@ pub const USAGE: &str = "usage:
                  (--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
                   | --recovery-key-file PATH) [--slot N]
                  [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
+  skyzfsd key add --dir DIR SOURCE [--slot N]
+                 (--new-passphrase-file PATH | --new-recovery-key-file PATH)
+  skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]
+  skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH
+  skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]
+                 (each key command also [--kdf-lock-dir DIR] [--kdf-lock-wait-s N];
+                  SOURCE: --passphrase-file PATH | --passphrase-env NAME
+                  | --passphrase-stdin | --recovery-key-file PATH)
   skyzfsd help";
 
 /// The test hooks, which a build with the feature `test-hooks` takes and
@@ -950,6 +966,47 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       upload, answers volume and read, and refuses each other request
       no-upload.
 
+  skyzfsd key add --dir DIR SOURCE [--slot N]
+                 (--new-passphrase-file PATH | --new-recovery-key-file PATH)
+  skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]
+  skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH
+  skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]
+      Change the slots of an encrypted volume's superblock in object
+      storage (sb/0), or put it back, each in a process of its own: the
+      volume may be served meanwhile. DIR is node A's directory of the
+      volume, whose file remote pins its key and whose sb.copy is the
+      superblock node A last verified. SOURCE (--passphrase-file,
+      --passphrase-env, --passphrase-stdin or --recovery-key-file, with
+      --slot N, --kdf-lock-dir and --kdf-lock-wait-s as serve takes them)
+      opens sb.copy under the node's KDF lock; a passphrase that does not
+      open it is exit 19 before anything is asked of object storage.
+      sb/0 must then be sb.copy, or a later superblock the key verifies.
+      add makes a slot at the lowest empty position, with a fresh salt
+      and today's parameters: of the passphrase in --new-passphrase-file
+      (read as --passphrase-file is), or of a generated recovery
+      passphrase written with its position to a new file at
+      --new-recovery-key-file (mode 0400). remove empties --position N;
+      the last slot is never removed, and the slot SOURCE opened only
+      with --yes. change replaces the slot SOURCE opened, in place, by a
+      slot of the passphrase in --new-passphrase-file, with a fresh salt
+      and today's parameters, never the old slot's. Every other position
+      is kept byte for byte, and the generation is raised by one. A new
+      slot is opened again and its key's check value compared with the
+      volume's before sb/0 is written; sb/0 is written only if it has not
+      changed since it was read (exit 1 if it has: run again), and
+      sb.copy only after it. restore-header puts sb/0 back where it is
+      missing or damaged: sb.copy where DIR has one (said, rather than
+      the file --from names), else the superblock in the recovery key
+      file FILE, opened with the recovery passphrase in it (or SOURCE)
+      and written at a generation one above the highest known: the
+      file's, sb/0's where the key verifies it, and --generation N (node
+      A's status key sb_generation, when restoring from another
+      directory). From the file, the slots revert to those it holds: a
+      slot added since is gone, and one removed since is back; run key
+      remove again for a passphrase removed because it leaked. A slot
+      change revokes nothing: whoever read an older sb/0 and knows a
+      passphrase that opened it keeps the volume key.
+
 Exit statuses: 0 done; 1 an error; 2 the command line is wrong;
 3 the volume failed while it was served, or at its start; 4 refused, the volume failed in this boot; 5 refused,
 another instance or a live server holds the volume; 6 detach deleted
@@ -986,8 +1043,9 @@ every block present: before the keep began nothing was changed, and
 where the disk filled while it fetched the record is kept (make space
 and run it again, or --abort);
 19 the passphrase does not open this volume, or its header is damaged
-(serve of an encrypted volume): the same words for every cause, and
-nothing was locked or served.
+(serve, accept-refs, the key commands and create of an encrypted
+volume): the same words for every cause, and nothing was locked,
+served or written.
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -3071,15 +3129,94 @@ fn volume(given: &Given) -> Result<Volume, UsageError> {
 /// f6): a passphrase source always (`restore-header`'s the recovery key
 /// file of `--from` where none is given).
 fn key_command(mut args: impl Iterator<Item = String>, hooks: bool) -> Result<Command, UsageError> {
-    let _ = (
-        args.next(),
-        hooks,
-        KEY_ADD,
-        KEY_REMOVE,
-        KEY_CHANGE,
-        KEY_RESTORE,
-    );
-    Err(UsageError::Refused("key: not built".into()))
+    const WHICH: &str = "add, remove, change or restore-header";
+    let which = args.next().ok_or(UsageError::Missing(
+        "key add, remove, change or restore-header",
+    ))?;
+    let known = match which.as_str() {
+        "add" => KEY_ADD,
+        "remove" => KEY_REMOVE,
+        "change" => KEY_CHANGE,
+        "restore-header" => KEY_RESTORE,
+        _ => return Err(UsageError::Value(format!("key {which}"), WHICH)),
+    };
+    let given = Given::collect(known, args, hooks)?;
+    let dir = given.path("--dir")?;
+    let no_source = || {
+        UsageError::Refused(format!(
+            "key {which} unlocks the volume in its own process: give its passphrase \
+             (--passphrase-file, --passphrase-env, --passphrase-stdin or --recovery-key-file)"
+        ))
+    };
+    let new_passphrase = |name: &'static str| -> Result<PathBuf, UsageError> {
+        let path = given.path(name)?;
+        if path.as_os_str().is_empty() {
+            return Err(UsageError::Value(name.into(), "a path"));
+        }
+        Ok(path)
+    };
+    let (key, action) = match which.as_str() {
+        "add" => {
+            let new = match (
+                given.get("--new-passphrase-file"),
+                given.get("--new-recovery-key-file"),
+            ) {
+                (Some(_), None) => NewSlot::Passphrase(new_passphrase("--new-passphrase-file")?),
+                (None, Some(_)) => NewSlot::RecoveryKey(new_passphrase("--new-recovery-key-file")?),
+                (Some(_), Some(_)) => {
+                    return Err(UsageError::Refused(
+                        "--new-passphrase-file and --new-recovery-key-file: key add adds one \
+                         slot, give one"
+                            .into(),
+                    ))
+                }
+                (None, None) => {
+                    return Err(UsageError::Missing(
+                        "--new-passphrase-file or --new-recovery-key-file",
+                    ))
+                }
+            };
+            (key_options(&given)?, KeyAction::Add(new))
+        }
+        "remove" => {
+            let position = given
+                .number("--position")?
+                .ok_or(UsageError::Missing("--position"))?;
+            let position = u8::try_from(position)
+                .ok()
+                .and_then(skyzfs_crypt::SlotPosition::new)
+                .ok_or(UsageError::Value("--position".into(), "0 to 7"))?;
+            (
+                key_options(&given)?,
+                KeyAction::Remove {
+                    position,
+                    yes: given.flag("--yes"),
+                },
+            )
+        }
+        "change" => (
+            key_options(&given)?,
+            KeyAction::Change {
+                passphrase: new_passphrase("--new-passphrase-file")?,
+            },
+        ),
+        _ => {
+            let from = given.path("--from")?;
+            let generation = given.number("--generation")?;
+            if generation == Some(0) {
+                return Err(UsageError::Value(
+                    "--generation".into(),
+                    "a generation, from 1 (node A's status key sb_generation)",
+                ));
+            }
+            let key = key_options_or(&given, Some(skyzfs_keys::Source::Recovery(from.clone())))?;
+            (key, KeyAction::RestoreHeader { from, generation })
+        }
+    };
+    if key.source.is_none() {
+        return Err(no_source());
+    }
+    Ok(Command::Key(Box::new(KeyCommand { dir, key, action })))
 }
 
 fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Command, UsageError> {

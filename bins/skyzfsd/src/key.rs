@@ -74,13 +74,22 @@
 //! slot's check or wrapped key (the plan's D-T9).
 
 use std::io;
+use std::path::Path;
 
-use skynbd_store::Precondition;
-use skyzfs_crypt::Kdf;
+use skynbd_format::{NewSuperblock, UnverifiedSuperblock, VerifiedSuperblock};
+use skynbd_store::{ObjectStore as _, Precondition, StoreError};
+use skyzfs_crypt::{
+    make_passphrase_slot, Kdf, LineageKey, Passphrase, Slot, SlotChoice, SlotParams, SlotPosition,
+    SLOT_POSITIONS,
+};
+use skyzfs_keys::{Holder, Lock, Opening, RecoveryFile, Source};
 
-use crate::cli::KeyCommand;
+use crate::cli::{Exit, KeyAction, KeyCommand, NewSlot};
 use crate::commands::Output;
-use crate::remote::Remote;
+use crate::encrypted::SB_COPY;
+use crate::remote::{Encryption, Remote};
+use crate::start::{Key, Step, Steps, Unlocker};
+use plant::{planted, Plant};
 
 /// The line every key command prints (the note's §3.5).
 pub const REVOKES_NOTHING: &str = "a slot change revokes nothing: whoever read an earlier sb/0 \
@@ -113,12 +122,32 @@ pub enum PutError {
 pub struct InStorage;
 
 impl Storage for InStorage {
-    fn superblock(&mut self, _: &Remote) -> Result<Option<(Vec<u8>, String)>, String> {
-        Err("not built".into())
+    fn superblock(&mut self, remote: &Remote) -> Result<Option<(Vec<u8>, String)>, String> {
+        crate::upload::within(crate::upload::PLACE_LIMIT, async {
+            // sb/0 is not sealed: it is read with no key.
+            let (objects, _) = crate::upload::connect(remote, None).await;
+            let at = skynbd_engine::keys::superblock(remote.id, 0);
+            match objects.get_versioned(&at).await {
+                Ok((bytes, version)) => Ok(Some((bytes.to_vec(), version))),
+                Err(StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(format!("reading sb/0: {e}")),
+            }
+        })
     }
 
-    fn put(&mut self, _: &Remote, _: &[u8], _: Precondition) -> Result<(), PutError> {
-        Err(PutError::Failed("not built".into()))
+    fn put(&mut self, remote: &Remote, bytes: &[u8], pre: Precondition) -> Result<(), PutError> {
+        crate::upload::within(crate::upload::PLACE_LIMIT, async {
+            let (objects, _) = crate::upload::connect(remote, None).await;
+            let at = skynbd_engine::keys::superblock(remote.id, 0);
+            Ok(
+                match objects.put_if(&at, bytes.to_vec().into(), pre).await {
+                    Ok(_) => Ok(()),
+                    Err(StoreError::PreconditionFailed(_)) => Err(PutError::Lost),
+                    Err(e) => Err(PutError::Failed(e.to_string())),
+                },
+            )
+        })
+        .unwrap_or_else(|why| Err(PutError::Failed(why)))
     }
 }
 
@@ -134,13 +163,715 @@ pub struct Run<'a> {
 
 /// A key command (the module's documentation).
 pub fn key(command: &KeyCommand, run: &mut Run<'_>) -> Output {
-    let _ = (
+    let mut said = String::new();
+    let mut output = match steps(command, run, &mut said) {
+        Ok(output) | Err(output) => output,
+    };
+    output.err.insert_str(0, &said);
+    output
+}
+
+/// A refusal with `exit` and its words.
+fn refused(exit: Exit, why: impl std::fmt::Display) -> Output {
+    Output {
+        exit,
+        out: String::new(),
+        err: format!("skyzfsd: {why}\n"),
+    }
+}
+
+/// The exit of a status `skyzfs_keys` gives: 2, 19, else 1.
+fn exit_of(status: u8) -> Exit {
+    match status {
+        skyzfs_keys::exit::USAGE => Exit::Usage,
+        skyzfs_keys::exit::DOES_NOT_OPEN => Exit::DoesNotOpen,
+        _ => Exit::Error,
+    }
+}
+
+/// The command's name, as the KDF lock's holder and the words name it.
+fn name_of(action: &KeyAction) -> &'static str {
+    match action {
+        KeyAction::Add(_) => "key add",
+        KeyAction::Remove { .. } => "key remove",
+        KeyAction::Change { .. } => "key change",
+        KeyAction::RestoreHeader { .. } => "key restore-header",
+    }
+}
+
+fn steps(command: &KeyCommand, run: &mut Run<'_>, said: &mut String) -> Result<Output, Output> {
+    let add = matches!(command.action, KeyAction::Add(_));
+    if !(add && planted(Plant::DumpableLeft)) {
+        (run.not_dumpable)().map_err(|e| {
+            Output::error(format_args!(
+                "the process could not be made not dumpable (PR_SET_DUMPABLE): {e}"
+            ))
+        })?;
+    }
+    let shown = command.dir.display();
+    let remote = match crate::remote::read(&command.dir) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => {
+            return Err(refused(
+                Exit::Usage,
+                format_args!("{shown} has no place in object storage: it has no key"),
+            ))
+        }
+        Err(why) => return Err(Output::error(why)),
+    };
+    let Some(encryption) = remote.encryption else {
+        return Err(refused(
+            Exit::Usage,
+            format_args!("{shown}: the volume is not encrypted: it has no key to change"),
+        ));
+    };
+    let mut changing = Changing {
         command,
-        run,
-        REVOKES_NOTHING,
-        plant::planted(plant::Plant::NoKcvCheck),
-    );
-    Output::error("key: not built")
+        remote: &remote,
+        encryption: &encryption,
+        name: name_of(&command.action),
+        said,
+    };
+    match &command.action {
+        KeyAction::RestoreHeader { from, generation } => changing.restore(run, from, *generation),
+        _ => changing.change(run),
+    }
+}
+
+/// The steps the start's unlock takes for a key command: `sb.copy` only
+/// (no request: a directory with none is refused before), and what it
+/// says kept for standard error.
+struct Quiet<'a> {
+    said: &'a mut String,
+}
+
+impl Steps for Quiet<'_> {
+    fn not_dumpable(&mut self) -> io::Result<()> {
+        // Done first by the command itself.
+        Ok(())
+    }
+
+    fn superblock(&mut self, _: &Remote) -> Result<Option<Vec<u8>>, String> {
+        Err("a key command opens sb.copy only".into())
+    }
+
+    fn lock_all_memory(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn done(&mut self, _: Step) {}
+
+    fn say(&mut self, line: &str) {
+        self.said.push_str(&format!("skyzfsd: {line}\n"));
+    }
+}
+
+/// The new passphrase of `add` or `change`, read before the unlock.
+enum New {
+    /// An operator's passphrase, from a file.
+    Passphrase(Passphrase),
+    /// A recovery passphrase, generated, and the file it is written to.
+    Recovery(Passphrase, std::path::PathBuf),
+}
+
+/// A key command on the volume of `remote`.
+struct Changing<'a> {
+    command: &'a KeyCommand,
+    remote: &'a Remote,
+    encryption: &'a Encryption,
+    name: &'static str,
+    said: &'a mut String,
+}
+
+impl Changing<'_> {
+    fn dir(&self) -> &Path {
+        &self.command.dir
+    }
+
+    fn say(&mut self, line: &str) {
+        self.said.push_str(&format!("skyzfsd: {line}\n"));
+    }
+
+    /// The new passphrase, read before any KDF (the module's step 3).
+    fn new_passphrase(&self) -> Result<Option<New>, Output> {
+        let read = |path: &Path| {
+            skyzfs_keys::read(&Source::File(path.to_path_buf()))
+                .map(|unlocking| New::Passphrase(clone_passphrase(unlocking.passphrase())))
+                .map_err(|e| refused(exit_of(e.exit_status()), e))
+        };
+        match &self.command.action {
+            KeyAction::Add(NewSlot::Passphrase(path)) | KeyAction::Change { passphrase: path } => {
+                read(path).map(Some)
+            }
+            KeyAction::Add(NewSlot::RecoveryKey(path)) => {
+                if std::fs::symlink_metadata(path).is_ok() {
+                    return Err(refused(
+                        Exit::Usage,
+                        format_args!(
+                            "{}: a file is there already: --new-recovery-key-file makes a new \
+                             file. Nothing was done",
+                            path.display()
+                        ),
+                    ));
+                }
+                let generated = skyzfs_keys::generate_passphrase().map_err(|e| {
+                    Output::error(format_args!("a recovery passphrase to generate: {e}"))
+                })?;
+                Ok(Some(New::Recovery(generated, path.clone())))
+            }
+            KeyAction::Remove { .. } | KeyAction::RestoreHeader { .. } => Ok(None),
+        }
+    }
+
+    /// `add`, `remove` or `change` (the module's steps 3 to 10).
+    fn change(&mut self, run: &mut Run<'_>) -> Result<Output, Output> {
+        let new = self.new_passphrase()?;
+        let shown = self.dir().display().to_string();
+        if std::fs::symlink_metadata(self.dir().join(SB_COPY)).is_err() {
+            return Err(Output::error(format_args!(
+                "{shown} has no {SB_COPY}: serve the volume once (its start writes {SB_COPY} \
+                 from sb/0), or put the superblock back with skyzfsd key restore-header. Nothing \
+                 was done"
+            )));
+        }
+        let by = Unlocker {
+            dir: &self.command.dir,
+            key: &self.command.key,
+            serve_without_upload: false,
+            command: self.name,
+        };
+        let unlocked = crate::start::unlock_by(
+            &by,
+            &mut Quiet {
+                said: &mut *self.said,
+            },
+            run.kdf,
+            self.remote,
+            self.encryption,
+        );
+        let (key, copy, opened) = match unlocked {
+            Ok(Key::Unlocked {
+                key,
+                superblock,
+                position,
+                ..
+            }) => (key, *superblock, position),
+            Ok(_) => {
+                return Err(Output::error(format_args!(
+                    "{shown}: the volume's key could not be had"
+                )))
+            }
+            Err(r) => return Err(refused(r.exit, r.why)),
+        };
+        let (there, version) = match run.storage.superblock(self.remote) {
+            Ok(Some(read)) => read,
+            Ok(None) => {
+                return Err(Output::error(format_args!(
+                    "object storage holds no superblock (sb/0) of the volume {}: put it back \
+                     with skyzfsd key restore-header. Nothing was done",
+                    self.remote.name
+                )))
+            }
+            Err(why) => {
+                return Err(Output::error(format_args!(
+                    "{why}. Nothing was done: run again once object storage answers"
+                )))
+            }
+        };
+        let base = self.base_of(&copy, &there, &key)?;
+        let (at, bytes) = match &self.command.action {
+            KeyAction::Add(_) => {
+                let Some(at) = lowest_empty(&base) else {
+                    return Err(refused(
+                        Exit::Usage,
+                        "the superblock has no empty position: remove a slot first. Nothing \
+                         was done",
+                    ));
+                };
+                let (pass, params) = match &new {
+                    Some(New::Passphrase(pass)) => (pass, SlotParams::DEFAULT),
+                    Some(New::Recovery(pass, _)) => (pass, SlotParams::GENERATED),
+                    None => return Err(Output::error("key add with no new passphrase")),
+                };
+                (at, self.new_slot(run, &key, &base, at, pass, params)?)
+            }
+            KeyAction::Change { .. } => {
+                let Some(New::Passphrase(pass)) = &new else {
+                    return Err(Output::error("key change with no new passphrase"));
+                };
+                if base.key_header().slots[usize::from(opened.get())]
+                    != copy.key_header().slots[usize::from(opened.get())]
+                {
+                    return Err(Output::error(format_args!(
+                        "the slot at position {} that the passphrase opened in {SB_COPY} is not \
+                         the one sb/0 holds there now: another slot change made it. Nothing was \
+                         done: serve the volume once, or run again",
+                        opened.get()
+                    )));
+                }
+                let params = SlotParams::DEFAULT;
+                (
+                    opened,
+                    self.new_slot(run, &key, &base, opened, pass, params)?,
+                )
+            }
+            KeyAction::Remove { position, yes } => (
+                *position,
+                self.removed(&key, &base, opened, *position, *yes)?,
+            ),
+            KeyAction::RestoreHeader { .. } => {
+                return Err(Output::error("key restore-header is not a slot change"))
+            }
+        };
+        let recovery = match &new {
+            Some(New::Recovery(pass, path)) => {
+                RecoveryFile {
+                    volume: self.remote.name.clone(),
+                    id: self.remote.id,
+                    position: at,
+                    superblock: bytes.clone(),
+                }
+                .write(path, pass)
+                .map_err(|e| {
+                    Output::error(format_args!(
+                        "{}: the recovery key file could not be made: {e}. Nothing was written \
+                         to sb/0",
+                        path.display()
+                    ))
+                })?;
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        if let Err(e) = run
+            .storage
+            .put(self.remote, &bytes, Precondition::IfMatch(version))
+        {
+            let mut words = match &e {
+                PutError::Lost => format!(
+                    "sb/0 changed since it was read (another slot change): nothing was written, \
+                     and {SB_COPY} is as it was. Run again"
+                ),
+                PutError::Failed(why) => format!(
+                    "writing sb/0: {why}. Whether it landed is not known: {SB_COPY} is as it \
+                     was, and the next start's step 8 takes sb/0 if it did"
+                ),
+            };
+            if let Some(path) = &recovery {
+                if matches!(e, PutError::Lost) {
+                    let ours = RecoveryFile::read(path).is_ok_and(|(f, _)| f.superblock == bytes);
+                    if ours && std::fs::remove_file(path).is_ok() {
+                        words.push_str(&format!(
+                            "; the recovery key file {} was removed",
+                            path.display()
+                        ));
+                    }
+                } else {
+                    words.push_str(&format!(
+                        "; the recovery key file {} is kept, for the slot it opens if the \
+                         write landed",
+                        path.display()
+                    ));
+                }
+            }
+            return Err(Output::error(words));
+        }
+        let generation = base.generation().saturating_add(1);
+        skyzfs_keys::write_replacing(self.dir(), SB_COPY, &bytes).map_err(|e| {
+            Output::error(format_args!(
+                "sb/0 was written (generation {generation}), and {shown}/{SB_COPY} could not be \
+                 ({e}): the next start's step 8 takes sb/0"
+            ))
+        })?;
+        let did = match &self.command.action {
+            KeyAction::Add(_) => format!("added a slot at position {}", at.get()),
+            KeyAction::Remove { .. } => format!("removed the slot at position {}", at.get()),
+            _ => format!(
+                "replaced the slot at position {} by a slot of the new passphrase",
+                at.get()
+            ),
+        };
+        let mut out = format!("{did}: sb/0 is generation {generation}, and {SB_COPY} holds it\n");
+        if let Some(path) = recovery {
+            out.push_str(&format!(
+                "the recovery key of position {} is in {}\n",
+                at.get(),
+                path.display()
+            ));
+        }
+        out.push_str(REVOKES_NOTHING);
+        out.push('\n');
+        Ok(Output {
+            exit: Exit::Done,
+            out,
+            err: String::new(),
+        })
+    }
+
+    /// The superblock a slot change starts from: `sb/0` where it is
+    /// `sb.copy`, or a successor the key verifies with `remote`'s
+    /// expectation and a higher generation; anything else is refused.
+    fn base_of(
+        &self,
+        copy: &VerifiedSuperblock,
+        there: &[u8],
+        key: &LineageKey,
+    ) -> Result<VerifiedSuperblock, Output> {
+        if there == copy.bytes() {
+            return Ok(copy.clone());
+        }
+        let verified = UnverifiedSuperblock::parse(there)
+            .and_then(|sb| sb.verify(key, self.remote.id, Some(&self.encryption.expect)));
+        match verified {
+            Ok(successor) if successor.generation() > copy.generation() => Ok(successor),
+            Ok(older) => Err(Output::error(format_args!(
+                "sb/0 differs from {SB_COPY} and is of generation {}, not above {SB_COPY}'s {}: an \
+                 older superblock was put back. Nothing was done: put {SB_COPY} back with skyzfsd \
+                 key restore-header",
+                older.generation(),
+                copy.generation()
+            ))),
+            Err(_) => Err(Output::error(format_args!(
+                "sb/0 differs from {SB_COPY} and does not verify under the volume's key: it is \
+                 damaged, or not this volume's. Nothing was done: put {SB_COPY} back with skyzfsd \
+                 key restore-header"
+            ))),
+        }
+    }
+
+    /// The superblock `base` with a new slot of `pass` at `at`, of
+    /// `params` and a fresh salt, made under the node's KDF lock; then,
+    /// under the same lock, the new slot opened again with `pass` and the
+    /// superblock checked as a start checks it, `remote`'s expectation
+    /// and KCV included (the module's step 7).
+    fn new_slot(
+        &mut self,
+        run: &Run<'_>,
+        key: &LineageKey,
+        base: &VerifiedSuperblock,
+        at: SlotPosition,
+        pass: &Passphrase,
+        params: SlotParams,
+    ) -> Result<Vec<u8>, Output> {
+        let holder = Holder {
+            command: self.name,
+            volume: &self.remote.name,
+        };
+        let mut lines = Vec::new();
+        let lock = skyzfs_keys::acquire(&self.command.key.lock, &holder, &mut |line| {
+            lines.push(line.to_owned())
+        });
+        for line in lines {
+            self.say(&line);
+        }
+        let lock = lock.map_err(|e| refused(exit_of(e.exit_status()), e))?;
+        if let Lock::Unlocked { why } = &lock {
+            let why = why.clone();
+            self.say(&why);
+        }
+        let slot = make_passphrase_slot(run.kdf, pass, key, at, params)
+            .map_err(|e| Output::error(format_args!("the new slot: {e}. Nothing was done")))?;
+        let bytes = base
+            .change_slot(key, self.remote.id, at, Some(slot))
+            .map_err(|e| {
+                Output::error(format_args!("the new superblock: {e}. Nothing was done"))
+            })?;
+        let add = matches!(self.command.action, KeyAction::Add(_));
+        if !(add && planted(Plant::NoKcvCheck)) {
+            let reopened = UnverifiedSuperblock::parse(&bytes).and_then(|sb| {
+                sb.unlock(
+                    run.kdf,
+                    pass,
+                    self.remote.id,
+                    SlotChoice::At(at),
+                    Some(&self.encryption.expect),
+                )
+            });
+            let held = matches!(
+                &reopened,
+                Ok((sb, again)) if sb.generation() == base.generation().saturating_add(1)
+                    && again.kcv().ok() == Some(self.encryption.expect.kcv)
+            );
+            if !held {
+                return Err(Output::error(
+                    "the new slot does not open to the volume's key (its key check value \
+                     differs): nothing was written",
+                ));
+            }
+        }
+        drop(lock);
+        Ok(bytes)
+    }
+
+    /// `remove`'s superblock: `base` with `at` emptied and every other
+    /// position kept byte for byte, checked under the key. Refused: an
+    /// empty position, the last slot, the slot SOURCE `opened` without
+    /// `--yes`.
+    fn removed(
+        &self,
+        key: &LineageKey,
+        base: &VerifiedSuperblock,
+        opened: SlotPosition,
+        at: SlotPosition,
+        yes: bool,
+    ) -> Result<Vec<u8>, Output> {
+        let slots = &base.key_header().slots;
+        let k = usize::from(at.get());
+        if slots[k].is_none() {
+            return Err(refused(
+                Exit::Usage,
+                format_args!(
+                    "position {} is empty: there is no slot to remove. Nothing was done",
+                    at.get()
+                ),
+            ));
+        }
+        if slots.iter().flatten().count() == 1 {
+            return Err(refused(
+                Exit::Usage,
+                format_args!(
+                    "the slot at position {} is the superblock's last: removing it would leave \
+                     no way to open the volume. Nothing was done",
+                    at.get()
+                ),
+            ));
+        }
+        if at == opened && !yes {
+            return Err(refused(
+                Exit::Usage,
+                format_args!(
+                    "the slot at position {} is the one the passphrase given opened: give --yes \
+                     to remove it. Nothing was done",
+                    at.get()
+                ),
+            ));
+        }
+        let bytes = if planted(Plant::SlotRenumber) {
+            compacted(base, key, self.remote.id, k)
+        } else {
+            base.change_slot(key, self.remote.id, at, None)
+        }
+        .map_err(|e| Output::error(format_args!("the new superblock: {e}. Nothing was done")))?;
+        let checked = UnverifiedSuperblock::parse(&bytes)
+            .and_then(|sb| sb.verify(key, self.remote.id, Some(&self.encryption.expect)));
+        match checked {
+            Ok(sb) if sb.generation() == base.generation().saturating_add(1) => Ok(bytes),
+            _ => Err(Output::error(
+                "the new superblock does not verify under the volume's key: nothing was written",
+            )),
+        }
+    }
+
+    /// `restore-header` (the module's documentation).
+    fn restore(
+        &mut self,
+        run: &mut Run<'_>,
+        from: &Path,
+        generation: Option<u64>,
+    ) -> Result<Output, Output> {
+        let Some(source) = &self.command.key.source else {
+            return Err(refused(
+                Exit::Usage,
+                "key restore-header needs a passphrase",
+            ));
+        };
+        // The file is read whole first (its mode, its form, its volume),
+        // whichever header is put back.
+        let (file, _) =
+            RecoveryFile::read(from).map_err(|e| refused(exit_of(e.exit_status()), e))?;
+        if file.id != self.remote.id || file.volume != self.remote.name {
+            return Err(refused(
+                Exit::Usage,
+                format_args!(
+                    "{}: the recovery key file of the volume {} ({}), not of {} ({}). Nothing \
+                     was done",
+                    from.display(),
+                    file.volume,
+                    file.id,
+                    self.remote.name,
+                    self.remote.id
+                ),
+            ));
+        }
+        let unlocking =
+            skyzfs_keys::read(source).map_err(|e| refused(exit_of(e.exit_status()), e))?;
+        let copy_path = self.dir().join(SB_COPY);
+        let copy = match std::fs::read(&copy_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Output::error(format_args!("{}: {e}", copy_path.display()))),
+        };
+        let from_copy = copy.is_some();
+        let header = copy.unwrap_or_else(|| file.superblock.clone());
+        let mut lines = Vec::new();
+        let opened = Opening {
+            kdf: run.kdf,
+            lock: &self.command.key.lock,
+            holder: Holder {
+                command: self.name,
+                volume: &self.remote.name,
+            },
+            volume: self.remote.id,
+            slot: self.command.key.slot,
+            expect: Some(&self.encryption.expect),
+        }
+        .unlock(unlocking, &header, &mut |line| lines.push(line.to_owned()));
+        for line in lines {
+            self.say(&line);
+        }
+        let opened = opened.map_err(|e| refused(exit_of(e.exit_status()), e))?;
+        let key = opened.key;
+        let verified = opened.superblock;
+        let there = run.storage.superblock(self.remote).map_err(|why| {
+            Output::error(format_args!(
+                "{why}. Nothing was done: run again once object storage answers"
+            ))
+        })?;
+        let authentic = there.as_ref().and_then(|(bytes, _)| {
+            UnverifiedSuperblock::parse(bytes)
+                .and_then(|sb| sb.verify(&key, self.remote.id, Some(&self.encryption.expect)))
+                .ok()
+        });
+        let mut out = String::new();
+        let bytes = if from_copy {
+            out.push_str(&format!(
+                "took {SB_COPY}, not the recovery key file {}: it is the newest superblock this \
+                 node verified\n",
+                from.display()
+            ));
+            if there.as_ref().is_some_and(|(b, _)| b == verified.bytes()) {
+                out.push_str("sb/0 is sb.copy already: nothing to restore\n");
+                return Ok(Output {
+                    exit: Exit::Done,
+                    out,
+                    err: String::new(),
+                });
+            }
+            if let Some(later) = authentic
+                .as_ref()
+                .filter(|sb| sb.generation() > verified.generation())
+            {
+                return Err(Output::error(format_args!(
+                    "sb/0 verifies under the volume's key and is of generation {}, above \
+                     {SB_COPY}'s {}: it is not damaged, and a start's step 8 takes it. Nothing \
+                     was done",
+                    later.generation(),
+                    verified.generation()
+                )));
+            }
+            verified.bytes().to_vec()
+        } else if planted(Plant::RestoreHeaderGen1) {
+            verified.bytes().to_vec()
+        } else {
+            let known = [
+                Some(verified.generation()),
+                authentic.as_ref().map(VerifiedSuperblock::generation),
+                generation,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(1);
+            let above = known.checked_add(1).ok_or_else(|| {
+                Output::error("the generation would pass the largest there is. Nothing was done")
+            })?;
+            verified
+                .with_generation(&key, self.remote.id, above)
+                .map_err(|e| {
+                    Output::error(format_args!(
+                        "the superblock to put back: {e}. Nothing was done"
+                    ))
+                })?
+        };
+        let pre = match there {
+            Some((_, version)) => Precondition::IfMatch(version),
+            None => Precondition::IfNoneMatch,
+        };
+        let written = UnverifiedSuperblock::parse(&bytes)
+            .and_then(|sb| sb.verify(&key, self.remote.id, Some(&self.encryption.expect)))
+            .map(|sb| sb.generation())
+            .map_err(|e| {
+                Output::error(format_args!(
+                    "the superblock to put back does not verify: {e}. Nothing was done"
+                ))
+            })?;
+        match run.storage.put(self.remote, &bytes, pre) {
+            Ok(()) => {}
+            Err(PutError::Lost) => {
+                return Err(Output::error(
+                    "sb/0 changed since it was read: nothing was written. Run again",
+                ))
+            }
+            Err(PutError::Failed(why)) => {
+                return Err(Output::error(format_args!(
+                    "writing sb/0: {why}. Whether it landed is not known: run again"
+                )))
+            }
+        }
+        if from_copy {
+            out.push_str(&format!(
+                "sb/0 restored from {SB_COPY}: generation {written}\n"
+            ));
+        } else {
+            skyzfs_keys::write_replacing(self.dir(), SB_COPY, &bytes).map_err(|e| {
+                Output::error(format_args!(
+                    "sb/0 was restored (generation {written}), and {SB_COPY} could not be \
+                     written in {} ({e})",
+                    self.dir().display()
+                ))
+            })?;
+            out.push_str(&format!(
+                "sb/0 restored from the recovery key file {}: generation {written}, and \
+                 {SB_COPY} holds it\n\
+                 the slots revert to those the file holds: a slot added since it was written is \
+                 gone, and one removed since is back; run skyzfsd key remove again for a \
+                 passphrase removed because it leaked\n",
+                from.display()
+            ));
+        }
+        out.push_str(REVOKES_NOTHING);
+        out.push('\n');
+        Ok(Output {
+            exit: Exit::Done,
+            out,
+            err: String::new(),
+        })
+    }
+}
+
+/// The lowest empty position of `sb`.
+fn lowest_empty(sb: &VerifiedSuperblock) -> Option<SlotPosition> {
+    let k = sb.key_header().slots.iter().position(Option::is_none)?;
+    SlotPosition::new(u8::try_from(k).ok()?)
+}
+
+/// A copy of `pass` on a page of its own.
+fn clone_passphrase(pass: &Passphrase) -> Passphrase {
+    Passphrase::from_secret(skyzfs_crypt::Secret::from_slice(pass.as_bytes()))
+}
+
+/// The plant P23's removal: the positions after `k` moved down by one,
+/// encoded anew (a slot's wrap names its position, so a moved slot no
+/// longer opens).
+fn compacted(
+    base: &VerifiedSuperblock,
+    key: &LineageKey,
+    vol: skynbd_types::VolumeId,
+    k: usize,
+) -> Result<Vec<u8>, skynbd_format::FormatError> {
+    let mut slots: Vec<Option<Slot>> = base.key_header().slots.to_vec();
+    slots.remove(k);
+    slots.push(None);
+    let mut moved: [Option<Slot>; SLOT_POSITIONS] = Default::default();
+    for (to, slot) in moved.iter_mut().zip(slots) {
+        *to = slot;
+    }
+    NewSuperblock {
+        plain: base.plain().clone(),
+        generation: base.generation().saturating_add(1),
+        slots: moved,
+    }
+    .encode(key, vol)
 }
 
 /// The plants of step f6 (the plan's §5.2), each caught by a named test
