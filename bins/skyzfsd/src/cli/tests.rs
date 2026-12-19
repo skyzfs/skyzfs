@@ -460,6 +460,7 @@ fn create_takes_a_directory_and_a_size_in_bytes() {
         cache_of_head: false,
         bound: None,
         dirty_data_max: crate::bound::DIRTY_DATA_MAX.into(),
+        key: Box::default(),
     });
     assert_eq!(plain("create --dir /v/a --size 67108864"), Ok(want.clone()));
     assert_eq!(plain("create --size=67108864 --dir=/v/a"), Ok(want));
@@ -2915,4 +2916,198 @@ fn serve_takes_a_passphrase_source_the_slot_and_the_kdf_lock() {
     ] {
         assert!(help.contains(words), "{words}");
     }
+}
+
+fn creating(line: &str) -> Create {
+    match hooked(line) {
+        Ok(Command::Create(create)) => create,
+        other => panic!("{line}: {other:?}"),
+    }
+}
+
+/// M4.5f step f5 (`docs/skyzfs-m4-encryption-daemon-plan.md` §1.6,
+/// D-T11's rows of the options): `create --endpoint` takes one choice of
+/// encryption (a passphrase source, `--generate-passphrase-file PATH` or
+/// `--no-encryption`) and, with encryption, one of `--recovery-key-file
+/// PATH` and `--no-recovery-key`; every option of the key is refused
+/// without `--endpoint` (exit 2). Neither choice is still a plain create
+/// here: its refusal is step f10's. The usage and the help name each.
+#[test]
+fn create_takes_one_choice_of_encryption() {
+    use crate::cli::{CreateKey, CreatePassphrase};
+    use skyzfs_keys::Source;
+    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
+    // Neither choice: plain, as before f10.
+    let neither = creating(placed).key;
+    assert_eq!(*neither, CreateKey::default());
+    assert!(neither.neither() && !neither.encrypts());
+    for (option, passphrase) in [
+        (
+            "--passphrase-file /k/p",
+            CreatePassphrase::Source(Source::File("/k/p".into())),
+        ),
+        (
+            "--passphrase-env SKYZFS_PASS",
+            CreatePassphrase::Source(Source::Env("SKYZFS_PASS".into())),
+        ),
+        (
+            "--passphrase-stdin",
+            CreatePassphrase::Source(Source::Stdin),
+        ),
+        (
+            "--generate-passphrase-file /k/g",
+            CreatePassphrase::Generate("/k/g".into()),
+        ),
+    ] {
+        let key = creating(&format!("{placed} {option} --recovery-key-file /k/r")).key;
+        assert_eq!(key.passphrase, Some(passphrase.clone()), "{option}");
+        assert_eq!(key.recovery, Some(PathBuf::from("/k/r")), "{option}");
+        assert!(!key.no_recovery_key && key.encrypts() && !key.neither());
+        let key = creating(&format!("{placed} {option} --no-recovery-key")).key;
+        assert_eq!(key.passphrase, Some(passphrase), "{option}");
+        assert!(key.no_recovery_key && key.recovery.is_none(), "{option}");
+    }
+    let key = creating(&format!(
+        "{placed} --passphrase-file /k/p --no-recovery-key --kdf-lock-dir /t/l \
+         --kdf-lock-wait-s 7"
+    ))
+    .key;
+    assert_eq!(key.lock.dir, Path::new("/t/l"));
+    assert_eq!(key.lock.wait, std::time::Duration::from_secs(7));
+    let plain_by_choice = creating(&format!("{placed} --no-encryption")).key;
+    assert!(plain_by_choice.no_encryption && !plain_by_choice.encrypts());
+    assert!(!plain_by_choice.neither());
+    // The test hooks: slots at the floor, and a kill at each step.
+    let key = creating(&format!(
+        "{placed} --passphrase-file /k/p --no-recovery-key --slot-params floor \
+         --kill-at-create sbcopy"
+    ))
+    .key;
+    assert!(key.floor_slots);
+    assert_eq!(key.kill_at, Some(crate::create::CreateStep::SbCopy));
+    for step in crate::create::CreateStep::ALL {
+        let key = creating(&format!(
+            "{placed} --passphrase-file /k/p --no-recovery-key --kill-at-create {}",
+            step.name()
+        ))
+        .key;
+        assert_eq!(key.kill_at, Some(step));
+    }
+    for hook in ["--slot-params floor", "--kill-at-create put"] {
+        let line = format!("{placed} --passphrase-file /k/p --no-recovery-key {hook}");
+        assert!(
+            matches!(plain(&line), Err(UsageError::TestOnly(_))),
+            "{hook}: {:?}",
+            plain(&line)
+        );
+    }
+    // `--cache-of-head` opens the head's superblock with a source, and
+    // `--slot` where given; it makes no key, so no recovery choice.
+    let key = creating(&format!(
+        "{placed} --cache-of-head --passphrase-file /k/p --slot 3"
+    ))
+    .key;
+    assert_eq!(
+        key.passphrase,
+        Some(CreatePassphrase::Source(Source::File("/k/p".into())))
+    );
+    assert_eq!(key.slot, skyzfs_crypt::SlotPosition::new(3));
+
+    let usage = |line: &str| {
+        let got = hooked(line);
+        assert!(
+            matches!(got, Err(UsageError::Value(..) | UsageError::Refused(_))),
+            "{line}: {got:?}"
+        );
+    };
+    // Two choices, or a choice twice.
+    for bad in [
+        "--passphrase-file /k/p --passphrase-stdin --no-recovery-key",
+        "--passphrase-file /k/p --no-encryption",
+        "--generate-passphrase-file /k/g --no-encryption",
+        "--generate-passphrase-file /k/g --passphrase-env P --no-recovery-key",
+        // With encryption, exactly one recovery choice.
+        "--passphrase-file /k/p",
+        "--generate-passphrase-file /k/g",
+        "--passphrase-file /k/p --recovery-key-file /k/r --no-recovery-key",
+        // With --no-encryption, none of the key's options.
+        "--no-encryption --recovery-key-file /k/r",
+        "--no-encryption --no-recovery-key",
+        "--no-encryption --kdf-lock-dir /t/l",
+        "--no-encryption --kdf-lock-wait-s 5",
+        "--no-encryption --slot 0",
+        "--no-encryption --slot-params floor",
+        // Neither choice: none of the others either.
+        "--recovery-key-file /k/r",
+        "--no-recovery-key",
+        "--kdf-lock-dir /t/l",
+        // A new volume's slots are at 0 and 1: --slot is the head's.
+        "--passphrase-file /k/p --no-recovery-key --slot 0",
+        "--passphrase-file /k/p --no-recovery-key --kdf-lock-wait-s 0",
+        "--passphrase-file /k/p --no-recovery-key --slot-params low",
+        "--passphrase-file /k/p --no-recovery-key --kill-at-create done",
+        "--passphrase-env A=B --no-recovery-key",
+        // The recovery key file and the generated passphrase are paths
+        // to make, never the same one.
+        "--generate-passphrase-file /k/g --recovery-key-file /k/g",
+    ] {
+        usage(&format!("{placed} {bad}"));
+    }
+    // --cache-of-head makes no key: nothing to generate or recover.
+    for bad in [
+        "--generate-passphrase-file /k/g",
+        "--passphrase-file /k/p --recovery-key-file /k/r",
+        "--passphrase-file /k/p --no-recovery-key",
+        "--no-encryption --slot 1",
+    ] {
+        usage(&format!("{placed} --cache-of-head {bad}"));
+    }
+    // Without --endpoint: a local volume has nothing in object storage
+    // to encrypt.
+    for option in [
+        "--passphrase-file /k/p",
+        "--passphrase-env P",
+        "--passphrase-stdin",
+        "--generate-passphrase-file /k/g",
+        "--no-encryption",
+        "--recovery-key-file /k/r",
+        "--no-recovery-key",
+        "--slot 1",
+        "--kdf-lock-dir /t/l",
+        "--kdf-lock-wait-s 5",
+        "--slot-params floor",
+        "--kill-at-create put",
+    ] {
+        let line = format!("create --dir /v/a --size 1048576 {option}");
+        let got = hooked(&line);
+        assert!(
+            matches!(&got, Err(UsageError::Value(name, why)) if option.starts_with(name.as_str()) && why.contains("only with --endpoint")),
+            "{line}: {got:?}"
+        );
+    }
+    for words in [
+        "[--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin",
+        "| --generate-passphrase-file PATH | --no-encryption]",
+        "[--recovery-key-file PATH | --no-recovery-key]",
+    ] {
+        let create_usage = USAGE
+            .lines()
+            .skip_while(|line| !line.contains("skyzfsd create"))
+            .take_while(|line| !line.contains("skyzfsd serve"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(create_usage.contains(words), "usage: {words}");
+    }
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for words in [
+        "--generate-passphrase-file PATH",
+        "--no-encryption",
+        "--recovery-key-file PATH",
+        "--no-recovery-key",
+        "a later version refuses a create with neither",
+    ] {
+        assert!(help.contains(words), "help: {words}");
+    }
+    assert!(HOOKS_USAGE.contains("--slot-params floor"));
+    assert!(HOOKS_USAGE.contains("--kill-at-create recovery|sbcopy|put|reserved"));
 }

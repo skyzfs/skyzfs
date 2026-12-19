@@ -195,6 +195,14 @@ fn base32_ok(s: &[u8]) -> bool {
             .is_some_and(|v| v & 0b1111 == 0)
 }
 
+/// Whether `passphrase` is in the form [`generate_passphrase`] makes:
+/// [`GENERATED_LEN`] characters of RFC 4648's base32 alphabet, whose last
+/// character carries no bit past the 256. `create` takes a file already
+/// at `--generate-passphrase-file`'s path only in that form.
+pub fn is_generated(passphrase: &[u8]) -> bool {
+    base32_ok(passphrase)
+}
+
 /// A new passphrase: 32 random bytes from the operating system, as
 /// [`GENERATED_LEN`] base32 characters, on a secret page (the random
 /// bytes on one too, cleared once encoded). The recovery key's, and

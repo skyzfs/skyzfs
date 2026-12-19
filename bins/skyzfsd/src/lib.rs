@@ -36,6 +36,7 @@ pub mod cli;
 pub mod clone;
 pub mod commands;
 pub mod control;
+pub mod create;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod cut_commands;
 pub mod delay;

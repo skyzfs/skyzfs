@@ -3,6 +3,10 @@
 //! ```text
 //! skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
 //!                [--endpoint URL --bucket BUCKET --volume NAME]
+//!                [--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+//!                 | --generate-passphrase-file PATH | --no-encryption]
+//!                [--recovery-key-file PATH | --no-recovery-key]
+//!                [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
 //! skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
 //!                --from SOURCE --snapshot T [--bound BYTES] [--manifest-out PATH] [--without-manifest]
 //!                [--run-dir DIR]
@@ -51,7 +55,13 @@
 //! - `create --cache-of-head` (with `--endpoint --bucket --volume`): a
 //!   `cache` volume whose base is that volume's head in object storage,
 //!   which uploads to it (M3.1c's rigs), and with it `--bound BYTES`,
-//!   the bound of that `cache` volume, as `clone` takes it (M3.8);
+//!   the bound of that `cache` volume, as `clone` takes it (M3.8); of
+//!   an encrypted head, with a passphrase source (and `--slot N`) that
+//!   opens its superblock (M4.5f step f5);
+//! - `create --slot-params floor`: an encrypted create's slots made at
+//!   the KDF's floor, and `create --kill-at-create
+//!   recovery|sbcopy|put|reserved`: killed right after that step, as
+//!   `kill -9` would (M4.5f step f5, the plan's Q16);
 //! - `serve --fail-log-after N`: the volume fails, as after a failed
 //!   sync of its image, once N requests that change it are completed:
 //!   writes, write-zeroes and discards. Reads and flushes do not count.
@@ -169,6 +179,10 @@ const MIB: u64 = 1 << 20;
 pub const USAGE: &str = "usage:
   skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
                  [--endpoint URL --bucket BUCKET --volume NAME]
+                 [--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+                  | --generate-passphrase-file PATH | --no-encryption]
+                 [--recovery-key-file PATH | --no-recovery-key]
+                 [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
   skyzfsd clone  --dir DIR --endpoint URL --bucket BUCKET --volume NAME
                  --from SOURCE --snapshot T [--bound BYTES] [--manifest-out PATH]
                  [--without-manifest] [--run-dir DIR]
@@ -214,6 +228,7 @@ pub const USAGE: &str = "usage:
 /// what a build takes (`serve --help`, a usage error, prints it).
 pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
   skyzfsd create ... [--base-pattern SEED] [--cache-of-head [--bound BYTES]]
+                 [--slot-params floor] [--kill-at-create recovery|sbcopy|put|reserved]
   skyzfsd clone  ... [--kill-at pin|superblock|clone-base|commit|head|manifest|record|volume]
                  (manifest with --manifest-out only)
   skyzfsd delete ... [--kill-at lease|head|superblock|clone-base|objects|pins]
@@ -307,6 +322,10 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
 
   skyzfsd create --dir DIR --size BYTES [--run-dir DIR] [--zero-fill]
                  [--endpoint URL --bucket BUCKET --volume NAME]
+                 [--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+                  | --generate-passphrase-file PATH | --no-encryption]
+                 [--recovery-key-file PATH | --no-recovery-key]
+                 [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
       Make a new, empty volume in DIR. DIR is made if it is missing
       (its parent must exist) and must hold no volume and no file but
       what an interrupted create leaves (lock, home.new, home.img,
@@ -339,6 +358,35 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       printed names the volume in object storage. A volume created
       without these options is served with no upload, and cannot be
       given a place later.
+      With --endpoint, one choice of encryption: a passphrase source
+      (--passphrase-file PATH, --passphrase-env NAME or
+      --passphrase-stdin, read as serve reads it),
+      --generate-passphrase-file PATH (32 random bytes as 52 base32
+      characters, written to a new file of mode 0400; a file there
+      already is taken only in that form, as the passphrase of an
+      earlier run of the same create, and anything else is refused),
+      or --no-encryption. Encrypted, the volume in object
+      storage is sealed under a new volume key, opened by the
+      passphrase's slot (position 0) and, with --recovery-key-file PATH,
+      by a recovery slot (position 1) whose passphrase is written, with
+      the superblock, to a new file at PATH (mode 0400, never
+      replaced); --no-recovery-key makes no recovery slot. One of the
+      two is required. The superblock is kept in DIR as sb.copy, the
+      key's expectation in remote and the refs version in refs.mark;
+      each slot is made under the node's KDF lock (--kdf-lock-dir DIR,
+      /run/skyzfs unless given, a directory of this user's only;
+      --kdf-lock-wait-s N, 1 to 3600, 300 unless given). A create cut
+      off is made by the same command again, from the files it left:
+      the same key, never a new one. A create that finds the name taken
+      by another create refuses (status 1) with the same words whatever
+      the passphrases, and removes its own files; a passphrase that does
+      not open the files left is refused with status 19, and they are
+      left. A refs.mark of another volume in DIR is replaced, and said.
+      --no-encryption is the plain create, its remote of version 2 with
+      encryption none. With neither choice the volume is plain and
+      create warns: a later version refuses a create with neither.
+      Every option of the key needs --endpoint (status 2 without), and
+      create makes itself not dumpable (PR_SET_DUMPABLE 0) first.
 
   skyzfsd clone --dir DIR --endpoint URL --bucket BUCKET --volume NAME
                 --from SOURCE --snapshot T [--bound BYTES] [--manifest-out PATH]
@@ -1115,6 +1163,74 @@ pub struct Create {
     /// Where `zfs_dirty_data_max` is read, where `--bound` is given:
     /// [`crate::bound::DIRTY_DATA_MAX`] (the tests give another file).
     pub dirty_data_max: PathBuf,
+    /// How the volume in object storage is encrypted (M4.5f step f5):
+    /// the operator's passphrase, the recovery key file and the KDF
+    /// lock. Boxed, as `serve`'s key is.
+    pub key: Box<CreateKey>,
+}
+
+/// How `create --endpoint` makes its volume (M4.5f step f5,
+/// `docs/skyzfs-m4-encryption-daemon-plan.md` §1.6): encrypted under the
+/// operator's passphrase ([`CreatePassphrase`]), with a recovery key file
+/// or none; or plain with `--no-encryption`; or, with neither choice,
+/// plain and a warning until step f10 refuses it (the plan's §6.1).
+/// Every option here needs `--endpoint`: a local volume has nothing in
+/// object storage to encrypt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateKey {
+    /// `--passphrase-file`, `--passphrase-env`, `--passphrase-stdin` or
+    /// `--generate-passphrase-file`: the volume is encrypted. `None`:
+    /// plain.
+    pub passphrase: Option<CreatePassphrase>,
+    /// `--no-encryption`: plain, by choice.
+    pub no_encryption: bool,
+    /// `--recovery-key-file PATH`: where the recovery key file is made
+    /// (`O_EXCL`, mode 0400). With encryption, exactly one of it and
+    /// `--no-recovery-key` (not with `--cache-of-head`, which makes no
+    /// key).
+    pub recovery: Option<PathBuf>,
+    /// `--no-recovery-key`: no recovery slot and no file.
+    pub no_recovery_key: bool,
+    /// `--slot N`: the slot that opens the head's superblock, with
+    /// `--cache-of-head` and a source only (a new volume's slots are
+    /// made at 0 and 1).
+    pub slot: Option<skyzfs_crypt::SlotPosition>,
+    /// `--kdf-lock-dir DIR` and `--kdf-lock-wait-s N`, with encryption.
+    pub lock: skyzfs_keys::LockConfig,
+    /// Test hook `--slot-params floor`: every slot made at the floor
+    /// (`SlotParams::FLOOR`), so that the rigs do not pay 256 MiB and a
+    /// second for each unlock (the plan's Q16).
+    pub floor_slots: bool,
+    /// Test hook `--kill-at-create STEP`: the step right after which the
+    /// command kills itself, as `kill -9` would (the plan's Q16).
+    pub kill_at: Option<crate::create::CreateStep>,
+}
+
+impl CreateKey {
+    /// Whether the volume is to be encrypted.
+    pub fn encrypts(&self) -> bool {
+        self.passphrase.is_some()
+    }
+
+    /// Whether `--endpoint` was given with neither encryption choice: a
+    /// plain volume and a warning until step f10 (the plan's §6.1).
+    pub fn neither(&self) -> bool {
+        self.passphrase.is_none() && !self.no_encryption
+    }
+}
+
+/// The operator's passphrase of an encrypted `create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatePassphrase {
+    /// Read from a source, as `serve` reads one (never the recovery key
+    /// file: at `create` that option names the file to make).
+    Source(skyzfs_keys::Source),
+    /// `--generate-passphrase-file PATH`: 32 random bytes as 52 base32
+    /// characters, written to a new file (`O_EXCL`, mode 0400); a file
+    /// there already is taken only in that form (a regular file of mode
+    /// 0400), as the passphrase of an earlier run of the same create, cut
+    /// off after it wrote it, and anything else is refused.
+    Generate(PathBuf),
 }
 
 /// `clone`: make a clone of a published snapshot, in object storage and
@@ -1986,6 +2102,18 @@ const CREATE: &[Opt] = &[
     opt("--volume", true, false),
     opt("--cache-of-head", false, true),
     opt("--bound", true, true),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--generate-passphrase-file", true, false),
+    opt("--no-encryption", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--no-recovery-key", false, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
+    opt("--slot-params", true, true),
+    opt("--kill-at-create", true, true),
 ];
 
 const DELETE: &[Opt] = &[
@@ -2320,6 +2448,180 @@ fn key_options(given: &Given) -> Result<KeyOptions, UsageError> {
     )
     .map_err(|_| UsageError::Value("--kdf-lock-wait-s".into(), "1 to 3600"))?;
     Ok(KeyOptions { source, slot, lock })
+}
+
+/// The encryption's options of `create` ([`CreateKey`], M4.5f step f5,
+/// the plan's §1.6): with `--endpoint` (`placed`) one choice of
+/// encryption, at most; with encryption, one of `--recovery-key-file` and
+/// `--no-recovery-key` (neither with `--cache-of-head`, which makes no
+/// key); `--slot` only with `--cache-of-head` and a source; the lock's
+/// options and the test hooks only with encryption. Neither choice is
+/// taken, plain (step f10 refuses it).
+fn create_key(given: &Given, placed: bool, cache_of_head: bool) -> Result<CreateKey, UsageError> {
+    use skyzfs_keys::Source;
+    const OPTIONS: [&str; 12] = [
+        "--passphrase-file",
+        "--passphrase-env",
+        "--passphrase-stdin",
+        "--generate-passphrase-file",
+        "--no-encryption",
+        "--recovery-key-file",
+        "--no-recovery-key",
+        "--slot",
+        "--kdf-lock-dir",
+        "--kdf-lock-wait-s",
+        "--slot-params",
+        "--kill-at-create",
+    ];
+    let given_any = |name: &str| given.get(name).is_some() || given.flag(name);
+    if !placed {
+        if let Some(name) = OPTIONS.into_iter().find(|name| given_any(name)) {
+            return Err(UsageError::Value(
+                name.into(),
+                "only with --endpoint: a local volume has nothing in object storage to encrypt",
+            ));
+        }
+        return Ok(CreateKey::default());
+    }
+    let mut choices = Vec::new();
+    if let Some(path) = given.get("--passphrase-file") {
+        choices.push((
+            "--passphrase-file",
+            Some(CreatePassphrase::Source(Source::File(PathBuf::from(path)))),
+        ));
+    }
+    if let Some(name) = given.get("--passphrase-env") {
+        if name.is_empty() || name.contains('=') {
+            return Err(UsageError::Value(
+                "--passphrase-env".into(),
+                "the name of an environment variable",
+            ));
+        }
+        choices.push((
+            "--passphrase-env",
+            Some(CreatePassphrase::Source(Source::Env(name.into()))),
+        ));
+    }
+    if given.flag("--passphrase-stdin") {
+        choices.push((
+            "--passphrase-stdin",
+            Some(CreatePassphrase::Source(Source::Stdin)),
+        ));
+    }
+    if let Some(path) = given.get("--generate-passphrase-file") {
+        choices.push((
+            "--generate-passphrase-file",
+            Some(CreatePassphrase::Generate(PathBuf::from(path))),
+        ));
+    }
+    if given.flag("--no-encryption") {
+        choices.push(("--no-encryption", None));
+    }
+    if let [(one, _), (other, _), ..] = &choices[..] {
+        return Err(UsageError::Refused(format!(
+            "{one} and {other}: give one choice of encryption"
+        )));
+    }
+    let no_encryption = choices.first().is_some_and(|(_, p)| p.is_none());
+    let passphrase = choices.pop().and_then(|(_, p)| p);
+    let recovery = given.get("--recovery-key-file").map(PathBuf::from);
+    let no_recovery_key = given.flag("--no-recovery-key");
+    let Some(passphrase) = passphrase else {
+        let why = if no_encryption {
+            "not with --no-encryption: it makes no key"
+        } else {
+            "only with a passphrase source or --generate-passphrase-file"
+        };
+        if let Some(name) = OPTIONS[5..].iter().find(|name| given_any(name)) {
+            return Err(UsageError::Value((*name).into(), why));
+        }
+        return Ok(CreateKey {
+            no_encryption,
+            ..CreateKey::default()
+        });
+    };
+    if cache_of_head {
+        if matches!(passphrase, CreatePassphrase::Generate(_)) {
+            return Err(UsageError::Value(
+                "--generate-passphrase-file".into(),
+                "not with --cache-of-head: it opens the head's key, and makes none",
+            ));
+        }
+        for name in ["--recovery-key-file", "--no-recovery-key"] {
+            if given_any(name) {
+                return Err(UsageError::Value(
+                    name.into(),
+                    "not with --cache-of-head: it opens the head's key, and makes none",
+                ));
+            }
+        }
+    } else {
+        match (&recovery, no_recovery_key) {
+            (Some(_), true) => {
+                return Err(UsageError::Refused(
+                    "--recovery-key-file and --no-recovery-key: give one".into(),
+                ))
+            }
+            (None, false) => {
+                return Err(UsageError::Refused(
+                    "an encrypted create takes --recovery-key-file PATH or --no-recovery-key"
+                        .into(),
+                ))
+            }
+            _ => {}
+        }
+        if given_any("--slot") {
+            return Err(UsageError::Value(
+                "--slot".into(),
+                "only with --cache-of-head: a new volume's slots are made at 0 and 1",
+            ));
+        }
+        if let (CreatePassphrase::Generate(path), Some(recovery)) = (&passphrase, &recovery) {
+            if path == recovery {
+                return Err(UsageError::Refused(
+                    "--generate-passphrase-file and --recovery-key-file name the same file".into(),
+                ));
+            }
+        }
+    }
+    let slot = match given.number("--slot")? {
+        None => None,
+        Some(n) => Some(
+            u8::try_from(n)
+                .ok()
+                .and_then(skyzfs_crypt::SlotPosition::new)
+                .ok_or(UsageError::Value("--slot".into(), "0 to 7"))?,
+        ),
+    };
+    let lock = skyzfs_keys::LockConfig::new(
+        given.get("--kdf-lock-dir").map(PathBuf::from),
+        given.number("--kdf-lock-wait-s")?,
+    )
+    .map_err(|_| UsageError::Value("--kdf-lock-wait-s".into(), "1 to 3600"))?;
+    let floor_slots = match given.get("--slot-params") {
+        None => false,
+        Some("floor") => true,
+        Some(_) => return Err(UsageError::Value("--slot-params".into(), "floor")),
+    };
+    let kill_at = match given.get("--kill-at-create") {
+        None => None,
+        Some(name) => Some(
+            crate::create::CreateStep::named(name).ok_or(UsageError::Value(
+                "--kill-at-create".into(),
+                "recovery, sbcopy, put or reserved",
+            ))?,
+        ),
+    };
+    Ok(CreateKey {
+        passphrase: Some(passphrase),
+        no_encryption: false,
+        recovery,
+        no_recovery_key,
+        slot,
+        lock,
+        floor_slots,
+        kill_at,
+    })
 }
 
 /// A decimal number: digits only, no sign, no unit.
@@ -2699,6 +3001,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                         .into(),
                 ));
             }
+            let key = create_key(&given, remote.is_some(), cache_of_head)?;
             Ok(Command::Create(Create {
                 dir,
                 size,
@@ -2709,6 +3012,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 cache_of_head,
                 bound,
                 dirty_data_max: crate::bound::DIRTY_DATA_MAX.into(),
+                key: Box::new(key),
             }))
         }
         "clone" => {

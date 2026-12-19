@@ -587,6 +587,200 @@ where
     found(&store, vol, &named, &head, size).await
 }
 
+/// The words of an encrypted create whose name another create took
+/// (M4.5f step f5): the same whichever passphrase either was given.
+pub const TAKEN: &str = "the name is taken by another create: its superblock in object storage is \
+                         not this create's";
+
+/// An encrypted create's `sb/0` (M4.5f step f5, `crate::create`'s
+/// steps 2 and 3): `superblock`, S, put where there is none
+/// (`IfNoneMatch`); on a 412 the object there is read back, and taken
+/// where it is S (this create's own put, its reply lost) or a successor
+/// that `key` verifies for `vol` (its lineage, key id and KCV, by the
+/// MAC under the key: no KDF) with a higher generation. The bytes there;
+/// anything else is [`PlaceError::Taken`](crate::create::PlaceError),
+/// a store error `Failed`.
+pub async fn reserve_sealed<S: ObjectStore>(
+    store: &S,
+    vol: skynbd_types::VolumeId,
+    superblock: &[u8],
+    key: &LineageKey,
+) -> Result<Vec<u8>, crate::create::PlaceError> {
+    use crate::create::plant::{planted, Plant};
+    use crate::create::PlaceError;
+    let at = keys::superblock(vol, 0);
+    let bytes = superblock.to_vec();
+    let put = if planted(Plant::UnconditionalSb) {
+        store.put(&at, bytes.into()).await
+    } else {
+        store
+            .put_if(&at, bytes.into(), Precondition::IfNoneMatch)
+            .await
+            .map(|_| ())
+    };
+    match put {
+        Ok(()) => Ok(superblock.to_vec()),
+        Err(StoreError::PreconditionFailed(_)) => {
+            let there = store
+                .get(&at, None)
+                .await
+                .map_err(|e| PlaceError::Failed(format!("reading the superblock there: {e}")))?;
+            if there[..] == *superblock || successor(&there, superblock, key, vol) {
+                Ok(there.to_vec())
+            } else {
+                Err(PlaceError::Taken(TAKEN.into()))
+            }
+        }
+        Err(e) => Err(PlaceError::Failed(format!(
+            "writing the superblock where there is none: {e}"
+        ))),
+    }
+}
+
+/// Whether `there` is a successor of `ours` under `key` for `vol`: it
+/// verifies under the key (no KDF) and its generation is higher.
+fn successor(there: &[u8], ours: &[u8], key: &LineageKey, vol: skynbd_types::VolumeId) -> bool {
+    use skynbd_format::UnverifiedSuperblock;
+    // No expectation is needed: `key` is S's own, and `verify` requires
+    // the superblock's lineage id and key id to be the key's, its MAC to
+    // hold under the key for `vol` (which binds the lineage and key id
+    // too), and its KCV to be the key's. That is all an expectation
+    // would add, from the same key.
+    let generation = |bytes: &[u8]| {
+        UnverifiedSuperblock::parse(bytes)
+            .and_then(|parsed| parsed.verify(key, vol, None))
+            .map(|verified| verified.generation())
+            .ok()
+    };
+    matches!((generation(there), generation(ours)), (Some(t), Some(o)) if t > o)
+}
+
+/// An encrypted create's volume (M4.5f step f5, `crate::create`'s step
+/// 4): no lease row of a serve, then `Engine::create_reserved` on
+/// `there` under `refs`, sealed under `key`; a head there already is
+/// taken where it is the empty commit a create makes. With the mark of
+/// the refs version it ends at (`refs.mark`'s first). Only a superblock
+/// in object storage that is not `there` is
+/// [`PlaceError::Taken`](crate::create::PlaceError): any other refusal is
+/// of the volume this create's key made, and keeps its files.
+pub async fn make_sealed<S: ObjectStore + Clone>(
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    remote: &Remote,
+    there: &[u8],
+    key: &Arc<LineageKey>,
+) -> Result<(Placed, MarkFile), crate::create::PlaceError> {
+    use crate::create::PlaceError;
+    let vol = remote.id;
+    let named = format!("the volume {} in object storage", remote.name);
+    unserved(&refs, vol, &named)
+        .await
+        .map_err(PlaceError::Failed)?;
+    let made = Engine::create_reserved(
+        store.clone(),
+        Arc::clone(&refs),
+        vol,
+        there,
+        engine_config(0, Encryption::Sealed(Arc::clone(key))),
+    )
+    .await;
+    let placed = match made {
+        Ok(_) => Placed::Made,
+        Err(EngineError::VolumeExists(_)) => return Err(PlaceError::Taken(TAKEN.into())),
+        // An earlier run of this create swapped its head in, or another
+        // run of it now: what is there is looked at as `place` looks at
+        // a volume found, its lease row first.
+        Err(EngineError::Conflict) => {
+            unserved(&refs, vol, &named)
+                .await
+                .map_err(PlaceError::Failed)?;
+            let head = refs
+                .get(vol, "head")
+                .await
+                .map_err(|e| PlaceError::Failed(format!("reading the head of {named}: {e}")))?
+                .ok_or_else(|| {
+                    PlaceError::Failed(format!("making {named}: {}", EngineError::Conflict))
+                })?;
+            let size = skynbd_format::UnverifiedSuperblock::parse(there)
+                .and_then(|parsed| parsed.verify(key, vol, None))
+                .map(|verified| verified.plain().size)
+                .map_err(|e| PlaceError::Failed(format!("the superblock: {e}")))?;
+            found_as_created(&store, vol, &named, &head, size)
+                .await
+                .map_err(PlaceError::Failed)?
+        }
+        Err(e) => return Err(PlaceError::Failed(format!("making {named}: {e}"))),
+    };
+    let mark = marked(&refs, remote, key)
+        .await
+        .map_err(PlaceError::Failed)?;
+    Ok((placed, mark))
+}
+
+/// The mark of the refs version `refs` holds now, for the volume of
+/// `remote` under `key`.
+async fn marked<S: ObjectStore>(
+    refs: &ObjectRefStore<S>,
+    remote: &Remote,
+    key: &LineageKey,
+) -> Result<MarkFile, String> {
+    let named = format!("the volume {} in object storage", remote.name);
+    let view = refs
+        .version_view(remote.id)
+        .await
+        .map_err(|e| format!("reading the refs of {named}: {e}"))?
+        .ok_or_else(|| format!("{named} has no refs"))?;
+    let identity = crate::encrypted::identity_of(remote.id, key)
+        .map_err(|e| format!("the key's identity: {e}"))?;
+    MarkFile::of(identity, &view).ok_or_else(|| format!("the refs of {named} name no head"))
+}
+
+/// Test hook `create --cache-of-head` on an encrypted volume (M4.5f step
+/// f5): [`head_of`] with `sb/0` verified under `key` (no KDF: the caller
+/// unlocked it) and the head read through `refs`, sealed under `key`;
+/// with the mark of the refs version read after it.
+pub async fn head_sealed<S: ObjectStore + Clone>(
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    remote: &Remote,
+    size: u64,
+    key: &Arc<LineageKey>,
+) -> Result<(Placed, MarkFile), String> {
+    let vol = remote.id;
+    let named = format!("the volume {} in object storage", remote.name);
+    let read = |what: &'static str, e: &dyn std::fmt::Display| {
+        format!("reading the {what} of {named}: {e}")
+    };
+    let head = refs
+        .get(vol, "head")
+        .await
+        .map_err(|e| read("head", &e))?
+        .ok_or_else(|| format!("{named} has no head: there is no base to take"))?;
+    let block = store
+        .get(&keys::superblock(vol, 0), None)
+        .await
+        .map_err(|e| read("superblock", &e))?;
+    let superblock = skynbd_format::UnverifiedSuperblock::parse(&block)
+        .and_then(|parsed| parsed.verify(key, vol, None))
+        .map_err(|e| read("superblock", &e))?;
+    let plain = superblock.plain();
+    if (plain.size, plain.shard_bytes) != (size, SHARD_BYTES) {
+        return Err(format!(
+            "{named} holds {} bytes in shards of {}, not {size} in shards of {SHARD_BYTES}",
+            plain.size, plain.shard_bytes
+        ));
+    }
+    let clone = store
+        .exists(&keys::clone_base(vol))
+        .await
+        .map_err(|e| read("clone base", &e))?;
+    if clone {
+        return Err(format!("{named} is a clone of another volume"));
+    }
+    let mark = marked(&refs, remote, key).await?;
+    Ok((Placed::Head(head.commit), mark))
+}
+
 /// No lease row for `vol`, `named` in words, or one that a delete of the
 /// name let go: a volume that a daemon has served is not one a create
 /// left. A lease of `skyzfsd delete --clone` ([`crate::clone::delete::HOLDER`])
@@ -657,6 +851,22 @@ async fn found<S: ObjectStore>(
             superblock.shard_bytes
         ));
     }
+    found_as_created(store, vol, named, head, size).await
+}
+
+/// The rest of [`found`] once the superblock is checked (an encrypted
+/// create's too, whose superblock is verified under its key): not a
+/// clone, and its head the empty commit a create of `size` bytes makes.
+async fn found_as_created<S: ObjectStore>(
+    store: &S,
+    vol: skynbd_types::VolumeId,
+    named: &str,
+    head: &skynbd_refs::RefValue,
+    size: u64,
+) -> Result<Placed, String> {
+    let read = |what: &'static str, e: &dyn std::fmt::Display| {
+        format!("reading the {what} of {named}: {e}")
+    };
     let clone = store
         .exists(&keys::clone_base(vol))
         .await

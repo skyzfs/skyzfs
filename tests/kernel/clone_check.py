@@ -453,8 +453,9 @@ def record_wrong(record):
 
 
 def remote_place(data):
-    """The file `remote` (skyzfs-remote 1; its bytes or text) -> its place in the daemon's words, `volume NAME (ID)
-    in bucket B at E`."""
+    """The file `remote` (skyzfs-remote 1, or 2 as skyzfsd writes it since M4.5f step f5; its bytes or text) -> its
+    place in the daemon's words, `volume NAME (ID) in bucket B at E`. Version 2 is exactly six lines, the last
+    `encryption` and a value (`none`, or the key's expectation, which the rig does not read)."""
     if isinstance(data, bytes):
         try:
             data = data.decode('utf-8')
@@ -462,8 +463,14 @@ def remote_place(data):
             raise RigError(f'remote-dremote.before is not UTF-8: {e}') from None
     text = data
     lines = (text or '').splitlines()
-    if not lines or lines[0] != 'skyzfs-remote 1':
-        raise RigError(f'remote-dremote.before is not a file remote of version 1: {cc.flat(text or "")[:200]!r}')
+    if not lines or lines[0] not in ('skyzfs-remote 1', 'skyzfs-remote 2'):
+        raise RigError(f'remote-dremote.before is not a file remote of version 1 or 2: '
+                       f'{cc.flat(text or "")[:200]!r}')
+    if lines[0] == 'skyzfs-remote 2':
+        keys = [ln.split(' ', 1)[0] for ln in lines[1:]]
+        if (keys != ['endpoint', 'bucket', 'volume', 'id', 'encryption'] or not text.endswith('\n')
+                or not lines[-1].split(' ', 1)[1:2] or not lines[-1].split(' ', 1)[1].strip()):
+            raise RigError(f'remote-dremote.before is not the six lines of version 2: {cc.flat(text)[:200]!r}')
     kv = dict(ln.split(' ', 1) for ln in lines[1:] if ' ' in ln)
     if not {'endpoint', 'bucket', 'volume', 'id'} <= set(kv):
         raise RigError(f'remote-dremote.before lacks {sorted({"endpoint", "bucket", "volume", "id"} - set(kv))}')

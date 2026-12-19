@@ -102,7 +102,16 @@ fn run(command: &Command) -> Output {
             // note; the volume is made all the same. A place in object
             // storage is made there first (M2.4c).
             let boot = Now::read().ok().map(|now| now.boot);
-            commands::create_placed(create, id, boot, |remote, size| {
+            // An encrypted create unlocks and makes its slots with the
+            // real KDF, and asks object storage itself (M4.5f step f5).
+            let kill_at = create.key.kill_at;
+            let mut run = skyzfsd::create::Run {
+                kdf: &skyzfs_crypt::Argon2id,
+                storage: &mut skyzfsd::create::InStorage,
+                not_dumpable: &skyzfs_keys::not_dumpable,
+                reached: &|step| skyzfsd::create::reached(kill_at, step),
+            };
+            skyzfsd::create::create(create, id, boot, &mut run, |remote, size| {
                 if create.cache_of_head {
                     skyzfsd::upload::head_within(remote, size)
                 } else {

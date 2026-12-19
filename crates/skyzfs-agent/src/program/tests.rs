@@ -651,6 +651,40 @@ fn the_volume_s_id_is_its_ulid_most_significant_first() {
     assert!(volume_id(&[0xff, b'\n']).is_err());
 }
 
+/// M4.5f step f5: the file `remote` as `skyzfsd` writes it, each version,
+/// plain and encrypted, from the fixtures in `tests/fixtures/remote`
+/// (which `skyzfsd`'s test `the_readers_of_the_file_take_what_this_daemon_writes`
+/// holds to its writer): the id is the line `id`'s ULID in each. Version
+/// 2 is six lines, the last `encryption` and a value; one with five, an
+/// empty `encryption`, a line after it, or version 3 is refused.
+#[test]
+fn the_volume_s_id_is_read_from_each_version_skyzfsd_writes() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/remote");
+    let want = ulid("0XX0D00GKE92KSGBWBYKVXBQ25")
+        .expect("the fixtures' id")
+        .to_be_bytes();
+    for name in ["v1", "v2-plain", "v2-encrypted"] {
+        let bytes = std::fs::read(fixtures.join(name)).expect("a fixture");
+        assert_eq!(volume_id(&bytes), Ok(want), "{name}");
+    }
+    let v2 = std::fs::read_to_string(fixtures.join("v2-encrypted")).expect("a fixture");
+    let line = v2.lines().last().expect("a line").to_string();
+    let bad = [
+        v2.replace(&format!("{line}\n"), ""),
+        v2.replace(&line, "encryption"),
+        v2.replace(&line, "encryption "),
+        v2.replace(&line, "cipher none"),
+        format!("{v2}extra\n"),
+        v2.replace("skyzfs-remote 2", "skyzfs-remote 3"),
+        v2.replace("skyzfs-remote 2", "skyzfs-remote 1"),
+        v2.trim_end().to_string(),
+    ];
+    for file in bad {
+        assert!(volume_id(file.as_bytes()).is_err(), "{file:?}");
+    }
+}
+
 fn taken(group: u64) -> Taken {
     Taken {
         group,
@@ -2230,7 +2264,7 @@ fn the_wiring_sets_the_agent_as_the_program_runs_it() {
         ..run.clone()
     };
     assert!(volume_of(&missing).is_err_and(|why| why.contains("none/remote")));
-    std::fs::write(dir.path().join("remote"), "skyzfs-remote 2\n").expect("remote");
+    std::fs::write(dir.path().join("remote"), "skyzfs-remote 3\n").expect("remote");
     assert!(volume_of(&run).is_err_and(|why| why.contains("remote: its first line")));
 
     // A daemon taken over as each request is accepted: the publish is

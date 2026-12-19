@@ -510,6 +510,7 @@ fn creating(dir: &Path, run_dir: &Path, size: u64, base_pattern: Option<u64>) ->
         bound: None,
         // No parameter file: a create with no bound reads none.
         dirty_data_max: run_dir.join("no-zfs-module-here"),
+        key: Box::default(),
     }
 }
 
