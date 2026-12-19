@@ -781,7 +781,8 @@ impl<L: Local, R: Remote> Driver<L, R> {
     /// Sweep the volume's objects (M4.4), at rest only: `None` where the
     /// driver is not ([`Driver::at_rest`]). The roots it hands in are the
     /// publishes' ([`Publishing::in_process_roots`]) and the base a
-    /// `cache` volume's fetcher reads. Its error is counted as a step's.
+    /// `cache` volume's fetcher reads. Its error is counted as a step's,
+    /// and a sweep given up on an authentication failure by its kind.
     pub async fn sweep(
         &mut self,
         params: &skynbd_engine::sweep::SweepParams,

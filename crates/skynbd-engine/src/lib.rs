@@ -648,6 +648,58 @@ pub fn fails_its_hash(e: &EngineError) -> bool {
     matches!(e, EngineError::Corrupt(why) if why.ends_with(ANOTHER_HASH))
 }
 
+/// What failed its authentication, where an error says that something
+/// did (M4.5g): the kinds of the uploader's `auth_failures`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum AuthFailed {
+    /// A segment's frame: its GCM tag.
+    Frame,
+    /// A sealed small object (the refs object, a manifest, a clone
+    /// base): its GCM tag, or a plain object where a sealed one is
+    /// expected.
+    Object,
+    /// A superblock: its MAC.
+    Superblock,
+    /// A commit or a node whose bytes are not those its hash names.
+    Hash,
+}
+
+impl From<skyzfs_crypt::AuthKind> for AuthFailed {
+    fn from(kind: skyzfs_crypt::AuthKind) -> Self {
+        match kind {
+            skyzfs_crypt::AuthKind::Frame => AuthFailed::Frame,
+            skyzfs_crypt::AuthKind::Object => AuthFailed::Object,
+            skyzfs_crypt::AuthKind::Superblock => AuthFailed::Superblock,
+        }
+    }
+}
+
+/// What failed its authentication in a format error, if anything did: a
+/// tag or MAC, or a plain object where a sealed one is expected. A sealed
+/// object where a plain one is expected is not (a plain volume's).
+fn auth_failed_format(e: &skynbd_format::FormatError) -> Option<AuthFailed> {
+    match e {
+        skynbd_format::FormatError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => {
+            Some((*kind).into())
+        }
+        skynbd_format::FormatError::PlainWhereSealed { .. } => Some(AuthFailed::Object),
+        _ => None,
+    }
+}
+
+/// What failed its authentication in `e`, if anything did (the daemon
+/// plan's §1.10; M4.5g for the sweep's give-up). A refs object that could
+/// not be encoded or sealed (`RefError::Encode`) is not: nothing was read.
+pub fn auth_failed(e: &EngineError) -> Option<AuthFailed> {
+    match e {
+        EngineError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => Some((*kind).into()),
+        EngineError::Format(f) => auth_failed_format(f),
+        EngineError::Refs(skynbd_refs::RefError::Format(f)) => auth_failed_format(f),
+        e if fails_its_hash(e) => Some(AuthFailed::Hash),
+        _ => None,
+    }
+}
+
 /// Whether `bytes` are the ones the content address `hash` names.
 fn named_by(bytes: &[u8], hash: &[u8; 32], what: &str) -> Result<()> {
     if blake3::hash(bytes).as_bytes() == hash {
@@ -2079,6 +2131,7 @@ impl<S: ObjectStore, R: RefStore> Engine<S, R> {
             &self.refs,
             &self.resolver,
             self.vol_id,
+            &self.cfg.encryption,
             policy,
             params,
             gate,

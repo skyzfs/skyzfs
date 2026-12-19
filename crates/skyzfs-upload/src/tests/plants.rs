@@ -13,6 +13,10 @@ use crate::mark::tests::{
 use crate::plant::{plant, Plant};
 
 use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bound};
+use super::sweep::{
+    check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
+    check_the_mark_is_written_before_the_first_delete,
+};
 
 /// Run `check` with `which` planted: it must fail, and with the failure
 /// named by `expect` (a part of its message), so that each plant's reason
@@ -197,5 +201,41 @@ fn p_d14_accept_over_a_moving_mark_is_caught_by_d_t14_l() {
         Plant::AcceptOverAMovingMark,
         check_accept_refs_while_the_mark_moves,
         "an answer over a commit that landed: Ok(())",
+    );
+}
+
+/// P38 `refusal-on-store-error`, the sweep's half (M4.5g), caught by test
+/// 17 (i) at the sweep: a store error on the refs GET of the sweep's check
+/// recorded as a refusal.
+#[test]
+fn p38_refusal_on_store_error_is_caught_at_the_sweep() {
+    caught(
+        Plant::RefusalOnStoreError,
+        check_no_verdict_at_the_sweep_records_nothing,
+        "backend error: connection reset: a refusal recorded",
+    );
+}
+
+/// P40 `rows-digest-has-pins`, the sweep's half (M4.5g), caught by test
+/// 17 (j) at the sweep: node B's pin refused by rule 4 at the sweep's
+/// check.
+#[test]
+fn p40_rows_digest_has_pins_is_caught_at_the_sweep() {
+    caught(
+        Plant::RowsDigestHasPins,
+        check_pins_are_not_the_rows_at_the_sweep,
+        "the sweep after node B's pin: Some(Refused(\"refs refused: rule 4",
+    );
+}
+
+/// P-G1 `sweep-mark-unwritten` (M4.5g), caught by test 14 at the sweep's
+/// check: `refs.mark` on disk at the sweep's first DELETE is behind the
+/// version swept.
+#[test]
+fn p_g1_sweep_mark_unwritten_is_caught_by_test_14() {
+    caught(
+        Plant::SweepMarkUnwritten,
+        check_the_mark_is_written_before_the_first_delete,
+        "the mark on disk at the first DELETE: seq Some(",
     );
 }

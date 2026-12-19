@@ -142,30 +142,24 @@ impl From<skyzfs_crypt::AuthKind> for AuthFailure {
     }
 }
 
-/// What failed its authentication in a format error, if anything did: a
-/// tag or MAC, or a plain object where a sealed one is expected. A sealed
-/// object where a plain one is expected is not (a plain volume's).
-fn auth_of_format(e: &skynbd_format::FormatError) -> Option<AuthFailure> {
-    match e {
-        skynbd_format::FormatError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => {
-            Some((*kind).into())
+impl From<skynbd_engine::AuthFailed> for AuthFailure {
+    fn from(kind: skynbd_engine::AuthFailed) -> Self {
+        match kind {
+            skynbd_engine::AuthFailed::Frame => AuthFailure::Frame,
+            skynbd_engine::AuthFailed::Object => AuthFailure::Object,
+            skynbd_engine::AuthFailed::Superblock => AuthFailure::Superblock,
+            skynbd_engine::AuthFailed::Hash => AuthFailure::Hash,
         }
-        skynbd_format::FormatError::PlainWhereSealed { .. } => Some(AuthFailure::Object),
-        _ => None,
     }
 }
 
 /// What failed its authentication in an engine error, if anything did
-/// (the daemon plan's §1.10). A refs object this daemon could not encode
-/// or seal (`RefError::Encode`) is not: nothing was read.
+/// (the daemon plan's §1.10): the engine's one classification
+/// ([`skynbd_engine::auth_failed`]), which the sweep's give-up uses too
+/// (M4.5g). A refs object this daemon could not encode or seal
+/// (`RefError::Encode`) is not: nothing was read.
 pub fn auth_of(e: &EngineError) -> Option<AuthFailure> {
-    match e {
-        EngineError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => Some((*kind).into()),
-        EngineError::Format(f) => auth_of_format(f),
-        EngineError::Refs(RefError::Format(f)) => auth_of_format(f),
-        e if skynbd_engine::fails_its_hash(e) => Some(AuthFailure::Hash),
-        _ => None,
-    }
+    skynbd_engine::auth_failed(e).map(Into::into)
 }
 
 impl From<EngineError> for RemoteError {

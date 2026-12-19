@@ -49,9 +49,28 @@
 //!
 //! **The dead slices** (§6): for each live segment, the union *L*ₛ of
 //! its slices the roots reach, against its size *T*ₛ from the listing;
-//! *D* = Σ (*T*ₛ − *L*ₛ) over live segments whose size is known.
+//! *D* = Σ (*T*ₛ − *L*ₛ) over live segments whose size is known. On an
+//! encrypted volume the listing's size is of the stored bytes, and *T*ₛ is
+//! its plaintext, n = T − 16·⌈T/(F+16)⌉ (the encryption note's §6, M4.5g),
+//! so that *D* stays in the plaintext bytes *L*ₛ counts; a size that no
+//! plaintext gives is counted as unsized.
+//!
+//! **An encrypted volume** (M4.5g, the encryption note's §6). The version
+//! the roots come from may be read and judged by the caller
+//! ([`SweepParams::version`], [`RootsVersion`]: the uploader's refs mark),
+//! one GET whose rows are the ones the roots are read from; a refusal there
+//! is the sweep's refusal, and a version with no verdict gives the sweep
+//! up. Every commit and node is checked against its hash, as on a plain
+//! volume; a rowless pin's clone `base` is opened sealed under the key for
+//! the clone; manifests are never read (their rows keep them). A failure
+//! of authentication anywhere in the mark (a hash, the refs object's tag, a
+//! base's tag) gives the sweep up with nothing deleted, and the report
+//! names its kind ([`SweepReport::auth`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{StreamExt, TryStreamExt};
@@ -61,7 +80,7 @@ use skynbd_store::{Listed, ObjectStore, StoreError};
 use skynbd_types::{CommitHash, NodeHash, SegmentId, VolumeId};
 use tokio::time::Instant;
 
-use crate::{keys, named_by, EngineError, Resolver, Result};
+use crate::{keys, named_by, AuthFailed, Encryption, EngineError, Resolver, Result};
 
 /// The DELETEs in flight at once within a phase: the walk's fan-out.
 pub const DELETE_CONCURRENCY: usize = crate::WALK_CONCURRENCY;
@@ -184,6 +203,36 @@ pub trait RootPolicy: Send + Sync {
     fn roots(&self, vol: VolumeId, rows: &Rows, reference_ms: u64) -> RootSet;
 }
 
+/// Why a [`RootsVersion`] gave a sweep no rows: nothing is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    /// The version was judged and refused (an authenticated verdict,
+    /// recorded by the reader), or the reader may judge none: the sweep is
+    /// refused.
+    Refused(String),
+    /// No verdict: the store did not answer, or the version did not open
+    /// (`auth` names what failed its authentication, if anything did). The
+    /// sweep gives up, and is made again at its next turn.
+    NoVerdict {
+        /// Why.
+        why: String,
+        /// What failed its authentication, where something did.
+        auth: Option<AuthFailed>,
+    },
+}
+
+/// The version of the refs a sweep reads its roots from, read and judged
+/// by the caller (M4.5g: an encrypted volume's refs mark checks it by its
+/// rules before any DELETE). One read: the rows it gives are the ones the
+/// roots come from, and they must be of one version.
+pub trait RootsVersion: Send + Sync {
+    /// The rows of `vol`'s refs, of the version judged; or why none.
+    fn read(
+        &self,
+        vol: VolumeId,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Rows, Unread>> + Send + '_>>;
+}
+
 /// Asked before each DELETE, told after each one answered.
 pub trait Gate: Send + Sync {
     /// Whether a DELETE of `phase` may be sent now.
@@ -242,6 +291,15 @@ impl Plants {
     pub const NO_DELETE_LIMIT: u32 = 1 << 12;
     /// A rowless clone pin ignored.
     pub const ROWLESS_IGNORED: u32 = 1 << 13;
+    /// P18 `gc-unverified-walk` (the encryption note's §9.2): the walk
+    /// takes commits and nodes without their hashes checked.
+    pub const UNVERIFIED_WALK: u32 = 1 << 14;
+    /// P19 `gc-skip-bad-root`: a refs object or a clone base that does
+    /// not open is skipped (no rows, no pin), not given up.
+    pub const SKIP_BAD_ROOT: u32 = 1 << 15;
+    /// P-G2 `dead-slices-stored` (M4.5g): the dead slices taken from the
+    /// listing's stored sizes, not their plaintext.
+    pub const STORED_SIZES: u32 = 1 << 16;
 
     /// Whether `flag` is planted.
     pub fn has(self, flag: u32) -> bool {
@@ -263,6 +321,10 @@ pub struct SweepParams {
     /// The node's clock, in Unix ms: read only by the plant
     /// [`Plants::NODE_CLOCK`].
     pub node_clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Where the version the roots come from is read and judged by the
+    /// caller ([`RootsVersion`]; an encrypted volume's refs mark); `None`
+    /// reads the rows from the refs store, as M4.4 does.
+    pub version: Option<Arc<dyn RootsVersion>>,
     #[doc(hidden)]
     pub plants: Plants,
 }
@@ -280,6 +342,7 @@ impl Default for SweepParams {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0)
             }),
+            version: None,
             plants: Plants::default(),
         }
     }
@@ -292,6 +355,10 @@ impl std::fmt::Debug for SweepParams {
             .field("limit", &self.limit)
             .field("concurrency", &self.concurrency)
             .field("delete_limit", &self.delete_limit)
+            .field(
+                "version",
+                &self.version.as_ref().map(|_| "judged by the caller"),
+            )
             .field("plants", &self.plants)
             .finish()
     }
@@ -379,6 +446,10 @@ pub struct SweepReport {
     pub unsized_segments: u64,
     /// The stray pins (Q7).
     pub stray: Vec<String>,
+    /// Where the sweep gave up on something that failed its
+    /// authentication (a hash, a sealed object's tag), its kind (M4.5g):
+    /// the uploader counts it in `auth_failures`.
+    pub auth: Option<AuthFailed>,
 }
 
 impl SweepReport {
@@ -412,6 +483,9 @@ struct Mark<'a, S> {
     slices: BTreeMap<SegmentId, Vec<(u64, u64)>>,
     gets: u64,
     memory: bool,
+    /// Whether each commit and node is checked against its hash: always,
+    /// but under the plant P18.
+    verify: bool,
     /// fsck's mode: probe each data object, and record what is missing
     /// rather than fail.
     probe: bool,
@@ -421,6 +495,7 @@ struct Mark<'a, S> {
 impl<'a, S: ObjectStore> Mark<'a, S> {
     fn new(store: &'a S, resolver: &'a Resolver, vol: VolumeId, memory: bool) -> Self {
         Self {
+            verify: true,
             store,
             resolver,
             vol,
@@ -455,7 +530,9 @@ impl<'a, S: ObjectStore> Mark<'a, S> {
             }
             Err(e) => return Err(e),
         };
-        named_by(&bytes, hash, "commit")?;
+        if self.verify {
+            named_by(&bytes, hash, "commit")?;
+        }
         let commit = Commit::decode(&bytes)?;
         if let Some(parent) = commit.parent {
             self.parents.insert(*hash, parent);
@@ -486,6 +563,7 @@ impl<'a, S: ObjectStore> Mark<'a, S> {
             let resolver = self.resolver;
             let store = self.store;
             let probe = self.probe;
+            let verify = self.verify;
             let fetched: Vec<std::result::Result<(String, bytes::Bytes), String>> =
                 futures_util::stream::iter(fresh.iter().copied().map(|h| async move {
                     match resolver
@@ -493,7 +571,9 @@ impl<'a, S: ObjectStore> Mark<'a, S> {
                         .await
                     {
                         Ok((k, b)) => {
-                            named_by(&b, &h, "node")?;
+                            if verify {
+                                named_by(&b, &h, "node")?;
+                            }
                             Ok(Ok((k, b)))
                         }
                         Err(EngineError::Store(StoreError::NotFound(k))) if probe => Ok(Err(k)),
@@ -657,21 +737,73 @@ struct Marked {
 
 enum MarkEnd {
     Refused(String),
-    GaveUp(String),
+    /// Why, and what failed its authentication where something did.
+    GaveUp(String, Option<AuthFailed>),
+}
+
+impl MarkEnd {
+    fn gave_up(why: impl Into<String>) -> Self {
+        MarkEnd::GaveUp(why.into(), None)
+    }
 }
 
 impl From<EngineError> for MarkEnd {
     fn from(e: EngineError) -> Self {
-        MarkEnd::GaveUp(e.to_string())
+        // M4.5g: what failed its authentication is not named yet.
+        MarkEnd::GaveUp(e.to_string(), None)
     }
 }
 
+/// `vol`'s rows as the sweep reads its roots from them: through the
+/// caller's [`RootsVersion`] where one is given, else from `refs`. A
+/// version with no verdict, or one that does not open, gives the sweep up
+/// (under P19 one that does not open is taken as no rows).
+async fn rows_of<R: RefStore>(
+    refs: &R,
+    vol: VolumeId,
+    params: &SweepParams,
+) -> std::result::Result<Rows, MarkEnd> {
+    match &params.version {
+        Some(_) => Err(MarkEnd::GaveUp(
+            "M4.5g: a version read and judged by the caller is not built".into(),
+            None,
+        )),
+        None => refs
+            .rows(vol)
+            .await
+            .map_err(|e| EngineError::Refs(e).into()),
+    }
+}
+
+/// A clone's `base` object as `enc` reads it: plain, or sealed for
+/// `clone` (the volume under whose prefix it is) under the key.
+fn open_base(bytes: &[u8], enc: &Encryption, clone: VolumeId) -> Result<CloneBase> {
+    let _ = clone;
+    match enc {
+        Encryption::Plain => Ok(CloneBase::decode(bytes)?),
+        Encryption::Sealed(_) => Err(EngineError::InvalidIo(
+            "M4.5g: a sealed clone base is not built".into(),
+        )),
+    }
+}
+
+/// The plaintext of a segment stored in `stored` bytes (n = T −
+/// 16·⌈T/(F+16)⌉ on an encrypted volume, the encryption note's §6), or
+/// `None` where no plaintext gives it.
+fn plain_size(stored: u64, enc: &Encryption, params: &SweepParams) -> Option<u64> {
+    // M4.5g: the plaintext of a sealed segment is not built.
+    let _ = (enc, params);
+    Some(stored)
+}
+
 /// The mark: rows, reference, roots, listings and walk.
+#[allow(clippy::too_many_arguments)]
 async fn mark<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     resolver: &Resolver,
     vol: VolumeId,
+    enc: &Encryption,
     policy: &dyn RootPolicy,
     params: &SweepParams,
     probe: bool,
@@ -684,8 +816,8 @@ async fn mark<S: ObjectStore, R: RefStore>(
     // keys are old, more commits young, fewer readers expired.
     let reference = reference(store, vol, params)
         .await
-        .map_err(MarkEnd::GaveUp)?;
-    let rows = refs.rows(vol).await.map_err(EngineError::Refs)?;
+        .map_err(MarkEnd::gave_up)?;
+    let rows = rows_of(refs, vol, params).await?;
     if !rows.one_version && !params.plants.has(Plants::ROWS_IN_PIECES) {
         return Err(MarkEnd::Refused(
             "the refs store did not read its rows as one version".into(),
@@ -701,14 +833,18 @@ async fn mark<S: ObjectStore, R: RefStore>(
             continue;
         }
         let base = match store.get(&keys::clone_base(pin.clone), None).await {
-            Ok(bytes) => CloneBase::decode(&bytes).map_err(EngineError::from)?,
+            Ok(bytes) => match open_base(&bytes, enc, pin.clone) {
+                Ok(base) => base,
+                Err(_) if params.plants.has(Plants::SKIP_BAD_ROOT) => continue,
+                Err(e) => return Err(e.into()),
+            },
             Err(StoreError::NotFound(_)) => {
                 return Err(MarkEnd::Refused(format!(
                     "the pin {} has no row, its ref is gone, and the clone has no base object",
                     pin.pin
                 )));
             }
-            Err(e) => return Err(MarkEnd::GaveUp(e.to_string())),
+            Err(e) => return Err(MarkEnd::gave_up(e.to_string())),
         };
         if base.base_vol != vol {
             return Err(MarkEnd::Refused(format!(
@@ -725,12 +861,13 @@ async fn mark<S: ObjectStore, R: RefStore>(
                 store
                     .list_sized(&prefix)
                     .await
-                    .map_err(|e| MarkEnd::GaveUp(e.to_string()))?,
+                    .map_err(|e| MarkEnd::gave_up(e.to_string()))?,
             );
         }
     }
     let mut m = Mark::new(store, resolver, vol, !params.plants.has(Plants::NO_MEMORY));
     m.probe = probe;
+    m.verify = !params.plants.has(Plants::UNVERIFIED_WALK);
     let mut walked = 0usize;
     for c in &commits {
         m.commit(c).await?;
@@ -802,10 +939,10 @@ async fn mark<S: ObjectStore, R: RefStore>(
                 Ok(_) => {}
                 Err(_) if params.plants.has(Plants::YOUNG_WALK_SKIPPED) => {}
                 Err(e) => {
-                    return Err(MarkEnd::GaveUp(format!(
-                        "the young commit {} cannot be walked: {e}",
-                        l.key
-                    )));
+                    return Err(MarkEnd::GaveUp(
+                        format!("the young commit {} cannot be walked: {e}", l.key),
+                        None,
+                    ));
                 }
             }
         }
@@ -879,12 +1016,15 @@ enum Sent {
     Failed,
 }
 
-/// Sweep `vol` (module docs). `resolver` resolves its closures.
+/// Sweep `vol` (module docs). `resolver` resolves its closures; `enc` is
+/// what its objects are.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sweep<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
     resolver: &Resolver,
     vol: VolumeId,
+    enc: &Encryption,
     policy: &dyn RootPolicy,
     params: &SweepParams,
     gate: &dyn Gate,
@@ -894,7 +1034,7 @@ pub(crate) async fn sweep<S: ObjectStore, R: RefStore>(
     let mut report = SweepReport::default();
     let marked = match tokio::time::timeout_at(
         deadline,
-        mark(store, refs, resolver, vol, policy, params, false),
+        mark(store, refs, resolver, vol, enc, policy, params, false),
     )
     .await
     {
@@ -905,11 +1045,12 @@ pub(crate) async fn sweep<S: ObjectStore, R: RefStore>(
             report.took = report.mark;
             return report;
         }
-        Ok(Err(MarkEnd::GaveUp(why))) => {
+        Ok(Err(MarkEnd::GaveUp(why, auth))) => {
             report.ended = Some(SweepEnd::GaveUp {
                 at: Stage::Mark,
                 why,
             });
+            report.auth = auth;
             report.mark = began.elapsed();
             report.took = report.mark;
             return report;
@@ -932,10 +1073,11 @@ pub(crate) async fn sweep<S: ObjectStore, R: RefStore>(
     report.gets = marked.gets;
     report.stray = marked.stray.clone();
 
-    // The dead slices, from the live segments' sizes.
+    // The dead slices, from the live segments' sizes: in plaintext, as
+    // the slices are (a stored size converted on an encrypted volume).
     let mut segment_sizes: HashMap<&str, Option<u64>> = HashMap::new();
     for l in &marked.listed[Phase::Segments.index()] {
-        segment_sizes.insert(&l.key, l.size);
+        segment_sizes.insert(&l.key, l.size.and_then(|t| plain_size(t, enc, params)));
     }
     for (key, live) in &marked.live_bytes {
         match segment_sizes.get(key.as_str()) {
@@ -1047,7 +1189,7 @@ pub async fn sweep_volume<S: ObjectStore, R: RefStore>(
 ) -> Result<SweepReport> {
     crate::refs_agree(enc, refs)?;
     let resolver = Resolver::for_volume(store, vol, enc).await?;
-    Ok(sweep(store, refs, &resolver, vol, policy, params, gate).await)
+    Ok(sweep(store, refs, &resolver, vol, enc, policy, params, gate).await)
 }
 
 /// What `fsck --exact` found (design note §7).
@@ -1092,9 +1234,9 @@ pub async fn fsck_exact<S: ObjectStore, R: RefStore>(
         age_margin_ms: 0,
         ..SweepParams::default()
     };
-    let marked = match mark(store, refs, &resolver, vol, policy, &params, true).await {
+    let marked = match mark(store, refs, &resolver, vol, enc, policy, &params, true).await {
         Ok(m) => m,
-        Err(MarkEnd::Refused(why) | MarkEnd::GaveUp(why)) => {
+        Err(MarkEnd::Refused(why) | MarkEnd::GaveUp(why, _)) => {
             return Ok(ExactReport {
                 refused: Some(why),
                 ..ExactReport::default()

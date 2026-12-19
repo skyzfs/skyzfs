@@ -1,0 +1,818 @@
+//! M4.5g: the sweep over an encrypted volume, at its check of the version
+//! it reads its roots from (the encryption note's §6 and tests 14 and 17,
+//! the sweep's halves; the daemon plan's §6.2). A volume encrypted as
+//! `skyzfsd create` makes one, in a store of memory with the faults the
+//! checks need; node A's refs mark, armed by its start's check; node A's
+//! commits through its guarded refs; a stand-in writer with the key (node
+//! B, or the one who replays an old version); and the sweep of the engine
+//! with the uploader's root policy and [`SweepCheck`] as the reader of its
+//! version, as `skyzfsd` hands it its sweeps.
+//!
+//! Each check is a function that returns why it failed, so that the
+//! plants' meta-test (`super::plants`) runs the same check with a plant
+//! set and pins the failure. The engine's half of test 14 (the closure, a
+//! substituted node, a tampered refs object or clone base, the dead slices
+//! in plaintext) is in `skynbd-engine`'s `tests/sweep.rs`.
+
+use std::future::Future;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use skynbd_engine::sweep::{sweep_volume, Gate, Open, Phase, SweepEnd, SweepParams, SweepReport};
+use skynbd_engine::{keys, AuthFailed, Encryption, Engine, EngineConfig};
+use skynbd_format::{CommitKind, NewSuperblock, Superblock};
+use skynbd_refs::{refs_key, ObjectRefStore, RefOp, RefStore, RefsGuard, TxnOutcome};
+use skynbd_store::{MemoryStore, ObjectStore, Precondition, StoreError};
+use skynbd_types::{CommitHash, SnapId, VolumeId};
+use skyzfs_crypt::{
+    make_passphrase_slot, CryptError, FrameSize, Kdf, KeyId, LineageKey, Passphrase, Slot,
+    SlotParams, SlotPosition, Suite, VolumeKey, KDF_OUT_LEN, SALT_LEN, SLOT_POSITIONS,
+};
+use skyzfs_local::inplace::CommittedCut;
+
+use super::common::*;
+use crate::gc::{GcPlants, InProcess, Roots};
+use crate::lease::StartChecked;
+use crate::mark::{Identity, Mark, MarkCheck, MarkFigures, MemoryFiles, Rule, SweepCheck};
+use crate::publish::{encode_pin_row, manifest_key, pin_row_key, snap_row_key, SnapRow};
+
+/// A runtime for one check, on this thread (a plant is set per thread).
+fn run<F: Future<Output = Result<(), String>>>(check: F) -> Result<(), String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(check)
+}
+
+/// The checks' object store: memory, whose GETs of keys holding a string
+/// can be made to fail with given words.
+#[derive(Clone, Default)]
+struct Rig {
+    inner: MemoryStore,
+    fails: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl Rig {
+    fn fail_gets(&self, of: &str, why: &str) {
+        *self.fails.lock().expect("the faults") = Some((of.into(), why.into()));
+    }
+
+    fn heal(&self) {
+        *self.fails.lock().expect("the faults") = None;
+    }
+
+    fn check_get(&self, key: &str) -> Result<(), StoreError> {
+        match &*self.fails.lock().expect("the faults") {
+            Some((of, why)) if key.contains(of.as_str()) => Err(StoreError::Backend(why.clone())),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Rig {
+    async fn put(&self, key: &str, data: Bytes) -> Result<(), StoreError> {
+        self.inner.put(key, data).await
+    }
+    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, StoreError> {
+        self.check_get(key)?;
+        self.inner.get(key, range).await
+    }
+    async fn exists(&self, key: &str) -> Result<bool, StoreError> {
+        self.inner.exists(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    async fn list_with_mtime(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, StoreError> {
+        self.inner.list_with_mtime(prefix).await
+    }
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<skynbd_store::Listed>, StoreError> {
+        self.inner.list_sized(prefix).await
+    }
+    async fn get_versioned(&self, key: &str) -> Result<(Bytes, String), StoreError> {
+        self.check_get(key)?;
+        self.inner.get_versioned(key).await
+    }
+    async fn put_if(
+        &self,
+        key: &str,
+        data: Bytes,
+        pre: Precondition,
+    ) -> Result<String, StoreError> {
+        self.inner.put_if(key, data, pre).await
+    }
+}
+
+type Refs = ObjectRefStore<Rig>;
+
+/// A stand-in KDF (BLAKE3 of the passphrase and the salt): the slot of
+/// the volume's superblock is made with it, never opened.
+struct Stand;
+
+impl Kdf for Stand {
+    fn derive(
+        &self,
+        passphrase: &Passphrase,
+        salt: &[u8; SALT_LEN],
+        _: SlotParams,
+        out: &mut [u8; KDF_OUT_LEN],
+    ) -> Result<(), CryptError> {
+        let mut h = blake3::Hasher::new();
+        h.update(passphrase.as_bytes());
+        h.update(salt);
+        h.finalize_xof().fill(out);
+        Ok(())
+    }
+}
+
+/// The lazy period of the checks' marks: longer than any check, so that
+/// the file is written only at its events.
+const LAZY: Duration = Duration::from_secs(3600);
+
+/// An encrypted volume, node A's mark of it (armed by its start's check)
+/// and node A's engine over its guarded refs.
+struct Vol {
+    store: Rig,
+    vol: VolumeId,
+    key: Arc<LineageKey>,
+    files: MemoryFiles,
+    mark: Arc<Mark>,
+    engine: Engine<Rig, Refs>,
+    /// Head's commits, oldest first.
+    commits: Vec<CommitHash>,
+}
+
+impl Vol {
+    async fn new(seed: u64) -> Result<Self, String> {
+        let vol = VolumeId(ulid::Ulid::from_parts(
+            1_753_000_000_000 + seed,
+            u128::from(seed),
+        ));
+        let key = Arc::new(LineageKey::new(
+            VolumeKey::from_bytes(&core::array::from_fn(|i| 5 + i as u8)),
+            vol.0.to_bytes(),
+            KeyId(1),
+            Suite::One,
+            FrameSize::K64,
+        ));
+        let mut slots: [Option<Slot>; SLOT_POSITIONS] = Default::default();
+        slots[0] = Some(
+            make_passphrase_slot(
+                &Stand,
+                &Passphrase::new(b"a passphrase".to_vec()),
+                &key,
+                SlotPosition::new(0).ok_or("a position")?,
+                SlotParams::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let sb = NewSuperblock {
+            plain: Superblock {
+                vol_id: vol,
+                size: SIZE,
+                format_major: 1,
+                created_at_ms: 1_753_000_000_000,
+                shard_bytes: cfg().shard_bytes,
+            },
+            generation: 1,
+            slots,
+        }
+        .encode(&key, vol)
+        .map_err(|e| e.to_string())?;
+        let store = Rig::default();
+        store
+            .inner
+            .put(&keys::superblock(vol, 0), sb.clone().into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let config = EngineConfig {
+            encryption: Encryption::Sealed(Arc::clone(&key)),
+            ..cfg()
+        };
+        let writer = ObjectRefStore::sealed(store.clone(), Arc::clone(&key));
+        let made = Engine::create_reserved(store.clone(), writer, vol, &sb, config.clone())
+            .await
+            .map_err(|e| format!("the create: {e}"))?;
+        let first = made.head_commit_hash();
+        let identity = Identity {
+            volume: vol,
+            lineage: VolumeId(ulid::Ulid::from_bytes(*key.lineage())),
+            kcv: key.kcv().map_err(|e| e.to_string())?,
+        };
+        let files = MemoryFiles::default();
+        let mark =
+            Mark::new(identity, None, Box::new(files.clone()), LAZY).map_err(|e| e.to_string())?;
+        let started = MarkCheck::new(
+            Arc::clone(&mark),
+            Arc::new(ObjectRefStore::sealed(store.clone(), Arc::clone(&key))),
+            store.clone(),
+            vol,
+        )
+        .run()
+        .await;
+        if started != StartChecked::Passed {
+            return Err(format!("the start's check: {started:?}"));
+        }
+        let guarded = ObjectRefStore::sealed(store.clone(), Arc::clone(&key))
+            .with_guard(Arc::clone(&mark) as Arc<dyn RefsGuard>);
+        let engine = Engine::open(store.clone(), guarded, vol, config)
+            .await
+            .map_err(|e| format!("node A's open: {e}"))?;
+        Ok(Self {
+            store,
+            vol,
+            key,
+            files,
+            mark,
+            engine,
+            commits: vec![first],
+        })
+    }
+
+    /// A writer with the key and no mark: node B, or the one who replays.
+    fn writer(&self) -> Refs {
+        ObjectRefStore::sealed(self.store.clone(), Arc::clone(&self.key))
+    }
+
+    /// Node A's refs store, guarded by its mark.
+    fn guarded(&self) -> Refs {
+        self.writer()
+            .with_guard(Arc::clone(&self.mark) as Arc<dyn RefsGuard>)
+    }
+
+    /// `len` bytes of `seed` at block `block`, committed by node A.
+    async fn commit(&mut self, block: u64, len: usize, seed: u8) -> Result<CommitHash, String> {
+        let data: Vec<u8> = (0..len)
+            .map(|i| seed.wrapping_mul(31).wrapping_add(i as u8))
+            .collect();
+        self.engine
+            .write(block * BLOCK, &data)
+            .map_err(|e| e.to_string())?;
+        let c = self
+            .engine
+            .commit(CommitKind::Flush)
+            .await
+            .map_err(|e| format!("node A's commit: {e}"))?;
+        self.commits.push(c);
+        Ok(c)
+    }
+
+    /// Four commits over the same block: history for the sweep to take.
+    async fn history(&mut self) -> Result<(), String> {
+        for seed in 1..=4 {
+            self.commit(3, BLOCK as usize, seed).await?;
+        }
+        Ok(())
+    }
+
+    /// A write of node A that moves no head and no snapshot row, a few
+    /// milliseconds after the objects before it: the sweep's reference is
+    /// then later than each of them.
+    async fn touch(&self, n: u8) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(5));
+        self.renew(&self.guarded(), "test/touched", n)
+            .await
+            .map_err(|e| format!("node A's touch: {e}"))
+    }
+
+    /// A write of `refs` that changes the meta row `key` only: a lease's
+    /// renewal, node B's reader row.
+    async fn renew(&self, refs: &Refs, key: &str, n: u8) -> Result<(), skynbd_refs::RefError> {
+        refs.transact(
+            self.vol,
+            vec![RefOp::MetaPut {
+                key: key.into(),
+                value: vec![n],
+            }],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// A publish of `t` at head through `refs`, its row naming `snap` and
+    /// its two manifests PUT as `manifests` (bytes the sweep never opens).
+    async fn publish(&self, refs: &Refs, t: &str, snap: SnapId) -> Result<(), String> {
+        let head = self.engine.head_commit_hash();
+        for key in [manifest_key(self.vol, snap), keys::snapshot(self.vol, snap)] {
+            self.store
+                .inner
+                .put(
+                    &key,
+                    Bytes::from_static(b"a sealed manifest the sweep never opens"),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let row = SnapRow {
+            cut: CommittedCut {
+                state: [7; 16],
+                number: 1,
+                group: 1,
+            },
+            commit: head,
+            snap,
+            manifest_len: 1,
+            manifest_hash: [0; 32],
+        };
+        let out = refs
+            .transact(
+                self.vol,
+                vec![
+                    RefOp::CasRef {
+                        name: format!("snap/{t}"),
+                        expected: None,
+                        new_commit: Some(head),
+                    },
+                    RefOp::MetaPut {
+                        key: snap_row_key(t),
+                        value: row.encode(),
+                    },
+                ],
+            )
+            .await
+            .map_err(|e| format!("the publish of {t}: {e}"))?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("the publish of {t}: {out:?}"));
+        }
+        Ok(())
+    }
+
+    /// The refs object's bytes as they are.
+    async fn bytes(&self) -> Result<Bytes, String> {
+        self.store
+            .inner
+            .get(&refs_key(self.vol), None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// `bytes` put back as the refs object: a replay.
+    async fn replay(&self, bytes: Bytes) -> Result<(), String> {
+        self.store
+            .inner
+            .put(&refs_key(self.vol), bytes)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Every key under the volume's prefix, sorted.
+    async fn keys(&self) -> Result<Vec<String>, String> {
+        let mut keys = self
+            .store
+            .inner
+            .list(&keys::volume_prefix(self.vol))
+            .await
+            .map_err(|e| e.to_string())?;
+        keys.sort();
+        Ok(keys)
+    }
+
+    /// A sweep as `skyzfsd` makes one: the uploader's root policy, the
+    /// version read and judged by [`SweepCheck`], under `gate`.
+    async fn sweep_gated(&self, gate: &dyn Gate) -> Result<SweepReport, String> {
+        let check = SweepCheck::new(Arc::clone(&self.mark), Arc::new(self.guarded()), self.vol);
+        let params = SweepParams {
+            age_margin_ms: 0,
+            version: Some(Arc::new(check)),
+            ..SweepParams::default()
+        };
+        let roots = Roots {
+            in_process: InProcess::default(),
+            margin_ms: 0,
+            instance: None,
+            plants: GcPlants::default(),
+        };
+        sweep_volume(
+            &self.store,
+            &self.guarded(),
+            self.vol,
+            &Encryption::Sealed(Arc::clone(&self.key)),
+            &roots,
+            &params,
+            gate,
+        )
+        .await
+        .map_err(|e| format!("the sweep: {e}"))
+    }
+
+    async fn sweep(&self) -> Result<SweepReport, String> {
+        self.sweep_gated(&Open).await
+    }
+
+    fn figures(&self) -> MarkFigures {
+        self.mark.figures()
+    }
+
+    /// No refusal, in memory or in the file.
+    fn nothing_recorded(&self, what: &str) -> Result<(), String> {
+        if self.mark.refused().is_some() || self.files.mark().and_then(|f| f.refused).is_some() {
+            return Err(format!("{what}: a refusal recorded"));
+        }
+        if self.figures().refusals != [0; 4] {
+            return Err(format!(
+                "{what}: refs_replay_refusals {:?}",
+                self.figures().refusals
+            ));
+        }
+        Ok(())
+    }
+
+    /// The refusal by `rule`, in memory and in the file.
+    fn recorded(&self, rule: Rule, what: &str) -> Result<(), String> {
+        let file = self.files.mark().ok_or("no refs.mark on disk")?;
+        match (self.mark.refused(), file.refused) {
+            (Some(a), Some(b)) if a.rule == rule && b.rule == rule => Ok(()),
+            other => Err(format!(
+                "{what}: refusals {other:?}, not rule {}",
+                rule.number()
+            )),
+        }
+    }
+}
+
+/// `report` refused by the mark's `rule`, nothing deleted from `before`.
+async fn refused_by(
+    v: &Vol,
+    report: &SweepReport,
+    rule: Rule,
+    before: &[String],
+    what: &str,
+) -> Result<(), String> {
+    match &report.ended {
+        Some(SweepEnd::Refused(why)) if why.contains(&format!("rule {}", rule.number())) => {}
+        other => {
+            return Err(format!(
+                "{what}: the sweep {other:?}, not refused by rule {}",
+                rule.number()
+            ))
+        }
+    }
+    nothing_deleted(v, report, before, what).await
+}
+
+/// Nothing of `before` deleted by `report`'s sweep.
+async fn nothing_deleted(
+    v: &Vol,
+    report: &SweepReport,
+    before: &[String],
+    what: &str,
+) -> Result<(), String> {
+    let after = v.keys().await?;
+    if after != before || report.deleted() != 0 {
+        return Err(format!(
+            "{what}: {} keys deleted",
+            before.len().saturating_sub(after.len())
+        ));
+    }
+    Ok(())
+}
+
+/// `report` given up in the mark, with `auth` named.
+fn gave_up(report: &SweepReport, auth: Option<AuthFailed>, what: &str) -> Result<(), String> {
+    match &report.ended {
+        Some(SweepEnd::GaveUp { .. }) if report.auth == auth => Ok(()),
+        other => Err(format!(
+            "{what}: the sweep {other:?} (auth {:?}), not given up with {auth:?}",
+            report.auth
+        )),
+    }
+}
+
+/// `report` done, something deleted.
+fn swept(report: &SweepReport, what: &str) -> Result<(), String> {
+    if report.ended != Some(SweepEnd::Done) || report.deleted() == 0 {
+        return Err(format!(
+            "{what}: the sweep {:?}, {} deleted",
+            report.ended,
+            report.deleted()
+        ));
+    }
+    Ok(())
+}
+
+/// Test 17 (a), (b) and (d) at the sweep: a replay below the mark, a fork
+/// pushed past it by node B's renewals, and a fork that undoes node A's
+/// publish (head kept): each refused by its rule with nothing deleted,
+/// recorded, and refused again at the next sweep (sticky).
+pub(crate) fn check_a_sweep_checks_its_version() -> Result<(), String> {
+    run(async {
+        // (a) below the mark.
+        let mut v = Vol::new(40).await?;
+        v.history().await?;
+        let old = v.bytes().await?;
+        v.commit(4, BLOCK as usize, 9).await?;
+        v.touch(1).await?;
+        v.replay(old).await?;
+        let before = v.keys().await?;
+        let report = v.sweep().await?;
+        refused_by(&v, &report, Rule::Seq, &before, "a replay below the mark").await?;
+        v.recorded(Rule::Seq, "a replay below the mark")?;
+        let again = v.sweep().await?;
+        refused_by(&v, &again, Rule::Seq, &before, "the next sweep").await?;
+
+        // (b) a fork pushed past the mark.
+        let mut v = Vol::new(41).await?;
+        v.history().await?;
+        let old = v.bytes().await?;
+        for i in 0..3 {
+            v.commit(4, BLOCK as usize, 20 + i).await?;
+        }
+        v.touch(1).await?;
+        v.replay(old).await?;
+        let w = v.writer();
+        for n in 0..8 {
+            v.renew(&w, "test/node-b", n)
+                .await
+                .map_err(|e| format!("node B's renewal: {e}"))?;
+        }
+        let before = v.keys().await?;
+        let report = v.sweep().await?;
+        refused_by(&v, &report, Rule::Head, &before, "a fork past the mark").await?;
+        v.recorded(Rule::Head, "a fork past the mark")?;
+
+        // (d) an undone publish: head kept, the rows of before.
+        let mut v = Vol::new(42).await?;
+        v.history().await?;
+        let snap = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 42));
+        v.publish(&v.guarded(), "t", snap).await?;
+        let w = v.writer();
+        let t = w.get(v.vol, "snap/t").await.map_err(|e| e.to_string())?;
+        w.transact(
+            v.vol,
+            vec![
+                RefOp::CasRef {
+                    name: "snap/t".into(),
+                    expected: t,
+                    new_commit: None,
+                },
+                RefOp::MetaDelete {
+                    key: snap_row_key("t"),
+                },
+            ],
+        )
+        .await
+        .map_err(|e| format!("the fork's retire: {e}"))?;
+        std::thread::sleep(Duration::from_millis(5));
+        v.renew(&w, "test/node-b", 1)
+            .await
+            .map_err(|e| e.to_string())?;
+        let before = v.keys().await?;
+        let report = v.sweep().await?;
+        refused_by(&v, &report, Rule::Rows, &before, "an undone publish").await?;
+        v.recorded(Rule::Rows, "an undone publish")
+    })
+}
+
+/// Test 17 (i) at the sweep: a store error and a timeout on the refs GET
+/// of the sweep's check, and on a commit GET of the sweep's own walk,
+/// give the sweep up with nothing deleted and nothing recorded; a refs
+/// object that fails its tag gives it up with a sealed object named (for
+/// `auth_failures`) and nothing recorded; the sweep is made again once the
+/// store answers; and a rule failing in the same run, after a timeout, is
+/// recorded.
+pub(crate) fn check_no_verdict_at_the_sweep_records_nothing() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(43).await?;
+        v.history().await?;
+        v.touch(1).await?;
+        let before = v.keys().await?;
+        for (of, why) in [
+            ("/refs", "backend error: connection reset"),
+            ("/refs", "request timed out"),
+            ("/commit/", "backend error: connection reset"),
+            ("/commit/", "request timed out"),
+        ] {
+            v.store.fail_gets(of, why);
+            let report = v.sweep().await?;
+            v.store.heal();
+            gave_up(&report, None, &format!("{why} on {of}"))?;
+            v.nothing_recorded(why)?;
+            nothing_deleted(&v, &report, &before, why).await?;
+        }
+        // A tag that fails: named, nothing recorded, nothing deleted.
+        let good = v.bytes().await?;
+        let mut bad = good.to_vec();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        v.replay(bad.into()).await?;
+        let report = v.sweep().await?;
+        gave_up(&report, Some(AuthFailed::Object), "a tag that fails")?;
+        v.nothing_recorded("a tag that fails")?;
+        nothing_deleted(&v, &report, &before, "a tag that fails").await?;
+        // The store answers again: swept.
+        v.replay(good).await?;
+        v.touch(2).await?;
+        swept(&v.sweep().await?, "once the store answers")?;
+        v.nothing_recorded("once the store answers")?;
+        // A rule failing in the same run, after a timeout: recorded.
+        let old = v.bytes().await?;
+        v.commit(5, BLOCK as usize, 30).await?;
+        v.touch(3).await?;
+        v.replay(old).await?;
+        v.store.fail_gets("/refs", "request timed out");
+        let report = v.sweep().await?;
+        v.store.heal();
+        gave_up(&report, None, "the timeout before the rule")?;
+        v.nothing_recorded("the timeout before the rule")?;
+        let before = v.keys().await?;
+        let report = v.sweep().await?;
+        refused_by(&v, &report, Rule::Seq, &before, "the rule in the same run").await?;
+        v.recorded(Rule::Seq, "the rule in the same run")
+    })
+}
+
+/// Test 17 (j) at the sweep: node B's pin, its renewal and release, and
+/// `clone`'s pin and `delete --clone`'s release, each on node A's current
+/// refs, then a sweep: done, `refs_replay_refusals` 0.
+pub(crate) fn check_pins_are_not_the_rows_at_the_sweep() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(44).await?;
+        v.history().await?;
+        let snap = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 44));
+        v.publish(&v.guarded(), "t1", snap).await?;
+        let w = v.writer();
+        let head = v.engine.head_commit_hash();
+        let pin_row = pin_row_key("t1", "reader:node-b");
+        let steps: Vec<(&str, Vec<RefOp>)> = vec![
+            (
+                "node B's pin",
+                vec![
+                    RefOp::Pin {
+                        name: "snap/t1".into(),
+                        holder: "reader:node-b".into(),
+                    },
+                    RefOp::MetaPut {
+                        key: pin_row.clone(),
+                        value: encode_pin_row(&head),
+                    },
+                ],
+            ),
+            (
+                "node B's renewal",
+                vec![RefOp::MetaPut {
+                    key: "test/node-b".into(),
+                    value: b"renewed".to_vec(),
+                }],
+            ),
+            (
+                "clone's pin",
+                vec![RefOp::Pin {
+                    name: "snap/t1".into(),
+                    holder: "clone:01JCLONE0000000000000000".into(),
+                }],
+            ),
+            (
+                "node B's release",
+                vec![
+                    RefOp::Unpin {
+                        name: "snap/t1".into(),
+                        holder: "reader:node-b".into(),
+                    },
+                    RefOp::MetaDelete {
+                        key: pin_row.clone(),
+                    },
+                    RefOp::MetaDelete {
+                        key: "test/node-b".into(),
+                    },
+                ],
+            ),
+            (
+                "delete --clone's release",
+                vec![RefOp::Unpin {
+                    name: "snap/t1".into(),
+                    holder: "clone:01JCLONE0000000000000000".into(),
+                }],
+            ),
+        ];
+        for (what, ops) in steps {
+            std::thread::sleep(Duration::from_millis(5));
+            w.transact(v.vol, ops)
+                .await
+                .map_err(|e| format!("{what}: {e}"))?;
+            let report = v.sweep().await?;
+            if report.ended != Some(SweepEnd::Done) {
+                return Err(format!("the sweep after {what}: {:?}", report.ended));
+            }
+        }
+        let f = v.figures();
+        if f.refusals != [0; 4] || f.refused {
+            return Err(format!("refs_replay_refusals {:?}", f.refusals));
+        }
+        Ok(())
+    })
+}
+
+/// A gate that reads `refs.mark` on disk at the first DELETE.
+struct AtFirstDelete {
+    files: MemoryFiles,
+    seen: Mutex<Option<Option<u64>>>,
+}
+
+impl Gate for AtFirstDelete {
+    fn may_delete(&self, _: Phase) -> bool {
+        let mut seen = self.seen.lock().expect("the gate");
+        if seen.is_none() {
+            *seen = Some(self.files.mark().map(|f| f.seq));
+        }
+        true
+    }
+}
+
+/// Test 14 at the sweep's check: `refs.mark` on disk at the sweep's first
+/// DELETE holds the version the sweep read its roots from (written lazily
+/// before, it was behind); the sealed manifests of a live snapshot, never
+/// opened, are kept by its row, and a manifest no row names is deleted.
+pub(crate) fn check_the_mark_is_written_before_the_first_delete() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(45).await?;
+        v.history().await?;
+        let live = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 45));
+        v.publish(&v.guarded(), "t", live).await?;
+        v.mark.flush().map_err(|e| e.to_string())?;
+        v.commit(6, BLOCK as usize, 40).await?;
+        v.commit(6, BLOCK as usize, 41).await?;
+        let dead = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 46));
+        let orphans = [manifest_key(v.vol, dead), keys::snapshot(v.vol, dead)];
+        for key in &orphans {
+            v.store
+                .inner
+                .put(key, Bytes::from_static(b"a manifest no row names"))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        v.touch(1).await?;
+        let version = v
+            .writer()
+            .version_view(v.vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        let on_disk = v.files.mark().map(|f| f.seq);
+        if on_disk == Some(version.seq) {
+            return Err(format!(
+                "the mark on disk is at seq {} already: the check shows nothing",
+                version.seq
+            ));
+        }
+        let gate = AtFirstDelete {
+            files: v.files.clone(),
+            seen: Mutex::new(None),
+        };
+        let report = v.sweep_gated(&gate).await?;
+        swept(&report, "the sweep")?;
+        let seen = gate.seen.lock().expect("the gate").unwrap_or(None);
+        if seen != Some(version.seq) {
+            return Err(format!(
+                "the mark on disk at the first DELETE: seq {seen:?}, not {}",
+                version.seq
+            ));
+        }
+        for key in [manifest_key(v.vol, live), keys::snapshot(v.vol, live)] {
+            if !v
+                .store
+                .inner
+                .exists(&key)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("the live snapshot's {key} deleted"));
+            }
+        }
+        for key in &orphans {
+            if v.store.inner.exists(key).await.map_err(|e| e.to_string())? {
+                return Err(format!("{key}, which no row names, kept"));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_sweep_checks_the_version_it_reads_its_roots_from() {
+    check_a_sweep_checks_its_version().expect("test 17 (a), (b), (d) at the sweep");
+}
+
+#[test]
+fn no_verdict_at_the_sweep_records_nothing() {
+    check_no_verdict_at_the_sweep_records_nothing().expect("test 17 (i) at the sweep");
+}
+
+#[test]
+fn pins_and_their_rows_are_not_refused_at_the_sweep() {
+    check_pins_are_not_the_rows_at_the_sweep().expect("test 17 (j) at the sweep");
+}
+
+#[test]
+fn the_mark_is_written_before_the_sweeps_first_delete() {
+    check_the_mark_is_written_before_the_first_delete().expect("test 14 at the check");
+}

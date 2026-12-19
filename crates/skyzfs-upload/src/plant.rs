@@ -4,7 +4,7 @@
 //! [`planted`] is `false` and the branches it guards are compiled out, so
 //! that no plant is reachable from a build that serves data.
 
-/// A plant of steps f3 and f4, by the plan's number and name.
+/// A plant of steps f3 and f4 and of M4.5g, by its number and name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Plant {
     /// P-D6 `reused-id-retried`: the driver keeps its engine and its
@@ -54,6 +54,11 @@ pub(crate) enum Plant {
     /// V whatever the mark became since the begin, and empties H′, as
     /// first built. Caught by D-T14 (l), the mark moving.
     AcceptOverAMovingMark,
+    /// P-G1 `sweep-mark-unwritten` (M4.5g): the sweep's check moves the
+    /// mark in memory and does not write `refs.mark` before the sweep's
+    /// DELETEs. Caught by the encryption note's test 14 (the mark on disk
+    /// at the first DELETE).
+    SweepMarkUnwritten,
 }
 
 #[cfg(test)]

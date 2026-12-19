@@ -72,6 +72,14 @@
 //! the client proved it holds the key; [`MarkFile::of`] in its own
 //! process otherwise).
 //!
+//! **The sweep's check** (M4.5g; the note's §6 and the daemon plan's
+//! §6.2): a sweep reads its roots from one version ([`SweepCheck`], one
+//! GET), which [`Mark::check`] judges by rules 1, 2 and 4 and rule 3 in its
+//! running form, as a write's version is judged; only a rule failing on
+//! the version opened is recorded (a store error, a timeout and a tag that
+//! fails are no verdict). A version that passes is written to `refs.mark`
+//! before the sweep's first DELETE.
+//!
 //! **Lazily written** otherwise: the mark in memory moves at every
 //! version accepted, and is written at most once per lease renewal
 //! period and at least every [`LAZY_COMMITS`] commits, and at an orderly
@@ -84,8 +92,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use skynbd_engine::sweep::{RootsVersion, Unread};
 use skynbd_format::{Codec, Commit};
-use skynbd_refs::{ObjectRefStore, RefError, RefsGuard, RefsRows, Refused, VersionView};
+use skynbd_refs::{ObjectRefStore, RefError, RefsGuard, RefsRows, Refused, Rows, VersionView};
 use skynbd_store::{ObjectStore, StoreError};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_crypt::{LineageKey, ACCEPT_REFS_CHALLENGE_LEN};
@@ -1124,6 +1133,103 @@ impl Mark {
         }
         inner.figures.seq_high = inner.figures.seq_high.max(v.seq);
         Ok(())
+    }
+
+    /// The sweep's check of `view`, the version it reads its roots from
+    /// (M4.5g; the note's §6, the daemon plan's §6.2). A refusal recorded
+    /// refuses at once, and so does a mark no start's check has armed;
+    /// then rules 1, 2 and 4, and rule 3 in its running form (head is H
+    /// or a commit of H′), as a write's version is judged, a rule that
+    /// fails recorded at once (an authenticated verdict: the version was
+    /// opened). A version that passes moves the mark in memory to it (S
+    /// settled where its rows are S′; S′ kept where they are S, since an
+    /// outcome not seen may still land) and is written to `refs.mark`
+    /// before this returns, so before the sweep's first DELETE; a write
+    /// that fails is no verdict, and the sweep deletes nothing.
+    pub fn check(&self, view: &VersionView) -> Result<(), Unread> {
+        let _ = (view, planted(Plant::SweepMarkUnwritten));
+        Err(Unread::NoVerdict {
+            why: "M4.5g: the sweep's check of the refs mark is not built".into(),
+            auth: None,
+        })
+    }
+}
+
+/// The rows of `view` as a sweep reads them: one version.
+fn rows_of(view: VersionView) -> Rows {
+    let RefsRows { refs, pins, meta } = view.rows;
+    Rows {
+        refs: refs.into_iter().collect(),
+        pins: pins
+            .into_iter()
+            .flat_map(|(name, holders)| holders.into_iter().map(move |h| (name.clone(), h)))
+            .collect(),
+        meta: meta.into_iter().collect(),
+        one_version: true,
+    }
+}
+
+/// The sweep's reader of the version its roots come from (M4.5g): one GET
+/// of the refs object ([`ObjectRefStore::version_view`]), judged by
+/// [`Mark::check`]; the rows the sweep is handed are that version's.
+/// Only a rule failing on the version opened is recorded: a store error
+/// or a timeout on the GET, and a refs object that fails its tag, are no
+/// verdict (the sweep gives up with nothing deleted, and the tag's
+/// failure is named for `auth_failures`).
+pub struct SweepCheck<S> {
+    mark: Arc<Mark>,
+    refs: Arc<ObjectRefStore<S>>,
+    vol: VolumeId,
+}
+
+impl<S: ObjectStore> SweepCheck<S> {
+    /// The check of `vol`'s sweeps by `mark`, reading through `refs`.
+    pub fn new(mark: Arc<Mark>, refs: Arc<ObjectRefStore<S>>, vol: VolumeId) -> Self {
+        Self { mark, refs, vol }
+    }
+
+    /// The version read and judged: its rows, or why none.
+    pub async fn run(&self, vol: VolumeId) -> Result<Rows, Unread> {
+        if vol != self.vol {
+            return Err(Unread::Refused(format!(
+                "the sweep's check is of {}, not {vol}",
+                self.vol
+            )));
+        }
+        let view = match self.refs.version_view(vol).await {
+            Ok(Some(view)) => view,
+            Ok(None) => {
+                return Err(Unread::NoVerdict {
+                    why: "the sweep's check: no refs object in the bucket".into(),
+                    auth: None,
+                })
+            }
+            Err(e @ RefError::Format(_)) => {
+                let why = format!("the sweep's check: the refs object is refused: {e}");
+                let auth = skynbd_engine::auth_failed(&skynbd_engine::EngineError::Refs(e));
+                return Err(Unread::NoVerdict { why, auth });
+            }
+            Err(e) => {
+                if planted(Plant::RefusalOnStoreError) {
+                    self.mark.refuse_planted(None);
+                }
+                return Err(Unread::NoVerdict {
+                    why: format!("the sweep's check: the refs GET: {e}"),
+                    auth: None,
+                });
+            }
+        };
+        self.mark.check(&view)?;
+        Ok(rows_of(view))
+    }
+}
+
+impl<S: ObjectStore> RootsVersion for SweepCheck<S> {
+    fn read(
+        &self,
+        vol: VolumeId,
+    ) -> Pin<Box<dyn Future<Output = Result<Rows, Unread>> + Send + '_>> {
+        Box::pin(self.run(vol))
     }
 }
 

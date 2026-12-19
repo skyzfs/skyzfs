@@ -731,6 +731,42 @@ The plants are `cfg(test)` only (`keys::plant`, a thread-local guard as f2's to 
 
 - **For f10 and the rigs (from f8's review):** a plain node B `put` that died after its `sb/0` reservation (`keyed::reserve_plain`, `IfNoneMatch`) and before the refs left a plain `sb/0` of the same size under the name; a retry is refused "exists already" (exit 2), since node B cannot tell it from another volume's superblock. A retry needs that `sb/0` deleted first (by hand, or by the rig's clean-up between attempts).
 
+## M4.5g: plan (the sweep over an encrypted volume)
+
+Step M4.5g of `docs/skyzfs-m4-encryption-design.md` ("the note"; §10's row, the closing ruling's items 1 and 3, §6, tests 14 and 17 (sweep; (i) and (j)), plants P18, P19, P38 and P40's sweep halves), the engine plan's rows for `sweep.rs` (§2) and its §6 hand-off, and the daemon plan's §6.2. It has no step plan of its own; this is it, written before the code. Three commits: the tests and the plants' meta-tests red against bodies that say "not built", then the code, then "M4.5g: as built". No format changes.
+
+**Steps.**
+1. **The version the roots come from is checked** (note §6, "a start, a commit, a lease renewal and a sweep each check the refs version they act on"; daemon plan §6.2). The engine's sweep takes an optional reader of its rows, `SweepParams::version` (a `RootsVersion`), called where it reads `RefStore::rows` today, after the reference is listed (finding 1 of #313's review keeps that order). Without one it reads the rows as M4.4 does. The uploader's reader, `mark::SweepCheck`, reads one version (`ObjectRefStore::version_view`, one GET), judges it by `Mark::check` (rules 1, 2 and 4, and rule 3 in its running form: head H or a commit of H′, as `admit` judges it), and hands the sweep the rows of that version and no other.
+2. **Only an authenticated verdict is recorded** (closing ruling, item 1; §1.11.3's table). A rule failing on the version opened is recorded, with a sync, and the sweep is refused with nothing deleted. A store error or a timeout on the refs GET, and a refs object that fails its tag, give the sweep up with nothing deleted and record nothing; the tag's failure is counted in `auth_failures_object`. A commit or node GET of the sweep's own walk that fails gives it up as in M4.4 and records nothing.
+3. **The mark is written before the sweep's first DELETE** (note §6): `Mark::check` moves the mark in memory to the version passed and writes `refs.mark` (new file, sync, rename, directory sync) before it returns the rows; a write that fails gives the sweep up, nothing recorded. An orderly stop writes it as f4 built (`Mark::flush`).
+4. **Authentication failures give the sweep up** (note §6, "on an authentication failure anywhere in the mark ... the sweep gives up with nothing deleted ... counted with the sweeps given up, by kind"): `SweepReport::auth` names the kind (a sealed object, a superblock, a hash) where the mark ended on one, and the driver counts it into `auth_failures`, once. Never taken as an object missing.
+5. **A rowless pin's `base` is opened sealed** under the key for the clone's own volume (`CloneBase::open_sealed`), as `load_base_chain` opens one; one that does not open gives the sweep up.
+6. **Dead slices in plaintext** (note §6, last item): each live segment's listed size Tₛ, a stored size, becomes n = T − 16·⌈T/(F+16)⌉ (`FrameSize::plain_len`) before D is taken; a size no plaintext gives is counted as unsized, in neither L nor D. `segment_bytes` and the cadence's growth stay in stored bytes (stored against stored).
+7. **The daemon** hands its uploader the check where the volume has a mark (`Uploads::begin`), and an uploader with a mark and no check sweeps nothing (refused, with words): the safer default.
+
+**Tests.** Engine (`tests/sweep.rs`, M4.4's harness with an encrypted world beside the plain one): test 14's engine half: a sweep of an encrypted volume (history, a snapshot, a reader's root, garbage of a lost attempt, a clone's rowless pin on a sealed base) keeps exactly the closure (`fsck_exact` exact, every block read), and a kill in each phase leaves every commit whole and the next sweep exact (M4.4's tests 1, 6, 7 with encryption on); a node substituted by another node's bytes, a refs object and a clone base with a byte flipped each give it up at the mark with nothing deleted and the kind named; D and L in plaintext, equal to the plain volume's. Upload (`src/tests/sweep.rs`, a sealed volume, its mark and the guarded refs): 17 (a), (b), (d) at the sweep (a replay below the mark, a fork pushed past it, an undone publish): refused, recorded, nothing deleted; 17 (i) at the sweep: a store error and a timeout on the refs GET, the same on a commit GET of the sweep's walk, nothing recorded, retried and swept once the store answers, a tag that fails counted and not recorded, a rule failing in the same run recorded; 17 (j) at the sweep: node B's pin, renewals and release, `clone`'s pin and `delete --clone`'s release, then a sweep: done, `refs_replay_refusals` 0; test 14: `refs.mark` on disk at the first DELETE holds the version swept; sealed manifests of live rows kept unopened, a tampered one too; the driver counts a sweep's authentication failure by kind; an uploader with a mark and no check sweeps nothing. Daemon: `begin`'s sweeps carry the check where there is a mark.
+
+**Plants** (each caught with its pinned failure by a meta-test).
+
+| Plant | What it breaks | Caught by |
+|---|---|---|
+| P18 `gc-unverified-walk` (`sweep::Plants::UNVERIFIED_WALK`) | the sweep's walk takes nodes and commits without their hash checked | test 14, the substituted node |
+| P19 `gc-skip-bad-root` (`Plants::SKIP_BAD_ROOT`) | a refs object or a clone base that does not open is skipped, not given up | test 14, the flipped refs object and base |
+| P38 `refusal-on-store-error`, the sweep's half | a store error on the sweep's refs GET recorded as a refusal | 17 (i) at the sweep |
+| P40 `rows-digest-has-pins`, the sweep's half | the rows digest covers pins | 17 (j) at the sweep |
+| P-G1 `sweep-mark-unwritten` (this step's own) | the check does not write `refs.mark` before the DELETEs | test 14, the mark at the first DELETE |
+| P-G2 `dead-slices-stored` (this step's own, `Plants::STORED_SIZES`) | D taken from the listing's stored sizes | the dead slices in plaintext |
+
+**Questions resolved here** (the safer default, delete less, where the sources leave a choice).
+1. *Which version is checked*: the one whose rows the roots come from, by one GET in the check; no second read of `refs`. A check of another GET than the rows' would judge one version and sweep by another.
+2. *Rule 3 at a sweep*: the running form (H or H′), not the start's walk: the sweep runs in a daemon whose start's check passed (the mark armed), as a commit and a renewal do. So the note's "commit GET of the descent walk at a sweep's check" has no walk to fail; the commit GETs of the sweep's own walk are tested instead, and record nothing.
+3. *S′ at a sweep*: rows equal to S′ settle S to them (an outcome landed cannot be undone); rows equal to S keep S′ (an outcome not seen may still land late), so a sweep never turns node A's own publish into a refusal.
+4. *Where the mark is written*: in the check, after the rules pass and before any listing or DELETE; a write that fails ends the sweep with nothing deleted and nothing recorded.
+5. *Not armed* (no start's check passed): the sweep is refused, nothing recorded, as `admit` refuses a write.
+6. *Manifests*: never opened, kept by their rows (GC design §3 root 8): a sealed manifest that does not open is kept while its row names it. The sweep still deletes a manifest no row names, as M4.4 does.
+7. *The mark's segment and CAS keys* (`sweep.rs:548`, `:550`): unchanged; a sealed segment keeps its key, and `obj/` is never a candidate, so a CAS leaf (refused on read since e5) keeps more and deletes nothing.
+8. *`fsck_exact`*: opens a rowless pin's base sealed as the sweep does; it takes no mark (node B's audit has none).
+
 ## Progress and rulings (2026-12-16)
 
 What has merged: M4.T1a the snapshot rate (#297), M4.T0a the node B subcommands (#301), M4.1 the metrics (#302), M4.T0b the harness (#303), the M4.2 plan (#304). What is in review is in the pull requests named below; this section records the rulings that the reviews of those pull requests produced, so that they are not found only in comment threads.
