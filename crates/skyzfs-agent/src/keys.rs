@@ -51,7 +51,7 @@
 use std::ffi::{OsStr, OsString};
 
 use skyzfs_crypt::Secret;
-use skyzfs_keys::SourceError;
+use skyzfs_keys::{Source, SourceError};
 
 /// The options this module takes, without their `--`: the sources, then
 /// `--plain`, then the options that go with a source.
@@ -101,24 +101,125 @@ impl Keys {
     /// [`OPTIONS`]: each `(key, value)`, `None` the value of a flag. A
     /// usage error in words for a person where they do not go together.
     pub fn parse(given: &[(&str, Option<&str>)]) -> Result<Keys, String> {
-        if given.is_empty() {
-            return Ok(Keys::default());
+        let value = |key: &str| -> Result<Option<String>, String> {
+            match given.iter().find(|(k, _)| *k == key) {
+                None => Ok(None),
+                Some((_, Some(v))) if !v.is_empty() => Ok(Some(v.to_string())),
+                Some(_) => Err(format!("--{key} needs a value")),
+            }
+        };
+        let flag = |key: &str| given.iter().any(|(k, _)| *k == key);
+        let mut sources = Vec::new();
+        if let Some(path) = value("passphrase-file")? {
+            sources.push(("--passphrase-file", KeySource::File(path)));
         }
-        Err("the encryption's options: not built (M4.5f9)".into())
+        if let Some(name) = value("passphrase-env")? {
+            if name.contains('=') || name.contains('\0') {
+                return Err(format!(
+                    "--passphrase-env: {name:?} is not the name of an environment variable"
+                ));
+            }
+            sources.push(("--passphrase-env", KeySource::Env(name)));
+        }
+        if flag("passphrase-stdin") {
+            sources.push(("--passphrase-stdin", KeySource::Stdin));
+        }
+        if let Some(path) = value("recovery-key-file")? {
+            sources.push(("--recovery-key-file", KeySource::Recovery(path)));
+        }
+        if let [(one, _), (other, _), ..] = &sources[..] {
+            return Err(format!("{one} and {other}: give one passphrase source"));
+        }
+        let plain = flag("plain");
+        if let (true, [(one, _)]) = (plain, &sources[..]) {
+            return Err(format!(
+                "--plain and {one}: give a passphrase source for an encrypted volume, or \
+                 --plain for a plain one, not both"
+            ));
+        }
+        let source = sources.pop().map(|(_, source)| source);
+        if source.is_none() {
+            for key in ["slot", "kdf-lock-dir", "kdf-lock-wait-s"] {
+                if given.iter().any(|(k, _)| *k == key) {
+                    return Err(format!(
+                        "--{key} only with a passphrase source (--passphrase-file, \
+                         --passphrase-env, --passphrase-stdin or --recovery-key-file)"
+                    ));
+                }
+            }
+        }
+        let slot = match value("slot")? {
+            None => None,
+            Some(n) => match n.parse::<u8>() {
+                Ok(slot) if slot <= 7 && !n.starts_with('+') => Some(slot),
+                _ => return Err(format!("--slot: {n:?} is not a slot's position, 0 to 7")),
+            },
+        };
+        let lock_wait_s = match value("kdf-lock-wait-s")? {
+            None => None,
+            Some(n) => {
+                let (min, max) = (skyzfs_keys::WAIT_S_MIN, skyzfs_keys::WAIT_S_MAX);
+                match n.parse::<u64>() {
+                    Ok(s) if (min..=max).contains(&s) && !n.starts_with('+') => Some(s),
+                    _ => {
+                        return Err(format!(
+                            "--kdf-lock-wait-s: {n:?} is not a whole number of seconds from \
+                             {min} to {max}"
+                        ))
+                    }
+                }
+            }
+        };
+        Ok(Keys {
+            source,
+            plain,
+            slot,
+            lock_dir: value("kdf-lock-dir")?,
+            lock_wait_s,
+        })
     }
 
     /// The words each child that takes the key is given ([module
     /// docs](self)): never a passphrase.
     pub fn child_words(&self) -> Vec<String> {
-        // Not built (M4.5f9).
-        Vec::new()
+        let Some(source) = &self.source else {
+            return Vec::new();
+        };
+        let mut words: Vec<String> = match source {
+            KeySource::File(path) => vec!["--passphrase-file".into(), path.clone()],
+            KeySource::Recovery(path) => vec!["--recovery-key-file".into(), path.clone()],
+            KeySource::Env(_) | KeySource::Stdin => vec!["--passphrase-stdin".into()],
+        };
+        self.push_with_source(&mut words);
+        words
     }
 
     /// The agent's own options as given, for a command it prints for a
     /// person to run (the dry run's `approve` line): never a passphrase.
     pub fn agent_words(&self) -> Vec<String> {
-        // Not built (M4.5f9).
-        Vec::new()
+        let mut words: Vec<String> = match &self.source {
+            None if self.plain => vec!["--plain".into()],
+            None => Vec::new(),
+            Some(KeySource::File(path)) => vec!["--passphrase-file".into(), path.clone()],
+            Some(KeySource::Recovery(path)) => vec!["--recovery-key-file".into(), path.clone()],
+            Some(KeySource::Env(name)) => vec!["--passphrase-env".into(), name.clone()],
+            Some(KeySource::Stdin) => vec!["--passphrase-stdin".into()],
+        };
+        self.push_with_source(&mut words);
+        words
+    }
+
+    /// `--slot`, `--kdf-lock-dir` and `--kdf-lock-wait-s` where given.
+    fn push_with_source(&self, words: &mut Vec<String>) {
+        if let Some(slot) = self.slot {
+            words.extend(["--slot".into(), slot.to_string()]);
+        }
+        if let Some(dir) = &self.lock_dir {
+            words.extend(["--kdf-lock-dir".into(), dir.clone()]);
+        }
+        if let Some(s) = self.lock_wait_s {
+            words.extend(["--kdf-lock-wait-s".into(), s.to_string()]);
+        }
     }
 
     /// What the children are handed ([`Keyed`]): a standard input or
@@ -127,13 +228,31 @@ impl Keys {
     /// long, not set, empty) is a usage error, exit 2, before anything
     /// else is done.
     pub fn read(&self) -> Result<Keyed, SourceError> {
-        match &self.source {
-            None => Ok(Keyed::plain()),
-            Some(_) => Err(SourceError::Unsupported(
-                "a passphrase source: not built (M4.5f9)",
-            )),
-        }
+        let words = self.child_words();
+        let (piped, withheld) = match &self.source {
+            None | Some(KeySource::File(_)) | Some(KeySource::Recovery(_)) => (None, None),
+            Some(KeySource::Stdin) => (Some(read_piped(&Source::Stdin)?), None),
+            Some(KeySource::Env(name)) => {
+                let name = OsString::from(name);
+                let bytes = read_piped(&Source::Env(name.clone()))?;
+                (Some(bytes), Some(name))
+            }
+        };
+        Ok(Keyed {
+            words,
+            piped,
+            withheld,
+        })
     }
+}
+
+/// The passphrase `source` gives, as it is piped ([`piped`]).
+fn read_piped(source: &Source) -> Result<Secret, SourceError> {
+    let read = skyzfs_keys::read(source)?;
+    piped(read.passphrase().as_bytes()).ok_or_else(|| SourceError::Io {
+        what: "the passphrase's pipe".into(),
+        why: "a copy past its buffer".into(),
+    })
 }
 
 /// The bytes piped to a child for the passphrase `p`: `p`, and one
@@ -143,9 +262,15 @@ impl Keys {
 /// is piped as it is, and one that ends with a newline keeps it. `None`
 /// only where the page could not take the bytes.
 pub fn piped(p: &[u8]) -> Option<Secret> {
-    // Not built (M4.5f9).
-    let _ = p;
-    None
+    let extra = usize::from(p.last() == Some(&b'\n'));
+    let n = p.len().checked_add(extra)?;
+    let mut bytes = Secret::with_capacity(n);
+    let spare = bytes.spare_mut();
+    spare.get_mut(..p.len())?.copy_from_slice(p);
+    if extra == 1 {
+        *spare.get_mut(p.len())? = b'\n';
+    }
+    bytes.mark_filled(n).then_some(bytes)
 }
 
 /// What the agent hands each child that takes the key ([module
@@ -180,9 +305,10 @@ impl Keyed {
     /// The environment variable removed from the child's environment: an
     /// environment source's name.
     pub fn withheld(&self) -> Option<&OsStr> {
-        // Not built (M4.5f9).
-        let _ = plant::planted();
-        None
+        if plant::planted() {
+            return None;
+        }
+        self.withheld.as_deref()
     }
 
     /// The words, the bytes piped and the variable withheld, as given: for

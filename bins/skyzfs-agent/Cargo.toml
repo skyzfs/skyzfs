@@ -27,6 +27,10 @@ test-hooks = ["dep:rustix", "rustix/time", "rustix/process"]
 signal-hook = "0.3"
 skyzfs-agent = { workspace = true }
 skyzfs-control = { workspace = true }
+# `not_dumpable` first where restore, browse or rebase is given a
+# passphrase source (`docs/skyzfs-m4-encryption-daemon-plan.md` §1.5,
+# M4.5f9). Already in the closure through skyzfs-agent.
+skyzfs-keys = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", optional = true }

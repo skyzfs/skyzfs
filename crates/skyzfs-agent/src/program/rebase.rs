@@ -405,9 +405,13 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
     } else {
         limit_of(asked)
     };
-    // Not built (M4.5f9): the key's pipe and its variable.
-    let _ = &keyed;
-    let output = match host.run(&asked.skyzfsd, &words, &[], limit) {
+    let output = match host.run_keyed(
+        &asked.skyzfsd,
+        &words,
+        keyed.stdin(),
+        keyed.withheld(),
+        limit,
+    ) {
         Ok(output) => output,
         Err(e) => {
             say(&format!(
@@ -453,6 +457,8 @@ fn exit_of(code: Option<i32>, mutants: Mutants) -> i32 {
         Some(12) => exit::NO_STOP,
         Some(17) if keep_statuses => exit::OLD_BASE,
         Some(18) if keep_statuses => exit::NO_SPACE,
+        Some(19) => exit::DOES_NOT_OPEN,
+        Some(20) => exit::REFS_REFUSED,
         _ => exit::ERROR,
     }
 }
@@ -536,6 +542,7 @@ fn skyzfsd_args_with(asked: &Rebase, mutants: Mutants) -> Vec<String> {
         // as every rebase does (M4.5f7).
         args.push("--abort".into());
         args.push("--yes".into());
+        args.extend(asked.keys.child_words());
         return args;
     }
     args.push("--pool-exported=agent".into());
@@ -546,6 +553,7 @@ fn skyzfsd_args_with(asked: &Rebase, mutants: Mutants) -> Vec<String> {
     if asked.yes {
         args.push("--yes".into());
     }
+    args.extend(asked.keys.child_words());
     args
 }
 
@@ -574,6 +582,12 @@ fn said_out(asked: &Rebase, text: &str, mutants: Mutants) -> String {
                 );
                 if asked.skyzfsd != "skyzfsd" {
                     approve.push_str(&format!(" --skyzfsd {}", asked.skyzfsd));
+                }
+                // The key's options as the agent was given them: a source
+                // by its path or name, never a passphrase (M4.5f9).
+                for word in asked.keys.agent_words() {
+                    approve.push(' ');
+                    approve.push_str(&word);
                 }
                 approve.push('\n');
                 out.push_str(&approve);

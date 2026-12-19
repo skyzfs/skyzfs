@@ -355,10 +355,16 @@ impl<H: Host> System<H> {
     /// and the environment source's variable removed.
     fn run_keyed(&mut self, args: &[&str], limit: Duration) -> Result<Output, Error> {
         let program = self.setup.skyzfsd.clone();
-        let words: Vec<&str> = args.to_vec();
-        // Not built (M4.5f9): the key's words, its pipe and its variable.
+        let mut words: Vec<&str> = args.to_vec();
+        words.extend(self.keyed.words().iter().map(String::as_str));
         self.host
-            .run(&program, &words, &[], limit)
+            .run_keyed(
+                &program,
+                &words,
+                self.keyed.stdin(),
+                self.keyed.withheld(),
+                limit,
+            )
             .map_err(|e| Error::Failed(format!("{program} {}: {e}", args.join(" "))))
     }
 
@@ -429,9 +435,11 @@ fn said(program: &str, args: &[&str], out: &Output) -> String {
 /// ([`Error::RefsRefused`]); any other, a failure (the daemon plan's
 /// §1.2, M4.5f9).
 pub fn child_failed(code: Option<i32>, why: String) -> Error {
-    // Not built (M4.5f9).
-    let _ = code;
-    Error::Failed(why)
+    match code {
+        Some(19) => Error::DoesNotOpen(why),
+        Some(20) => Error::RefsRefused(why),
+        _ => Error::Failed(why),
+    }
 }
 
 /// The group named on `skyzfsd clone`'s line (`cloned ...: ..., the
@@ -1377,10 +1385,13 @@ impl<H: Host> Ops for System<H> {
         };
         let (stdout, stderr) = (file(&out_path)?, file(&err_path)?);
         let mut command = Command::new(&s.skyzfsd);
-        // Not built (M4.5f9): the key's words, its pipe and its variable.
-        let piped: &[u8] = &[];
+        if let Some(name) = self.keyed.withheld() {
+            command.env_remove(name);
+        }
+        let piped = self.keyed.stdin();
         let mut child = command
             .args(serve_args(&s))
+            .args(self.keyed.words())
             .stdin(if piped.is_empty() {
                 Stdio::null()
             } else {

@@ -26,6 +26,9 @@ skyzfs-keys = { workspace = true }
 # The clone's labels and the configuration the GUID tool reads (M3.5).
 skyzfs-nvlist = { workspace = true }
 thiserror = { workspace = true }
+# A child's standard input copied for its writer thread is cleared when
+# the thread is done with it (`host`; the plan's §1.9).
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # The recorded pools' records (`tests/fixtures/pools`), which are gzipped.

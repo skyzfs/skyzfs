@@ -39,6 +39,20 @@ fn run() -> i32 {
             return exit::USAGE;
         }
     };
+    // Not dumpable first where a passphrase source is given (the daemon
+    // plan's §1.5): the agent may hold one read from its standard input
+    // or its environment, to pipe to the skyzfsd it runs.
+    let keyed = match &command {
+        Command::Restore(r) | Command::Browse(r) => r.keys.source.is_some(),
+        Command::Rebase(asked) => asked.keys.source.is_some(),
+        _ => false,
+    };
+    if keyed {
+        if let Err(e) = skyzfs_keys::not_dumpable() {
+            eprintln!("skyzfs-agent: the process could not be made not dumpable: {e}");
+            return exit::ERROR;
+        }
+    }
     match command {
         Command::Help => {
             print_out(&format!("{USAGE}\n"));

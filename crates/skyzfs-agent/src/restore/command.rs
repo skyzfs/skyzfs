@@ -389,8 +389,8 @@ pub fn exit_of(e: &Error) -> i32 {
         Error::Refused(_) => exit::PREMISE,
         Error::Failed(_) => exit::ERROR,
         Error::Barred(_) => exit::BARRED,
-        // Not built (M4.5f9).
-        Error::DoesNotOpen(_) | Error::RefsRefused(_) => exit::ERROR,
+        Error::DoesNotOpen(_) => exit::DOES_NOT_OPEN,
+        Error::RefsRefused(_) => exit::REFS_REFUSED,
     }
 }
 

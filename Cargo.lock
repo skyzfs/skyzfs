@@ -4250,6 +4250,7 @@ dependencies = [
  "skyzfs-ublk",
  "tempfile",
  "thiserror 2.0.19",
+ "zeroize",
 ]
 
 [[package]]
@@ -4260,6 +4261,7 @@ dependencies = [
  "signal-hook",
  "skyzfs-agent",
  "skyzfs-control",
+ "skyzfs-keys",
  "tempfile",
 ]
 

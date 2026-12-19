@@ -236,6 +236,26 @@ impl Host for System {
             .and_then(ran_to_its_end)
     }
 
+    fn run_keyed(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        withheld: Option<&OsStr>,
+        limit: Duration,
+    ) -> io::Result<Output> {
+        run_counted(
+            &STUCK_NOW,
+            program,
+            args,
+            stdin,
+            withheld,
+            limit,
+            &mut || false,
+        )
+        .and_then(ran_to_its_end)
+    }
+
     fn run_step(
         &mut self,
         program: &str,
@@ -325,8 +345,10 @@ fn run_counted(
             format!("{STUCK}: {held}, the most there may be"),
         ));
     }
-    let _ = withheld;
     let mut command = Command::new(program);
+    if let Some(name) = withheld {
+        command.env_remove(name);
+    }
     let mut child = command
         .args(args)
         .env("LC_ALL", "C")
@@ -345,7 +367,7 @@ fn run_counted(
     if let Some(mut input) = child.stdin.take() {
         // The copy the thread writes is cleared when it is dropped: it
         // may be a passphrase (the daemon plan's §1.9).
-        let bytes = stdin.to_vec();
+        let bytes = zeroize::Zeroizing::new(stdin.to_vec());
         thread::spawn(move || {
             // A child that exits before reading all of it closes the
             // pipe; its exit code says what it made of it.
