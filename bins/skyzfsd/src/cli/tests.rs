@@ -50,6 +50,7 @@ fn the_exit_statuses_are_the_agreed_numbers() {
         (Exit::OldBase, 17),
         (Exit::NoSpace, 18),
         (Exit::DoesNotOpen, 19),
+        (Exit::RefusedByMark, 20),
     ];
     let table = HELP
         .split_once("Exit statuses:")
@@ -72,6 +73,10 @@ fn the_exit_statuses_are_the_agreed_numbers() {
     assert!(HELP.contains("17 rebase --keep-local: the old base cannot be read"));
     assert!(HELP.contains("18 rebase --keep-local: not enough free space"));
     assert!(HELP.contains("19 the passphrase does not open this volume, or its header is damaged"));
+    assert!(
+        HELP.contains("\n20 refs refused by refs.mark: see accept-refs; nothing was done"),
+        "the help's table lacks 20"
+    );
     assert_eq!(
         Exit::DoesNotOpen.status(),
         skyzfs_keys::exit::DOES_NOT_OPEN,
@@ -105,6 +110,7 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
             abort: false,
             kill_at: None,
             plants: Vec::new(),
+            key: KeyOptions::default(),
         }
     );
     assert_eq!(
@@ -124,6 +130,7 @@ fn rebase_takes_the_discard_the_statement_and_an_approved_head() {
             abort: false,
             kill_at: None,
             plants: Vec::new(),
+            key: KeyOptions::default(),
         }
     );
     assert_eq!(
@@ -3225,5 +3232,45 @@ fn key_commands_take_their_options() {
         "the last slot is never removed",
     ] {
         assert!(help.contains(words), "{words}");
+    }
+}
+
+/// `clone`, `delete --clone`, `rebase` and `demote` take a passphrase
+/// source, `--slot` and the KDF lock (M4.5f step f7), as `serve` does;
+/// without a source, none (a plain volume), and `--slot` alone is
+/// refused.
+#[test]
+fn clone_delete_rebase_and_demote_take_the_key() {
+    use skyzfs_keys::Source;
+    let key = "--passphrase-file /k/p --slot 3 --kdf-lock-dir /t/l --kdf-lock-wait-s 9";
+    let lines = [
+        "clone --dir /v/c --endpoint http://s:9000 --bucket b --volume c --from a --snapshot t",
+        "delete --clone --endpoint http://s:9000 --bucket b --volume c --from a --dir /v/c",
+        "rebase --dir /v/a --discard-local --pool-exported",
+        "demote --dir /v/a",
+    ];
+    for line in lines {
+        let keyed = |command: &Command| match command {
+            Command::Clone(cloning) => cloning.key.clone(),
+            Command::Delete(deleting) => deleting.key.clone(),
+            Command::Rebase(rebasing) => rebasing.key.clone(),
+            Command::Demote(demoting) => demoting.key.clone(),
+            other => panic!("{other:?}"),
+        };
+        let none = plain(line).expect(line);
+        assert_eq!(keyed(&none), KeyOptions::default(), "{line}");
+        let given = plain(&format!("{line} {key}")).expect(line);
+        let given = keyed(&given);
+        assert_eq!(given.source, Some(Source::File("/k/p".into())), "{line}");
+        assert_eq!(given.slot, skyzfs_crypt::SlotPosition::new(3), "{line}");
+        assert_eq!(given.lock.dir, Path::new("/t/l"), "{line}");
+        assert_eq!(given.lock.wait, std::time::Duration::from_secs(9), "{line}");
+        assert!(
+            matches!(
+                plain(&format!("{line} --slot 1")),
+                Err(UsageError::Value(..))
+            ),
+            "{line}"
+        );
     }
 }

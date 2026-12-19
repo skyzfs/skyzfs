@@ -56,7 +56,13 @@ fn run(command: &Command) -> Output {
                 skyzfsd::rebase::Run {
                     control: &mut kernel(),
                     boot: now.boot,
-                    storage: &mut skyzfsd::rebase::InStorage,
+                    storage: &mut skyzfsd::rebase::InStorage::default(),
+                    // An encrypted volume unlocks with the real KDF
+                    // (M4.5f step f7).
+                    keys: skyzfsd::keyed::KeyRun {
+                        steps: &mut skyzfsd::start::OwnSteps,
+                        kdf: &skyzfs_crypt::Argon2id,
+                    },
                     // Where it cannot be read, the volume file's.
                     dirty_data_max: skyzfsd::bound::read_dirty_data_max(Path::new(
                         skyzfsd::bound::DIRTY_DATA_MAX,
@@ -74,7 +80,11 @@ fn run(command: &Command) -> Output {
                 demoting,
                 &mut kernel(),
                 now.boot,
-                skyzfsd::rebase::look_within,
+                &mut skyzfsd::keyed::KeyRun {
+                    steps: &mut skyzfsd::start::OwnSteps,
+                    kdf: &skyzfs_crypt::Argon2id,
+                },
+                skyzfsd::rebase::look_keyed_within,
                 &mut skyzfsd::demote::reached(demoting.kill_at),
             ),
             Err(e) => failed(format!("reading the boot id: {e}")),
@@ -84,15 +94,34 @@ fn run(command: &Command) -> Output {
                 Ok(id) => id,
                 Err(why) => return failed(why),
             };
-            // A clone is made in object storage first, then here (M3.2).
+            // A clone is made in object storage first, then here (M3.2);
+            // a clone of an encrypted source unlocks the source's sb/0
+            // with the real KDF, outside the place's limit (M4.5f f7).
             let boot = Now::read().ok().map(|now| now.boot);
-            commands::clone_placed(cloning, id, boot, |remote, source, placing| {
-                skyzfsd::clone::place_within(remote, source, placing, cloning.kill_at)
-            })
+            let mut keys = skyzfsd::keyed::KeyRun {
+                steps: &mut skyzfsd::start::OwnSteps,
+                kdf: &skyzfs_crypt::Argon2id,
+            };
+            commands::clone_keyed(
+                cloning,
+                id,
+                boot,
+                &mut keys,
+                |remote, source, placing, key| {
+                    skyzfsd::clone::place_within(remote, source, placing, key, cloning.kill_at)
+                },
+            )
         }
-        Command::Delete(deleting) => commands::delete_clone(deleting, |remote, source| {
-            skyzfsd::clone::delete::delete_within(remote, source, deleting.kill_at)
-        }),
+        Command::Delete(deleting) => commands::delete_clone_keyed(
+            deleting,
+            &mut skyzfsd::keyed::KeyRun {
+                steps: &mut skyzfsd::start::OwnSteps,
+                kdf: &skyzfs_crypt::Argon2id,
+            },
+            |remote, source, key| {
+                skyzfsd::clone::delete::delete_within(remote, source, key, deleting.kill_at)
+            },
+        ),
         Command::Create(create) => {
             let id = match random_id() {
                 Ok(id) => id,

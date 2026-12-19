@@ -173,16 +173,22 @@ struct Storing<'a> {
     looks: &'a mut VecDeque<Looked>,
     chain: Result<Option<Ancestor>, String>,
     bases: Bases,
+    /// The key the rebase gave, where it unlocked one.
+    keyed: Option<crate::keyed::Sealed>,
 }
 
 impl Storage for Storing<'_> {
-    fn look(&mut self, _: &Remote) -> Result<Looked, String> {
+    fn key(&mut self, sealed: crate::keyed::Sealed) {
+        self.keyed = Some(sealed);
+    }
+
+    fn look(&mut self, _: &Remote) -> Result<Looked, crate::start::Refused> {
         let looked = if self.looks.len() > 1 {
             self.looks.pop_front()
         } else {
             self.looks.front().cloned()
         };
-        looked.ok_or_else(|| "no answer".to_string())
+        looked.ok_or_else(|| "no answer".to_string().into())
     }
 
     fn chain(
@@ -342,6 +348,7 @@ impl Setup {
             abort: false,
             kill_at: None,
             plants: Vec::new(),
+            key: crate::cli::KeyOptions::default(),
         }
     }
 
@@ -375,6 +382,7 @@ impl Setup {
                 from_base: 2,
             })),
             bases: self.bases.clone(),
+            keyed: None,
         };
         let said = &mut self.said;
         let mut say = |line: &str| said.push(line.to_string());
@@ -391,6 +399,7 @@ impl Setup {
                 control: &mut self.kernel,
                 boot: BOOT,
                 storage: &mut storage,
+                keys: crate::keyed::own_keys(),
                 dirty_data_max: self.dirty_data_max,
                 batch_bytes: BATCH,
                 say: &mut say,
@@ -1040,6 +1049,7 @@ fn the_plant_keep_no_refusal_removes_the_free_space_refusal() {
         looks: &mut setup.looks,
         chain: Ok(None),
         bases: setup.bases.clone(),
+        keyed: None,
     };
     let said = &mut setup.said;
     let output = rebase(
@@ -1048,6 +1058,7 @@ fn the_plant_keep_no_refusal_removes_the_free_space_refusal() {
             control: &mut setup.kernel,
             boot: BOOT,
             storage: &mut storage,
+            keys: crate::keyed::own_keys(),
             dirty_data_max: setup.dirty_data_max,
             batch_bytes: BATCH,
             say: &mut |line: &str| said.push(line.to_string()),
@@ -1268,4 +1279,72 @@ fn the_common_ancestor_is_the_first_of_the_bases_line_heads_holds() {
         })
     );
     assert_eq!(ancestor_of(&[c(9), c(8)], &[c(5), c(4)]), None);
+}
+
+/// D-T18, `rebase` with the key (M4.5f step f7): an encrypted volume
+/// given no passphrase is refused with 2 before object storage is read;
+/// given one, it is unlocked from `sb.copy` (no `sb/0` read, the process
+/// made not dumpable first), and every read of object storage after is
+/// given its key and mark (the look the mark judges,
+/// `crate::keyed::tests`), and the discard runs.
+#[test]
+fn rebase_takes_the_key() {
+    use crate::keyed::testing::{self, Bucket, Stub};
+    let mut setup = Setup::new(false);
+    let dir = setup.volume.dir.clone();
+    let plain = crate::remote::read(&dir).expect("read").expect("a place");
+    let key = testing::key_of(9, plain.id);
+    let remote = plain.encrypted(crate::keyed::pinned(&key).expect("pinned"));
+    crate::remote::write(&dir, &remote).expect("the place");
+    let superblock = testing::superblock(&key, remote.id, 8 << 20, crate::upload::SHARD_BYTES);
+    std::fs::write(dir.join(crate::encrypted::SB_COPY), &superblock).expect("sb.copy");
+    let options = testing::options(setup.keep.path());
+    let kdf = Stub::default();
+    let mut steps = Bucket::new(skynbd_store::MemoryStore::new());
+    for (given, exit) in [(None, Exit::Usage), (Some(options), Exit::Done)] {
+        let rebasing = Rebasing {
+            key: given.clone().unwrap_or_default(),
+            ..setup.rebasing(Some(HEAD), true)
+        };
+        let mut storage = Storing {
+            looks: &mut setup.looks,
+            chain: Ok(None),
+            bases: setup.bases.clone(),
+            keyed: None,
+        };
+        let output = rebase(
+            &rebasing,
+            Run {
+                control: &mut setup.kernel,
+                boot: BOOT,
+                storage: &mut storage,
+                keys: KeyRun {
+                    steps: &mut steps,
+                    kdf: &kdf,
+                },
+                dirty_data_max: setup.dirty_data_max,
+                batch_bytes: BATCH,
+                say: &mut |_| {},
+                reached: &mut |_| ControlFlow::Continue(()),
+            },
+        );
+        assert_eq!(output.exit, exit, "{output:?}");
+        match given {
+            None => {
+                assert!(output.err.contains("give its passphrase"), "{}", output.err);
+                assert!(storage.keyed.is_none());
+            }
+            Some(_) => {
+                let sealed = storage.keyed.as_ref().expect("the key given");
+                assert_eq!(sealed.key.kcv().expect("a KCV"), key.kcv().expect("a KCV"));
+            }
+        }
+    }
+    assert_eq!(kdf.ran(), 1);
+    assert!(
+        steps.asked.is_empty(),
+        "sb.copy, no sb/0: {:?}",
+        steps.asked
+    );
+    assert!(steps.not_dumpable);
 }

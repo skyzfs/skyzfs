@@ -35,6 +35,8 @@
 //!                (each key command also [--kdf-lock-dir DIR] [--kdf-lock-wait-s N];
 //!                 SOURCE: --passphrase-file PATH | --passphrase-env NAME
 //!                 | --passphrase-stdin | --recovery-key-file PATH)
+//!                (clone, delete --clone, rebase and demote of an encrypted volume
+//!                 also take SOURCE [--slot N] [--kdf-lock-dir DIR] [--kdf-lock-wait-s N])
 //! skyzfsd help
 //! ```
 //!
@@ -236,6 +238,8 @@ pub const USAGE: &str = "usage:
                  (each key command also [--kdf-lock-dir DIR] [--kdf-lock-wait-s N];
                   SOURCE: --passphrase-file PATH | --passphrase-env NAME
                   | --passphrase-stdin | --recovery-key-file PATH)
+                 (clone, delete --clone, rebase and demote of an encrypted volume
+                  also take SOURCE [--slot N] [--kdf-lock-dir DIR] [--kdf-lock-wait-s N])
   skyzfsd help";
 
 /// The test hooks, which a build with the feature `test-hooks` takes and
@@ -1043,9 +1047,13 @@ every block present: before the keep began nothing was changed, and
 where the disk filled while it fetched the record is kept (make space
 and run it again, or --abort);
 19 the passphrase does not open this volume, or its header is damaged
-(serve, accept-refs, the key commands and create of an encrypted
-volume): the same words for every cause, and nothing was locked,
+(serve, accept-refs, the key commands, and create, clone, delete
+--clone, rebase and demote of an encrypted volume): the same words for every cause, and nothing was locked,
 served or written.
+20 refs refused by refs.mark: see accept-refs; nothing was done
+(rebase and demote of an encrypted volume: the bucket's refs are not
+newer than the volume's mark, a replayed head; the refusal is recorded
+in refs.mark and holds until accept-refs).
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -1127,6 +1135,13 @@ pub enum Exit {
     /// Nothing was locked, and nothing asked of object storage but `sb/0`
     /// where the volume has no `sb.copy`.
     DoesNotOpen,
+    /// 20: refs refused by `refs.mark` (M4.5f step f7, the review of
+    /// #361): `rebase` or `demote` of an encrypted volume found the
+    /// bucket's refs not newer than the volume's mark (a replayed head,
+    /// §1.11.2 rules 1 to 4), or a refusal recorded already. The refusal
+    /// is recorded in `refs.mark` and holds until `accept-refs`; nothing
+    /// was done.
+    RefusedByMark,
 }
 
 impl Exit {
@@ -1150,6 +1165,7 @@ impl Exit {
             Exit::OldBase => 17,
             Exit::NoSpace => 18,
             Exit::DoesNotOpen => 19,
+            Exit::RefusedByMark => 20,
         }
     }
 
@@ -1319,6 +1335,10 @@ pub struct Cloning {
     /// Where `zfs_dirty_data_max` is read, where `--bound` is given:
     /// [`crate::bound::DIRTY_DATA_MAX`] (the tests give another file).
     pub dirty_data_max: PathBuf,
+    /// The source's passphrase, `--slot` and the KDF lock (M4.5f step
+    /// f7): with one, the source is encrypted, and is
+    /// unlocked from its `sb/0`; without, a plain clone.
+    pub key: KeyOptions,
 }
 
 /// `delete --clone`: delete a clone in object storage
@@ -1335,6 +1355,10 @@ pub struct Deleting {
     /// Test hook `--kill-at STEP`: the step right after which the
     /// daemon kills itself, as `kill -9` would.
     pub kill_at: Option<crate::clone::delete::DeleteStep>,
+    /// The source's passphrase, `--slot` and the KDF lock (M4.5f step
+    /// f7): with one, the clone is encrypted, and is
+    /// unlocked from `--dir`'s `sb.copy` or from its `sb/0`.
+    pub key: KeyOptions,
 }
 
 /// `serve`: serve the volume until SIGTERM.
@@ -1980,6 +2004,10 @@ pub struct Rebasing {
     /// only: rules of the keep broken on purpose
     /// (`skyzfs_local::inplace::rebase::keep::Plant`).
     pub plants: Vec<skyzfs_local::inplace::rebase::keep::Plant>,
+    /// The source's passphrase, `--slot` and the KDF lock (M4.5f step
+    /// f7): an encrypted volume is unlocked from its
+    /// `sb.copy`, and a plain one takes none.
+    pub key: KeyOptions,
 }
 
 /// `demote`: a `complete` volume made a `cache` volume with every
@@ -2005,6 +2033,10 @@ pub struct Demoting {
     /// `--dry-run` (M3.9's preparation): every check, nothing changed
     /// ([`crate::demote`]).
     pub dry_run: bool,
+    /// The source's passphrase, `--slot` and the KDF lock (M4.5f step
+    /// f7): an encrypted volume is unlocked from its
+    /// `sb.copy`, and a plain one takes none.
+    pub key: KeyOptions,
 }
 
 /// A parsed command line.
@@ -2253,6 +2285,13 @@ const DELETE: &[Opt] = &[
     opt("--bucket", true, false),
     opt("--volume", true, false),
     opt("--from", true, false),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
     opt("--kill-at", true, true),
 ];
 
@@ -2267,6 +2306,13 @@ const CLONE: &[Opt] = &[
     opt("--manifest-out", true, false),
     opt("--without-manifest", false, false),
     opt("--bound", true, false),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
     opt("--kill-at", true, true),
 ];
 
@@ -2423,6 +2469,13 @@ const REBASE: &[Opt] = &[
     opt("--onto", true, false),
     opt("--yes", false, false),
     opt("--abort", false, false),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
     opt("--kill-at-rebase", true, true),
     repeated("--plant", true),
 ];
@@ -2431,6 +2484,13 @@ const DEMOTE: &[Opt] = &[
     opt("--dir", true, false),
     opt("--run-dir", true, false),
     opt("--bound", true, false),
+    opt("--passphrase-file", true, false),
+    opt("--passphrase-env", true, false),
+    opt("--passphrase-stdin", false, false),
+    opt("--recovery-key-file", true, false),
+    opt("--slot", true, false),
+    opt("--kdf-lock-dir", true, false),
+    opt("--kdf-lock-wait-s", true, false),
     opt("--kill-at-demote", true, true),
     repeated("--plant", true),
     opt("--dry-run", false, false),
@@ -3353,6 +3413,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 kill_at,
                 bound: given.number("--bound")?,
                 dirty_data_max: crate::bound::DIRTY_DATA_MAX.into(),
+                key: key_options(&given)?,
             }))
         }
         "delete" => {
@@ -3388,6 +3449,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 source: from.to_owned(),
                 dir: given.get("--dir").map(PathBuf::from),
                 kill_at,
+                key: key_options(&given)?,
             }))
         }
         "serve" => {
@@ -3664,6 +3726,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 abort,
                 kill_at,
                 plants,
+                key: key_options(&given)?,
             }))
         }
         "demote" => {
@@ -3701,6 +3764,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 kill_at,
                 plants,
                 dry_run,
+                key: key_options(&given)?,
             }))
         }
         "status" => Ok(Command::Status(volume(&Given::collect(

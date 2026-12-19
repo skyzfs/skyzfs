@@ -82,10 +82,28 @@
 //! check here: a publish is carried only by a cut that opened as itself
 //! (`skyzfs_upload::publish::Request::carried_by`), so every snapshot a
 //! clone can find did.
+//!
+//! **An encrypted source** (M4.5f step f7; the daemon plan's §1.8): the
+//! command unlocks the source's `sb/0` before [`place_keyed`] runs, and
+//! outside its limit (`crate::keyed::source_key`); the clone is of the
+//! source's lineage and key. Before its first request the place compares
+//! what its refs store expects with the refs `remote` names
+//! (`crate::keyed::agree`), as the lease's keeper does. The source's
+//! superblock is verified under the key, a superblock and a clone base
+//! under the name are opened with it (`vacant`, `found`), the clone is
+//! made with the key, and the ZFS manifest is the sealed `SZMN`, opened
+//! for the source and held to its row's length and hash
+//! (`checked_manifest`). Past the labels, the clone's `sb/0` and the mark
+//! of its refs version are read ([`SealedClone`]): the command writes
+//! them as `sb.copy` and `refs.mark` beside `remote` version 2.
+
+use std::sync::Arc;
 
 use skynbd_engine::{keys, Engine, EngineError};
-use skynbd_format::{CloneBase, Codec as _, Commit, CommitKind, Superblock};
-use skynbd_refs::{RefOp, RefStore, RefValue, TxnOutcome};
+use skynbd_format::{
+    CloneBase, Codec as _, Commit, CommitKind, Superblock, UnverifiedSuperblock, FRAME_LEN,
+};
+use skynbd_refs::{ObjectRefStore, RefOp, RefStore, RefValue, TxnOutcome};
 use skynbd_store::ObjectStore;
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_upload::look::{look, Seen};
@@ -93,8 +111,11 @@ use skyzfs_upload::publish::{
     decode_pin_row, encode_pin_row, manifest_key, pin_row_key, snap_ref, snap_row_key, SnapRow,
 };
 
+use skyzfs_crypt::LineageKey;
+use skyzfs_upload::mark::MarkFile;
+
 use crate::remote::Remote;
-use crate::upload::{engine_config, unserved, Placed};
+use crate::upload::{encryption_of, engine_config, unserved, Placed};
 
 pub mod delete;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -318,6 +339,29 @@ where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
 {
+    place_keyed(store, refs, remote, source, placing, None).await
+}
+
+/// [`place_checked`] with `key`, the source's (and the clone's) where
+/// the source is encrypted, `None` where it is plain ([module
+/// docs](self)). `remote` is the clone's place as its file `remote` will
+/// name it: version 2, pinning `key`, where one is given.
+pub async fn place_keyed<S, R>(
+    store: S,
+    refs: R,
+    remote: &Remote,
+    source: &Source,
+    placing: Placing,
+    key: Option<&Arc<LineageKey>>,
+) -> Result<Cloned, Unplaced>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
+    // Before the first request: the refs store expects what the volume's
+    // refs are (D-T16).
+    crate::keyed::agree(&refs, remote)
+        .map_err(|why| format!("the volume {} in object storage: {why}", remote.name))?;
     let named = format!("the volume {} in object storage", remote.name);
     let of = format!("the snapshot {} of {}", source.snapshot, source.name);
     if source.id == remote.id {
@@ -328,6 +372,17 @@ where
     }
     unserved_or_deleted(&refs, remote.id, &named, delete::now_ms()).await?;
     let (commit, row) = match look(&refs, source.id, &source.snapshot).await {
+        // Plain refs that cannot read the source's: where its `sb/0` is
+        // an encrypted superblock, the clone was given no passphrase, and
+        // says so (the review of #361, ruling (a)).
+        Err(e) if key.is_none() && encrypted_source(&store, source.id).await => {
+            return Err(format!(
+                "{of}: the source is encrypted: give its passphrase (--passphrase-file, \
+                 --passphrase-env, --passphrase-stdin or --recovery-key-file). Nothing was \
+                 pinned or made ({e})"
+            )
+            .into())
+        }
         Err(e) => return Err(format!("looking up {of}: {e}").into()),
         Ok(Seen::Absent) => return Err(format!("{of} is not published: there is no ref").into()),
         Ok(Seen::Unreadable { why, .. }) => {
@@ -335,7 +390,7 @@ where
         }
         Ok(Seen::Snap { commit, row }) => (commit, row),
     };
-    let manifest = checked_manifest(&store, source.id, &row, &of).await?;
+    let manifest = checked_manifest(&store, source.id, &row, &of, key.map(|k| &**k)).await?;
     if manifest.is_empty() && !source.without_manifest {
         return Err(format!(
             "{of} was published with no ZFS manifest, from which no restore can be made; \
@@ -348,7 +403,8 @@ where
         .get(&keys::superblock(source.id, 0), None)
         .await
         .map_err(|e| read("source's superblock", &e))?;
-    let superblock = Superblock::decode(&block).map_err(|e| read("source's superblock", &e))?;
+    let superblock = decoded_superblock(&block, source.id, key.map(|k| &**k))
+        .map_err(|e| read("source's superblock", &e))?;
     let size = superblock.size;
     // A volume on this node is a whole number of MiB: a source of another
     // size is refused here, before anything is pinned or made (S1 of
@@ -378,9 +434,11 @@ where
         .await
         .map_err(|e| format!("reading the head of {named}: {e}"))?;
     if let Some(head) = head {
-        found(&store, remote.id, &named, &head, size, source.id, commit)
-            .await
-            .map_err(NotFound::said)?;
+        found(
+            &store, remote.id, &named, &head, size, source.id, commit, key,
+        )
+        .await
+        .map_err(NotFound::said)?;
         match placing {
             Placing::MakeOrFind => pin(&refs, source, &row, (&remote.name, false), &of).await?,
             Placing::FindOnly => pinned(&refs, source, &remote.name, commit, &of).await?,
@@ -402,7 +460,15 @@ where
     // (D2 of #210's review). The engine's conditional writes stay the
     // guard against one written after this look; the refusals past the
     // pin below release it.
-    vacant(&store, remote.id, &named, &superblock, source.id, commit).await?;
+    vacant(
+        &store,
+        remote.id,
+        &named,
+        &superblock,
+        (source.id, commit),
+        key,
+    )
+    .await?;
     pin(&refs, source, &row, (&remote.name, true), &of).await?;
     let made = Engine::clone_volume_new(
         store.clone(),
@@ -411,7 +477,7 @@ where
         size,
         source.id,
         commit,
-        engine_config(0, skynbd_engine::Encryption::Plain),
+        engine_config(0, encryption_of(key)),
     )
     .await;
     // A refusal past the pin of a name that is not a clone of this
@@ -444,7 +510,11 @@ where
         }
         Err(e) => return Err(format!("making {named}: {e}").into()),
     };
-    match found(&store, remote.id, &named, &head, size, source.id, commit).await {
+    match found(
+        &store, remote.id, &named, &head, size, source.id, commit, key,
+    )
+    .await
+    {
         Ok(()) => Ok(cloned(Placed::Found, head.commit)),
         Err(NotFound::Another(why)) => Err(another(why).await.into()),
         Err(NotFound::Written(why) | NotFound::Unread(why)) => Err(why.into()),
@@ -462,9 +532,10 @@ async fn vacant<S: ObjectStore>(
     vol: VolumeId,
     named: &str,
     theirs: &Superblock,
-    source: VolumeId,
-    commit: CommitHash,
+    (source, commit): (VolumeId, CommitHash),
+    lineage_key: Option<&Arc<LineageKey>>,
 ) -> Result<(), String> {
+    let opened_with = lineage_key.map(|k| &**k);
     let read = |what: &'static str, e: &dyn std::fmt::Display| {
         format!("reading the {what} of {named}: {e}")
     };
@@ -479,7 +550,8 @@ async fn vacant<S: ObjectStore>(
             .get(&key, None)
             .await
             .map_err(|e| read("superblock", &e))?;
-        let there = Superblock::decode(&block).map_err(|e| read("superblock", &e))?;
+        let there =
+            decoded_superblock(&block, vol, opened_with).map_err(|e| read("superblock", &e))?;
         if (there.vol_id, there.size, there.shard_bytes) != (vol, theirs.size, theirs.shard_bytes) {
             return Err(other(format!(
                 "has no head and a superblock of {} bytes in shards of {}, not the \
@@ -498,7 +570,7 @@ async fn vacant<S: ObjectStore>(
             .get(&key, None)
             .await
             .map_err(|e| read("clone base", &e))?;
-        let base = CloneBase::decode(&base).map_err(|e| read("clone base", &e))?;
+        let base = decoded_base(&base, vol, opened_with).map_err(|e| read("clone base", &e))?;
         if (base.base_vol, base.base_commit) != (source, commit) {
             return Err(other(
                 "has no head and is begun as a clone of another volume or snapshot".into(),
@@ -591,17 +663,25 @@ async fn unpin_refused<R: RefStore>(
 }
 
 /// The manifest of `row`'s snapshot of `vol`, `of` in words, where its
-/// length and BLAKE3 hash are the row's.
+/// length and BLAKE3 hash are the row's. With `key` (an encrypted
+/// source) the object is the sealed `SZMN`, opened for `vol` and held to
+/// the row ([`skynbd_format::open_zfs_manifest`]): its stored length
+/// first, then the open, then the plaintext's hash; the plaintext is the
+/// manifest.
 async fn checked_manifest<S: ObjectStore>(
     store: &S,
     vol: VolumeId,
     row: &SnapRow,
     of: &str,
+    key: Option<&LineageKey>,
 ) -> Result<Vec<u8>, String> {
     let manifest = store
         .get(&manifest_key(vol, row.snap), None)
         .await
         .map_err(|e| format!("reading the manifest of {of}: {e}"))?;
+    if let Some(key) = key {
+        return opened_manifest(&manifest, key, vol, row, of);
+    }
     if manifest.len() != row.manifest_len as usize {
         return Err(format!(
             "the manifest of {of} holds {} bytes, and its row says {}: it is not the one the \
@@ -617,6 +697,84 @@ async fn checked_manifest<S: ObjectStore>(
         ));
     }
     Ok(manifest.to_vec())
+}
+
+/// [`checked_manifest`] of an encrypted source: the `SZMN` `bytes`
+/// opened under `key` for `vol` against `row` (plant P-D9: opened with no
+/// look at the row).
+fn opened_manifest(
+    bytes: &[u8],
+    key: &LineageKey,
+    vol: VolumeId,
+    row: &SnapRow,
+    of: &str,
+) -> Result<Vec<u8>, String> {
+    use skynbd_format::FormatError;
+    if plant::planted(plant::Plant::ManifestUnchecked) {
+        let (header, sealed) = bytes.split_at(FRAME_LEN.min(bytes.len()));
+        return key
+            .open_object(
+                skyzfs_crypt::ObjectKind::ZfsManifest,
+                &skynbd_format::crypt_id(vol),
+                header,
+                sealed,
+            )
+            .map_err(|e| format!("the manifest of {of} does not open: {e}"));
+    }
+    match skynbd_format::open_zfs_manifest(bytes, key, vol, row.manifest_len, &row.manifest_hash) {
+        Ok(manifest) => Ok(manifest),
+        Err(FormatError::Length { got, .. }) => Err(format!(
+            "the manifest of {of} holds {got} bytes sealed, and its row says {} bytes of \
+             manifest ({} sealed): it is not the one the publish wrote",
+            row.manifest_len,
+            u64::from(row.manifest_len) + skynbd_format::SEALED_OVERHEAD as u64
+        )),
+        Err(FormatError::Mismatch { .. }) => Err(format!(
+            "the manifest of {of} does not have the hash its row records: it is not the one the \
+             publish wrote"
+        )),
+        Err(e) => Err(format!("the manifest of {of} does not open: {e}")),
+    }
+}
+
+/// Whether the volume `vol`'s `sb/0` is an encrypted superblock: one
+/// that parses as such, read without a key. `false` where storage gives
+/// none or does not answer.
+async fn encrypted_source<S: ObjectStore>(store: &S, vol: VolumeId) -> bool {
+    match store.get(&keys::superblock(vol, 0), None).await {
+        Ok(bytes) => UnverifiedSuperblock::parse(&bytes).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// The plain fields of the superblock `bytes` of `vol`: decoded, or with
+/// `key` verified under it (no expectation: the key opened the source's
+/// own `sb/0`).
+fn decoded_superblock(
+    bytes: &[u8],
+    vol: VolumeId,
+    key: Option<&LineageKey>,
+) -> Result<Superblock, skynbd_format::FormatError> {
+    match key {
+        None => Superblock::decode(bytes),
+        Some(key) => Ok(UnverifiedSuperblock::parse(bytes)?
+            .verify(key, vol, None)?
+            .plain()
+            .clone()),
+    }
+}
+
+/// The clone base `bytes` of the clone `vol`: decoded, or with `key`
+/// opened for `vol`.
+fn decoded_base(
+    bytes: &[u8],
+    vol: VolumeId,
+    key: Option<&LineageKey>,
+) -> Result<CloneBase, skynbd_format::FormatError> {
+    match key {
+        None => CloneBase::decode(bytes),
+        Some(key) => CloneBase::open_sealed(bytes, key, vol),
+    }
 }
 
 /// Pin `source`'s snapshot for the clone `name`, in one transaction with
@@ -769,6 +927,7 @@ impl NotFound {
 /// Whether `vol` (`named` in words), whose head is `head`, is as a clone
 /// of `size` bytes of `source`'s commit `commit` leaves it; else why it
 /// is another volume's, or could not be read.
+#[allow(clippy::too_many_arguments)]
 async fn found<S: ObjectStore>(
     store: &S,
     vol: VolumeId,
@@ -777,7 +936,9 @@ async fn found<S: ObjectStore>(
     size: u64,
     source: VolumeId,
     commit: CommitHash,
+    key: Option<&Arc<LineageKey>>,
 ) -> Result<(), NotFound> {
+    let key = key.map(|k| &**k);
     let read = |what: &'static str, e: &dyn std::fmt::Display| {
         NotFound::Unread(format!("reading the {what} of {named}: {e}"))
     };
@@ -787,7 +948,7 @@ async fn found<S: ObjectStore>(
         .get(&keys::superblock(vol, 0), None)
         .await
         .map_err(|e| read("superblock", &e))?;
-    let superblock = Superblock::decode(&block).map_err(|e| read("superblock", &e))?;
+    let superblock = decoded_superblock(&block, vol, key).map_err(|e| read("superblock", &e))?;
     if superblock.size != size {
         return Err(other(format!(
             "holds {} bytes, not the snapshot's {size}",
@@ -805,7 +966,7 @@ async fn found<S: ObjectStore>(
         .get(&keys::clone_base(vol), None)
         .await
         .map_err(|e| read("clone base", &e))?;
-    let base = CloneBase::decode(&base).map_err(|e| read("clone base", &e))?;
+    let base = decoded_base(&base, vol, key).map_err(|e| read("clone base", &e))?;
     if (base.base_vol, base.base_commit) != (source, commit) {
         return Err(other("is a clone of another volume or snapshot".into()));
     }
@@ -864,13 +1025,28 @@ where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
 {
+    labels_keyed(store, refs, id, cloned, None).await
+}
+
+/// [`labels`] of a clone of an encrypted source, read with `key`.
+pub async fn labels_keyed<S, R>(
+    store: S,
+    refs: R,
+    id: VolumeId,
+    cloned: &Cloned,
+    key: Option<&Arc<LineageKey>>,
+) -> Result<Labels, String>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
     use skyzfs_uberblock::{Labels, LABELS, LABEL_SIZE};
     let engine = Engine::open_at_commit(
         store,
         refs,
         id,
         cloned.base,
-        engine_config(0, skynbd_engine::Encryption::Plain),
+        engine_config(0, encryption_of(key)),
     )
     .await
     .map_err(|e| format!("opening the clone at its first commit: {e}"))?;
@@ -915,11 +1091,15 @@ pub fn place_within(
     remote: &Remote,
     source: &Source,
     placing: Placing,
+    key: Option<Arc<LineageKey>>,
     kill_at: Option<Step>,
-) -> Result<(Cloned, Labels), NotCloned> {
+) -> Result<PlacedClone, NotCloned> {
     let holder = pin_holder(&remote.name);
     within_placing(crate::upload::PLACE_LIMIT, &holder, |placed| async move {
-        let (objects, refs) = crate::upload::connect(remote, None).await;
+        let (objects, refs) = crate::upload::connect(remote, key.clone()).await;
+        let (read_objects, read_refs) = (Arc::clone(&objects), Arc::clone(&refs));
+        let key = key.as_ref();
+        let placing = (remote, source, placing);
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
         let done = match kill_at {
             Some(step) => {
@@ -937,16 +1117,16 @@ pub fn place_within(
                     step,
                     die,
                 ));
-                place_and_label(objects, refs, (remote, source, placing), &placed).await
+                place_and_label_keyed(objects, refs, placing, key, &placed).await
             }
-            None => place_and_label(objects, refs, (remote, source, placing), &placed).await,
+            None => place_and_label_keyed(objects, refs, placing, key, &placed).await,
         };
         #[cfg(not(all(target_os = "linux", feature = "test-hooks")))]
         let done = {
             let _ = kill_at;
-            place_and_label(objects, refs, (remote, source, placing), &placed).await
+            place_and_label_keyed(objects, refs, placing, key, &placed).await
         };
-        done
+        with_sealed(done, &read_objects, &read_refs, remote, key).await
     })
     // A bound under the least is refused before the pin, and told apart
     // from the other refusals: the command exits 2 on it.
@@ -1011,27 +1191,155 @@ fn not_cloned(why: String, reached: &Reached, holder: &str) -> NotCloned {
 /// [`place_checked`], then [`labels`]; `placed` is set once the place is
 /// done. A bound under the least is the inner error, in the design
 /// note's words ([`Unplaced::Bound`]).
+#[cfg(test)]
 async fn place_and_label<S, R>(
     objects: S,
     refs: R,
-    (remote, source, placing): (&Remote, &Source, Placing),
+    placing: (&Remote, &Source, Placing),
     placed: &std::sync::atomic::AtomicBool,
 ) -> Result<Result<(Cloned, Labels), String>, String>
 where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
 {
-    let cloned = match place_checked(objects.clone(), refs.clone(), remote, source, placing).await {
+    place_and_label_keyed(objects, refs, placing, None, placed).await
+}
+
+/// [`place_and_label`] with `key` ([`place_keyed`]).
+async fn place_and_label_keyed<S, R>(
+    objects: S,
+    refs: R,
+    (remote, source, placing): (&Remote, &Source, Placing),
+    key: Option<&Arc<LineageKey>>,
+    placed: &std::sync::atomic::AtomicBool,
+) -> Result<Result<(Cloned, Labels), String>, String>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
+    let made = place_keyed(objects.clone(), refs.clone(), remote, source, placing, key).await;
+    let cloned = match made {
         Ok(cloned) => cloned,
         Err(Unplaced::Bound(words)) => return Ok(Err(words)),
         Err(Unplaced::Refused(why)) => return Err(why),
     };
     placed.store(true, std::sync::atomic::Ordering::Relaxed);
-    let labels = labels(objects, refs, remote.id, &cloned).await?;
+    let labels = labels_keyed(objects, refs, remote.id, &cloned, key).await?;
     Ok(Ok((cloned, labels)))
+}
+
+/// What [`place_within`] gives: the clone, its labels, and for a clone
+/// of an encrypted source what the command writes beside `remote`.
+pub type PlacedClone = (Cloned, Labels, Option<SealedClone>);
+
+/// What a clone of an encrypted source writes beside `remote` version 2
+/// in its directory (the daemon plan's §1.8): its own `sb/0`, read back
+/// and verified, as `sb.copy`; and the mark of its refs version as read
+/// after the place, as `refs.mark`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedClone {
+    /// The clone's `sb/0`, verified under the key for the clone.
+    pub superblock: Vec<u8>,
+    /// The mark of the clone's refs version.
+    pub mark: MarkFile,
+}
+
+/// [`SealedClone`] of the clone `remote`, read through `objects` and
+/// `refs` under `key`, the clone's expectation that of `remote`.
+pub async fn sealed_clone<S: ObjectStore>(
+    objects: &S,
+    refs: &ObjectRefStore<S>,
+    remote: &Remote,
+    key: &LineageKey,
+) -> Result<SealedClone, String> {
+    let named = format!("the clone {} in object storage", remote.name);
+    let bytes = objects
+        .get(&keys::superblock(remote.id, 0), None)
+        .await
+        .map_err(|e| format!("reading the superblock of {named}: {e}"))?;
+    let expect = remote.encryption.as_ref().map(|e| &e.expect);
+    let verified = UnverifiedSuperblock::parse(&bytes)
+        .and_then(|parsed| parsed.verify(key, remote.id, expect))
+        .map_err(|e| format!("the superblock of {named}: {e}"))?;
+    let mark = crate::upload::marked(refs, remote, key).await?;
+    Ok(SealedClone {
+        superblock: verified.bytes().to_vec(),
+        mark,
+    })
+}
+
+/// `done`, a place and its labels, with [`SealedClone`] where `key` is
+/// given; a failure to read it is one past the place
+/// ([`NotCloned::Placed`]: the same command takes the clone again).
+async fn with_sealed<S: ObjectStore>(
+    done: Result<Result<(Cloned, Labels), String>, String>,
+    objects: &S,
+    refs: &ObjectRefStore<S>,
+    remote: &Remote,
+    key: Option<&Arc<LineageKey>>,
+) -> Result<Result<PlacedClone, String>, String> {
+    let (cloned, labels) = match done? {
+        Ok(done) => done,
+        Err(bound) => return Ok(Err(bound)),
+    };
+    let sealed = match key {
+        None => None,
+        Some(key) => Some(sealed_clone(objects, refs, remote, key).await?),
+    };
+    Ok(Ok((cloned, labels, sealed)))
+}
+
+/// The plants of this module (the daemon plan's §5.2): `false` outside
+/// the tests.
+pub(crate) mod plant {
+    /// A defect a test plants.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Plant {
+        /// P-D9 `manifest-unchecked`: `clone` takes an opened `SZMN`
+        /// without its row's length and hash. Caught by D-T18.
+        ManifestUnchecked,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static PLANTED: std::cell::Cell<Option<Plant>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Whether `plant` is set on this thread.
+    #[cfg(test)]
+    pub(crate) fn planted(plant: Plant) -> bool {
+        PLANTED.with(|p| p.get() == Some(plant))
+    }
+
+    /// Whether `plant` is set: never, outside this crate's tests.
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) const fn planted(_: Plant) -> bool {
+        false
+    }
+
+    /// `plant` set on this thread until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn plant(plant: Plant) -> Planted {
+        PLANTED.with(|p| p.set(Some(plant)));
+        Planted
+    }
+
+    /// A plant set; unset on drop.
+    #[cfg(test)]
+    pub(crate) struct Planted;
+
+    #[cfg(test)]
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            PLANTED.with(|p| p.set(None));
+        }
+    }
 }
 
 #[cfg(test)]
 mod delete_tests;
+#[cfg(test)]
+mod sealed_tests;
 #[cfg(test)]
 mod tests;

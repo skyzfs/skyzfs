@@ -1576,6 +1576,7 @@ fn cloning(dir: &Path, run_dir: &Path, manifest_out: Option<PathBuf>) -> Cloning
         bound: None,
         // No parameter file: a clone with no bound reads none.
         dirty_data_max: run_dir.join("no-zfs-module-here"),
+        key: crate::cli::KeyOptions::default(),
     }
 }
 
@@ -3423,6 +3424,7 @@ fn deleting(dir: Option<PathBuf>) -> Deleting {
         source: "pg-data".into(),
         dir,
         kill_at: None,
+        key: crate::cli::KeyOptions::default(),
     }
 }
 

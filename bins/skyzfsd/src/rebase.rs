@@ -19,7 +19,19 @@
 //! | no `--yes` (the dry run: what is read is printed) | 2 |
 //! | `--onto` is not head as read now (the 32 bytes of head's commit hash) | 2 |
 //! | a keep: less free space than it needs ([`keeping::keep_space`]) | 18 |
+//! | a passphrase source given for a plain volume, none for an encrypted one, or a `refs.mark` of another volume | 2 |
+//! | the passphrase does not open the volume's `sb.copy` | 19 |
+//! | the refs store expects other refs than the volume's | 1 |
+//! | the bucket's refs refused by `refs.mark` (a replayed head; the refusal recorded) | 20 |
 //! | object storage or the disk fails | 1 |
+//!
+//! An encrypted volume (M4.5f step f7) is unlocked from its `sb.copy`
+//! where the command reads object storage (the process made not dumpable
+//! first, the KDF under the node's lock), and every read of object
+//! storage is through stores sealed under its key ([`InStorage`]). The
+//! refs version head is read from is first judged by the volume's
+//! `refs.mark`, read only ([`look_checked`]): a rebase adopts head, so a
+//! replayed head is refused.
 //!
 //! The base and the pending cut are read from the stored present map
 //! (`present.map`), not from the status file, which is the last serve's.
@@ -46,9 +58,12 @@ use std::fmt::Write as _;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use skynbd_refs::{Lease, RefStore};
+use std::sync::Arc;
+
+use skynbd_refs::{Lease, ObjectRefStore, RefStore};
 use skynbd_store::ObjectStore;
 use skynbd_types::CommitHash;
+use skyzfs_crypt::LineageKey;
 use skyzfs_local::fetch::Fetch;
 use skyzfs_local::fs::{FsDir, FsLock};
 use skyzfs_local::inplace::rebase::keep::{
@@ -69,7 +84,9 @@ use skyzfs_upload::{EngineRemote, Row};
 
 use crate::cli::{Exit, Rebasing, Volume};
 use crate::commands::{Output, LOCK_PAUSE, LOCK_RETRIES};
+use crate::keyed::{KeyRun, Sealed};
 use crate::remote::Remote;
+use crate::start::Refused;
 
 /// How long object storage is given to answer the look.
 pub const LOOK_LIMIT: Duration = Duration::from_secs(30);
@@ -89,16 +106,77 @@ pub struct Looked {
 
 /// [`look`] on a runtime of its own, ended at [`LOOK_LIMIT`].
 pub fn look_within(remote: &Remote) -> Result<Looked, String> {
+    look_keyed_within(remote, None).map_err(|refused| refused.why)
+}
+
+/// [`look_checked`] on a runtime of its own, ended at [`LOOK_LIMIT`],
+/// through stores sealed under `sealed`'s key where it is given.
+pub fn look_keyed_within(remote: &Remote, sealed: Option<&Sealed>) -> Result<Looked, Refused> {
     crate::upload::within(LOOK_LIMIT, async {
-        let (objects, refs) = crate::upload::connect(remote, None).await;
-        look(objects, refs, remote).await
+        let key = sealed.map(|sealed| Arc::clone(&sealed.key));
+        let (objects, refs) = crate::upload::connect(remote, key).await;
+        Ok(look_checked(objects, refs, remote, sealed).await)
     })
+    .unwrap_or_else(|why| Err(Refused::from(why)))
+}
+
+/// [`look`] with the volume's key and mark, where it is encrypted (M4.5f
+/// step f7): before its first request, what `refs` expects is compared
+/// with the refs `remote` names (`crate::keyed::agree`, exit 1); then
+/// the refs version is judged by the mark, read only
+/// ([`crate::keyed::judged_head`]: exit 20 for a version the mark
+/// refuses); then head is read with the key, and must be the head of the
+/// version judged (else the refs moved between the two reads: exit 1,
+/// run again).
+pub async fn look_checked<S>(
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    remote: &Remote,
+    sealed: Option<&Sealed>,
+) -> Result<Looked, Refused>
+where
+    S: ObjectStore + Clone,
+{
+    crate::keyed::agree(&*refs, remote)
+        .map_err(|why| Refused::from(format!("{}: {why}", remote.name)))?;
+    let judged = match sealed {
+        None => None,
+        Some(sealed) => {
+            Some(crate::keyed::judged_head(&store, &refs, remote.id, &sealed.mark).await?)
+        }
+    };
+    let encryption = crate::upload::encryption_of(sealed.map(|sealed| &sealed.key));
+    let looked = look_as(store, refs, remote, encryption).await?;
+    if let Some(judged) = judged {
+        if judged != Some(looked.head) {
+            return Err(Refused::from(format!(
+                "head of {} moved between the read of its refs and the read of head: run it \
+                 again. Nothing was done",
+                remote.name
+            )));
+        }
+    }
+    Ok(looked)
 }
 
 /// Head, head's parent, the row and the lease of the volume of `remote`
 /// in `store` and `refs`, as the uploader's check reads them
 /// ([`skyzfs_upload::Remote::observe`]). Nothing is written.
 pub async fn look<S, R>(store: S, refs: R, remote: &Remote) -> Result<Looked, String>
+where
+    S: ObjectStore + Clone,
+    R: RefStore + Clone,
+{
+    look_as(store, refs, remote, skynbd_engine::Encryption::Plain).await
+}
+
+/// [`look`] with the engine's `encryption`.
+async fn look_as<S, R>(
+    store: S,
+    refs: R,
+    remote: &Remote,
+    encryption: skynbd_engine::Encryption,
+) -> Result<Looked, String>
 where
     S: ObjectStore + Clone,
     R: RefStore + Clone,
@@ -111,7 +189,7 @@ where
         store,
         refs,
         remote.id,
-        crate::upload::engine_config(0, skynbd_engine::Encryption::Plain),
+        crate::upload::engine_config(0, encryption),
     );
     let seen = engine
         .observe()
@@ -166,13 +244,23 @@ pub fn chain_within(
     head: CommitHash,
     base: CommitHash,
 ) -> Result<Option<Ancestor>, String> {
+    chain_keyed_within(remote, None, head, base)
+}
+
+/// [`chain_within`] through stores sealed under `key` where one is given.
+pub fn chain_keyed_within(
+    remote: &Remote,
+    key: Option<&Arc<LineageKey>>,
+    head: CommitHash,
+    base: CommitHash,
+) -> Result<Option<Ancestor>, String> {
     crate::upload::within(LOOK_LIMIT, async {
-        let (objects, refs) = crate::upload::connect(remote, None).await;
+        let (objects, refs) = crate::upload::connect(remote, key.cloned()).await;
         let engine = skynbd_engine::Engine::open(
             objects,
             refs,
             remote.id,
-            crate::upload::engine_config(0, skynbd_engine::Encryption::Plain),
+            crate::upload::engine_config(0, crate::upload::encryption_of(key)),
         )
         .await
         .map_err(|e| format!("opening {}: {e}", remote.name))?;
@@ -206,8 +294,11 @@ pub fn chain_within(
 /// What `rebase` reads of object storage, and the fetch of a keep's old
 /// base.
 pub trait Storage {
-    /// Head, its parent, the row and the lease ([`look`]).
-    fn look(&mut self, remote: &Remote) -> Result<Looked, String>;
+    /// The volume's key and mark, where it is encrypted: every read after
+    /// is with them (M4.5f step f7).
+    fn key(&mut self, sealed: Sealed);
+    /// Head, its parent, the row and the lease ([`look_checked`]).
+    fn look(&mut self, remote: &Remote) -> Result<Looked, Refused>;
     /// Head's and the old base's common ancestor ([`chain_within`]).
     fn chain(
         &mut self,
@@ -219,12 +310,20 @@ pub trait Storage {
     fn fetch(&mut self, remote: &Remote) -> Result<Box<dyn Fetch>, String>;
 }
 
-/// Object storage itself, as the uploader and the fetcher reach it.
-pub struct InStorage;
+/// Object storage itself, as the uploader and the fetcher reach it,
+/// with the volume's key once it is given.
+#[derive(Debug, Default)]
+pub struct InStorage {
+    sealed: Option<Sealed>,
+}
 
 impl Storage for InStorage {
-    fn look(&mut self, remote: &Remote) -> Result<Looked, String> {
-        look_within(remote)
+    fn key(&mut self, sealed: Sealed) {
+        self.sealed = Some(sealed);
+    }
+
+    fn look(&mut self, remote: &Remote) -> Result<Looked, Refused> {
+        look_keyed_within(remote, self.sealed.as_ref())
     }
 
     fn chain(
@@ -233,22 +332,26 @@ impl Storage for InStorage {
         head: CommitHash,
         base: CommitHash,
     ) -> Result<Option<Ancestor>, String> {
-        chain_within(remote, head, base)
+        let key = self.sealed.as_ref().map(|sealed| &sealed.key);
+        chain_keyed_within(remote, key, head, base)
     }
 
     fn fetch(&mut self, remote: &Remote) -> Result<Box<dyn Fetch>, String> {
         let remote = remote.clone();
         let volume = remote.id;
+        let key = self.sealed.as_ref().map(|sealed| Arc::clone(&sealed.key));
+        let mut config = skyzfs_fetch::FetchConfig::default();
+        config.engine.encryption = crate::upload::encryption_of(key.as_ref());
         skyzfs_fetch::Fetcher::connect(
             async move {
-                let (store, refs) = crate::upload::connect(&remote, None).await;
+                let (store, refs) = crate::upload::connect(&remote, key).await;
                 (
                     store as std::sync::Arc<dyn ObjectStore>,
                     refs as std::sync::Arc<dyn RefStore>,
                 )
             },
             volume,
-            skyzfs_fetch::FetchConfig::default(),
+            config,
         )
         .map(|fetcher| Box::new(fetcher) as Box<dyn Fetch>)
         .map_err(|e| format!("the fetcher's runtime: {e}"))
@@ -263,6 +366,8 @@ pub struct Run<'a> {
     pub boot: [u8; 16],
     /// Object storage ([`InStorage`]).
     pub storage: &'a mut dyn Storage,
+    /// What unlocks an encrypted volume (M4.5f step f7).
+    pub keys: KeyRun<'a>,
     /// `zfs_dirty_data_max` as read now, where it can be (a keep's free
     /// space: its reserve).
     pub dirty_data_max: Option<u64>,
@@ -332,6 +437,8 @@ fn said(exit: Exit, err: impl std::fmt::Display) -> Output {
 }
 
 fn rebase_or(rebasing: &Rebasing, run: &mut Run<'_>, mutants: Mutants) -> Result<Output, Output> {
+    // The first thing a command given a passphrase does.
+    crate::keyed::not_dumpable_if(&mut run.keys, &rebasing.key).map_err(|r| said(r.exit, r.why))?;
     let Volume { dir: path, .. } = &rebasing.volume;
     let mut records = crate::commands::files(&rebasing.volume, run.boot)?;
     let dir =
@@ -372,11 +479,8 @@ fn rebase_or(rebasing: &Rebasing, run: &mut Run<'_>, mutants: Mutants) -> Result
              this daemon wrote leaves that. Nothing was done",
         ));
     }
-    let remote = remote_of(&rebasing.volume)?;
-    let looked = run
-        .storage
-        .look(&remote)
-        .map_err(|why| said(Exit::Error, why))?;
+    let remote = keyed_remote(rebasing, run)?;
+    let looked = run.storage.look(&remote).map_err(|r| said(r.exit, r.why))?;
     let row = Row::of(looked.row.as_deref());
     let cache = CacheBase {
         base: stored.base,
@@ -444,6 +548,25 @@ fn rebase_or(rebasing: &Rebasing, run: &mut Run<'_>, mutants: Mutants) -> Result
         return Ok(stopped(Point::Step(Step::Record)));
     }
     finished(&dir, &stored, &record, run)
+}
+
+/// The volume's place in object storage ([`remote_of`]), and for an
+/// encrypted volume its key and mark given to the storage
+/// (`crate::keyed::volume_key`).
+fn keyed_remote(rebasing: &Rebasing, run: &mut Run<'_>) -> Result<Remote, Output> {
+    let remote = remote_of(&rebasing.volume)?;
+    let sealed = crate::keyed::volume_key(
+        &mut run.keys,
+        &rebasing.volume.dir,
+        &rebasing.key,
+        "rebase",
+        &remote,
+    )
+    .map_err(|r| said(r.exit, r.why))?;
+    if let Some(sealed) = sealed {
+        run.storage.key(sealed);
+    }
+    Ok(remote)
 }
 
 /// The volume's place in object storage; exit 1 where it has none.
@@ -704,7 +827,7 @@ fn again(
     match record.mode {
         Mode::Discard => finished(dir, stored, record, run),
         Mode::Keep => {
-            let remote = remote_of(&rebasing.volume)?;
+            let remote = keyed_remote(rebasing, run)?;
             let fetch = run
                 .storage
                 .fetch(&remote)

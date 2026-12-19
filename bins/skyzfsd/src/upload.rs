@@ -719,7 +719,7 @@ pub async fn make_sealed<S: ObjectStore + Clone>(
 
 /// The mark of the refs version `refs` holds now, for the volume of
 /// `remote` under `key`.
-async fn marked<S: ObjectStore>(
+pub(crate) async fn marked<S: ObjectStore>(
     refs: &ObjectRefStore<S>,
     remote: &Remote,
     key: &LineageKey,
