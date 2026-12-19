@@ -3,7 +3,9 @@
 //! `restore_header`), D-T8's half of the key commands
 //! (`key_commands_are_not_dumpable`), D-T9's slot change half
 //! (`slot_changes_say_no_secret`), and the plants P10, P23, P36 and P-D10
-//! (`plants`).
+//! (`plants`). After the review of #360: a PUT's reply lost after it
+//! landed (`lost_replies_are_read_back`), and a removal of a slot another
+//! node replaced (`remove_refuses_a_slot_replaced_since`).
 //!
 //! The unlock is the start's own (`unlock_by`, the stand-in KDF, whose
 //! runs the log counts), the volume's directory the start tests' own, and
@@ -172,13 +174,20 @@ type Before = Box<dyn FnOnce(&MemoryStore)>;
 
 /// [`Storage`] over a `MemoryStore`: its calls recorded, `sb.copy` as
 /// it was at the PUT, and `PR_GET_DUMPABLE` at the first call.
+/// `lost_reply`: the PUT is applied and answered as lost (412), as the
+/// SDK's retry of a PUT that landed and whose reply was a 500 is;
+/// `after_put` runs after such a PUT (another node's change that
+/// follows it); `fail_readback`: a read after a PUT fails.
 struct Mem {
     store: MemoryStore,
     sb_copy: PathBuf,
     calls: Vec<Call>,
     before_put: Option<Before>,
+    after_put: Option<Before>,
     copy_at_put: Option<Option<Vec<u8>>>,
     fail_put: bool,
+    lost_reply: bool,
+    fail_readback: bool,
     dumpable_at_first: Option<Option<bool>>,
 }
 
@@ -189,8 +198,11 @@ impl Mem {
             sb_copy: v.dir().join(SB_COPY),
             calls: Vec::new(),
             before_put: None,
+            after_put: None,
             copy_at_put: None,
             fail_put: false,
+            lost_reply: false,
+            fail_readback: false,
             dumpable_at_first: None,
         }
     }
@@ -212,6 +224,10 @@ impl Mem {
 impl Storage for Mem {
     fn superblock(&mut self, _: &Remote) -> Result<Option<(Vec<u8>, String)>, String> {
         self.first();
+        if self.fail_readback && self.puts() > 0 {
+            self.calls.push(Call::Get);
+            return Err("reading sb/0: the store failed".into());
+        }
         self.calls.push(Call::Get);
         match block(self.store.get_versioned(&sb_key())) {
             Ok((bytes, version)) => Ok(Some((bytes.to_vec(), version))),
@@ -233,7 +249,12 @@ impl Storage for Mem {
         if self.fail_put {
             return Err(PutError::Failed("the store failed".into()));
         }
-        match block(self.store.put_if(&sb_key(), bytes.to_vec().into(), pre)) {
+        let put = block(self.store.put_if(&sb_key(), bytes.to_vec().into(), pre));
+        if let Some(after) = self.after_put.take() {
+            after(&self.store);
+        }
+        match put {
+            Ok(_) if self.lost_reply => Err(PutError::Lost),
             Ok(_) => Ok(()),
             Err(StoreError::PreconditionFailed(_)) => Err(PutError::Lost),
             Err(e) => Err(PutError::Failed(e.to_string())),
@@ -1045,6 +1066,276 @@ pub(super) fn check_restore_header() -> Result<(), String> {
         ensure(sb0(&store).is_none(), || format!("{what}: sb/0 written"))?;
     }
     Ok(())
+}
+
+/// `base` with a slot of `pass` at `k` (added or replacing), generation
+/// + 1: another node's slot change.
+fn with_slot(base: &[u8], k: u8, pass: &[u8]) -> Result<Vec<u8>, String> {
+    let slot = make_passphrase_slot(
+        &Stub::default(),
+        &Passphrase::new(pass.to_vec()),
+        &key_of(7),
+        at(k),
+        SlotParams::FLOOR,
+    )
+    .map_err(|e| e.to_string())?;
+    verified(base)?
+        .change_slot(&key_of(7), vol(), at(k), Some(slot))
+        .map_err(|e| e.to_string())
+}
+
+/// After the review of #360: a conditional PUT of `sb/0` that is
+/// answered as lost (412) after it landed (the SDK retries a PUT whose
+/// reply was a 500, and the retry meets the PUT's own write) is read
+/// back before anything is taken as not written. `key add
+/// --new-recovery-key-file` keeps its file where `sb/0` holds the new
+/// slot, or where the readback is not conclusive, and removes it only
+/// where `sb/0` was read and does not hold it; `change`, `remove` and
+/// `restore-header` whose PUT landed are done.
+pub(super) fn check_lost_replies() -> Result<(), String> {
+    let recovery_line = |path: &Path| format!("add --new-recovery-key-file {}", path.display());
+
+    // key add --new-recovery-key-file, the PUT landed: done, file kept.
+    let v = volume_with(Some(&s()));
+    let store = bucket(Some(&s()));
+    let mut mem = Mem::new(&store, &v);
+    mem.lost_reply = true;
+    let path = v.keep.path().join("new-recovery");
+    let got = run_logged(
+        &command(&v, &recovery_line(&path), "pass"),
+        &mut mem,
+        &Log::default(),
+    );
+    let after = sb0(&store).ok_or("no sb/0")?;
+    ensure(got.exit == Exit::Done && generation(&after) == 2, || {
+        format!(
+            "a recovery key whose PUT landed, its reply lost: generation {}, {}",
+            generation(&after),
+            shown(&got)
+        )
+    })?;
+    let kept = RecoveryFile::read(&path).map(|(f, _)| f.superblock == after);
+    ensure(matches!(kept, Ok(true)), || {
+        format!(
+            "a recovery key whose PUT landed, its reply lost: the file is not kept with sb/0's \
+             header ({:?}), {}",
+            kept.map_err(|e| e.to_string()),
+            shown(&got)
+        )
+    })?;
+    ensure(sb_copy_of(&v).as_ref() == Some(&after), || {
+        "a recovery key whose PUT landed, its reply lost: sb.copy is not sb/0".into()
+    })?;
+    ensure(
+        mem.calls == vec![Call::Get, Call::Put("if-match"), Call::Get],
+        || format!("a PUT's reply lost: the calls {:?}", mem.calls),
+    )?;
+
+    // The same, the readback failing: not known, the file kept.
+    let v = volume_with(Some(&s()));
+    let store = bucket(Some(&s()));
+    let mut mem = Mem::new(&store, &v);
+    mem.lost_reply = true;
+    mem.fail_readback = true;
+    let path = v.keep.path().join("new-recovery");
+    let got = run_logged(
+        &command(&v, &recovery_line(&path), "pass"),
+        &mut mem,
+        &Log::default(),
+    );
+    ensure(
+        got.exit == Exit::Error
+            && got.err.contains("is kept")
+            && RecoveryFile::read(&path).is_ok()
+            && sb_copy_of(&v) == Some(s()),
+        || {
+            format!(
+                "a PUT's reply lost, the readback failing: the file not kept, or sb.copy \
+                 changed: {}",
+                shown(&got)
+            )
+        },
+    )?;
+
+    // The same, another node's change after it that keeps its slot:
+    // done, the file kept, its passphrase opening sb/0.
+    let v = volume_with(Some(&s()));
+    let store = bucket(Some(&s()));
+    let mut mem = Mem::new(&store, &v);
+    mem.lost_reply = true;
+    mem.after_put = Some(Box::new(|store: &MemoryStore| {
+        let (ours, version) = block(store.get_versioned(&sb_key())).expect("sb/0");
+        let theirs = with_slot(&ours, 4, b"node B's").expect("node B's change");
+        block(store.put_if(&sb_key(), theirs.into(), Precondition::IfMatch(version)))
+            .expect("node B's change");
+    }));
+    let path = v.keep.path().join("new-recovery");
+    let got = run_logged(
+        &command(&v, &recovery_line(&path), "pass"),
+        &mut mem,
+        &Log::default(),
+    );
+    let after = sb0(&store).ok_or("no sb/0")?;
+    let read = RecoveryFile::read(&path);
+    let opened = read
+        .as_ref()
+        .is_ok_and(|(_, u)| opens(&after, u.passphrase().as_bytes(), 2));
+    ensure(got.exit == Exit::Done && opened, || {
+        format!(
+            "a PUT's reply lost, a later change keeping its slot: the file not kept or its \
+             slot not in sb/0: {}",
+            shown(&got)
+        )
+    })?;
+
+    // A PUT that did lose (another change first): the file removed.
+    let v = volume_with(Some(&s()));
+    let store = bucket(Some(&s()));
+    let mut mem = Mem::new(&store, &v);
+    mem.before_put = Some(Box::new(|store: &MemoryStore| {
+        let (_, version) = block(store.get_versioned(&sb_key())).expect("sb/0");
+        block(store.put_if(&sb_key(), s3().into(), Precondition::IfMatch(version)))
+            .expect("the other change");
+    }));
+    let path = v.keep.path().join("new-recovery");
+    let got = run_logged(
+        &command(&v, &recovery_line(&path), "pass"),
+        &mut mem,
+        &Log::default(),
+    );
+    ensure(
+        got.exit == Exit::Error
+            && got.err.contains("changed since it was read")
+            && std::fs::symlink_metadata(&path).is_err()
+            && sb0(&store) == Some(s3())
+            && sb_copy_of(&v) == Some(s()),
+        || {
+            format!(
+                "a PUT that lost: the file kept, or sb/0 or sb.copy wrong: {}",
+                shown(&got)
+            )
+        },
+    )?;
+
+    // change, remove and restore-header whose PUT landed, its reply lost.
+    let v = volume_with(Some(&s()));
+    let new = file_of(&v, "new", &new_passphrase());
+    let changing = format!("change --new-passphrase-file {}", new.display());
+    for (what, line, source) in [
+        ("key change", changing.as_str(), "pass"),
+        ("key remove", "remove --position 1", "pass"),
+    ] {
+        let v = volume_with(Some(&s()));
+        let store = bucket(Some(&s()));
+        let mut mem = Mem::new(&store, &v);
+        mem.lost_reply = true;
+        let got = run_logged(&command(&v, line, source), &mut mem, &Log::default());
+        let after = sb0(&store).ok_or("no sb/0")?;
+        ensure(
+            got.exit == Exit::Done
+                && generation(&after) == 2
+                && sb_copy_of(&v).as_ref() == Some(&after),
+            || format!("{what}, its PUT's reply lost: {}", shown(&got)),
+        )?;
+    }
+    let v = volume_with(None);
+    let store = bucket(None);
+    let mut mem = Mem::new(&store, &v);
+    mem.lost_reply = true;
+    let got = run_logged(
+        &command(
+            &v,
+            &format!(
+                "restore-header --from {} --generation 3",
+                recovery_path(&v).display()
+            ),
+            "",
+        ),
+        &mut mem,
+        &Log::default(),
+    );
+    let after = sb0(&store).ok_or("no sb/0")?;
+    ensure(
+        got.exit == Exit::Done
+            && generation(&after) == 4
+            && sb_copy_of(&v).as_ref() == Some(&after),
+        || format!("key restore-header, its PUT's reply lost: {}", shown(&got)),
+    )?;
+    Ok(())
+}
+
+/// After the review of #360: where `sb/0` is a successor of `sb.copy`,
+/// `remove` (as `change`) refuses a position whose slot in `sb/0` is not
+/// the one `sb.copy` holds there (another node replaced it), with nothing
+/// written; a position another node left alone is removed.
+pub(super) fn check_replaced_since() -> Result<(), String> {
+    for (what, k, line) in [
+        ("key remove", 1u8, "remove --position 1".to_owned()),
+        (
+            "key remove --yes",
+            1,
+            "remove --position 1 --yes".to_owned(),
+        ),
+        ("key change", 0, String::new()),
+    ] {
+        let v = volume_with(Some(&s()));
+        let line = if line.is_empty() {
+            let new = file_of(&v, "new", &new_passphrase());
+            format!("change --new-passphrase-file {}", new.display())
+        } else {
+            line
+        };
+        let theirs = with_slot(&s(), k, b"node B's replacement")?;
+        let store = bucket(Some(&theirs));
+        let mut mem = Mem::new(&store, &v);
+        let got = run_logged(&command(&v, &line, "pass"), &mut mem, &Log::default());
+        ensure(
+            got.exit == Exit::Error
+                && mem.puts() == 0
+                && got.err.contains("another slot change")
+                && sb0(&store) == Some(theirs)
+                && sb_copy_of(&v) == Some(s()),
+            || {
+                format!(
+                    "{what} of position {k}, replaced by another node since sb.copy: {} PUT(s), \
+                     {}",
+                    mem.puts(),
+                    shown(&got)
+                )
+            },
+        )?;
+    }
+    // Another node's slot elsewhere: position 1 removed, its slot kept.
+    let v = volume_with(Some(&s()));
+    let theirs = with_slot(&s(), 4, b"node B's")?;
+    let store = bucket(Some(&theirs));
+    let got = run_logged(
+        &command(&v, "remove --position 1", "pass"),
+        &mut Mem::new(&store, &v),
+        &Log::default(),
+    );
+    let after = sb0(&store).ok_or("no sb/0")?;
+    ensure(
+        got.exit == Exit::Done
+            && position(&after, 1) == vec![0u8; 125]
+            && position(&after, 4) == position(&theirs, 4),
+        || format!("key remove beside another node's slot: {}", shown(&got)),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn lost_replies_are_read_back() {
+    if let Err(why) = check_lost_replies() {
+        panic!("{why}");
+    }
+}
+
+#[test]
+fn remove_refuses_a_slot_replaced_since() {
+    if let Err(why) = check_replaced_since() {
+        panic!("{why}");
+    }
 }
 
 #[test]
