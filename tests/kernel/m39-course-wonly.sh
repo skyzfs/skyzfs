@@ -79,6 +79,12 @@
 # The names m39-pilot.sh sets are not visible to the linter here.
 # shellcheck disable=SC2153
 
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
+
 WONLY_DEPTHS=${M39_WONLY_DEPTHS:-256 64}
 WONLY_DEPTHS=${WONLY_DEPTHS//,/ }
 WONLY_UP_S=${M39_WONLY_UP_S:-15}
@@ -203,8 +209,9 @@ wonly_leg() {
         printf 'rig_error\tthe small file system could not be made\n' >> "$leg"
         phase_fail "$label" "the small file system"; return 1
     fi
+    skz_plain_create "$SKYZFSD"
     if ! lim 180 "$SKYZFSD" create --dir "$cvol" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
-        --endpoint "$ENDPOINT" --bucket "$bucket" --volume m39-src --cache-of-head --bound "$least" \
+        --endpoint "$ENDPOINT" --bucket "$bucket" --volume m39-src --cache-of-head --bound "$least" "${SKZ_PLAIN_CREATE[@]}" \
         > "$d/create.out" 2>&1; then
         printf 'rig_error\tcreate --cache-of-head: %s\n' "$(tail -n 1 "$d/create.out")" >> "$leg"
         phase_fail "$label" "create --cache-of-head --bucket $bucket --bound $least: $(tail -n 2 "$d/create.out")"

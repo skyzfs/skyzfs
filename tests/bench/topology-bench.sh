@@ -474,6 +474,10 @@ set -euo pipefail
 # skz_store_args: the serve options of zfs-skyzfsd, as far as the store goes.
 # shellcheck source=tests/lib/skz-store.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-store.sh"
+# skz_plain_create: the choice of encryption (--no-encryption) of a
+# create with --endpoint, where the build offers it (M4.5f10).
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
 
 need() { for t in "$@"; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 64; }; done; }
 if [ "${1:-}" != summarize ]; then
@@ -2371,6 +2375,9 @@ skz_create() { # size
     if [ "$SKZ_UPLOAD" = 1 ]; then
         SKZ_VOLUME_NAME="tb-$(date +%s%N)"
         args+=(--endpoint "$TB_S3_ENDPOINT" --bucket "$TB_S3_BUCKET" --volume "$SKZ_VOLUME_NAME")
+        # Plain, unless the entry's create arguments give a choice.
+        skz_plain_create "$SKYZFSD" "${args[@]}"
+        args+=("${SKZ_PLAIN_CREATE[@]}")
     fi
     lim "$secs" "$SKYZFSD" create --dir "$SKZ_DIR" --size "$1" "${args[@]}" > "$WORK/skyzfsd-create.out" 2> "$WORK/skyzfsd-create.err" || rc=$?
     cat "$WORK/skyzfsd-create.out" "$WORK/skyzfsd-create.err" >&2

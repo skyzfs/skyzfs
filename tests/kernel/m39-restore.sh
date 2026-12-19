@@ -61,6 +61,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 # shellcheck source=/dev/null
 . "$REPO/tests/lib/lim.sh"
+# skz_plain_create: the choice of encryption (--no-encryption) of a
+# create with --endpoint, where the build offers it (M4.5f10).
+# shellcheck source=/dev/null
+. "$REPO/tests/lib/skz-plain.sh"
 MINIO_SH=$REPO/tests/bench/minio.sh
 PILOT_PY=$HERE/m39_pilot.py
 
@@ -334,8 +338,9 @@ seed() {
     local p=$1 gb=$2 d=$OUT/seed-$1 vol=$WORK/$1-vol pool st="" i loop
     pool=$(pool_of "$p")
     mkdir -p "$d"
+    skz_plain_create "$SKYZFSD"
     lim 120 "$SKYZFSD" create --dir "$vol" --size $((gb << 30)) --run-dir "$RUN" \
-        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume "$p-src" > "$d/create.out" 2>&1 \
+        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume "$p-src" "${SKZ_PLAIN_CREATE[@]}" > "$d/create.out" 2>&1 \
         || { phase_fail "seed-$p" "skyzfsd create: $(tail -n 2 "$d/create.out")"; return 1; }
     printf 'scale\t%s\nsize_bytes\t%s\nserve_ms\t%s\n' "$SCALE" $((gb << 30)) "$(now_ms)" >> "$d/leg.tsv"
     serve_up "$p-src" "$vol" --lease-ttl-s 300 \
