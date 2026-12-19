@@ -60,6 +60,7 @@
 //! on Ubuntu 24.04 the reopen hung in 2 of 4 runs, and the report came
 //! about 10.6 s after the note, its limit and a look).
 
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -146,6 +147,22 @@ pub trait Host {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output>;
+    /// As [`Host::run`], for a child that takes the volume's key
+    /// ([`crate::keys`]): `stdin` the passphrase piped to it, or nothing,
+    /// and `withheld`, an environment source's variable, removed from its
+    /// environment. The default, for the tests' hosts that start no
+    /// process, is [`Host::run`].
+    fn run_keyed(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        withheld: Option<&OsStr>,
+        limit: Duration,
+    ) -> io::Result<Output> {
+        let _ = withheld;
+        self.run(program, args, stdin, limit)
+    }
     /// As [`Host::run`], for a command of the step on a lost volume: its
     /// children left running are counted apart from those of
     /// [`Host::run`] ([module docs](self)).
@@ -215,7 +232,8 @@ impl Host for System {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output> {
-        run_counted(&STUCK_NOW, program, args, stdin, limit, &mut || false).and_then(ran_to_its_end)
+        run_counted(&STUCK_NOW, program, args, stdin, None, limit, &mut || false)
+            .and_then(ran_to_its_end)
     }
 
     fn run_step(
@@ -225,8 +243,16 @@ impl Host for System {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output> {
-        run_counted(&STEP_STUCK_NOW, program, args, stdin, limit, &mut || false)
-            .and_then(ran_to_its_end)
+        run_counted(
+            &STEP_STUCK_NOW,
+            program,
+            args,
+            stdin,
+            None,
+            limit,
+            &mut || false,
+        )
+        .and_then(ran_to_its_end)
     }
 
     fn run_step_until(
@@ -237,9 +263,15 @@ impl Host for System {
         limit: Duration,
         stop: &mut dyn FnMut(&mut Self) -> bool,
     ) -> io::Result<Option<Output>> {
-        run_counted(&STEP_STUCK_NOW, program, args, stdin, limit, &mut || {
-            stop(self)
-        })
+        run_counted(
+            &STEP_STUCK_NOW,
+            program,
+            args,
+            stdin,
+            None,
+            limit,
+            &mut || stop(self),
+        )
     }
 
     fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
@@ -269,12 +301,14 @@ fn ran_to_its_end(output: Option<Output>) -> io::Result<Output> {
 /// given up where `stop` says so, asked as soon as the child has begun
 /// and then every [`STOP_EVERY`] while it runs: `Ok(None)` once
 /// [`STOP_GRACE`] more has passed with the child still running, the
-/// child left running as at the limit.
+/// child left running as at the limit. `withheld`, where given, is
+/// removed from the child's environment ([`Host::run_keyed`]).
 fn run_counted(
     stuck: &'static AtomicUsize,
     program: &str,
     args: &[&str],
     stdin: &[u8],
+    withheld: Option<&OsStr>,
     limit: Duration,
     stop: &mut dyn FnMut() -> bool,
 ) -> io::Result<Option<Output>> {
@@ -291,7 +325,9 @@ fn run_counted(
             format!("{STUCK}: {held}, the most there may be"),
         ));
     }
-    let mut child = Command::new(program)
+    let _ = withheld;
+    let mut command = Command::new(program);
+    let mut child = command
         .args(args)
         .env("LC_ALL", "C")
         .process_group(0)
@@ -307,6 +343,8 @@ fn run_counted(
     // one while the other is read does not stall, and so that a child
     // that never ends holds only its threads.
     if let Some(mut input) = child.stdin.take() {
+        // The copy the thread writes is cleared when it is dropped: it
+        // may be a passphrase (the daemon plan's §1.9).
         let bytes = stdin.to_vec();
         thread::spawn(move || {
             // A child that exits before reading all of it closes the

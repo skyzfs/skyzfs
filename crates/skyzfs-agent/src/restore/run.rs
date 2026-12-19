@@ -80,6 +80,16 @@ pub enum Error {
     /// daemon holds a write, or its status cannot be read, so the
     /// command was not run (M3.8, step 6): why, in words for a person.
     Barred(String),
+    /// A child that opens the clone or its source (`skyzfsd clone`,
+    /// `serve` or `delete --clone`) ended with `skyzfsd`'s 19: the
+    /// passphrase does not open the volume, or its header is damaged (the
+    /// daemon plan's §1.2, M4.5f9). Its words, with the child's.
+    DoesNotOpen(String),
+    /// A child ended with `skyzfsd`'s 20: the volume's refs refused by its
+    /// `refs.mark`, a replayed or forked head, until `skyzfsd
+    /// accept-refs` clears it (M4.5f4, M4.5f7). Its words, with the
+    /// child's.
+    RefsRefused(String),
 }
 
 impl std::fmt::Display for Error {
@@ -88,6 +98,7 @@ impl std::fmt::Display for Error {
             Error::Refused(why) => write!(f, "refused: {why}"),
             Error::Failed(why) => write!(f, "error: {why}"),
             Error::Barred(why) => write!(f, "{why}"),
+            Error::DoesNotOpen(why) | Error::RefsRefused(why) => write!(f, "error: {why}"),
         }
     }
 }

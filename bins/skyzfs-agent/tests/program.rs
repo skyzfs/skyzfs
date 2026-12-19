@@ -678,3 +678,211 @@ fn run_whose_metrics_port_is_taken_exits_1() {
     );
     assert_eq!(text(&out.stdout), "", "no round");
 }
+
+/// The agent run with `args`, `path` first on its `PATH`, `env` set and
+/// `stdin` on its standard input.
+fn agent_fed(args: &[&str], path: &Path, env: &[(&str, &str)], stdin: &[u8]) -> Output {
+    use std::io::Write as _;
+    let mut command = Command::new(AGENT);
+    command.args(args);
+    let old = std::env::var("PATH").unwrap_or_default();
+    command.env("PATH", format!("{}:{old}", path.display()));
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("the agent runs");
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(stdin).expect("stdin");
+    }
+    child.wait_with_output().expect("the agent ends")
+}
+
+/// A stand-in `skyzfsd` in `bin` that records each call's arguments,
+/// environment and standard input under `skyzfsd.d/VERB.*`, prints the
+/// daemon's sentence of a passphrase that does not open and exits with
+/// the status in `skyzfsd.status`.
+fn recording_skyzfsd(bin: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = bin.join("skyzfsd");
+    fs::write(
+        &path,
+        "#!/bin/sh\n\
+         d=\"$0.d\"; mkdir -p \"$d\"\n\
+         printf '%s\\n' \"$@\" > \"$d/$1.argv\"\n\
+         env > \"$d/$1.env\"\n\
+         cat > \"$d/$1.stdin\"\n\
+         echo 'skyzfsd: the passphrase does not open this volume, or its header is damaged' >&2\n\
+         exit $(cat \"$0.status\")\n",
+    )
+    .expect("script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.display().to_string()
+}
+
+/// D-T10 through the binary (M4.5f9): `rebase` with `--passphrase-stdin`
+/// and with `--passphrase-env` gives `skyzfsd rebase` the passphrase on
+/// its standard input only, the variable removed from its environment;
+/// `skyzfsd`'s 19 is the agent's 19 (not 16), its 12 still 16, its 20 the
+/// agent's 20; an empty passphrase is exit 2 with no `skyzfsd` run.
+#[test]
+fn rebase_pipes_the_passphrase_through_the_binary() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let top = tempfile::tempdir().expect("tmp");
+    let (volume, run, dir) = dirs(top.path());
+    let bin = top.path().join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let skyzfsd = recording_skyzfsd(&bin);
+    let zpool = bin.join("zpool");
+    fs::write(
+        &zpool,
+        "#!/bin/sh\n[ \"$*\" = 'list -H -p -o name,guid' ] || exit 1\n",
+    )
+    .expect("zpool");
+    fs::set_permissions(&zpool, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let d = bin.join("skyzfsd.d");
+    let common = [
+        "rebase",
+        "--volume",
+        &volume,
+        "--run",
+        &run,
+        "--device",
+        "/dev/ublkb7",
+        "--pool",
+        "tank",
+        "--dir",
+        &dir,
+        "--discard-local",
+        "--skyzfsd",
+        &skyzfsd,
+        "--slot",
+        "5",
+    ];
+    let secret = "binary d-t10 passphrase";
+    for (status, code) in [(19, 19), (12, 16), (20, 20), (0, 0)] {
+        fs::write(bin.join("skyzfsd.status"), format!("{status}\n")).expect("status");
+        for (source, env) in [
+            ("--passphrase-stdin", vec![]),
+            ("--passphrase-env", vec![("SKYZFS_BIN_PW", secret)]),
+        ] {
+            let mut args = common.to_vec();
+            args.push(source);
+            if !env.is_empty() {
+                args.push("SKYZFS_BIN_PW");
+            }
+            let _ = fs::remove_dir_all(&d);
+            let stdin = format!("{secret}\n");
+            let out = agent_fed(&args, &bin, &env, stdin.as_bytes());
+            let stderr = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{source} {status}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "skyzfsd rebase exited with status {status} (agent exit {code})"
+                )),
+                "{stderr}"
+            );
+            let argv = fs::read_to_string(d.join("rebase.argv")).expect("argv");
+            let env_seen = fs::read_to_string(d.join("rebase.env")).expect("env");
+            assert!(
+                argv.ends_with("--pool-exported=agent\n--passphrase-stdin\n--slot\n5\n"),
+                "{argv}"
+            );
+            assert!(
+                !argv.contains(secret) && !env_seen.contains(secret),
+                "{env_seen}"
+            );
+            assert!(!env_seen.contains("SKYZFS_BIN_PW="), "{env_seen}");
+            assert_eq!(
+                fs::read(d.join("rebase.stdin")).expect("stdin"),
+                secret.as_bytes()
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&d);
+    let mut args = common.to_vec();
+    args.push("--passphrase-stdin");
+    let out = agent_fed(&args, &bin, &[], b"\n");
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("the passphrase is empty"), "{stderr}");
+    assert!(!d.exists(), "skyzfsd was run");
+}
+
+/// D-T10's exit mapping through the binary (M4.5f9): a browse whose
+/// `skyzfsd clone` ends with 19 ends with 19 and is undone; the clone
+/// was given `--passphrase-stdin` and the passphrase on its standard
+/// input, and the environment source's variable was not in its
+/// environment.
+#[test]
+fn a_browse_whose_clone_does_not_open_exits_19_through_the_binary() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let top = tempfile::tempdir().expect("tmp");
+    let bin = top.path().join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let skyzfsd = recording_skyzfsd(&bin);
+    fs::write(bin.join("skyzfsd.status"), "19\n").expect("status");
+    let zpool = bin.join("zpool");
+    fs::write(
+        &zpool,
+        "#!/bin/sh\n[ \"$*\" = 'list -H -p -o name,guid' ] || exit 1\n",
+    )
+    .expect("zpool");
+    fs::set_permissions(&zpool, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let private = top.path().join("private");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .expect("private");
+    let (work, alt) = (top.path().join("work"), private.join("alt"));
+    let (work, alt) = (work.display().to_string(), alt.display().to_string());
+    let secret = "browse d-t10 passphrase";
+    let args = [
+        "browse",
+        "--endpoint",
+        "http://127.0.0.1:9",
+        "--bucket",
+        "b",
+        "--source",
+        "pg",
+        "--snapshot",
+        "t",
+        "--clone",
+        "c",
+        "--pool",
+        "back",
+        "--altroot",
+        &alt,
+        "--work",
+        &work,
+        "--launcher",
+        "/nonexistent/launch",
+        "--reguid",
+        "/nonexistent/reguid",
+        "--skyzfsd",
+        &skyzfsd,
+        "--passphrase-env",
+        "SKYZFS_BIN_BROWSE_PW",
+    ];
+    let out = agent_fed(&args, &bin, &[("SKYZFS_BIN_BROWSE_PW", secret)], b"");
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(19), "{stderr}");
+    assert!(
+        stderr.contains("the passphrase does not open this volume"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("made is undone"), "{stderr}");
+    let d = bin.join("skyzfsd.d");
+    let argv = fs::read_to_string(d.join("clone.argv")).expect("argv");
+    let env_seen = fs::read_to_string(d.join("clone.env")).expect("env");
+    assert!(argv.ends_with("--passphrase-stdin\n"), "{argv}");
+    assert!(!argv.contains(secret) && !env_seen.contains(secret));
+    assert!(!env_seen.contains("SKYZFS_BIN_BROWSE_PW="), "{env_seen}");
+    assert_eq!(
+        fs::read(d.join("clone.stdin")).expect("stdin"),
+        secret.as_bytes()
+    );
+}

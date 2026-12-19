@@ -24,10 +24,15 @@
 //! skyzfs-agent browse  ...
 //! skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
 //!                      (--discard-local | --keep-local) [--onto HEAD --yes]
-//!                      [--skyzfsd PATH]
+//!                      [--skyzfsd PATH] [KEY]
 //! skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-//!                      --keep-local --abort --yes [--skyzfsd PATH]
+//!                      --keep-local --abort --yes [--skyzfsd PATH] [KEY]
 //! ```
+//!
+//! `KEY`, on `restore`, `browse` and `rebase` (M4.5f9), is an encrypted
+//! volume's passphrase source, `--slot` and the KDF lock's options, or
+//! `--plain`: handed to each `skyzfsd` the command runs, never in an
+//! argument or an environment ([`crate::keys`]).
 //!
 //! `restore` and `browse` (M3.5) are [`crate::restore`]'s: their options,
 //! output, exit codes and test hooks are documented there. `rebase`
@@ -468,6 +473,7 @@ use crate::engine::{
 };
 pub use crate::hold::Reports;
 use crate::hold::{self, Shown};
+use crate::keys::Keys;
 use crate::plan::Report;
 use crate::record::{Keep, Left, Loaded, OpenError, Person, Phase, Retire, SaveError, Store, Why};
 use crate::zfs::{Barred, Zfs};
@@ -504,7 +510,10 @@ pub mod exit {
     /// `skyzfsd rebase` (its 2: a dry run, an `--onto` that is not head,
     /// an unreadable row, a volume that is not `cache`, a rebase begun
     /// onto another head or of the other kind, an abort with no keep
-    /// begun or past the giving up of its held cuts; [`super::rebase`]).
+    /// begun or past the giving up of its held cuts; [`super::rebase`]);
+    /// `restore`, `browse` and `rebase`: a passphrase source refused
+    /// (M4.5f9, [`crate::keys`]: not set, too long or empty), before
+    /// anything else is done.
     pub const USAGE: i32 = 2;
     /// Given up.
     pub const ABANDONED: i32 = 3;
@@ -570,6 +579,21 @@ pub mod exit {
     /// record is kept: make space and run it again, or abort it
     /// ([`super::rebase`]).
     pub const NO_SPACE: i32 = 18;
+    /// `restore`, `browse`, `rebase` (M4.5f9): `skyzfsd`'s 19, passed
+    /// through with the same meaning: the passphrase does not open the
+    /// volume (the clone, its source, or the volume rebased), or its
+    /// header is damaged (the daemon plan's §1.2, Q7). Of `rebase`, not
+    /// 16 ([`NO_STOP`], nothing to rebase) nor 12 ([`MOVED`]); of a
+    /// restore or a browse, what it made is undone as after any error.
+    pub const DOES_NOT_OPEN: i32 = 19;
+    /// `restore`, `browse`, `rebase` (M4.5f9): `skyzfsd`'s 20, passed
+    /// through with the same meaning: the volume's refs are refused by
+    /// its `refs.mark` (a replayed or forked head, or a refusal recorded
+    /// already), and stay refused until `skyzfsd accept-refs` clears it
+    /// (M4.5f4, M4.5f7). Nothing was done by `skyzfsd`. Not [`USAGE`]: a
+    /// replay must not read as a command line refused. The next code free
+    /// after [`DOES_NOT_OPEN`], and `skyzfsd`'s own.
+    pub const REFS_REFUSED: i32 = 20;
 }
 
 /// What the program is asked to do.
@@ -742,13 +766,16 @@ usage:
   skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
                        --pool POOL --altroot ALT --work WORK --log LOG
                        --launcher PATH --reguid PATH [--reguid-ids UID:GID]
-                       [--skyzfsd PATH] [--run-dir RUN] [--hydrate[=MIB]]
+                       [--skyzfsd PATH] [--run-dir RUN] [--hydrate[=MIB]] [KEY]
   skyzfs-agent browse  as restore, without --log and --hydrate
   skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
                        (--discard-local | --keep-local) [--onto HEAD --yes]
-                       [--skyzfsd PATH]
+                       [--skyzfsd PATH] [KEY]
   skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-                       --keep-local --abort --yes [--skyzfsd PATH]
+                       --keep-local --abort --yes [--skyzfsd PATH] [KEY]
+  KEY: (--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+        | --recovery-key-file PATH) [--slot N] [--kdf-lock-dir DIR]
+       [--kdf-lock-wait-s N], or --plain
 where:
   VOL  the volume's directory, as skyzfsd create made it
   RUN  the run directory of skyzfsd serve (its --run-dir, /run/skyzfsd by
@@ -798,6 +825,20 @@ where:
        second at most (1 to 4096; skyzfsd's 32 bare), and promotes the
        volume to complete once it holds every block: the restore still
        starts on the cache volume, and the agent promotes nothing
+  KEY (restore, browse, rebase): an encrypted volume's passphrase, for
+       the skyzfsd it runs (clone, serve and delete --clone of a restore
+       or a browse and of its undo; rebase), which open the volume; the
+       agent opens nothing itself. One source: --passphrase-file PATH and
+       --recovery-key-file PATH are passed by path, unread; the passphrase
+       of --passphrase-stdin, or of the variable NAME of
+       --passphrase-env, is read once (4096 bytes at most, one trailing
+       newline stripped, an empty one refused) and given to each such
+       skyzfsd on its standard input (--passphrase-stdin), never in an
+       argument, and NAME is removed from its environment. --slot N (0 to
+       7) tries one slot; --kdf-lock-dir DIR and --kdf-lock-wait-s N (1 to
+       3600) are the node's KDF lock; each passed as given, and only with
+       a source. --plain, or none of these, gives skyzfsd no key: a plain
+       volume (a clone's encryption is its source's)
   rebase: the way out of a cache volume's stop for want of a descent
        (status no_descent), offline: stop run (it holds DIR) and give up
        each publish under way first, while the volume still serves and
@@ -858,18 +899,24 @@ exit: 0 published, 1 error, 2 usage, 3 abandoned, 4 stopped for a person,
       zpool: 0 run, 1 error, 2 usage, 13 refused: the volume's daemon
       holds a write, or its status cannot be read (ask again once the
       hold has ended);
-      restore, browse: 0 done, 1 error, 5 refused, 13 barred: the clone's
-      daemon holds a write, or its status cannot be read, so the
-      restore's zpool add was not run (what it made is undone);
+      restore, browse: 0 done, 1 error, 2 usage or a passphrase source
+      refused, 5 refused, 13 barred: the clone's daemon holds a write,
+      or its status cannot be read, so the restore's zpool add was not
+      run (what it made is undone), 19 the passphrase does not open the
+      clone or its source, 20 refs refused by a refs.mark (skyzfsd's 19
+      and 20; what it made is undone);
       rebase: 0 done, 1 error or a publish under way, 2 usage, a dry
       run, or refused by skyzfsd rebase, 6 record corrupt or another
       volume's, 8 as above, 14 the pool imported, or not read,
       15 skyzfsd rebase refused as held (its 5: a daemon or a device of
       the volume), 16 nothing to rebase (its 12), 17 a keep's old base
       cannot be read (its 17), 18 not enough free space for a keep (its
-      18); skyzfsd rebase's status is printed, and nothing was done on
-      2, 6, 8, 14, 15, 16, nor on 17 and 18 before a keep began (once
-      it has, its record is kept: run it again, or abort)";
+      18), 19 the passphrase does not open the volume (its 19), 20 refs
+      refused by refs.mark: a replayed head, see skyzfsd accept-refs
+      (its 20); skyzfsd rebase's status is printed, and nothing was
+      done on 2, 6, 8, 14, 15, 16, 19, 20, nor on 17 and 18 before a
+      keep began (once it has, its record is kept: run it again, or
+      abort)";
 
 /// Parse the arguments after the program's name. `hooks` says whether
 /// the build takes the test hooks.
@@ -984,7 +1031,7 @@ pub fn parse(args: &[String], hooks: bool) -> Result<Command, Usage> {
 }
 
 /// The options that take no value.
-const FLAGS: [&str; 14] = [
+const FLAGS: [&str; 16] = [
     "give-up",
     "retry",
     "mount-early",
@@ -999,6 +1046,8 @@ const FLAGS: [&str; 14] = [
     "pool-exported",
     "hydrate",
     "metrics-socket",
+    "passphrase-stdin",
+    "plain",
 ];
 
 /// The options not yet taken.
@@ -1213,7 +1262,25 @@ impl Options {
             kill_at,
             keep_on_failure,
             undo_done,
+            keys: self.keys()?,
         })
+    }
+
+    /// The encryption's options of `restore`, `browse` and `rebase`
+    /// ([`crate::keys`], M4.5f9).
+    fn keys(&mut self) -> Result<Keys, Usage> {
+        let mut given = Vec::new();
+        for key in crate::keys::OPTIONS {
+            if let Some(value) = self.take(key) {
+                if matches!(key, "passphrase-stdin" | "plain") && value.is_some() {
+                    return Err(Usage(format!("--{key} takes no value")));
+                }
+                given.push((key, value));
+            }
+        }
+        let given: Vec<(&str, Option<&str>)> =
+            given.iter().map(|(k, v)| (*k, v.as_deref())).collect();
+        Keys::parse(&given).map_err(Usage)
     }
 
     /// `--keep` and `--abandoned-keep-s`.
@@ -1334,6 +1401,7 @@ impl Options {
             skyzfsd: self
                 .optional("skyzfsd")?
                 .unwrap_or_else(|| "skyzfsd".into()),
+            keys: self.keys()?,
         })
     }
 

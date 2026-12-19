@@ -100,7 +100,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -111,6 +111,7 @@ use super::plan::{self, Dataset, Snap};
 use super::run::{Areas, Clone, Error, Ops, Resolved};
 use super::undo::{self, Found, Record, State, Undo};
 use crate::host::{Host, Node, Output};
+use crate::keys::Keyed;
 use crate::manifest::Manifest;
 use crate::zfs::cli::{holds_batches, match_values, parse_pairs, VALUE_MOST};
 
@@ -253,6 +254,9 @@ pub struct System<H: Host> {
     kill: Option<(String, Die)>,
     /// The mount table read (`/proc/self/mounts`; another in the tests).
     mount_table: PathBuf,
+    /// What each `skyzfsd` that opens the clone or its source is handed
+    /// ([`crate::keys`]): plain unless [`System::with_keys`].
+    keyed: Keyed,
 }
 
 /// What the test hook `--kill-at` calls at its point with the line to
@@ -279,7 +283,17 @@ impl<H: Host> System<H> {
             record: None,
             kill: None,
             mount_table: PathBuf::from("/proc/self/mounts"),
+            keyed: Keyed::plain(),
         }
+    }
+
+    /// Each `skyzfsd clone`, `serve` and `delete --clone` handed `keyed`
+    /// ([`crate::keys`]: its words after the command's own, the passphrase
+    /// piped where the source is standard input or the environment, the
+    /// environment source's variable removed).
+    pub fn with_keys(mut self, keyed: Keyed) -> Self {
+        self.keyed = keyed;
+        self
     }
 
     /// The mounts read from `path` and not `/proc/self/mounts`.
@@ -334,6 +348,18 @@ impl<H: Host> System<H> {
     /// The pid of the serve this restore started, if it did.
     pub fn serve_pid(&self) -> Option<u32> {
         self.serve.as_ref().map(Child::id)
+    }
+
+    /// `skyzfsd args`, the key's words after `args` ([`System::with_keys`]),
+    /// the passphrase on its standard input where there is one to pipe,
+    /// and the environment source's variable removed.
+    fn run_keyed(&mut self, args: &[&str], limit: Duration) -> Result<Output, Error> {
+        let program = self.setup.skyzfsd.clone();
+        let words: Vec<&str> = args.to_vec();
+        // Not built (M4.5f9): the key's words, its pipe and its variable.
+        self.host
+            .run(&program, &words, &[], limit)
+            .map_err(|e| Error::Failed(format!("{program} {}: {e}", args.join(" "))))
     }
 
     fn run(&mut self, program: &str, args: &[&str], limit: Duration) -> Result<Output, Error> {
@@ -395,6 +421,17 @@ fn said(program: &str, args: &[&str], out: &Output) -> String {
         .code
         .map_or_else(|| "a signal".to_string(), |c| format!("status {c}"));
     format!("{program} {}: {status}: {tail}", args.join(" "))
+}
+
+/// The error of a `skyzfsd` child that ended with `code`, `why` in
+/// words: its 19, the passphrase does not open the volume
+/// ([`Error::DoesNotOpen`]); its 20, refs refused by `refs.mark`
+/// ([`Error::RefsRefused`]); any other, a failure (the daemon plan's
+/// §1.2, M4.5f9).
+pub fn child_failed(code: Option<i32>, why: String) -> Error {
+    // Not built (M4.5f9).
+    let _ = code;
+    Error::Failed(why)
 }
 
 /// The group named on `skyzfsd clone`'s line (`cloned ...: ..., the
@@ -1296,13 +1333,14 @@ impl<H: Host> Ops for System<H> {
             "--run-dir",
             &run_dir,
         ];
-        let out = self.run(&s.skyzfsd, &args, self.limits.clone)?;
+        let out = self.run_keyed(&args, self.limits.clone)?;
         // skyzfsd's 1 is any error not named by another status, an
         // object storage or I/O error as well as a refusal: it is not
         // read as a refusal of the restore's premises (review of #230,
-        // D8). Its words go with the failure.
+        // D8). Its words go with the failure; its 19 and 20 are the
+        // key's and the mark's ([`child_failed`]).
         if out.code != Some(0) {
-            return Err(Error::Failed(said(&s.skyzfsd, &args[..2], &out)));
+            return Err(child_failed(out.code, said(&s.skyzfsd, &args[..2], &out)));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -1338,14 +1376,27 @@ impl<H: Host> Ops for System<H> {
             fs::File::create(p).map_err(|e| Error::Failed(format!("{}: {e}", p.display())))
         };
         let (stdout, stderr) = (file(&out_path)?, file(&err_path)?);
-        let child = Command::new(&s.skyzfsd)
+        let mut command = Command::new(&s.skyzfsd);
+        // Not built (M4.5f9): the key's words, its pipe and its variable.
+        let piped: &[u8] = &[];
+        let mut child = command
             .args(serve_args(&s))
-            .stdin(Stdio::null())
+            .stdin(if piped.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(stdout)
             .stderr(stderr)
             .process_group(0)
             .spawn()
             .map_err(|e| Error::Failed(format!("{} serve: {e}", s.skyzfsd)))?;
+        // The passphrase, at most 4097 bytes, fits the pipe's buffer: the
+        // write does not wait for the serve to read it, and the pipe is
+        // closed after it. A serve that ended first is seen below.
+        if let Some(mut input) = child.stdin.take() {
+            let _ = input.write_all(piped);
+        }
         let pid = child.id();
         self.serve = Some(child);
         fs::write(s.work.join("serve.pid"), format!("{pid}\n"))
@@ -1357,16 +1408,20 @@ impl<H: Host> Ops for System<H> {
                 break d.to_string();
             }
             let ended = match self.serve.as_mut().map(Child::try_wait) {
-                Some(Ok(Some(status))) => Some(status.to_string()),
-                Some(Err(e)) => Some(e.to_string()),
+                Some(Ok(Some(status))) => Some((status.to_string(), status.code())),
+                Some(Err(e)) => Some((e.to_string(), None)),
                 _ => None,
             };
-            if let Some(how) = ended {
+            if let Some((how, code)) = ended {
                 let err = fs::read_to_string(&err_path).unwrap_or_default();
-                return Err(Error::Failed(format!(
-                    "skyzfsd serve of the clone ended ({how}) before its device was ready: {}",
-                    err.trim()
-                )));
+                return Err(child_failed(
+                    code,
+                    format!(
+                        "skyzfsd serve of the clone ended ({how}) before its device was ready: \
+                         {}",
+                        err.trim()
+                    ),
+                ));
             }
             if start.elapsed() > self.limits.serve {
                 return Err(Error::Failed(format!(
@@ -2048,6 +2103,8 @@ impl<H: Host> Undo for System<H> {
 
     fn delete_clone(&mut self, record: &Record) -> Result<bool, Error> {
         let skyzfsd = self.setup.skyzfsd.clone();
+        // The clone and its source opened with the key of this run: the
+        // record names no secret (the daemon plan's §1.9).
         let args = [
             "delete",
             "--clone",
@@ -2062,7 +2119,7 @@ impl<H: Host> Undo for System<H> {
         ];
         let start = Instant::now();
         loop {
-            let out = self.run(&skyzfsd, &args, self.limits.clone)?;
+            let out = self.run_keyed(&args, self.limits.clone)?;
             match out.code {
                 Some(0) => {
                     let text = String::from_utf8_lossy(&out.stdout);
@@ -2071,7 +2128,7 @@ impl<H: Host> Undo for System<H> {
                 Some(5) if start.elapsed() < self.limits.delete_in_use => {
                     std::thread::sleep(self.limits.delete_wait);
                 }
-                _ => return Err(Error::Failed(said(&skyzfsd, &args[..2], &out))),
+                code => return Err(child_failed(code, said(&skyzfsd, &args[..2], &out))),
             }
         }
     }

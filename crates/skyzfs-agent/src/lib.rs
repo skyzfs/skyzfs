@@ -17,7 +17,10 @@
 //! program `skyzfs-agent` (`bins/skyzfs-agent`) is a thin shell over
 //! [`program`]: its command line, output and exit codes. It has no async
 //! runtime and links nothing of the daemon. `run`'s metrics endpoint
-//! exposes the rounds' figures ([`metrics`], M4.1 part B).
+//! exposes the rounds' figures ([`metrics`], M4.1 part B). `restore`,
+//! `browse` and `rebase` take a volume's passphrase source and hand it
+//! to the `skyzfsd` they run, never in an argument or an environment
+//! ([`keys`], M4.5f9).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -27,6 +30,7 @@ pub mod engine;
 pub mod fs;
 pub mod hold;
 pub mod host;
+pub mod keys;
 pub mod manifest;
 pub mod metrics;
 pub mod names;

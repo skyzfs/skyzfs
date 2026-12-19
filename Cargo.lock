@@ -4243,6 +4243,8 @@ dependencies = [
  "serde",
  "serde_json",
  "skyzfs-control",
+ "skyzfs-crypt",
+ "skyzfs-keys",
  "skyzfs-nvlist",
  "skyzfs-uberblock",
  "skyzfs-ublk",

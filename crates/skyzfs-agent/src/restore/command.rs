@@ -43,6 +43,7 @@ use super::run::{self, Error, Options};
 use super::system::{work_refusal, Die, Limits, Pause, Setup, System};
 use super::undo::{self, After, Record};
 use crate::host::Host;
+use crate::keys::Keys;
 use crate::program::exit;
 
 /// `skyzfsd serve`'s run directory where `--run-dir` is not given.
@@ -97,6 +98,10 @@ pub struct Restore {
     /// mount step, found at the start, is undone and not refused
     /// ([`undo::before`]).
     pub undo_done: bool,
+    /// The passphrase's source, `--slot` and the KDF lock's options,
+    /// handed to each `skyzfsd` that opens the clone or its source
+    /// ([`crate::keys`], M4.5f9), or `--plain`.
+    pub keys: Keys,
 }
 
 /// The points of the test hook `--kill-at`: each record written
@@ -193,7 +198,10 @@ pub fn log_refusal(log: &Path) -> Option<String> {
 
 /// Run `restore` (`restore` true) or `browse` with `r` on `host`; the
 /// output lines to `out`, the rest to `err`. The exit code: 0 done, 1
-/// an error, 5 refused, 13 barred during a hold. `die` is the test hook `--kill-at`'s kill.
+/// an error, 2 a passphrase source refused (before anything else), 5
+/// refused, 13 barred during a hold, 19 the passphrase does not open the
+/// clone or its source, 20 refs refused by a `refs.mark` ([`exit_of`]).
+/// `die` is the test hook `--kill-at`'s kill.
 pub fn execute<H: Host>(
     restore: bool,
     r: &Restore,
@@ -215,9 +223,18 @@ pub fn execute<H: Host>(
     let ended = |err: &mut dyn Write, e: Error| match e {
         Error::Refused(why) => refused(err, why),
         Error::Failed(why) => failed(err, why),
-        Error::Barred(why) => {
-            let _ = writeln!(err, "skyzfs-agent: {why}");
-            exit_of(&Error::Barred(why))
+        e @ (Error::Barred(_) | Error::DoesNotOpen(_) | Error::RefsRefused(_)) => {
+            let _ = writeln!(err, "skyzfs-agent: {e}");
+            exit_of(&e)
+        }
+    };
+    // A source on standard input or in the environment is read once,
+    // before anything is looked at or made (the daemon plan's §1.1).
+    let keyed = match r.keys.read() {
+        Ok(keyed) => keyed,
+        Err(e) => {
+            let _ = writeln!(err, "skyzfs-agent: {e}\nskyzfs-agent: nothing was made");
+            return exit::USAGE;
         }
     };
     let fresh = match fs::symlink_metadata(work) {
@@ -247,7 +264,8 @@ pub fn execute<H: Host>(
         r.pause.clone(),
         out,
     )
-    .with_record(template(restore, r));
+    .with_record(template(restore, r))
+    .with_keys(keyed);
     if let (Some(point), Some(die)) = (&r.kill_at, die) {
         system = system.with_kill(point.clone(), die);
     }
@@ -310,6 +328,7 @@ pub fn execute<H: Host>(
                 "{}",
                 restored_message(&o.snapshot, &o.pool, &pid, &vol, &run_dir, &alt)
             );
+            keyed_note(err, &r.keys);
             return exit::PUBLISHED;
         }
         Ok(()) => {
@@ -323,6 +342,7 @@ pub fn execute<H: Host>(
                 "{}",
                 browsed_message(&record, &pid, &alt, &r.setup.skyzfsd, work)
             );
+            keyed_note(err, &r.keys);
             return exit::PUBLISHED;
         }
         Err(e) => e,
@@ -350,6 +370,7 @@ pub fn execute<H: Host>(
         }
         After::Left(why) => {
             let _ = writeln!(err, "skyzfs-agent: what it made is left: {why}");
+            keyed_note(err, &r.keys);
             exit::ERROR
         }
     }
@@ -358,12 +379,32 @@ pub fn execute<H: Host>(
 /// The exit code of a restore or browse that ended with `e`: 5 refused,
 /// 1 an error, 13 barred during a hold (M3.8, step 6: restore's `zpool
 /// add` of its log device while the clone's daemon holds a write), as
-/// `skyzfs-agent zpool`'s bar ends.
-fn exit_of(e: &Error) -> i32 {
+/// `skyzfs-agent zpool`'s bar ends; `skyzfsd`'s 19 and 20, of a child
+/// that opens the clone or its source, passed through with their
+/// meanings (M4.5f9): 19 the passphrase does not open it
+/// ([`exit::DOES_NOT_OPEN`]), 20 refs refused by a `refs.mark`
+/// ([`exit::REFS_REFUSED`]).
+pub fn exit_of(e: &Error) -> i32 {
     match e {
         Error::Refused(_) => exit::PREMISE,
         Error::Failed(_) => exit::ERROR,
         Error::Barred(_) => exit::BARRED,
+        // Not built (M4.5f9).
+        Error::DoesNotOpen(_) | Error::RefsRefused(_) => exit::ERROR,
+    }
+}
+
+/// Where a source was given, the line that says the `skyzfsd` commands
+/// named for a person (a serve after a reboot, a delete by hand) take it
+/// too, in the words a child is given ([`Keys::child_words`]).
+fn keyed_note(err: &mut dyn Write, keys: &Keys) {
+    if keys.source.is_some() {
+        let _ = writeln!(
+            err,
+            "skyzfs-agent: the clone is encrypted: each skyzfsd command named above takes {} \
+             as well (with --passphrase-stdin, the passphrase on its standard input)",
+            keys.child_words().join(" ")
+        );
     }
 }
 
@@ -549,6 +590,7 @@ mod tests {
             kill_at: None,
             keep_on_failure: false,
             undo_done: false,
+            keys: Default::default(),
         }
     }
 
@@ -763,6 +805,106 @@ mod tests {
             assert!(!work.join(undo::RECORD).exists());
             assert!(work.join(undo::LOCK).exists());
         }
+    }
+
+    /// D-T10's exit mapping (the daemon plan's §1.2; M4.5f7's carried
+    /// item): a restore or a browse whose `skyzfsd clone` ends with 19
+    /// (the passphrase does not open the source) ends with 19, and one
+    /// whose clone ends with 20 (refs refused by `refs.mark`) with 20, not
+    /// 1; the child's words are said, and the undo runs as after any
+    /// error.
+    #[test]
+    fn a_child_that_does_not_open_ends_the_run_with_its_status() {
+        let said = "skyzfsd: the passphrase does not open this volume, or its header is damaged";
+        for restore in [true, false] {
+            for (status, code) in [(19, exit::DOES_NOT_OPEN), (20, exit::REFS_REFUSED)] {
+                let d = tempfile::tempdir().expect("dir");
+                let work = d.path().join("work");
+                // A restore's log: a regular file, every byte allocated.
+                let log = d.path().join("log");
+                fs::write(&log, vec![1u8; 1 << 16]).expect("log");
+                let mut r = restore_in(&work, restore.then(|| log.display().to_string()));
+                let private = d.path().join("private");
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&private)
+                    .expect("private");
+                r.options.altroot = private.join("alt");
+                r.keys = Keys {
+                    source: Some(crate::keys::KeySource::File("/k/pass".into())),
+                    ..Keys::default()
+                };
+                let list = "zpool list -H -p -o name,guid";
+                let clone = format!(
+                    "skyzfsd clone --dir {w}/vol --endpoint http://e --bucket b --volume c \
+                     --from pg --snapshot t --manifest-out {w}/manifest --run-dir /run/skyzfsd \
+                     --passphrase-file /k/pass",
+                    w = work.display()
+                );
+                let mut host = crate::host::fake::Fake::default();
+                host.ok(list, "tank\t17\n");
+                host.fails(&clone, status, said);
+                let (got, err, ran, out) = execute_out(restore, &r, host);
+                assert_eq!(got, code, "{restore} {status}: {err}");
+                assert!(err.contains(said), "{err}");
+                assert_eq!(ran, [list.to_string(), clone, list.to_string()], "{err}");
+                assert_eq!(
+                    out.last().map(String::as_str),
+                    Some("undo record"),
+                    "{out:?}"
+                );
+                assert!(err.contains("made is undone"), "{err}");
+                assert!(!work.join(undo::RECORD).exists());
+            }
+        }
+    }
+
+    /// The undo of a run cut off with its clone made runs `skyzfsd delete
+    /// --clone` in the next run's process, with that run's key (the
+    /// daemon plan's §1.9: the record names no secret); and a source that
+    /// the daemon's reader refuses is exit 2 before anything is looked at.
+    #[test]
+    fn the_undo_deletes_with_the_key_of_the_run_and_a_source_refused_makes_nothing() {
+        use crate::fs::Disk;
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("work");
+        let mut r = restore_in(&work, None);
+        r.keys = Keys {
+            source: Some(crate::keys::KeySource::Recovery("/k/recovery".into())),
+            slot: Some(1),
+            ..Keys::default()
+        };
+        fs::create_dir_all(work.join("vol")).expect("vol");
+        let rec = Record {
+            state: undo::State::Cloned,
+            guid: 4242,
+            ..template(true, &r)
+        };
+        undo::save(&Disk, &work, &rec).expect("save");
+        let list = "zpool list -H -p -o name,guid";
+        let delete = "skyzfsd delete --clone --endpoint http://e --bucket b --volume c --from pg \
+                      --recovery-key-file /k/recovery --slot 1";
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(list, "tank\t17\n");
+        host.ok(delete, "deleted the clone c, of pg: ...\n");
+        let (_, err, ran, out) = execute_out(false, &r, host);
+        assert_eq!(ran[..2], [list.to_string(), delete.to_string()], "{err}");
+        assert!(out.iter().any(|l| l == "undo clone deleted"), "{out:?}");
+
+        let name = "SKYZFS_AGENT_RESTORE_UNSET";
+        std::env::remove_var(name);
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("work");
+        let mut r = restore_in(&work, None);
+        r.keys = Keys {
+            source: Some(crate::keys::KeySource::Env(name.into())),
+            ..Keys::default()
+        };
+        let (code, err, ran) = execute_on(true, &r, Default::default());
+        assert_eq!(code, exit::USAGE, "{err}");
+        assert!(err.contains("is not set"), "{err}");
+        assert!(err.contains("nothing was made"), "{err}");
+        assert!(ran.is_empty() && !work.exists(), "{ran:?}");
     }
 
     /// The fake host, with the commands it ran kept outside it.

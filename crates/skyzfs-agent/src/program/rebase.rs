@@ -12,10 +12,17 @@
 //! ```text
 //! skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR
 //!                     (--discard-local | --keep-local) [--onto HEAD --yes]
-//!                     [--skyzfsd PATH]
+//!                     [--skyzfsd PATH] [KEY]
 //! skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-//!                     --keep-local --abort --yes [--skyzfsd PATH]
+//!                     --keep-local --abort --yes [--skyzfsd PATH] [KEY]
 //! ```
+//!
+//! `KEY` (M4.5f9) is an encrypted volume's passphrase source, `--slot`
+//! and the KDF lock's options, or `--plain` ([`crate::keys`]): a source
+//! on standard input or in the environment is read first, before any
+//! check (refused: exit 2, nothing done), and `skyzfsd rebase` is given
+//! the key's words after its own, the passphrase on its standard input
+//! and the source's variable removed from its environment.
 //!
 //! # What it checks, in this order
 //!
@@ -88,7 +95,11 @@
 //! [`exit::MOVED`], so they become 15 ([`exit::DAEMON_HELD`]) and 16
 //! ([`exit::NO_STOP`]); 0, 1 and 2 stay; 17 and 18, a keep's, stay with
 //! the same meaning ([`exit::OLD_BASE`]: the old base cannot be read;
-//! [`exit::NO_SPACE`]: not enough free space); any other status, a
+//! [`exit::NO_SPACE`]: not enough free space); so do 19 and 20
+//! (M4.5f9: [`exit::DOES_NOT_OPEN`], the passphrase does not open the
+//! volume, not 16 "nothing to rebase"; [`exit::REFS_REFUSED`], the
+//! volume's refs refused by its `refs.mark`, see `skyzfsd accept-refs`;
+//! nothing was done on either); any other status, a
 //! signal, a run past its limit or a program that cannot be run is 1. A
 //! dry run (no `--yes`) is `skyzfsd`'s 2, and so the agent's: what
 //! `skyzfsd` read and what a discard would lose (`held_copies_bytes`,
@@ -138,6 +149,7 @@ use skyzfs_control::hex;
 
 use super::exit;
 use crate::host::Host;
+use crate::keys::Keys;
 use crate::record::{Enrolled, Keep, Loaded, OpenError};
 use crate::zfs::{Imported, Zfs};
 
@@ -166,6 +178,9 @@ pub struct Rebase {
     pub yes: bool,
     /// `--skyzfsd`: the daemon's program.
     pub skyzfsd: String,
+    /// The passphrase's source, `--slot` and the KDF lock's options, or
+    /// `--plain` ([`crate::keys`], M4.5f9): handed to `skyzfsd rebase`.
+    pub keys: Keys,
 }
 
 /// The kind of rebase, as named on the command line and passed to
@@ -271,6 +286,15 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
 ) -> i32 {
     let mut say = |text: &str| {
         let _ = writeln!(err, "skyzfs-agent: rebase: {text}");
+    };
+    // A source on standard input or in the environment is read once,
+    // before anything else (the daemon plan's §1.1); refused, exit 2.
+    let keyed = match asked.keys.read() {
+        Ok(keyed) => keyed,
+        Err(e) => {
+            say(&format!("{e}. Nothing was done"));
+            return exit::USAGE;
+        }
     };
     let keep_kind = asked.kind == Kind::Keep;
     let keep = match open(&asked.dir) {
@@ -381,6 +405,8 @@ pub(crate) fn rebase_with<K: Keep, Z: Zfs, H: Host>(
     } else {
         limit_of(asked)
     };
+    // Not built (M4.5f9): the key's pipe and its variable.
+    let _ = &keyed;
     let output = match host.run(&asked.skyzfsd, &words, &[], limit) {
         Ok(output) => output,
         Err(e) => {
@@ -482,7 +508,8 @@ pub fn imported_here(
     found
 }
 
-/// The arguments of `skyzfsd` for `asked`.
+/// The arguments of `skyzfsd` for `asked`, the key's words last
+/// ([`Keys::child_words`]).
 pub fn skyzfsd_args(asked: &Rebase) -> Vec<String> {
     skyzfsd_args_with(asked, Mutants::default())
 }
@@ -504,7 +531,9 @@ fn skyzfsd_args_with(asked: &Rebase, mutants: Mutants) -> Vec<String> {
     ];
     if asked.abort {
         // As `skyzfsd`'s usage names the abort: it writes no record, so
-        // it is asked no statement, and it is onto nothing.
+        // it is asked no statement, and it is onto nothing. It reads no
+        // object storage and unlocks nothing, but takes the key's words
+        // as every rebase does (M4.5f7).
         args.push("--abort".into());
         args.push("--yes".into());
         return args;
