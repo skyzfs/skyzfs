@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,12 +48,28 @@ fn run<F: Future<Output = Result<(), String>>>(check: F) -> Result<(), String> {
         .block_on(check)
 }
 
+/// Which GET of the refs object a write is made inside of ([`Rig`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// A plain GET: the sweep's check reads its version so.
+    Plain,
+    /// A GET with its etag: a write's read of the version it is made on.
+    Versioned,
+}
+
+/// A write made inside a GET, and what it came to.
+type During = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
 /// The checks' object store: memory, whose GETs of keys holding a string
-/// can be made to fail with given words.
+/// can be made to fail with given words, and inside whose next GET of a
+/// key a write can be made once, after the bytes are read and before they
+/// are returned: a write that lands while that read is in flight.
 #[derive(Clone, Default)]
 struct Rig {
     inner: MemoryStore,
     fails: Arc<Mutex<Option<(String, String)>>>,
+    during: Arc<Mutex<Option<(String, Read, During)>>>,
+    landed: Arc<Mutex<Vec<Result<(), String>>>>,
 }
 
 impl Rig {
@@ -70,6 +87,34 @@ impl Rig {
             _ => Ok(()),
         }
     }
+
+    /// The write to be made inside the next `read` of `key`, once.
+    fn write_during(&self, key: String, read: Read, write: During) {
+        *self.during.lock().expect("the hook") = Some((key, read, write));
+    }
+
+    /// The write armed for this `read` of `key`, if one is, made now.
+    async fn made_during(&self, key: &str, read: Read) {
+        let write = {
+            let mut during = self.during.lock().expect("the hook");
+            match &*during {
+                Some((of, at, _)) if of == key && *at == read => during.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, _, write)) = write {
+            let out = write.await;
+            self.landed.lock().expect("the outcomes").push(out);
+        }
+    }
+
+    /// What the write made inside a read came to: `Err` where none was.
+    fn landed_during(&self, what: &str) -> Result<(), String> {
+        match self.landed.lock().expect("the outcomes").pop() {
+            Some(out) => out.map_err(|e| format!("{what}: {e}")),
+            None => Err(format!("{what}: no write was made inside the read")),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -79,7 +124,9 @@ impl ObjectStore for Rig {
     }
     async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, StoreError> {
         self.check_get(key)?;
-        self.inner.get(key, range).await
+        let got = self.inner.get(key, range).await;
+        self.made_during(key, Read::Plain).await;
+        got
     }
     async fn exists(&self, key: &str) -> Result<bool, StoreError> {
         self.inner.exists(key).await
@@ -101,7 +148,9 @@ impl ObjectStore for Rig {
     }
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String), StoreError> {
         self.check_get(key)?;
-        self.inner.get_versioned(key).await
+        let got = self.inner.get_versioned(key).await;
+        self.made_during(key, Read::Versioned).await;
+        got
     }
     async fn put_if(
         &self,
@@ -297,6 +346,35 @@ impl Vol {
         )
         .await
         .map(|_| ())
+    }
+
+    /// Node A's renewal (the meta row `test/during` set to `n`, through
+    /// its guarded refs), made inside the next `read` of the refs object,
+    /// once: it lands while that read is in flight, as a lease's renewal
+    /// polled beside the sweep or a commit lands. Where `restore` is
+    /// given, those bytes are put back as the refs object first (the
+    /// read has already returned what was there).
+    fn renew_during(&self, read: Read, restore: Option<Bytes>, n: u8) {
+        let refs = self.guarded();
+        let store = self.store.inner.clone();
+        let key = refs_key(self.vol);
+        let vol = self.vol;
+        let write: During = Box::pin(async move {
+            if let Some(bytes) = restore {
+                store.put(&key, bytes).await.map_err(|e| e.to_string())?;
+            }
+            refs.transact(
+                vol,
+                vec![RefOp::MetaPut {
+                    key: "test/during".into(),
+                    value: vec![n],
+                }],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("node A's renewal during the read: {e}"))
+        });
+        self.store.write_during(refs_key(self.vol), read, write);
     }
 
     /// A publish of `t` at head through `refs`, its row naming `snap` and
@@ -712,6 +790,49 @@ pub(crate) fn check_pins_are_not_the_rows_at_the_sweep() -> Result<(), String> {
     })
 }
 
+/// B1 at the sweep: node A's renewal lands while the sweep's check reads
+/// its version, so that the read returns the version the renewal was made
+/// on, one below the mark the renewal moved. That is no replay: the sweep
+/// gives up with nothing recorded and nothing deleted, and the next sweep
+/// is made. The control: a replay below the mark as it stood when the
+/// read began, with node A's renewal landing during the read (the good
+/// version put back first), is still refused by rule 1 and recorded.
+pub(crate) fn check_a_renewal_during_the_sweeps_read() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(47).await?;
+        v.history().await?;
+        v.touch(1).await?;
+        let before = v.keys().await?;
+        v.renew_during(Read::Plain, None, 1);
+        let report = v.sweep().await?;
+        v.store
+            .landed_during("the renewal during the sweep's read")?;
+        let what = "a renewal during the sweep's read";
+        gave_up(&report, None, what)?;
+        v.nothing_recorded(what)?;
+        nothing_deleted(&v, &report, &before, what).await?;
+        swept(&v.sweep().await?, "the next sweep")?;
+        v.nothing_recorded("the next sweep")?;
+
+        // The control: a replay below the mark the read began at.
+        let mut v = Vol::new(48).await?;
+        v.history().await?;
+        let old = v.bytes().await?;
+        v.commit(4, BLOCK as usize, 9).await?;
+        v.touch(1).await?;
+        let good = v.bytes().await?;
+        v.replay(old).await?;
+        let before = v.keys().await?;
+        v.renew_during(Read::Plain, Some(good), 2);
+        let report = v.sweep().await?;
+        v.store
+            .landed_during("the renewal during the replay's read")?;
+        let what = "a replay read while a renewal lands";
+        refused_by(&v, &report, Rule::Seq, &before, what).await?;
+        v.recorded(Rule::Seq, what)
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -810,6 +931,11 @@ fn no_verdict_at_the_sweep_records_nothing() {
 #[test]
 fn pins_and_their_rows_are_not_refused_at_the_sweep() {
     check_pins_are_not_the_rows_at_the_sweep().expect("test 17 (j) at the sweep");
+}
+
+#[test]
+fn a_renewal_during_the_sweeps_read_is_no_verdict() {
+    check_a_renewal_during_the_sweeps_read().expect("B1 at the sweep");
 }
 
 #[test]
