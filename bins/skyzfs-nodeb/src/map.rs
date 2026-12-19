@@ -28,7 +28,15 @@
 //!                               commit's order; its key is seg/ID: M4.T0b)
 //! segments COUNT BYTES         (the segments N introduced, from the commit)
 //! map_data_bytes N             (the bytes of the data runs)
+//! segment_bytes stored         (an encrypted volume only: M4.5f step f8)
 //! ```
+//!
+//! A segment's length is its bytes as stored (`SegmentMeta.len`): on an
+//! encrypted volume the sealed frames, their tags and salts included,
+//! which the last line says (the plan's §1.9: "labels segment bytes as
+//! stored"); `map_data_bytes` is plaintext either way. On an encrypted
+//! volume the superblock is verified under the volume's key and the trees
+//! read with it.
 //!
 //! `commit none HEX` and exit 3 where the commit is not in the bucket;
 //! exit 4 where the commit is there and its tree or its parent's cannot
@@ -44,12 +52,13 @@
 
 use std::collections::HashSet;
 
-use skynbd_format::{Codec, Commit, Superblock};
+use skynbd_format::{Codec, Commit, Superblock, UnverifiedSuperblock};
 use skynbd_store::ObjectStore;
 use skynbd_types::{DataRef, Extent, SegmentId, Target, VolumeId};
 
+use super::keyed::{agree, Failure, Volume};
 use super::pin::{self, NoPause, Pause, Reading, Refs, Stage};
-use super::{about_content, hex, open, volume_id, Args};
+use super::{about_content, hex, open, Args, Opened};
 
 /// What a run of the map holds at N.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +82,8 @@ pub(crate) struct Mapped {
     pub(crate) segment_bytes: u64,
     /// Each segment the commit introduced, in its order: id and length.
     pub(crate) segment_list: Vec<(SegmentId, u64)>,
+    /// Whether the volume is encrypted: the segments' bytes are sealed.
+    pub(crate) sealed: bool,
 }
 
 impl Mapped {
@@ -238,9 +249,10 @@ pub(crate) fn normalize(mut runs: Vec<Run>, shard: u64) -> Vec<Run> {
 /// `map` on any store.
 pub(crate) async fn map_on<S: ObjectStore>(
     store: &S,
-    vol: VolumeId,
+    vol: &Volume,
     commit: [u8; 32],
 ) -> Result<MapGot, String> {
+    let (volume, vol) = (vol, vol.id);
     let bkey = skynbd_engine::keys::clone_base(vol);
     if store
         .exists(&bkey)
@@ -258,8 +270,11 @@ pub(crate) async fn map_on<S: ObjectStore>(
     };
     let sbkey = skynbd_engine::keys::superblock(vol, 0);
     let shard = match store.get(&sbkey, None).await {
-        Ok(b) => match Superblock::decode(&b) {
+        Ok(b) => match superblock_of(&b, volume) {
             Ok(sb) => sb.shard_bytes,
+            Err(skynbd_format::FormatError::SealedWherePlain { .. }) => {
+                return Err(format!("{sbkey}: {}", super::keyed::ENCRYPTED_WORDS))
+            }
             Err(e) => return Ok(MapGot::Unreadable(format!("{sbkey}: {e}"))),
         },
         Err(skynbd_store::StoreError::NotFound(_)) => {
@@ -267,13 +282,13 @@ pub(crate) async fn map_on<S: ObjectStore>(
         }
         Err(e) => return Err(format!("{sbkey}: {e}")),
     };
-    let next = match tree(store, vol, &commit).await? {
+    let next = match tree(store, volume, &commit).await? {
         Ok(e) => e,
         Err(why) => return Ok(MapGot::Unreadable(why)),
     };
     let prev = match c.parent {
         None => vec![],
-        Some(p) => match tree(store, vol, &p).await? {
+        Some(p) => match tree(store, volume, &p).await? {
             Ok(e) => e,
             Err(why) => return Ok(MapGot::Unreadable(format!("the parent: {why}"))),
         },
@@ -290,21 +305,37 @@ pub(crate) async fn map_on<S: ObjectStore>(
         segments: c.segments.len(),
         segment_bytes: c.segments.iter().map(|s| s.len).sum(),
         segment_list: c.segments.iter().map(|s| (s.id, s.len)).collect(),
+        sealed: volume.key.is_some(),
     }))
+}
+
+/// The superblock `bytes` of `vol`: decoded where it is plain, verified
+/// under its key (its MAC, no KDF) where it is encrypted.
+fn superblock_of(bytes: &[u8], vol: &Volume) -> Result<Superblock, skynbd_format::FormatError> {
+    match &vol.key {
+        None => Superblock::decode(bytes),
+        Some(key) => Ok(UnverifiedSuperblock::parse(bytes)?
+            .verify(key, vol.id, None)?
+            .plain()
+            .clone()),
+    }
 }
 
 /// `map` under a reader's pin (`pin.rs`): while `commit` is head, the
 /// pin holds it and its parent, both read; otherwise no pin is taken,
 /// and a line on stderr says so. The pin is checked before the read and
-/// after it: a read that outlived its pin is the rig's own error.
+/// after it: a read that outlived its pin is the rig's own error. The
+/// refs store agrees with the volume before the first request (D-T16).
 pub(crate) async fn map_with<S: ObjectStore + Clone + 'static, P: Pause>(
     store: &S,
     refs: &Refs<S>,
-    vol: VolumeId,
+    vol: &Volume,
     commit: [u8; 32],
     rd: &Reading,
     pause: &mut P,
 ) -> Result<MapGot, String> {
+    agree(&**refs, vol)?;
+    let (volume, vol) = (vol, vol.id);
     // The parent, from the commit's own bytes checked against its name:
     // a fact of the commit, and what the pin must hold with it. Where
     // the commit cannot be read, `map_on` says so, with no pin.
@@ -317,7 +348,7 @@ pub(crate) async fn map_with<S: ObjectStore + Clone + 'static, P: Pause>(
     }
     pause.at(Stage::Pinned).await;
     let got = match held.check().await {
-        Ok(()) => match map_on(store, vol, commit).await {
+        Ok(()) => match map_on(store, volume, commit).await {
             Ok(got) => held.check().await.map(|()| got),
             Err(e) => Err(e),
         },
@@ -364,10 +395,10 @@ async fn read_commit<S: ObjectStore>(
 /// answer.
 async fn tree<S: ObjectStore>(
     store: &S,
-    vol: VolumeId,
+    vol: &Volume,
     hash: &[u8; 32],
 ) -> Result<Result<Vec<Extent>, String>, String> {
-    match skynbd_engine::commit_extents(store, vol, &skynbd_engine::Encryption::Plain, hash).await {
+    match skynbd_engine::commit_extents(store, vol.id, &vol.encryption(), hash).await {
         Ok(e) => Ok(Ok(e)),
         Err(e) if about_content(&e) => Ok(Err(format!("the tree of {}: {e}", hex(hash)))),
         Err(e) => Err(format!("the tree of {}: {e}", hex(hash))),
@@ -415,6 +446,9 @@ pub(crate) fn map_said(commit: &[u8; 32], got: &MapGot) -> (Vec<String>, Option<
             }
             lines.push(format!("segments\t{}\t{}", m.segments, m.segment_bytes));
             lines.push(format!("map_data_bytes\t{}", m.data_bytes()));
+            if m.sealed {
+                lines.push("segment_bytes\tstored".to_string());
+            }
             (lines, None, 0)
         }
     }
@@ -428,15 +462,15 @@ fn kind_word(k: Kind) -> &'static str {
 }
 
 /// `map` -> the exit code.
-pub(crate) async fn map(a: &Args) -> Result<u8, String> {
+pub(crate) async fn map(a: &Args) -> Result<u8, Failure> {
     let Some(commit) = a.commit else {
-        return Err("map needs --commit".to_string());
+        return Err(Failure::from("map needs --commit".to_string()));
     };
-    let (store, refs) = open(a).await?;
+    let Opened { store, refs, vol } = open(a).await?;
     let got = map_with(
         &store,
         &refs,
-        volume_id(&a.volume),
+        &vol,
         commit,
         &Reading::default(),
         &mut NoPause,
@@ -626,7 +660,11 @@ mod tests {
             .await
             .expect("send");
             assert_eq!(data_bytes(&a), sent.data_bytes);
-            let m = mapped(map_on(&store, vol, next).await.expect("map"));
+            let m = mapped(
+                map_on(&store, &Volume::plain(vol), next)
+                    .await
+                    .expect("map"),
+            );
             assert_eq!(m.runs, a);
             assert_eq!(m.parent, Some(prev));
             assert_eq!(m.segments, c.segments.len());
@@ -676,7 +714,11 @@ mod tests {
                 "{k} is not among the commit's segments"
             );
         }
-        let m = mapped(map_on(&store, vol, next).await.expect("map"));
+        let m = mapped(
+            map_on(&store, &Volume::plain(vol), next)
+                .await
+                .expect("map"),
+        );
         assert_eq!(
             m.runs,
             vec![
@@ -714,7 +756,11 @@ mod tests {
         eng.write(SHARD - 2 * B, &rng.bytes(4 * B as usize))
             .expect("write");
         let next = eng.commit(CommitKind::Flush).await.expect("commit");
-        let m = mapped(map_on(&store, vol, next).await.expect("map"));
+        let m = mapped(
+            map_on(&store, &Volume::plain(vol), next)
+                .await
+                .expect("map"),
+        );
         assert_eq!(
             m.runs,
             vec![
@@ -746,7 +792,11 @@ mod tests {
         assert!(read_differs(&store, vol, prev, next, 1 << 20)
             .await
             .is_empty());
-        let m = mapped(map_on(&store, vol, next).await.expect("map"));
+        let m = mapped(
+            map_on(&store, &Volume::plain(vol), next)
+                .await
+                .expect("map"),
+        );
         assert_eq!(m.runs, vec![(8 * B, B, Kind::Data)]);
         assert_eq!(m.segment_bytes, B);
     }
@@ -763,7 +813,11 @@ mod tests {
         eng.write_zeroes(B, 2 * B).expect("zeroes over data");
         eng.write_zeroes(64 * B, 4 * B).expect("zeroes over a hole");
         let next = eng.commit(CommitKind::Flush).await.expect("commit");
-        let m = mapped(map_on(&store, vol, next).await.expect("map"));
+        let m = mapped(
+            map_on(&store, &Volume::plain(vol), next)
+                .await
+                .expect("map"),
+        );
         assert_eq!(m.runs, vec![(B, 2 * B, Kind::Zero)]);
         assert_eq!(m.data_bytes(), 0);
         assert_eq!(m.parent, Some(prev));
@@ -894,7 +948,9 @@ mod tests {
                 .expect("extent"),
         );
         let planted = commit_by_hand(&store, vol, prev, &ex, size).await;
-        let got = map_on(&store, vol, planted).await.expect("map");
+        let got = map_on(&store, &Volume::plain(vol), planted)
+            .await
+            .expect("map");
         assert_eq!(
             got,
             MapGot::Disagree {
@@ -946,7 +1002,9 @@ mod tests {
         let next = eng.commit(CommitKind::Flush).await.expect("commit");
 
         let unknown = [9u8; 32];
-        let got = map_on(&store, vol, unknown).await.expect("map");
+        let got = map_on(&store, &Volume::plain(vol), unknown)
+            .await
+            .expect("map");
         assert_eq!(got, MapGot::Absent);
         assert_eq!(
             map_said(&unknown, &got),
@@ -958,7 +1016,9 @@ mod tests {
         let nkey = skynbd_engine::keys::node(vol, &index);
         let nbytes = store.get(&nkey, None).await.expect("node");
         store.delete(&nkey).await.expect("delete");
-        let got = map_on(&store, vol, next).await.expect("map");
+        let got = map_on(&store, &Volume::plain(vol), next)
+            .await
+            .expect("map");
         assert!(matches!(got, MapGot::Unreadable(_)), "{got:?}");
         assert_eq!(map_said(&next, &got).2, 4);
         store.put(&nkey, nbytes).await.expect("put back");
@@ -970,7 +1030,9 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 1;
         store.put(&pkey, bad.into()).await.expect("put");
-        let got = map_on(&store, vol, next).await.expect("map");
+        let got = map_on(&store, &Volume::plain(vol), next)
+            .await
+            .expect("map");
         assert!(matches!(got, MapGot::Unreadable(_)), "{got:?}");
         store.put(&pkey, pbytes).await.expect("put back");
 
@@ -982,14 +1044,18 @@ mod tests {
             .await
             .expect("parent");
         store.put(&key, theirs).await.expect("put");
-        let got = map_on(&store, vol, next).await.expect("map");
+        let got = map_on(&store, &Volume::plain(vol), next)
+            .await
+            .expect("map");
         assert!(
             matches!(got, MapGot::Unreadable(ref why) if why.contains("another hash")),
             "{got:?}"
         );
         store.put(&key, bytes).await.expect("put back");
         assert!(matches!(
-            map_on(&store, vol, next).await.expect("map"),
+            map_on(&store, &Volume::plain(vol), next)
+                .await
+                .expect("map"),
             MapGot::Map(_)
         ));
 
@@ -1006,7 +1072,9 @@ mod tests {
             )
             .await
             .expect("put");
-        let err = map_on(&store, vol, next).await.expect_err("a clone");
+        let err = map_on(&store, &Volume::plain(vol), next)
+            .await
+            .expect_err("a clone");
         assert!(err.contains("clone"), "{err}");
     }
 
@@ -1071,7 +1139,11 @@ mod tests {
             .expect("refs")
             .expect("head")
             .commit;
-        let m = mapped(map_on(&store, vol, root).await.expect("map"));
+        let m = mapped(
+            map_on(&store, &Volume::plain(vol), root)
+                .await
+                .expect("map"),
+        );
         assert_eq!(m.parent, None);
         assert!(m.runs.is_empty());
         let (lines, _, _) = map_said(&root, &MapGot::Map(m));

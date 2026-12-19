@@ -22,8 +22,18 @@ blake3 = { workspace = true }
 # and the rows it compares. Node B's own codec of the cut row stays its
 # own (below).
 skyzfs-upload = { workspace = true }
+# An encrypted volume (M4.5f step f8, the daemon plan's §1.9 and §3):
+# the lineage key, its slots and the KDF, and what the programs share
+# around the unlock (the passphrase file, the node's KDF lock, the unlock
+# with `--slot`, the recovery key file, not dumpable). Both are in the
+# closure already, through skynbd-format and skyzfs-upload's users.
+skyzfs-crypt = { workspace = true }
+skyzfs-keys = { workspace = true }
 
 [dev-dependencies]
+# The passphrase files and the KDF lock's directory of the tests of an
+# encrypted volume (M4.5f step f8).
+tempfile = { workspace = true }
 # The cut row's codec is written twice: here, for the rigs, and in the
 # uploader. A test reads each one's rows with the other (the review of
 # #134, G3), so that the two cannot drift.
