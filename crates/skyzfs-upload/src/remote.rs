@@ -870,6 +870,14 @@ mod tests {
                 }),
                 None,
             ),
+            (
+                RefError::Format(FormatError::SealedWherePlain {
+                    magic: *b"SREF",
+                    version: 2,
+                })
+                .into(),
+                None,
+            ),
             (EngineError::Corrupt("the volume has no head".into()), None),
             (StoreError::Backend("unreachable".into()).into(), None),
         ];
@@ -903,7 +911,7 @@ mod tests {
             ),
             (1, 5, 1, 1)
         );
-        assert_eq!(figures.errors, 12);
+        assert_eq!(figures.errors, 13);
         assert_eq!(figures.segment_id_reused, 0);
 
         let id = skynbd_types::SegmentId(ulid::Ulid::from(5u128));

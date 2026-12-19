@@ -63,8 +63,9 @@
 //! #318's vet, item 1): a store error or a timeout on the refs GET or on
 //! a commit GET of the walk, and a commit not found, reach no verdict and
 //! record nothing (a commit not found is counted in
-//! [`MarkFigures::walk_missing`]); a refs object that fails its tag is
-//! counted ([`MarkFigures::auth_object`]) and not recorded. A rule that
+//! [`MarkFigures::walk_missing`]); a refs object refused at its opening
+//! (its tag, or any `RefError::Format`) is counted
+//! ([`MarkFigures::auth_object`]) and not recorded. A rule that
 //! fails on an authentic version records a refusal in the file at once,
 //! with a sync, and it is sticky: every later write is refused, a start
 //! refuses before it reads, until `accept-refs` writes the mark from the
@@ -682,7 +683,8 @@ pub struct MarkFigures {
     /// `accept_refs_refused`: `accept-refs` answers refused for a wrong
     /// MAC.
     pub accept_refused: u64,
-    /// Refs objects that failed their tag at a start's check (into
+    /// Refs objects refused at their opening at a start's check, a tag
+    /// that fails or any other `RefError::Format` (into
     /// `auth_failures_object`).
     pub auth_object: u64,
 }
@@ -1019,7 +1021,7 @@ impl Mark {
         Ok(())
     }
 
-    /// Count a refs object that failed its tag at a start's check.
+    /// Count a refs object refused at its opening at a start's check.
     pub fn count_auth(&self) {
         self.inner().figures.auth_object += 1;
     }
@@ -1267,9 +1269,11 @@ fn rows_of(view: VersionView) -> Rows {
 /// of the refs object ([`ObjectRefStore::version_view`]), judged by
 /// [`Mark::check`]; the rows the sweep is handed are that version's.
 /// Only a rule failing on the version opened is recorded: a store error
-/// or a timeout on the GET, and a refs object that fails its tag, are no
-/// verdict (the sweep gives up with nothing deleted, and the tag's
-/// failure is named for `auth_failures`).
+/// or a timeout on the GET, and a refs object refused at its opening (a
+/// tag that fails, a header too short, any `RefError::Format`), are no
+/// verdict (the sweep gives up with nothing deleted, and a refused object
+/// is named a sealed object's failure for `auth_failures`, as a start's
+/// check counts it: [`skynbd_engine::auth_failed`]).
 pub struct SweepCheck<S> {
     mark: Arc<Mark>,
     refs: Arc<ObjectRefStore<S>>,

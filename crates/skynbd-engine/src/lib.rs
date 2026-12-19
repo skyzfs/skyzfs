@@ -690,11 +690,20 @@ fn auth_failed_format(e: &skynbd_format::FormatError) -> Option<AuthFailed> {
 /// What failed its authentication in `e`, if anything did (the daemon
 /// plan's §1.10; M4.5g for the sweep's give-up). A refs object that could
 /// not be encoded or sealed (`RefError::Encode`) is not: nothing was read.
+/// A refs object refused at its opening (`RefError::Format`) is a sealed
+/// object that failed, whatever refused it (its tag, a header too short,
+/// a body that does not decode), as a start's check counts it: the error
+/// does not tell a forger from a store's fault. The one exception is a
+/// sealed refs object where a plain volume's is expected, which no
+/// encrypted volume can meet and which is not one (a plain volume's).
 pub fn auth_failed(e: &EngineError) -> Option<AuthFailed> {
     match e {
         EngineError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => Some((*kind).into()),
         EngineError::Format(f) => auth_failed_format(f),
-        EngineError::Refs(skynbd_refs::RefError::Format(f)) => auth_failed_format(f),
+        EngineError::Refs(skynbd_refs::RefError::Format(f)) => match f {
+            FormatError::SealedWherePlain { .. } => None,
+            f => auth_failed_format(f).or(Some(AuthFailed::Object)),
+        },
         e if fails_its_hash(e) => Some(AuthFailed::Hash),
         _ => None,
     }
