@@ -40,7 +40,10 @@
 //!    emptied (an empty position, the last slot, and without `--yes` the
 //!    slot SOURCE opened: exit 2); `change`: the slot SOURCE opened
 //!    replaced in place by a slot of the new passphrase, of today's
-//!    parameters and a fresh salt, never the old slot's.
+//!    parameters and a fresh salt, never the old slot's. `remove` and
+//!    `change` refuse a position whose slot in the base is not the one
+//!    `sb.copy` holds there (another node's change made it): exit 1,
+//!    nothing written.
 //! 7. **The KCV compared before the PUT**: a new slot is opened again with
 //!    its passphrase, under the same KDF lock, and the superblock must
 //!    open with `remote`'s expectation (its MAC, its KCV and the
@@ -49,9 +52,16 @@
 //! 8. `add --new-recovery-key-file`: the file written (`O_EXCL`, mode
 //!    0400) with the new slot's position and the new superblock, before
 //!    the PUT, so that a slot that lands always has its passphrase on
-//!    disk; removed again where the PUT is known not to have landed.
+//!    disk; removed again only where the PUT is known not to have landed.
 //! 9. `sb/0` PUT with `IfMatch` of the version read: a concurrent change
-//!    loses it (exit 1, nothing written: run again).
+//!    loses it (exit 1, nothing written: run again). A PUT answered as
+//!    lost is read back first, since a retry of a PUT that landed is
+//!    answered so too: where `sb/0` holds the change (it is the
+//!    superblock put, or one the key verifies whose new slot's position
+//!    holds the new slot) the command goes on as after a PUT answered;
+//!    where it was read and does not, it lost; anything else (a read that
+//!    fails, an `sb/0` that does not verify, a later `sb/0` after a
+//!    removal) is not known, and a recovery key file is kept.
 //! 10. `sb.copy` replaced, only after the PUT.
 //!
 //! # `restore-header`
@@ -68,7 +78,9 @@
 //! one is given and else by the recovery passphrase the file holds: exit
 //! 19 for a file that does not open, or whose lineage, key id or KCV is
 //! not `remote`'s. `IfNoneMatch` where `sb/0` is gone, `IfMatch` where it
-//! is there. It prints the generation written and, from the file, that
+//! is there; a PUT answered as lost is read back as a slot change's is,
+//! and is done where `sb/0` is the superblock put. It prints the
+//! generation written and, from the file, that
 //! the slots revert to those the file holds.
 //!
 //! Every command prints that a slot change revokes nothing (the note's
@@ -112,7 +124,9 @@ pub trait Storage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutError {
     /// Its condition failed: `sb/0` changed since it was read, or is
-    /// there where none was. Nothing was written.
+    /// there where none was. A retry of a PUT that landed is answered so
+    /// too (its own write changed `sb/0`), so a key command reads `sb/0`
+    /// back before it takes this as nothing written.
     Lost,
     /// Anything else: whether it landed is not known.
     Failed(String),
@@ -405,26 +419,20 @@ impl Changing<'_> {
                 let Some(New::Passphrase(pass)) = &new else {
                     return Err(Output::error("key change with no new passphrase"));
                 };
-                if base.key_header().slots[usize::from(opened.get())]
-                    != copy.key_header().slots[usize::from(opened.get())]
-                {
-                    return Err(Output::error(format_args!(
-                        "the slot at position {} that the passphrase opened in {SB_COPY} is not \
-                         the one sb/0 holds there now: another slot change made it. Nothing was \
-                         done: serve the volume once, or run again",
-                        opened.get()
-                    )));
-                }
+                unchanged_since(&copy, &base, opened, " that the passphrase opened")?;
                 let params = SlotParams::DEFAULT;
                 (
                     opened,
                     self.new_slot(run, &key, &base, opened, pass, params)?,
                 )
             }
-            KeyAction::Remove { position, yes } => (
-                *position,
-                self.removed(&key, &base, opened, *position, *yes)?,
-            ),
+            KeyAction::Remove { position, yes } => {
+                unchanged_since(&copy, &base, *position, "")?;
+                (
+                    *position,
+                    self.removed(&key, &base, opened, *position, *yes)?,
+                )
+            }
             KeyAction::RestoreHeader { .. } => {
                 return Err(Output::error("key restore-header is not a slot change"))
             }
@@ -449,40 +457,37 @@ impl Changing<'_> {
             }
             _ => None,
         };
-        if let Err(e) = run
+        // A new slot's position, by which a later sb/0 is known to hold
+        // this change; a removal has none.
+        let slot_at = match &self.command.action {
+            KeyAction::Add(_) | KeyAction::Change { .. } => Some(at),
+            _ => None,
+        };
+        let put = match run
             .storage
             .put(self.remote, &bytes, Precondition::IfMatch(version))
         {
-            let mut words = match &e {
-                PutError::Lost => format!(
-                    "sb/0 changed since it was read (another slot change): nothing was written, \
-                     and {SB_COPY} is as it was. Run again"
-                ),
-                PutError::Failed(why) => format!(
-                    "writing sb/0: {why}. Whether it landed is not known: {SB_COPY} is as it \
-                     was, and the next start's step 8 takes sb/0 if it did"
-                ),
-            };
-            if let Some(path) = &recovery {
-                if matches!(e, PutError::Lost) {
-                    let ours = RecoveryFile::read(path).is_ok_and(|(f, _)| f.superblock == bytes);
-                    if ours && std::fs::remove_file(path).is_ok() {
-                        words.push_str(&format!(
-                            "; the recovery key file {} was removed",
-                            path.display()
-                        ));
-                    }
-                } else {
-                    words.push_str(&format!(
-                        "; the recovery key file {} is kept, for the slot it opens if the \
-                         write landed",
-                        path.display()
-                    ));
-                }
-            }
-            return Err(Output::error(words));
-        }
+            Ok(()) => Ok(None),
+            Err(PutError::Lost) => match self.read_back(run, &key, &bytes, slot_at) {
+                ReadBack::Holds(there) => Ok(Some(there)),
+                ReadBack::Lacks => Err(PutError::Lost),
+                ReadBack::Unknown(why) => Err(PutError::Failed(format!(
+                    "its answer was that sb/0 changed since it was read, and {why}"
+                ))),
+            },
+            Err(e) => Err(e),
+        };
+        let later = match put {
+            Ok(later) => later,
+            Err(e) => return Err(self.not_written(&e, &bytes, recovery.as_deref())),
+        };
         let generation = base.generation().saturating_add(1);
+        if later.is_some() {
+            self.say(
+                "the PUT of sb/0 was answered as lost, and sb/0 read back holds this change: \
+                 it landed (its reply was lost, and a retry met its own write)",
+            );
+        }
         skyzfs_keys::write_replacing(self.dir(), SB_COPY, &bytes).map_err(|e| {
             Output::error(format_args!(
                 "sb/0 was written (generation {generation}), and {shown}/{SB_COPY} could not be \
@@ -498,6 +503,11 @@ impl Changing<'_> {
             ),
         };
         let mut out = format!("{did}: sb/0 is generation {generation}, and {SB_COPY} holds it\n");
+        if let Some(there) = later.filter(|g| *g > generation) {
+            out.push_str(&format!(
+                "sb/0 is now generation {there}, a later slot change's, which keeps this one\n"
+            ));
+        }
         if let Some(path) = recovery {
             out.push_str(&format!(
                 "the recovery key of position {} is in {}\n",
@@ -542,6 +552,94 @@ impl Changing<'_> {
                  damaged, or not this volume's. Nothing was done: put {SB_COPY} back with skyzfsd \
                  key restore-header"
             ))),
+        }
+    }
+
+    /// The words of a PUT of `bytes` that did not land, or may not have;
+    /// the recovery key file at `recovery`, if any, removed only where
+    /// `sb/0` was read back and does not hold the change (`Lost`) and the
+    /// file holds `bytes` (this run's), and kept where it may.
+    fn not_written(&self, e: &PutError, bytes: &[u8], recovery: Option<&Path>) -> Output {
+        let mut words = match e {
+            PutError::Lost => format!(
+                "sb/0 changed since it was read (another slot change): nothing was written, and \
+                 {SB_COPY} is as it was. Run again"
+            ),
+            PutError::Failed(why) => format!(
+                "writing sb/0: {why}. Whether it landed is not known: {SB_COPY} is as it was, and \
+                 the next start's step 8 takes sb/0 if it did"
+            ),
+        };
+        if let Some(path) = recovery {
+            if matches!(e, PutError::Lost) {
+                let ours = RecoveryFile::read(path).is_ok_and(|(f, _)| f.superblock == bytes);
+                if ours && std::fs::remove_file(path).is_ok() {
+                    words.push_str(&format!(
+                        "; the recovery key file {} was removed",
+                        path.display()
+                    ));
+                }
+            } else {
+                words.push_str(&format!(
+                    "; the recovery key file {} is kept, for the slot it opens if the write \
+                     landed",
+                    path.display()
+                ));
+            }
+        }
+        Output::error(words)
+    }
+
+    /// `sb/0` read back after a PUT of `ours` was answered as lost (412):
+    /// the SDK retries a PUT whose reply failed, and a retry of one that
+    /// landed meets its own write. It holds the change where it is
+    /// `ours`, or (`slot_at`, the new slot's position) a superblock the
+    /// key verifies whose slot there is the new slot, fresh salt and all.
+    /// It lacks it where it is gone, or verifies and is of no higher
+    /// generation, or (`slot_at`) holds another slot there. Anything else,
+    /// a read that fails above all, is not known.
+    fn read_back(
+        &self,
+        run: &mut Run<'_>,
+        key: &LineageKey,
+        ours: &[u8],
+        slot_at: Option<SlotPosition>,
+    ) -> ReadBack {
+        let verify = |bytes: &[u8]| {
+            UnverifiedSuperblock::parse(bytes)
+                .and_then(|sb| sb.verify(key, self.remote.id, Some(&self.encryption.expect)))
+        };
+        let there = match run.storage.superblock(self.remote) {
+            Ok(Some((there, _))) => there,
+            Ok(None) => return ReadBack::Lacks,
+            Err(why) => return ReadBack::Unknown(why),
+        };
+        let (Ok(mine), Ok(theirs)) = (verify(ours), verify(&there)) else {
+            return if there == ours {
+                ReadBack::Unknown("the superblock written does not verify".into())
+            } else {
+                ReadBack::Unknown("sb/0 read back does not verify under the volume's key".into())
+            };
+        };
+        if there == ours {
+            return ReadBack::Holds(mine.generation());
+        }
+        match slot_at {
+            Some(at) => {
+                let k = usize::from(at.get());
+                let slot = &mine.key_header().slots[k];
+                if slot.is_some() && theirs.key_header().slots[k] == *slot {
+                    ReadBack::Holds(theirs.generation())
+                } else {
+                    ReadBack::Lacks
+                }
+            }
+            None if theirs.generation() <= mine.generation() => ReadBack::Lacks,
+            None => ReadBack::Unknown(format!(
+                "sb/0 read back is of generation {}, a later change's: whether this one landed \
+                 before it is not known",
+                theirs.generation()
+            )),
         }
     }
 
@@ -818,7 +916,24 @@ impl Changing<'_> {
                     "the superblock to put back does not verify: {e}. Nothing was done"
                 ))
             })?;
-        match run.storage.put(self.remote, &bytes, pre) {
+        let put = match run.storage.put(self.remote, &bytes, pre) {
+            Err(PutError::Lost) => match self.read_back(run, &key, &bytes, None) {
+                ReadBack::Holds(_) => {
+                    self.say(
+                        "the PUT of sb/0 was answered as lost, and sb/0 read back is the \
+                         superblock put: it landed (its reply was lost, and a retry met its own \
+                         write)",
+                    );
+                    Ok(())
+                }
+                ReadBack::Lacks => Err(PutError::Lost),
+                ReadBack::Unknown(why) => Err(PutError::Failed(format!(
+                    "its answer was that sb/0 changed since it was read, and {why}"
+                ))),
+            },
+            other => other,
+        };
+        match put {
             Ok(()) => {}
             Err(PutError::Lost) => {
                 return Err(Output::error(
@@ -860,6 +975,38 @@ impl Changing<'_> {
             err: String::new(),
         })
     }
+}
+
+/// What `sb/0` read back after a PUT answered as lost shows
+/// ([`Changing::read_back`]).
+enum ReadBack {
+    /// It holds the change: with its generation.
+    Holds(u64),
+    /// It was read, and does not hold the change.
+    Lacks,
+    /// Not known, and why.
+    Unknown(String),
+}
+
+/// Refused (exit 1, nothing done) where the slot `base` holds at `at` is
+/// not the one `copy` (`sb.copy`) holds there: on a successor of
+/// `sb.copy`, `change` and `remove` act only on a position as this node
+/// verified it, never on another node's slot made there since.
+fn unchanged_since(
+    copy: &VerifiedSuperblock,
+    base: &VerifiedSuperblock,
+    at: SlotPosition,
+    which: &str,
+) -> Result<(), Output> {
+    let k = usize::from(at.get());
+    if base.key_header().slots[k] == copy.key_header().slots[k] {
+        return Ok(());
+    }
+    Err(Output::error(format_args!(
+        "the slot at position {}{which} in {SB_COPY} is not the one sb/0 holds there now: another \
+         slot change made it. Nothing was done: serve the volume once, or run again",
+        at.get()
+    )))
 }
 
 /// The lowest empty position of `sb`.
