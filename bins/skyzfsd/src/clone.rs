@@ -372,6 +372,17 @@ where
     }
     unserved_or_deleted(&refs, remote.id, &named, delete::now_ms()).await?;
     let (commit, row) = match look(&refs, source.id, &source.snapshot).await {
+        // Plain refs that cannot read the source's: where its `sb/0` is
+        // an encrypted superblock, the clone was given no passphrase, and
+        // says so (the review of #361, ruling (a)).
+        Err(e) if key.is_none() && encrypted_source(&store, source.id).await => {
+            return Err(format!(
+                "{of}: the source is encrypted: give its passphrase (--passphrase-file, \
+                 --passphrase-env, --passphrase-stdin or --recovery-key-file). Nothing was \
+                 pinned or made ({e})"
+            )
+            .into())
+        }
         Err(e) => return Err(format!("looking up {of}: {e}").into()),
         Ok(Seen::Absent) => return Err(format!("{of} is not published: there is no ref").into()),
         Ok(Seen::Unreadable { why, .. }) => {
@@ -723,6 +734,16 @@ fn opened_manifest(
              publish wrote"
         )),
         Err(e) => Err(format!("the manifest of {of} does not open: {e}")),
+    }
+}
+
+/// Whether the volume `vol`'s `sb/0` is an encrypted superblock: one
+/// that parses as such, read without a key. `false` where storage gives
+/// none or does not answer.
+async fn encrypted_source<S: ObjectStore>(store: &S, vol: VolumeId) -> bool {
+    match store.get(&keys::superblock(vol, 0), None).await {
+        Ok(bytes) => UnverifiedSuperblock::parse(&bytes).is_ok(),
+        Err(_) => false,
     }
 }
 
