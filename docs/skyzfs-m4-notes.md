@@ -767,6 +767,42 @@ Step M4.5g of `docs/skyzfs-m4-encryption-design.md` ("the note"; §10's row, the
 7. *The mark's segment and CAS keys* (`sweep.rs:548`, `:550`): unchanged; a sealed segment keeps its key, and `obj/` is never a candidate, so a CAS leaf (refused on read since e5) keeps more and deletes nothing.
 8. *`fsck_exact`*: opens a rowless pin's base sealed as the sweep does; it takes no mark (node B's audit has none).
 
+## M4.5g: as built
+
+Three commits on `claude/m4.5g-sweep-encrypted` from `main` at 4f1ceb64: the plan and the tests, red against bodies that said "not built" (only the new tests failed: 6 of the engine's sweep tests, 7 of the uploader's crate tests, 2 of `tests/gc.rs`, 1 of `skyzfsd`'s); the code and the plants; this section. No format changed, and no status key was added: a sweep's authentication failure is counted in the existing `auth_failures_*`.
+
+**What was built, by the plan's steps.**
+1. `skynbd_engine::sweep::RootsVersion` (a reader of one volume's rows) and `Unread` (`Refused(why)`, or `NoVerdict { why, auth }`). `SweepParams::version` is `None` by default: the sweep then reads `RefStore::rows` as M4.4 did. With a reader, the rows come from it, read after the reference is listed. `skyzfs_upload::SweepCheck` reads the refs object once (`ObjectRefStore::version_view`), judges it by `Mark::check`, and hands back that version's rows, marked as one version.
+2. In `SweepCheck::run`, only `Mark::check` records anything. A GET that fails or times out is `NoVerdict` with no kind. A refs object refused at its opening (`RefError::Format`, a tag that fails among them) is `NoVerdict` with the kind that `skynbd_engine::auth_failed` gives (a sealed object). An empty bucket (no refs object) is `NoVerdict` too. The engine ends a sweep on `Refused` as `SweepEnd::Refused` and on `NoVerdict` as given up in the mark, before any DELETE in both cases.
+3. `Mark::check`: a refusal recorded, a mark not armed, or no mark refuses. Then rules 1, 2 and 4 (`Mark::rules`, as `admit` judges), then rule 3 in its running form (head H, or a head of H′, which moves H and clears H′). A rule that fails is recorded at once (`record`, written with a sync). A version that passes moves the mark (seq, body, head; S settled to the rows unless they are S, which keeps S′) and is written (`write`) before `check` returns. A write that fails is `NoVerdict`, so nothing is deleted and nothing recorded.
+4. `skynbd_engine::AuthFailed` (frame, object, superblock, hash) and `auth_failed(&EngineError)`. The uploader's `remote::auth_of` now maps the same function, so a cut and a sweep name a failure alike. `SweepReport::auth` is set where the mark gave up on one: a version's, a commit or node that fails its hash, a young commit, or a clone base. `Driver::sweep` counts it once into `Figures::auth_failures`.
+5. `open_base`: a rowless pin's `base` opened with `CloneBase::open_sealed(bytes, key, clone)` on an encrypted volume, and decoded as before on a plain one, in the sweep and in `fsck_exact`. A base that does not open gives the sweep up.
+6. `plain_size`: each listed segment size becomes `FrameSize::plain_len(stored)` on an encrypted volume before L and D are taken. A size that no plaintext gives is unsized. `segment_bytes`, which the cadence reads, stays in stored bytes.
+7. `skyzfsd`: `Uploads::begin` hands the uploader `checked_sweeps(sweeps, mark, refs, vol)`, which gives the sweeps the check where the volume has a mark. The refs are the cut view's, sealed under the key and guarded by the mark. `Uploader` with a mark and sweeps that have no reader of their version refuses each sweep with `SWEEP_NOT_CHECKED` before it begins, so the sweep is counted as refused and deletes nothing.
+
+**Choices made while building** (the safer default where the sources leave room):
+- The check is explicit (`SweepParams::version`) and not hidden in the sealed `ObjectRefStore::rows`. The version judged is exactly the one swept, `fsck_exact` and node B are unchanged, and P38's sweep half has a site of its own.
+- A refs object missing from the bucket at the check is no verdict, not a refusal. The sweep deletes nothing, and the next one tries again.
+- The kind given for a refs object refused at its opening is "a sealed object" (`auth_failures_object`) for every `RefError::Format`, as `auth_of` already counted it for a cut. A refs object that is not sealed where a sealed one is expected is counted the same way.
+- A test's manifests are bytes that no key opens. The uploader's test 14 shows that they are kept by their row without being opened, and that a manifest no row names is deleted.
+
+**Plants**, each set by its meta-test and caught with the failure pinned there:
+
+| Plant | Site | Caught by | Pinned failure |
+|---|---|---|---|
+| P18 `gc-unverified-walk` | `sweep::Plants::UNVERIFIED_WALK`: the mark takes commits and nodes without `named_by` | engine, a substituted node | "a substituted node: the sweep did not give up in the mark: Some(Done)" |
+| P19 `gc-skip-bad-root` | `Plants::SKIP_BAD_ROOT`: a version or base that fails authentication is taken as no rows or skipped | engine, a tampered refs object; a tampered base | "a tampered refs object: ... Some(Done)"; "a base with a byte flipped: ... Some(Done)" |
+| P38 `refusal-on-store-error`, sweep half | `SweepCheck::run`: a store error on the GET recorded | 17 (i) at the sweep | "backend error: connection reset: a refusal recorded" |
+| P40 `rows-digest-has-pins`, sweep half | `rows_digest` (the start's and the guard's plant, now reached through the check) | 17 (j) at the sweep | "the sweep after node B's pin: Some(Refused(\"refs refused: rule 4" |
+| P-G1 `sweep-mark-unwritten` | `Mark::check`: the mark moved in memory, no write | test 14, the mark at the first DELETE | "the mark on disk at the first DELETE: seq Some(" |
+| P-G2 `dead-slices-stored` | `Plants::STORED_SIZES` | engine, the dead slices in plaintext | "encrypted: L 5120 and D 1072 (0 unsized), not 5120 and 1024" |
+
+The engine's plants are `Plants` bits, as M4.4's are. The uploader's are its test-only thread-local plants (`crate::plant`), so no build that serves can set one.
+
+**Tests.** `crates/skynbd-engine/tests/sweep.rs`: the encrypted world (`World::sealed`), M4.4's prune and kill-in-each-phase scenarios run on it as well, and seven tests of their own: the closure with a rowless sealed base, the substituted node, the tampered refs object, the tampered and the plain base, the dead slices, the two scenarios, and the meta-test `the_tests_notice_each_defect_of_an_encrypted_sweep`, which also holds M4.4's `ROWLESS_IGNORED` against the encrypted closure ("commit 3 kept: false"). `crates/skyzfs-upload/src/tests/sweep.rs`: 17 (a), (b) and (d), (i), (j) and test 14 at the sweep's check, on a sealed volume made as `skyzfsd create` makes one. `tests/gc.rs`: `a_sweep_given_up_on_a_failed_hash_counts_it` and `an_uploader_with_a_mark_and_no_check_sweeps_nothing`. `skyzfsd`: `an_encrypted_volumes_sweeps_are_checked_by_its_mark`.
+
+**What only a rig shows.** Every test here runs on a store in memory. The sweep rig (`skyzfs-sweep-rig.yml`) starts on this change (its paths take `crates/skyzfs-upload/**`, `crates/skynbd-engine/src/sweep.rs` and `bins/skyzfsd/**`), and so do the daemon rig and the replay rig's daemon jobs (`bins/skyzfsd/`). Its courses drive plain volumes only, so they show that a plain volume's sweep is unchanged and nothing about an encrypted one. Not yet shown on MinIO: the one GET of the check against a real store's conditional reads and listing times; a store error or timeout at the check through the SDK; `refs.mark` on a real disk at the first DELETE after `kill -9`; the dead-slice figures on real segment sizes; the sweep of an encrypted volume beside node B's reads. A course that serves an encrypted volume (`create --encrypt`) under the sweep rig would show these, and is testing's to add.
+
 ## Progress and rulings (2026-12-16)
 
 What has merged: M4.T1a the snapshot rate (#297), M4.T0a the node B subcommands (#301), M4.1 the metrics (#302), M4.T0b the harness (#303), the M4.2 plan (#304). What is in review is in the pull requests named below; this section records the rulings that the reviews of those pull requests produced, so that they are not found only in comment threads.
