@@ -630,6 +630,15 @@ impl Changing<'_> {
                 let slot = &mine.key_header().slots[k];
                 if slot.is_some() && theirs.key_header().slots[k] == *slot {
                     ReadBack::Holds(theirs.generation())
+                } else if theirs.generation() > mine.generation() {
+                    // Another slot there at a later generation: this PUT
+                    // may have landed first and the slot been replaced
+                    // since, so it is not known to have lost.
+                    ReadBack::Unknown(format!(
+                        "sb/0 read back is of generation {}, a later change's, with another slot \
+                         at position {k}: whether this one landed before it is not known",
+                        theirs.generation()
+                    ))
                 } else {
                     ReadBack::Lacks
                 }

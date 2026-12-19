@@ -638,6 +638,8 @@ The plants are `cfg(test)` only (a thread-local in `key.rs`'s `plant`), as f2's 
 
 **What only a rig shows.** Argon2id at `SlotParams::DEFAULT` (three KDFs per change); MinIO's answer to `IfMatch` and `IfNoneMatch` on `sb/0` in a real race; a slot change while the volume is served through the kernel, and the next serve after it; D-T8's `/proc` checks of a real process.
 
+**After the third thread of #360.** A readback that finds a LATER generation with another slot at the new slot's position is not known (exit 1, the file kept), never lost: our conditional PUT may have committed at generation N and another node replaced the slot at N+1 before the GET. The cost: a PUT that truly lost to a later change also keeps its recovery file (the safe side; the operator removes it). The case that is still known lost is a competitor of no higher generation holding another slot there (test `lost_replies_are_read_back`).
+
 ## Progress and rulings (2026-12-16)
 
 What has merged: M4.T1a the snapshot rate (#297), M4.T0a the node B subcommands (#301), M4.1 the metrics (#302), M4.T0b the harness (#303), the M4.2 plan (#304). What is in review is in the pull requests named below; this section records the rulings that the reviews of those pull requests produced, so that they are not found only in comment threads.

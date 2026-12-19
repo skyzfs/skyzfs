@@ -1221,13 +1221,17 @@ pub(super) fn check_lost_replies() -> Result<(), String> {
         },
     )?;
 
-    // A PUT that did lose (another change first): the file removed.
+    // A PUT that did lose (another change first, to the same generation
+    // as ours, holding another slot): known lost, the file removed. One
+    // that left a later generation with another slot there cannot be
+    // told from the case above, and is not known (the file kept).
     let v = volume_with(Some(&s()));
     let store = bucket(Some(&s()));
     let mut mem = Mem::new(&store, &v);
     mem.before_put = Some(Box::new(|store: &MemoryStore| {
-        let (_, version) = block(store.get_versioned(&sb_key())).expect("sb/0");
-        block(store.put_if(&sb_key(), s3().into(), Precondition::IfMatch(version)))
+        let (ours, version) = block(store.get_versioned(&sb_key())).expect("sb/0");
+        let theirs = with_slot(&ours, 4, b"node B's").expect("the other change");
+        block(store.put_if(&sb_key(), theirs.into(), Precondition::IfMatch(version)))
             .expect("the other change");
     }));
     let path = v.keep.path().join("new-recovery");
@@ -1240,11 +1244,10 @@ pub(super) fn check_lost_replies() -> Result<(), String> {
         got.exit == Exit::Error
             && got.err.contains("changed since it was read")
             && std::fs::symlink_metadata(&path).is_err()
-            && sb0(&store) == Some(s3())
             && sb_copy_of(&v) == Some(s()),
         || {
             format!(
-                "a PUT that lost: the file kept, or sb/0 or sb.copy wrong: {}",
+                "a PUT that lost: the file kept, or sb.copy wrong: {}",
                 shown(&got)
             )
         },
