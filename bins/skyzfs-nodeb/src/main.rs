@@ -48,7 +48,11 @@
 //!   of the image that is not all zeros (a new volume reads zeros
 //!   elsewhere), then each `--hole` as zeroes written explicitly (a
 //!   discard), commits, and takes the engine's snapshot `T`, which is
-//!   the ref `snap/T`. The volume must not exist yet.
+//!   the ref `snap/T`. The volume must not exist yet: `sb/0` is put
+//!   where there is none (`IfNoneMatch`, plain or encrypted), and a name
+//!   that holds one is refused ("exists already", exit 2) with nothing
+//!   written. The image must be a nonzero multiple of 512 bytes, checked
+//!   before anything is made or asked.
 //! - `refs`: lists the volume's refs, one per line: name, commit, generation.
 //! - `get`: reads the ref's content into FILE, sparse where it is zeros,
 //!   and prints `read REF HEX SIZE`. With `--commit HEX` (64 hex
@@ -661,10 +665,11 @@ enum Making {
 /// `put`'s volume before any request: plain, or with a passphrase the
 /// new key, S and the recovery key file.
 fn making(a: &Args, kdf: &dyn Kdf, say: &mut dyn FnMut(&str)) -> Result<Making, Failure> {
+    let (_, size) = image_of(&a.image)?;
+    keyed::volume_size(&a.image, size)?;
     if !a.keys.has_source() {
         return Ok(Making::Plain);
     }
-    let (_, size) = image_of(&a.image)?;
     let new = keyed::new_volume((&a.volume, volume_id(&a.volume)), size, &a.keys, kdf, say)?;
     Ok(Making::Sealed(new))
 }
@@ -698,6 +703,9 @@ async fn put_made<S: ObjectStore + Clone + 'static>(
     let vol = volume_id(&a.volume);
     match made {
         Making::Plain => {
+            let (_, size) = image_of(&a.image)?;
+            keyed::volume_size(&a.image, size)?;
+            keyed::reserve_plain(&store, &a.volume, vol, size).await?;
             let refs = Volume::plain(vol).refs(store.clone());
             Ok(put_image(store, refs, vol, &a.image, &a.holes, &a.snapshot).await?)
         }

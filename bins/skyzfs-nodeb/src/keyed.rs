@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use skynbd_engine::{Encryption, EngineConfig};
-use skynbd_format::{NewSuperblock, Superblock};
+use skynbd_format::{Codec, NewSuperblock, Superblock};
 use skynbd_refs::{ObjectRefStore, RefExpectation, RefStore};
 use skynbd_store::{ObjectStore, Precondition, StoreError};
 use skynbd_types::VolumeId;
@@ -390,11 +390,7 @@ pub(crate) fn new_volume(
         drop(unlocking);
         drop(held);
     }
-    let created_at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
+    let created_at_ms = now_ms();
     let superblock = NewSuperblock {
         plain: Superblock {
             vol_id: id,
@@ -434,6 +430,83 @@ pub(crate) fn new_volume(
     })
 }
 
+/// The time now, in Unix milliseconds, as a superblock records it.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The words of a `put` onto a name whose `sb/0` is another volume's.
+fn taken(name: &str, at: &str) -> Failure {
+    Failure::from(format!(
+        "the volume {name} exists already (its superblock {at} is another's): put makes a new \
+         volume. Nothing was made"
+    ))
+}
+
+/// The bytes of a sector: a volume's size is a nonzero multiple of it.
+const SECTOR: u64 = 512;
+
+/// `put`'s image of `size` bytes, checked before anything is made or
+/// asked (the review of #362): a volume's size is a nonzero multiple of
+/// 512, the rule of the engine's `geometry`, which refuses any other only
+/// after `sb/0` is reserved.
+pub(crate) fn volume_size(image: &str, size: u64) -> Result<(), Failure> {
+    if size == 0 || !size.is_multiple_of(SECTOR) {
+        return Err(Failure::from(format!(
+            "{image}: {size} bytes is not a volume's size (a nonzero multiple of {SECTOR}). \
+             Nothing was made"
+        )));
+    }
+    Ok(())
+}
+
+/// A plain volume's `sb/0` put where there is none (`IfNoneMatch`,
+/// the review of #362): `Engine::create_volume` puts its superblock
+/// unconditionally, so without this a plain `put` onto a name that holds
+/// a volume, encrypted or plain, overwrites its superblock before the
+/// refs refuse it. On a 412 `sb/0` is read back and taken only where it
+/// is these bytes (this put's own reply lost); anything else is another
+/// volume's, refused, nothing written. `create_volume` then puts its own
+/// superblock over the one this run reserved.
+pub(crate) async fn reserve_plain<S: ObjectStore>(
+    store: &S,
+    name: &str,
+    id: VolumeId,
+    size: u64,
+) -> Result<(), Failure> {
+    let at = skynbd_engine::keys::superblock(id, 0);
+    let superblock = Superblock {
+        vol_id: id,
+        size,
+        format_major: 1,
+        created_at_ms: now_ms(),
+        shard_bytes: EngineConfig::default().shard_bytes,
+    }
+    .encode()
+    .map_err(|e| Failure::from(format!("the superblock: {e}")))?;
+    match store
+        .put_if(&at, superblock.clone().into(), Precondition::IfNoneMatch)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(StoreError::PreconditionFailed(_)) => {
+            let there = store
+                .get(&at, None)
+                .await
+                .map_err(|e| Failure::from(format!("{at}: {e}")))?;
+            if there[..] == superblock[..] {
+                return Ok(());
+            }
+            Err(taken(name, &at))
+        }
+        Err(e) => Err(Failure::from(format!("{at}: {e}"))),
+    }
+}
+
 /// S of `new` put where there is none (`IfNoneMatch`): on a 412, `sb/0`
 /// read back and taken where it is S (this put's own reply lost);
 /// anything else is another volume's, refused, and the recovery key file
@@ -465,10 +538,7 @@ pub(crate) async fn reserve<S: ObjectStore>(
             if let Some(path) = &new.recovery {
                 let _ = std::fs::remove_file(path);
             }
-            Err(Failure::from(format!(
-                "the volume {name} exists already (its superblock {at} is another's): put makes \
-                 a new volume. Nothing was made"
-            )))
+            Err(taken(name, &at))
         }
         Err(e) => Err(Failure::from(format!("{at}: {e}.{}", kept()))),
     }
