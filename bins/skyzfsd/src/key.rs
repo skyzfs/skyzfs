@@ -61,7 +61,9 @@
 //! `--from` names (and it says so), as it is; from the recovery key file
 //! otherwise, its superblock re-MACed at a generation one above the
 //! highest known (the file's, `sb/0`'s where the key verifies it, and
-//! `--generation N`), and `sb.copy` written after it. Either is opened
+//! `--generation N`), and `sb.copy` written after it; where `sb/0`
+//! verifies, that is refused (exit 2, nothing written) unless `--yes`
+//! is given, since the slots would revert. Either is opened
 //! first, under the KDF lock with `remote`'s expectation, by SOURCE where
 //! one is given and else by the recovery passphrase the file holds: exit
 //! 19 for a file that does not open, or whose lineage, key id or KCV is
@@ -233,7 +235,11 @@ fn steps(command: &KeyCommand, run: &mut Run<'_>, said: &mut String) -> Result<O
         said,
     };
     match &command.action {
-        KeyAction::RestoreHeader { from, generation } => changing.restore(run, from, *generation),
+        KeyAction::RestoreHeader {
+            from,
+            generation,
+            yes,
+        } => changing.restore(run, from, *generation, *yes),
         _ => changing.change(run),
     }
 }
@@ -668,6 +674,7 @@ impl Changing<'_> {
         run: &mut Run<'_>,
         from: &Path,
         generation: Option<u64>,
+        yes: bool,
     ) -> Result<Output, Output> {
         let Some(source) = &self.command.key.source else {
             return Err(refused(
@@ -763,6 +770,22 @@ impl Changing<'_> {
         } else if planted(Plant::RestoreHeaderGen1) {
             verified.bytes().to_vec()
         } else {
+            // The recovery file's slots are those of create: put over an
+            // `sb/0` that verifies they would revert it, and a passphrase
+            // removed since (a leaked one) would open the volume again.
+            if let Some(there) = authentic.as_ref().filter(|_| !yes) {
+                return Err(refused(
+                    Exit::Usage,
+                    format_args!(
+                        "sb/0 verifies under the volume's key (generation {}): it is not damaged, \
+                         and the recovery key file's header would revert its slots to those made \
+                         at create (a passphrase removed since, one that leaked, would open the \
+                         volume again). Nothing was written; give --yes to put it back all the \
+                         same",
+                        there.generation()
+                    ),
+                ));
+            }
             let known = [
                 Some(verified.generation()),
                 authentic.as_ref().map(VerifiedSuperblock::generation),

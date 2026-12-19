@@ -949,6 +949,43 @@ pub(super) fn check_restore_header() -> Result<(), String> {
         || format!("node A's step 8 on the restored sb/0: {checked:?}"),
     )?;
 
+    // From the recovery key file where sb/0 verifies: refused with
+    // nothing written, unless --yes; where it is damaged: written
+    // without --yes.
+    let v = volume_with(None);
+    let store = bucket(Some(&s()));
+    let mut mem = Mem::new(&store, &v);
+    let got = run_logged(&line(&v, ""), &mut mem, &Log::default());
+    ensure(
+        got.exit == Exit::Usage
+            && mem.puts() == 0
+            && sb0(&store) == Some(s())
+            && sb_copy_of(&v).is_none()
+            && got.err.contains("--yes")
+            && got.err.contains("revert"),
+        || format!("restore-header over a sb/0 that verifies: {}", shown(&got)),
+    )?;
+    let got = run_logged(&line(&v, "--yes"), &mut mem, &Log::default());
+    ensure(
+        got.exit == Exit::Done && sb0(&store).as_deref().map(generation) == Some(2),
+        || {
+            format!(
+                "restore-header --yes over a sb/0 that verifies: {}",
+                shown(&got)
+            )
+        },
+    )?;
+    let v = volume_with(None);
+    let mut damaged = s();
+    damaged[150] ^= 1;
+    let store = bucket(Some(&damaged));
+    let mut mem = Mem::new(&store, &v);
+    let got = run_logged(&line(&v, ""), &mut mem, &Log::default());
+    ensure(
+        got.exit == Exit::Done && sb0(&store).as_deref().map(generation) == Some(2),
+        || format!("restore-header over a damaged sb/0: {}", shown(&got)),
+    )?;
+
     // sb.copy over the recovery key file, sb/0 damaged: IfMatch.
     let v = volume_with(Some(&s3()));
     let mut damaged = s3();

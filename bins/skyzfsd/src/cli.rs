@@ -2086,7 +2086,7 @@ pub enum KeyAction {
         /// `--new-passphrase-file PATH`.
         passphrase: PathBuf,
     },
-    /// `key restore-header --from FILE [--generation N]`: `sb/0` put back
+    /// `key restore-header --from FILE [--generation N] [--yes]`: `sb/0` put back
     /// from `sb.copy` where the directory has one, else from the recovery
     /// key file `FILE`, at a generation above every one known.
     RestoreHeader {
@@ -2095,6 +2095,10 @@ pub enum KeyAction {
         /// `--generation N`: the highest generation known elsewhere (node
         /// A's status key `sb_generation`).
         generation: Option<u64>,
+        /// `--yes`: put the recovery file's header back although `sb/0`
+        /// verifies (the slots revert, so a removed passphrase can come
+        /// back).
+        yes: bool,
     },
 }
 
@@ -2364,8 +2368,11 @@ const KEY_REMOVE: &[Opt] = key_options![opt("--position", true, false), opt("--y
 const KEY_CHANGE: &[Opt] = key_options![opt("--new-passphrase-file", true, false)];
 
 /// The options of `key restore-header`.
-const KEY_RESTORE: &[Opt] =
-    key_options![opt("--from", true, false), opt("--generation", true, false),];
+const KEY_RESTORE: &[Opt] = key_options![
+    opt("--from", true, false),
+    opt("--generation", true, false),
+    opt("--yes", false, false),
+];
 
 /// The options of `sweep` (M4.4).
 const SWEEP: &[Opt] = &[
@@ -3210,7 +3217,14 @@ fn key_command(mut args: impl Iterator<Item = String>, hooks: bool) -> Result<Co
                 ));
             }
             let key = key_options_or(&given, Some(skyzfs_keys::Source::Recovery(from.clone())))?;
-            (key, KeyAction::RestoreHeader { from, generation })
+            (
+                key,
+                KeyAction::RestoreHeader {
+                    from,
+                    generation,
+                    yes: given.flag("--yes"),
+                },
+            )
         }
     };
     if key.source.is_none() {

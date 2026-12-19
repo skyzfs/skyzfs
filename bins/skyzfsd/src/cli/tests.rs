@@ -3171,7 +3171,8 @@ fn key_commands_take_their_options() {
         restore.action,
         KeyAction::RestoreHeader {
             from: "/r".into(),
-            generation: Some(3)
+            generation: Some(3),
+            yes: false
         }
     );
     assert_eq!(restore.key.source, Some(Source::Recovery("/r".into())));
