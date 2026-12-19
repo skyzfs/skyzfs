@@ -96,14 +96,27 @@ static WITHHELD: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::n
 /// spawned with `env_remove` of an env source's name"; the review of
 /// #363). The agent's own `/proc/<pid>/environ` keeps it.
 pub fn withhold(name: &OsStr) {
-    // Not built (the review of #363).
-    let _ = (name, &WITHHELD);
+    let mut names = WITHHELD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_os_string());
+    }
 }
 
 /// `command` with every variable [`withhold`] named removed from its
 /// environment.
 pub fn without_withheld(command: &mut Command) -> &mut Command {
-    // Not built (the review of #363).
+    use crate::keys::plant::{planted, Plant};
+    if planted(Plant::EnvToChild) || planted(Plant::EnvToOtherChild) {
+        return command;
+    }
+    let names = WITHHELD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for name in names.iter() {
+        command.env_remove(name);
+    }
     command
 }
 

@@ -49,8 +49,9 @@ fn run() -> i32 {
     };
     if keyed {
         if let Err(e) = skyzfs_keys::not_dumpable() {
+            // 2, as skyzfs-nodeb's (the review of #363).
             eprintln!("skyzfs-agent: the process could not be made not dumpable: {e}");
-            return exit::ERROR;
+            return exit::USAGE;
         }
     }
     match command {
