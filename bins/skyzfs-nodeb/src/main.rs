@@ -29,6 +29,16 @@
 //! skyzfs-nodeb rows --endpoint URL --bucket B --volume NAME --prefix P
 //! ```
 //!
+//! Each command also takes how it reads the volume (M4.5f8, `keyed.rs`):
+//! `--passphrase-file PATH [--slot N] [--kdf-lock-dir DIR]
+//! [--kdf-lock-wait-s S]` for an encrypted volume, `--plain` for a plain
+//! one, or neither, which reads plain until M4.5f10. `put` with a
+//! passphrase makes an encrypted volume and takes `--recovery-key-file
+//! PATH` or `--no-recovery-key` (and no `--slot`). `decode-refs` with a
+//! passphrase needs `--endpoint`, `--bucket` and `--volume` to read the
+//! key. A passphrase given for a plain volume, and `--plain` or neither
+//! on an encrypted one, are refused (exit 2).
+//!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
 //! refs are the object store's own (`ObjectRefStore`, one object per
 //! volume): no command keeps anything on the local disk, and none takes
@@ -200,7 +210,9 @@
 //! prints `row moved`, and ends with 6. The caller reads again and acts
 //! on what it finds (the review of #119, G2).
 //!
-//! Exit 0: done. Exit 1: `fsck` found a key missing or extra, a ref
+//! Exit 19: the passphrase does not open the volume, or its superblock
+//! is damaged (the same words for both). Exit 0: done. Exit 1: the KDF
+//! could not run (`put` or an open), or `fsck` found a key missing or extra, a ref
 //! that does not read, or a refusal (`audit.rs`). Exit 6: `--expect-row` did not hold, `snap/T`
 //! moved under `move-snap`, head moved under `rollback`, or
 //! `copy-ref`'s NAME2 is there. Exit 3: `get`, `move-snap`, `rollback`
@@ -221,15 +233,19 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use skynbd_engine::{Engine, EngineConfig, EngineError};
-use skynbd_format::CommitKind;
+use skynbd_engine::{Engine, EngineError};
+use skynbd_format::{CommitKind, FormatError, UnverifiedSuperblock};
 use skynbd_refs::{LeaseOutcome, ObjectRefStore, RefOp, RefStore, TxnOutcome};
 use skynbd_store::{ObjectStore, S3Store};
 use skynbd_types::VolumeId;
+use skyzfs_crypt::{Kdf, SlotPosition};
 
 mod audit;
+mod keyed;
 mod map;
 mod pin;
+
+use keyed::{agree, Choice, Failure, KeyArgs, Recovery, Volume};
 
 use pin::{Held, NoPause, Pause, Reading, Refs, Stage};
 
@@ -266,16 +282,34 @@ struct Args {
     exact: bool,
     /// `--prefix P` of `rows` (M4.4 test tooling); may be empty.
     prefix: Option<String>,
+    /// How the volume is read (M4.5f step f8): `--passphrase-file`,
+    /// `--plain` or neither, `--slot`, the KDF lock, `put`'s recovery key.
+    keys: KeyArgs,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = argv.iter();
     a.cmd = it.next().cloned().ok_or("no command")?;
+    let mut plain = false;
+    let mut no_recovery = false;
+    let mut source = None;
+    let mut recovery_file = None;
     while let Some(k) = it.next() {
-        if k == "--exact" {
-            a.exact = true;
-            continue;
+        match k.as_str() {
+            "--exact" => {
+                a.exact = true;
+                continue;
+            }
+            "--plain" => {
+                plain = true;
+                continue;
+            }
+            "--no-recovery-key" => {
+                no_recovery = true;
+                continue;
+            }
+            _ => {}
         }
         let v = it
             .next()
@@ -301,9 +335,23 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--commit" => a.commit = Some(commit_hash("--commit", &v)?),
             "--from" => a.from = Some(commit_hash("--from", &v)?),
             "--prefix" => a.prefix = Some(v),
+            "--passphrase-file" => source = Some(std::path::PathBuf::from(v)),
+            "--slot" => a.keys.slot = Some(slot_of(&v)?),
+            "--kdf-lock-dir" => a.keys.lock_dir = Some(std::path::PathBuf::from(v)),
+            "--kdf-lock-wait-s" => a.keys.lock_wait_s = Some(number("--kdf-lock-wait-s", &v)?),
+            "--recovery-key-file" => recovery_file = Some(std::path::PathBuf::from(v)),
             _ => return Err(format!("unknown option {k}")),
         }
     }
+    a.keys.choice = match (plain, source) {
+        (true, Some(_)) => {
+            return Err("give one of --passphrase-file and --plain, not both".to_string())
+        }
+        (true, None) => Choice::Plain,
+        (false, Some(path)) => Choice::Passphrase(path),
+        (false, None) => Choice::Neither,
+    };
+    key_options(&mut a, recovery_file, no_recovery)?;
     // A hash under an option the command does not read would be
     // ignored, and the command would act on another commit (`log
     // --commit H` reads head's log): refused (the review of #301).
@@ -320,11 +368,14 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         return Err(format!("{} does not take --prefix", a.cmd));
     }
     if a.cmd == "decode-refs" {
-        // A body read from a file: no store (M4.T0a).
+        // A body read from a file: no store (M4.T0a); a sealed body needs
+        // the volume's key, from the bucket's sb/0 (the plan's §1.9).
         if a.file.is_empty() {
             return Err("decode-refs needs --file".to_string());
         }
-        return Ok(a);
+        if !a.keys.has_source() {
+            return Ok(a);
+        }
     }
     for (name, v) in [
         ("--endpoint", &a.endpoint),
@@ -360,6 +411,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         "rows" if a.prefix.is_none() => return Err("rows needs --prefix".to_string()),
         "rows" => &[],
         "put-manifest" => &[("--snapshot", &a.snapshot), ("--file", &a.file)],
+        "decode-refs" => &[],
         c => return Err(format!("unknown command {c}")),
     };
     for (name, v) in need {
@@ -368,6 +420,73 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+/// `--slot N`: a position 0 to 7.
+fn slot_of(v: &str) -> Result<SlotPosition, String> {
+    v.parse::<u8>()
+        .ok()
+        .and_then(SlotPosition::new)
+        .ok_or_else(|| format!("--slot {v}: a position 0 to 7"))
+}
+
+/// The key's options against the choice and the command (M4.5f step f8):
+/// `--slot`, `--kdf-lock-dir` and `--kdf-lock-wait-s` only with
+/// `--passphrase-file`; `--slot` not on `put` (it makes the slots) or
+/// `bucket` (it opens no volume); `--recovery-key-file` and
+/// `--no-recovery-key` only on `put` with `--passphrase-file`, which
+/// takes exactly one of them.
+fn key_options(
+    a: &mut Args,
+    recovery_file: Option<std::path::PathBuf>,
+    no_recovery: bool,
+) -> Result<(), String> {
+    let source = a.keys.has_source();
+    for (given, name) in [
+        (a.keys.slot.is_some(), "--slot"),
+        (a.keys.lock_dir.is_some(), "--kdf-lock-dir"),
+        (a.keys.lock_wait_s.is_some(), "--kdf-lock-wait-s"),
+    ] {
+        if given && !source {
+            return Err(format!("{name} is given only with --passphrase-file"));
+        }
+    }
+    if let Some(s) = a.keys.lock_wait_s {
+        skyzfs_keys::LockConfig::new(None, Some(s)).map_err(|e| e.to_string())?;
+    }
+    if a.keys.slot.is_some() && matches!(a.cmd.as_str(), "put" | "bucket") {
+        return Err(format!("{} does not take --slot: it opens no slot", a.cmd));
+    }
+    let asked = recovery_file.is_some() || no_recovery;
+    if asked && a.cmd != "put" {
+        return Err(format!(
+            "{} does not take --recovery-key-file or --no-recovery-key: only put makes a \
+             recovery key",
+            a.cmd
+        ));
+    }
+    if asked && !source {
+        return Err(
+            "--recovery-key-file and --no-recovery-key are given only with --passphrase-file"
+                .to_string(),
+        );
+    }
+    a.keys.recovery =
+        match (recovery_file, no_recovery) {
+            (Some(_), true) => {
+                return Err(
+                    "give one of --recovery-key-file and --no-recovery-key, not both".to_string(),
+                )
+            }
+            (Some(path), false) => Some(Recovery::File(path)),
+            (None, true) => Some(Recovery::None),
+            (None, false) if a.cmd == "put" && source => return Err(
+                "put with --passphrase-file needs --recovery-key-file PATH or --no-recovery-key"
+                    .to_string(),
+            ),
+            (None, false) => None,
+        };
+    Ok(())
 }
 
 /// `OFF:LEN` in bytes, both multiples of 512.
@@ -416,17 +535,58 @@ fn runs(buf: &[u8]) -> Vec<(usize, usize)> {
 
 type S3 = Arc<S3Store>;
 
-async fn open(a: &Args) -> Result<(S3, Arc<ObjectRefStore<S3>>), String> {
+/// The bucket's store, with the keys from the environment.
+async fn s3(a: &Args) -> Result<S3, String> {
     let key = std::env::var("AWS_ACCESS_KEY_ID").map_err(|_| "AWS_ACCESS_KEY_ID is not set")?;
     let secret =
         std::env::var("AWS_SECRET_ACCESS_KEY").map_err(|_| "AWS_SECRET_ACCESS_KEY is not set")?;
-    let store =
-        Arc::new(S3Store::new(&a.endpoint, &a.bucket, &key, &secret, "us-east-1", true).await);
-    // No owner: no lease is taken. What node B writes (move-head,
-    // set-row, move-snap) is guarded by the value it read, not by a
-    // lease, beside the writer that holds it (the stand-in, or skyzfsd).
-    let refs = Arc::new(ObjectRefStore::new(Arc::clone(&store)));
-    Ok((store, refs))
+    Ok(Arc::new(
+        S3Store::new(&a.endpoint, &a.bucket, &key, &secret, "us-east-1", true).await,
+    ))
+}
+
+/// What every command but `put`, `bucket` and a plain `decode-refs`
+/// works on: the store, the refs store, and the volume as it is read
+/// (M4.5f step f8, `keyed.rs`).
+struct Opened<S> {
+    store: S,
+    refs: Arc<ObjectRefStore<S>>,
+    vol: Volume,
+}
+
+/// The one constructor of node B's refs store: over the bucket, the
+/// volume opened as the command line chooses (`keyed::volume`, the KDF
+/// Argon2id), the refs store sealed under its key or plain.
+async fn open(a: &Args) -> Result<Opened<S3>, Failure> {
+    let store = s3(a).await?;
+    open_on(store, a, &skyzfs_crypt::Argon2id, &mut |line| {
+        eprintln!("skyzfs-nodeb: {line}")
+    })
+    .await
+}
+
+/// [`open`] on any store, with the KDF `kdf` and the lock's lines to
+/// `say`. No owner: no lease is taken. What node B writes (move-head,
+/// set-row, move-snap) is guarded by the value it read, not by a lease,
+/// beside the writer that holds it (the stand-in, or skyzfsd).
+async fn open_on<S: ObjectStore + Clone>(
+    store: S,
+    a: &Args,
+    kdf: &dyn Kdf,
+    say: &mut dyn FnMut(&str),
+) -> Result<Opened<S>, Failure> {
+    let command = format!("skyzfs-nodeb {}", a.cmd);
+    let vol = keyed::volume(
+        &store,
+        (&a.volume, volume_id(&a.volume)),
+        &command,
+        &a.keys,
+        kdf,
+        say,
+    )
+    .await?;
+    let refs = vol.refs(store.clone());
+    Ok(Opened { store, refs, vol })
 }
 
 struct Put {
@@ -436,19 +596,8 @@ struct Put {
     snapshot: [u8; 32],
 }
 
-/// The engine's configuration for every open of node B: no emap is
-/// ever taken (M4.5b, the encryption design's §1), so each open walks
-/// the tree and checks every node's hash. `put` still writes one at its
-/// snapshot (`Engine::snapshot_create`), which no SkyZFS open reads.
-fn engine_config() -> EngineConfig {
-    EngineConfig {
-        use_emap: false,
-        ..EngineConfig::default()
-    }
-}
-
-/// The stand-in's work, on any store: the volume `vol` from the image,
-/// the holes, a commit and the snapshot.
+/// The stand-in's work on a plain volume, on any store: the volume `vol`
+/// from the image, the holes, a commit and the snapshot.
 async fn put_image<S: ObjectStore + Clone + 'static>(
     store: S,
     refs: Arc<ObjectRefStore<S>>,
@@ -457,11 +606,93 @@ async fn put_image<S: ObjectStore + Clone + 'static>(
     holes: &[(u64, u64)],
     snapshot: &str,
 ) -> Result<Put, String> {
-    let mut f = std::fs::File::open(image).map_err(|e| format!("{image}: {e}"))?;
-    let size = f.metadata().map_err(|e| format!("{image}: {e}"))?.len();
-    let mut eng = Engine::create_volume(store, refs, vol, size, engine_config())
+    let (f, size) = image_of(image)?;
+    let eng = Engine::create_volume(store, refs, vol, size, Volume::plain(vol).engine_config())
         .await
         .map_err(|e| format!("create the volume: {e}"))?;
+    fill(eng, f, size, image, holes, snapshot).await
+}
+
+/// The image file and its size.
+fn image_of(image: &str) -> Result<(std::fs::File, u64), String> {
+    let f = std::fs::File::open(image).map_err(|e| format!("{image}: {e}"))?;
+    let size = f.metadata().map_err(|e| format!("{image}: {e}"))?.len();
+    Ok((f, size))
+}
+
+/// The stand-in's work on an encrypted volume (M4.5f step f8), on any
+/// store: S put where there is none (`keyed::reserve`), the volume made
+/// on it (`Engine::create_reserved`, sealed under its key), then as a
+/// plain put; its snapshot is a sealed SSNP, with no emap (M4.5e5).
+async fn put_sealed_image<S: ObjectStore + Clone + 'static>(
+    store: S,
+    name: &str,
+    new: &keyed::NewVolume,
+    image: &str,
+    holes: &[(u64, u64)],
+    snapshot: &str,
+) -> Result<Put, Failure> {
+    let (f, size) = image_of(image)?;
+    keyed::reserve(&store, name, new).await?;
+    let refs = new.vol.refs(store.clone());
+    let eng = Engine::create_reserved(
+        store,
+        refs,
+        new.vol.id,
+        &new.superblock,
+        new.vol.engine_config(),
+    )
+    .await
+    .map_err(|e| format!("create the volume: {e}"))?;
+    Ok(fill(eng, f, size, image, holes, snapshot).await?)
+}
+
+/// What `put` makes: a plain volume, or an encrypted one whose key, S
+/// and recovery key file are made (`keyed::new_volume`, no request).
+enum Making {
+    Plain,
+    Sealed(keyed::NewVolume),
+}
+
+/// `put`'s volume before any request: plain, or with a passphrase the
+/// new key, S and the recovery key file.
+fn making(a: &Args, kdf: &dyn Kdf, say: &mut dyn FnMut(&str)) -> Result<Making, Failure> {
+    if !a.keys.has_source() {
+        return Ok(Making::Plain);
+    }
+    let (_, size) = image_of(&a.image)?;
+    let new = keyed::new_volume((&a.volume, volume_id(&a.volume)), size, &a.keys, kdf, say)?;
+    Ok(Making::Sealed(new))
+}
+
+/// `put` of `made` on any store.
+async fn put_made<S: ObjectStore + Clone + 'static>(
+    store: S,
+    a: &Args,
+    made: &Making,
+) -> Result<Put, Failure> {
+    let vol = volume_id(&a.volume);
+    match made {
+        Making::Plain => {
+            let refs = Volume::plain(vol).refs(store.clone());
+            Ok(put_image(store, refs, vol, &a.image, &a.holes, &a.snapshot).await?)
+        }
+        Making::Sealed(new) => {
+            put_sealed_image(store, &a.volume, new, &a.image, &a.holes, &a.snapshot).await
+        }
+    }
+}
+
+/// The volume's content written: every block of the image that is not
+/// all zeros, then the holes, a commit and the snapshot.
+async fn fill<S: ObjectStore + Clone + 'static>(
+    mut eng: Engine<S, Arc<ObjectRefStore<S>>>,
+    mut f: std::fs::File,
+    size: u64,
+    image: &str,
+    holes: &[(u64, u64)],
+    snapshot: &str,
+) -> Result<Put, String> {
     let mut buf = vec![0u8; 1 << 20];
     let (mut at, mut written, mut since) = (0u64, 0u64, 0u64);
     while at < size {
@@ -502,14 +733,17 @@ async fn put_image<S: ObjectStore + Clone + 'static>(
     })
 }
 
-async fn put(a: &Args) -> Result<(), String> {
-    let (store, refs) = open(a).await?;
+async fn put(a: &Args) -> Result<(), Failure> {
+    let made = making(a, &skyzfs_crypt::Argon2id, &mut |line| {
+        eprintln!("skyzfs-nodeb: {line}")
+    })?;
+    let store = s3(a).await?;
     store
         .ensure_bucket()
         .await
         .map_err(|e| format!("bucket: {e}"))?;
     let vol = volume_id(&a.volume);
-    let p = put_image(store, refs, vol, &a.image, &a.holes, &a.snapshot).await?;
+    let p = put_made(store, a, &made).await?;
     println!("volume\t{}\t{vol}\t{}", a.volume, p.size);
     println!("written\t{}", p.written);
     println!("holes\t{}", a.holes.len());
@@ -518,12 +752,9 @@ async fn put(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-async fn list(a: &Args) -> Result<(), String> {
-    let (_, refs) = open(a).await?;
-    let all = refs
-        .list(volume_id(&a.volume))
-        .await
-        .map_err(|e| format!("refs: {e}"))?;
+async fn list(a: &Args) -> Result<(), Failure> {
+    let Opened { refs, vol, .. } = open(a).await?;
+    let all = refs.list(vol.id).await.map_err(|e| format!("refs: {e}"))?;
     for (name, v) in all {
         println!("{name}\t{}\t{}", hex(&v.commit), v.generation);
     }
@@ -748,11 +979,12 @@ fn row_holds(spec: &RowSpec, now: Option<&[u8]>) -> bool {
 /// does not hold now.
 async fn expected_row<S: ObjectStore + Clone + 'static>(
     refs: &ObjectRefStore<S>,
-    vol: VolumeId,
+    vol: &Volume,
     spec: &RowSpec,
 ) -> Result<Option<Option<Vec<u8>>>, String> {
+    agree(refs, vol)?;
     let now = refs
-        .meta_get(vol, ROW_KEY)
+        .meta_get(vol.id, ROW_KEY)
         .await
         .map_err(|e| format!("meta {ROW_KEY}: {e}"))?;
     Ok(row_holds(spec, now.as_deref()).then_some(now))
@@ -826,9 +1058,9 @@ fn manifest_line(bytes: &[u8], row: &SnapRowRead) -> String {
     )
 }
 
-async fn snap_row(a: &Args) -> Result<(), String> {
-    let (store, refs) = open(a).await?;
-    for line in snap_row_lines(&store, &refs, volume_id(&a.volume), &a.snapshot, &a.out).await? {
+async fn snap_row(a: &Args) -> Result<(), Failure> {
+    let Opened { store, refs, vol } = open(a).await?;
+    for line in snap_row_lines(&store, &refs, &vol, &a.snapshot, &a.out).await? {
         println!("{line}");
     }
     Ok(())
@@ -839,13 +1071,19 @@ async fn snap_row(a: &Args) -> Result<(), String> {
 /// and the row reads, the manifest object the row names (written to
 /// `out`). The keys are built here and not with the uploader's code; a
 /// test reads the uploader's own keys with it (the review of #139, N2).
+/// On an encrypted volume the manifest object is an `SZMN`, opened under
+/// the volume's key before it is held to its row (M4.5f step f8): the
+/// line and `out` are of the manifest it opens to; one that does not
+/// open is `manifest unreadable STORED_LEN`, with why on stderr, and
+/// nothing is written to `out`.
 async fn snap_row_lines<S: ObjectStore>(
     store: &S,
     refs: &ObjectRefStore<S>,
-    vol: VolumeId,
+    vol: &Volume,
     snapshot: &str,
     out: &str,
 ) -> Result<Vec<String>, String> {
+    let (volume, vol) = (vol, vol.id);
     let mut lines = Vec::new();
     let name = format!("snap/{snapshot}");
     match refs
@@ -872,19 +1110,46 @@ async fn snap_row_lines<S: ObjectStore>(
         r.snap
     );
     match store.get(&mkey, None).await {
-        Ok(bytes) => {
-            std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
-            lines.push(manifest_line(&bytes, &r));
-        }
+        Ok(stored) => match manifest_of(&stored, volume) {
+            Ok(bytes) => {
+                std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
+                lines.push(manifest_line(&bytes, &r));
+            }
+            Err(why) => {
+                eprintln!("skyzfs-nodeb: {mkey}: {why}");
+                lines.push(format!("manifest\tunreadable\t{}", stored.len()));
+            }
+        },
         Err(skynbd_store::StoreError::NotFound(_)) => lines.push("manifest\tnone".to_string()),
         Err(e) => return Err(format!("{mkey}: {e}")),
     }
     Ok(lines)
 }
 
-async fn row(a: &Args) -> Result<(), String> {
-    let (_, refs) = open(a).await?;
-    let vol = volume_id(&a.volume);
+/// The ZFS manifest a stored object holds: a plain volume's bytes as they
+/// are; an encrypted volume's `SZMN` opened under its key for the volume,
+/// with no look at the row (the caller holds the plaintext to it). Err
+/// where it does not open.
+fn manifest_of(stored: &[u8], vol: &Volume) -> Result<Vec<u8>, String> {
+    let Some(key) = &vol.key else {
+        return Ok(stored.to_vec());
+    };
+    if stored.get(..4) != Some(&skynbd_format::magic::ZFS_MANIFEST[..]) {
+        return Err("not a sealed ZFS manifest (SZMN)".to_string());
+    }
+    let (header, sealed) = stored.split_at(skynbd_format::FRAME_LEN.min(stored.len()));
+    key.open_object(
+        skyzfs_crypt::ObjectKind::ZfsManifest,
+        &skynbd_format::crypt_id(vol.id),
+        header,
+        sealed,
+    )
+    .map_err(|e| format!("the sealed manifest does not open: {e}"))
+}
+
+async fn row(a: &Args) -> Result<(), Failure> {
+    let Opened { refs, vol, .. } = open(a).await?;
+    let vol = vol.id;
     match refs
         .get(vol, "head")
         .await
@@ -934,8 +1199,10 @@ fn unhex(h: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-async fn bucket(a: &Args) -> Result<(), String> {
-    let (store, _) = open(a).await?;
+/// `bucket`: it opens no volume, so the choice of how the volume is read
+/// is taken and nothing of it is read.
+async fn bucket(a: &Args) -> Result<(), Failure> {
+    let store = s3(a).await?;
     store
         .ensure_bucket()
         .await
@@ -944,13 +1211,10 @@ async fn bucket(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-async fn lease(a: &Args) -> Result<u8, String> {
-    let (_, refs) = open(a).await?;
+async fn lease(a: &Args) -> Result<u8, Failure> {
     let ttl = number("--ttl-s", &a.ttl_s)?;
-    let got = refs
-        .lease_acquire(volume_id(&a.volume), &a.holder, ttl.saturating_mul(1000))
-        .await
-        .map_err(|e| format!("lease: {e}"))?;
+    let Opened { refs, vol, .. } = open(a).await?;
+    let got = lease_on(&refs, &vol, &a.holder, ttl.saturating_mul(1000)).await?;
     let (word, l, code) = match got {
         LeaseOutcome::Acquired(l) => ("acquired", l, 0),
         LeaseOutcome::Held(l) => ("held", l, 5),
@@ -962,19 +1226,44 @@ async fn lease(a: &Args) -> Result<u8, String> {
     Ok(code)
 }
 
-async fn release(a: &Args) -> Result<(), String> {
-    let (_, refs) = open(a).await?;
-    refs.lease_release(volume_id(&a.volume), &a.holder)
+/// `lease` on a volume's refs: its store agreeing with the volume
+/// before the first request.
+async fn lease_on<R: RefStore + ?Sized>(
+    refs: &R,
+    vol: &Volume,
+    holder: &str,
+    ttl_ms: u64,
+) -> Result<LeaseOutcome, String> {
+    agree(refs, vol)?;
+    refs.lease_acquire(vol.id, holder, ttl_ms)
         .await
-        .map_err(|e| format!("release: {e}"))?;
+        .map_err(|e| format!("lease: {e}"))
+}
+
+async fn release(a: &Args) -> Result<(), Failure> {
+    let Opened { refs, vol, .. } = open(a).await?;
+    release_on(&*refs, &vol, &a.holder).await?;
     println!("released\t{}", a.holder);
     Ok(())
 }
 
-async fn move_head(a: &Args) -> Result<u8, String> {
+/// `release` on a volume's refs: its store agreeing with the volume
+/// before the first request.
+async fn release_on<R: RefStore + ?Sized>(
+    refs: &R,
+    vol: &Volume,
+    holder: &str,
+) -> Result<(), String> {
+    agree(refs, vol)?;
+    refs.lease_release(vol.id, holder)
+        .await
+        .map_err(|e| format!("release: {e}"))
+}
+
+async fn move_head(a: &Args) -> Result<u8, Failure> {
     let at = number("--at", &a.at)?;
     if !at.is_multiple_of(BLOCK as u64) {
-        return Err(format!("--at {at}: not a multiple of {BLOCK}"));
+        return Err(format!("--at {at}: not a multiple of {BLOCK}").into());
     }
     let group = match a.group.as_str() {
         "none" => None,
@@ -987,17 +1276,16 @@ async fn move_head(a: &Args) -> Result<u8, String> {
         .and_then(|c| c.commit)
         .map_or("none".to_string(), |h| hex(&h));
     let expect = a.expect_row.as_deref().map(row_spec).transpose()?;
-    let (store, refs) = open(a).await?;
-    let vol = volume_id(&a.volume);
+    let Opened { store, refs, vol } = open(a).await?;
     let expect = match expect {
         None => None,
-        Some(spec) => match expected_row(&refs, vol, &spec).await? {
+        Some(spec) => match expected_row(&refs, &vol, &spec).await? {
             Some(now) => Some(now),
             None => return Ok(report(None::<()>, |()| {})),
         },
     };
     let written = row.is_some();
-    let moved = move_head_on(store, refs, vol, at, group, expect, row).await?;
+    let moved = move_head_on(store, refs, &vol, at, group, expect, row).await?;
     Ok(report(moved, |head| {
         println!("head\t{}", hex(&head));
         if written {
@@ -1069,17 +1357,18 @@ fn row_op(expect: Option<Option<Vec<u8>>>, row: Option<Vec<u8>>) -> Result<Optio
 async fn move_head_on<S: ObjectStore + Clone + 'static>(
     store: S,
     refs: Arc<ObjectRefStore<S>>,
-    vol: VolumeId,
+    vol: &Volume,
     at: u64,
     group: Option<u64>,
     expect: Option<Option<Vec<u8>>>,
     row: Option<Vec<u8>>,
 ) -> Result<Option<[u8; 32]>, String> {
+    agree(&*refs, vol)?;
     // Only a guard turns a lost swap of head into "the row moved": an
     // unguarded --row also makes an op, and its lost swap is an error.
     let guarded = expect.is_some();
     let ops = row_op(expect, row)?;
-    let mut eng = Engine::open(store, refs, vol, engine_config())
+    let mut eng = Engine::open(store, refs, vol.id, vol.engine_config())
         .await
         .map_err(|e| format!("open the volume: {e}"))?;
     eng.write(at, &[0x5a; BLOCK])
@@ -1109,14 +1398,14 @@ fn commit_outcome(
     }
 }
 
-async fn set_row(a: &Args) -> Result<u8, String> {
+async fn set_row(a: &Args) -> Result<u8, Failure> {
     let spec = row_spec(&a.row)?;
     let expect = a.expect_row.as_deref().map(row_spec).transpose()?;
-    let (_, refs) = open(a).await?;
-    let vol = volume_id(&a.volume);
+    let Opened { refs, vol, .. } = open(a).await?;
+    agree(&*refs, &vol)?;
     let head = match spec {
         RowSpec::Cut(..) => refs
-            .get(vol, "head")
+            .get(vol.id, "head")
             .await
             .map_err(|e| format!("refs: {e}"))?
             .map(|v| v.commit),
@@ -1125,7 +1414,7 @@ async fn set_row(a: &Args) -> Result<u8, String> {
     let bytes = row_value(&spec, head)?;
     let expect = match expect {
         None => None,
-        Some(spec) => match expected_row(&refs, vol, &spec).await? {
+        Some(spec) => match expected_row(&refs, &vol, &spec).await? {
             Some(now) => Some(now),
             None => return Ok(report(None::<()>, |()| {})),
         },
@@ -1135,7 +1424,7 @@ async fn set_row(a: &Args) -> Result<u8, String> {
         .and_then(decode_row)
         .and_then(|c| c.commit)
         .map_or("none".to_string(), |h| hex(&h));
-    let set = set_row_on(&refs, vol, bytes, expect).await?;
+    let set = set_row_on(&refs, &vol, bytes, expect).await?;
     Ok(report(set.then_some(()), |()| {
         println!("row\tset\t{}\nrow_commit\t{commit}", a.row)
     }))
@@ -1145,10 +1434,12 @@ async fn set_row(a: &Args) -> Result<u8, String> {
 /// `expect`, the row's bytes or `Some(None)` for no row, did not hold).
 async fn set_row_on<S: ObjectStore + Clone + 'static>(
     refs: &ObjectRefStore<S>,
-    vol: VolumeId,
+    vol: &Volume,
     bytes: Option<Vec<u8>>,
     expect: Option<Option<Vec<u8>>>,
 ) -> Result<bool, String> {
+    agree(refs, vol)?;
+    let vol = vol.id;
     let key = ROW_KEY.to_string();
     let ops = match (bytes, expect) {
         (Some(value), None) => vec![RefOp::MetaPut { key, value }],
@@ -1198,9 +1489,9 @@ enum RolledBack {
     Raced,
 }
 
-async fn rollback(a: &Args) -> Result<u8, String> {
-    let (store, refs) = open(a).await?;
-    let done = rollback_on(store, refs, volume_id(&a.volume), &a.snapshot).await?;
+async fn rollback(a: &Args) -> Result<u8, Failure> {
+    let Opened { store, refs, vol } = open(a).await?;
+    let done = rollback_on(store, refs, &vol, &a.snapshot).await?;
     let (line, code) = rollback_said(&a.snapshot, &done);
     println!("{line}");
     Ok(code)
@@ -1222,10 +1513,11 @@ fn rollback_said(snapshot: &str, done: &RolledBack) -> (String, u8) {
 async fn rollback_on<S: ObjectStore + Clone + 'static>(
     store: S,
     refs: Arc<ObjectRefStore<S>>,
-    vol: VolumeId,
+    vol: &Volume,
     snapshot: &str,
 ) -> Result<RolledBack, String> {
-    let mut eng = Engine::open(store, refs, vol, engine_config())
+    agree(&*refs, vol)?;
+    let mut eng = Engine::open(store, refs, vol.id, vol.engine_config())
         .await
         .map_err(|e| format!("open the volume: {e}"))?;
     match eng.rollback(snapshot).await {
@@ -1236,9 +1528,9 @@ async fn rollback_on<S: ObjectStore + Clone + 'static>(
     }
 }
 
-async fn move_snap(a: &Args) -> Result<u8, String> {
-    let (_, refs) = open(a).await?;
-    let done = move_snap_on(&refs, volume_id(&a.volume), &a.snapshot, &a.to).await?;
+async fn move_snap(a: &Args) -> Result<u8, Failure> {
+    let Opened { refs, vol, .. } = open(a).await?;
+    let done = move_snap_on(&refs, &vol, &a.snapshot, &a.to).await?;
     let (line, code) = move_snap_said(&a.snapshot, &done);
     println!("{line}");
     Ok(code)
@@ -1263,10 +1555,12 @@ fn move_snap_said(snapshot: &str, done: &SnapMove) -> (String, u8) {
 /// names the commit `snap/<snapshot>` names already: nothing would move.
 async fn move_snap_on<S: ObjectStore + Clone + 'static>(
     refs: &ObjectRefStore<S>,
-    vol: VolumeId,
+    vol: &Volume,
     snapshot: &str,
     to: &str,
 ) -> Result<SnapMove, String> {
+    agree(refs, vol)?;
+    let vol = vol.id;
     let name = format!("snap/{snapshot}");
     let get = |n: String| async move {
         refs.get(vol, &n)
@@ -1337,7 +1631,7 @@ fn exit_code(g: &Got) -> u8 {
 async fn get_ref<S: ObjectStore + Clone + 'static>(
     store: S,
     refs: Refs<S>,
-    vol: VolumeId,
+    vol: &Volume,
     reference: &str,
     out_path: &str,
 ) -> Result<Got, String> {
@@ -1353,16 +1647,19 @@ async fn get_ref<S: ObjectStore + Clone + 'static>(
     .await
 }
 
-/// [`get_ref`] with the pin's parameters and a pause at each stage.
+/// [`get_ref`] with the pin's parameters and a pause at each stage. The
+/// refs store agrees with the volume before the first request (D-T16).
 async fn get_ref_with<S: ObjectStore + Clone + 'static, P: Pause>(
     store: S,
     refs: Refs<S>,
-    vol: VolumeId,
+    vol: &Volume,
     reference: &str,
     out_path: &str,
     rd: &Reading,
     pause: &mut P,
 ) -> Result<Got, String> {
+    agree(&*refs, vol)?;
+    let (volume, vol) = (vol, vol.id);
     let row = pin::compare_row(reference);
     let what = format!("open {reference}");
     // The plant: the commit opened at the first lookup, before the pin,
@@ -1379,7 +1676,7 @@ async fn get_ref_with<S: ObjectStore + Clone + 'static, P: Pause>(
             .has(skyzfs_upload::gc::GcPlants::READER_OPENS_BEFORE_PIN)
             && early.is_none()
         {
-            match open_commit(store.clone(), Arc::clone(&refs), vol, rv.commit, &what).await? {
+            match open_commit(store.clone(), Arc::clone(&refs), volume, rv.commit, &what).await? {
                 Ok(eng) => early = Some(eng),
                 Err(got) => return Ok(got),
             }
@@ -1410,7 +1707,7 @@ async fn get_ref_with<S: ObjectStore + Clone + 'static, P: Pause>(
     };
     pause.at(Stage::Pinned).await;
     let got = read_held(
-        store, refs, vol, commit, &what, out_path, early, &mut held, pause,
+        store, refs, volume, commit, &what, out_path, early, &mut held, pause,
     )
     .await;
     held.release().await;
@@ -1422,11 +1719,11 @@ async fn get_ref_with<S: ObjectStore + Clone + 'static, P: Pause>(
 async fn open_commit<S: ObjectStore + Clone + 'static>(
     store: S,
     refs: Refs<S>,
-    vol: VolumeId,
+    vol: &Volume,
     commit: [u8; 32],
     what: &str,
 ) -> Result<Result<Engine<S, Refs<S>>, Got>, String> {
-    match Engine::open_at_commit(store, refs, vol, commit, engine_config()).await {
+    match Engine::open_at_commit(store, refs, vol.id, commit, vol.engine_config()).await {
         Ok(e) => Ok(Ok(e)),
         Err(e) if about_content(&e) => Ok(Err(Got::Unreadable(format!("{what}: {e}")))),
         Err(e) => Err(format!("{what}: {e}")),
@@ -1441,7 +1738,7 @@ async fn open_commit<S: ObjectStore + Clone + 'static>(
 async fn read_held<S: ObjectStore + Clone + 'static, P: Pause>(
     store: S,
     refs: Refs<S>,
-    vol: VolumeId,
+    vol: &Volume,
     commit: [u8; 32],
     what: &str,
     out_path: &str,
@@ -1471,7 +1768,7 @@ async fn read_held<S: ObjectStore + Clone + 'static, P: Pause>(
 async fn get_commit<S: ObjectStore + Clone + 'static>(
     store: S,
     refs: Refs<S>,
-    vol: VolumeId,
+    vol: &Volume,
     commit: [u8; 32],
     out_path: &str,
 ) -> Result<Got, String> {
@@ -1488,15 +1785,19 @@ async fn get_commit<S: ObjectStore + Clone + 'static>(
 }
 
 /// [`get_commit`] with the pin's parameters and a pause at each stage.
+/// The refs store agrees with the volume before the first request
+/// (D-T16).
 async fn get_commit_with<S: ObjectStore + Clone + 'static, P: Pause>(
     store: S,
     refs: Refs<S>,
-    vol: VolumeId,
+    vol: &Volume,
     commit: [u8; 32],
     out_path: &str,
     rd: &Reading,
     pause: &mut P,
 ) -> Result<Got, String> {
+    agree(&*refs, vol)?;
+    let (volume, vol) = (vol, vol.id);
     // The volume's own prefix, where every commit the volume made is
     // (a clone's base commit is under its base's, and reads as absent).
     let key = skynbd_engine::keys::commit(vol, &commit);
@@ -1514,7 +1815,7 @@ async fn get_commit_with<S: ObjectStore + Clone + 'static, P: Pause>(
     }
     pause.at(Stage::Pinned).await;
     let got = read_held(
-        store, refs, vol, commit, &what, out_path, None, &mut held, pause,
+        store, refs, volume, commit, &what, out_path, None, &mut held, pause,
     )
     .await;
     held.release().await;
@@ -1570,10 +1871,10 @@ fn get_commit_said(commit: &[u8; 32], g: &Got) -> (Option<String>, u8) {
 }
 
 /// -> the exit code.
-async fn get(a: &Args) -> Result<u8, String> {
-    let (store, refs) = open(a).await?;
+async fn get(a: &Args) -> Result<u8, Failure> {
+    let Opened { store, refs, vol } = open(a).await?;
     if let Some(c) = a.commit {
-        let g = get_commit(store, refs, volume_id(&a.volume), c, &a.out).await?;
+        let g = get_commit(store, refs, &vol, c, &a.out).await?;
         if let Got::Unreadable(e) = &g {
             eprintln!(
                 "skyzfs-nodeb: commit {} of volume {}: {e}",
@@ -1587,7 +1888,7 @@ async fn get(a: &Args) -> Result<u8, String> {
         }
         return Ok(code);
     }
-    let g = get_ref(store, refs, volume_id(&a.volume), &a.reference, &a.out).await?;
+    let g = get_ref(store, refs, &vol, &a.reference, &a.out).await?;
     match &g {
         Got::Absent => eprintln!(
             "skyzfs-nodeb: volume {} has no ref {}",
@@ -1721,9 +2022,9 @@ fn log_said(got: &Log) -> (Vec<String>, u8) {
     (lines, if got.unreadable.is_none() { 0 } else { 4 })
 }
 
-async fn log(a: &Args) -> Result<u8, String> {
-    let (store, refs) = open(a).await?;
-    let got = log_of(&store, &refs, volume_id(&a.volume), a.from).await?;
+async fn log(a: &Args) -> Result<u8, Failure> {
+    let Opened { store, refs, vol } = open(a).await?;
+    let got = log_of(&store, &refs, vol.id, a.from).await?;
     let (lines, code) = log_said(&got);
     for l in lines {
         println!("{l}");
@@ -1748,10 +2049,12 @@ enum Copied {
 /// `copy-ref` on any store's refs.
 async fn copy_ref_on<S: ObjectStore + Clone + 'static>(
     refs: &ObjectRefStore<S>,
-    vol: VolumeId,
+    vol: &Volume,
     from: &str,
     to: &str,
 ) -> Result<Copied, String> {
+    agree(refs, vol)?;
+    let vol = vol.id;
     if from == to {
         return Err(format!("copy-ref --ref {from} --to {to}: the same name"));
     }
@@ -1794,9 +2097,9 @@ fn copied_said(from: &str, to: &str, done: &Copied) -> (String, u8) {
     }
 }
 
-async fn copy_ref(a: &Args) -> Result<u8, String> {
-    let (_, refs) = open(a).await?;
-    let done = copy_ref_on(&refs, volume_id(&a.volume), &a.reference, &a.to).await?;
+async fn copy_ref(a: &Args) -> Result<u8, Failure> {
+    let Opened { refs, vol, .. } = open(a).await?;
+    let done = copy_ref_on(&refs, &vol, &a.reference, &a.to).await?;
     let (line, code) = copied_said(&a.reference, &a.to, &done);
     println!("{line}");
     Ok(code)
@@ -1819,23 +2122,33 @@ async fn pins_lines<S: ObjectStore + Clone + 'static>(
     Ok(holders.iter().map(|h| format!("pin\t{h}")).collect())
 }
 
-async fn pins(a: &Args) -> Result<(), String> {
-    let (_, refs) = open(a).await?;
-    for line in pins_lines(&refs, volume_id(&a.volume), &a.reference).await? {
+async fn pins(a: &Args) -> Result<(), Failure> {
+    let Opened { refs, vol, .. } = open(a).await?;
+    for line in pins_lines(&refs, vol.id, &a.reference).await? {
         println!("{line}");
     }
     Ok(())
 }
 
 /// `clone-of`'s lines for `vol`, on any store: its id, its superblock
-/// and its clone base, each `none` where the object is not there.
-async fn clone_of_lines<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<Vec<String>, String> {
+/// and its clone base, each `none` where the object is not there. On an
+/// encrypted volume (M4.5f step f8) the superblock is verified under the
+/// volume's key (its MAC, no KDF) and the clone base opened sealed; a
+/// clone shares its source's lineage, and so its key.
+async fn clone_of_lines<S: ObjectStore>(store: &S, vol: &Volume) -> Result<Vec<String>, String> {
     use skynbd_format::{CloneBase, Codec, Superblock};
+    let (volume, vol) = (vol, vol.id);
     let mut lines = vec![format!("volume\t{vol}")];
     let key = skynbd_engine::keys::superblock(vol, 0);
     match store.get(&key, None).await {
         Ok(b) => {
-            let sb = Superblock::decode(&b).map_err(|e| format!("{key}: {e}"))?;
+            let sb = match &volume.key {
+                None => Superblock::decode(&b).map_err(|e| plain_refused(&key, &e))?,
+                Some(k) => UnverifiedSuperblock::parse(&b)
+                    .and_then(|parsed| parsed.verify(k, vol, None))
+                    .map(|verified| verified.plain().clone())
+                    .map_err(|e| format!("{key}: {e}"))?,
+            };
             if sb.vol_id != vol {
                 return Err(format!("{key} names volume {}, not {vol}", sb.vol_id));
             }
@@ -1847,7 +2160,10 @@ async fn clone_of_lines<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<Vec<
     let key = skynbd_engine::keys::clone_base(vol);
     match store.get(&key, None).await {
         Ok(b) => {
-            let cb = CloneBase::decode(&b).map_err(|e| format!("{key}: {e}"))?;
+            let cb = match &volume.key {
+                None => CloneBase::decode(&b).map_err(|e| plain_refused(&key, &e))?,
+                Some(k) => CloneBase::open_sealed(&b, k, vol).map_err(|e| format!("{key}: {e}"))?,
+            };
             lines.push(format!(
                 "clone_base\t{}\t{}",
                 cb.base_vol,
@@ -1860,9 +2176,18 @@ async fn clone_of_lines<S: ObjectStore>(store: &S, vol: VolumeId) -> Result<Vec<
     Ok(lines)
 }
 
-async fn clone_of(a: &Args) -> Result<(), String> {
-    let (store, _) = open(a).await?;
-    for line in clone_of_lines(&store, volume_id(&a.volume)).await? {
+/// The words of an object that a plain read refused: an encrypted
+/// volume's, read with `--plain` (or neither), says so.
+fn plain_refused(key: &str, e: &FormatError) -> String {
+    match e {
+        FormatError::SealedWherePlain { .. } => format!("{key}: {}", keyed::ENCRYPTED_WORDS),
+        e => format!("{key}: {e}"),
+    }
+}
+
+async fn clone_of(a: &Args) -> Result<(), Failure> {
+    let Opened { store, vol, .. } = open(a).await?;
+    for line in clone_of_lines(&store, &vol).await? {
         println!("{line}");
     }
     Ok(())
@@ -1870,14 +2195,18 @@ async fn clone_of(a: &Args) -> Result<(), String> {
 
 /// `put-manifest` on any store: `bytes` as the manifest object of
 /// `snapshot`'s row, at the key snap-row reads -> its line and exit
-/// status.
+/// status. On an encrypted volume (M4.5f step f8) the bytes are sealed
+/// for the volume as the uploader seals a manifest (`SZMN`), so that
+/// what `snap-row --out` wrote is put back as it was published; the
+/// line names the plaintext.
 async fn put_manifest_on<S: ObjectStore + Clone + 'static>(
     store: &S,
     refs: &ObjectRefStore<S>,
-    vol: VolumeId,
+    vol: &Volume,
     snapshot: &str,
     bytes: Vec<u8>,
 ) -> Result<(String, u8), String> {
+    let (volume, vol) = (vol, vol.id);
     let key = format!("{SNAP_ROW_PREFIX}{snapshot}");
     let b = refs
         .meta_get(vol, &key)
@@ -1897,27 +2226,33 @@ async fn put_manifest_on<S: ObjectStore + Clone + 'static>(
         bytes.len(),
         blake3::hash(&bytes).to_hex()
     );
+    let stored = skynbd_engine::manifests::zfs_manifest_bytes(&volume.encryption(), &bytes, vol)
+        .map_err(|e| format!("{mkey}: {e}"))?;
     store
-        .put(&mkey, bytes.into())
+        .put(&mkey, stored.into())
         .await
         .map_err(|e| format!("{mkey}: {e}"))?;
     Ok((said, 0))
 }
 
-async fn put_manifest(a: &Args) -> Result<u8, String> {
-    let (store, refs) = open(a).await?;
+async fn put_manifest(a: &Args) -> Result<u8, Failure> {
     let bytes = std::fs::read(&a.file).map_err(|e| format!("{}: {e}", a.file))?;
-    let (line, code) =
-        put_manifest_on(&store, &refs, volume_id(&a.volume), &a.snapshot, bytes).await?;
+    let Opened { store, refs, vol } = open(a).await?;
+    let (line, code) = put_manifest_on(&store, &refs, &vol, &a.snapshot, bytes).await?;
     println!("{line}");
     Ok(code)
 }
 
 /// `decode-refs`' lines for a body of the refs object (M4.T0a), as a
-/// PUT carries it: Err where it does not decode.
-fn decode_refs_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
-    use skynbd_format::{Codec, RefsObject};
-    let o = RefsObject::decode(bytes).map_err(|e| format!("not a refs object: {e}"))?;
+/// PUT carries it: Err where it does not decode. On an encrypted volume
+/// (M4.5f step f8) the body is an SREF v2 opened under the volume's key
+/// for it; plain, an SREF v1.
+fn decode_refs_lines(bytes: &[u8], vol: &Volume) -> Result<Vec<String>, FormatError> {
+    use skynbd_format::{Codec, RefsObject, SealedRefs};
+    let o = match &vol.key {
+        None => RefsObject::decode(bytes)?,
+        Some(key) => SealedRefs::open(bytes, key, vol.id)?.rows,
+    };
     let mut lines = Vec::with_capacity(o.refs.len() + o.pins.len() + o.meta.len() + 1);
     for (name, commit, generation) in &o.refs {
         lines.push(format!("ref\t{name}\t{}\t{generation}", hex(commit)));
@@ -1936,18 +2271,30 @@ fn decode_refs_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
 }
 
 /// `decode-refs` -> the exit code: 0 decoded, 4 a body that does not
-/// decode; a file that cannot be read is the rig's own error.
-fn decode_refs(a: &Args) -> Result<u8, String> {
+/// decode (or, sealed, does not open under the volume's key); a file
+/// that cannot be read is the rig's own error, and so is a sealed body
+/// read with `--plain` (or neither). With `--passphrase-file` the key is
+/// the bucket's `sb/0`'s (the plan's §1.9).
+async fn decode_refs(a: &Args) -> Result<u8, Failure> {
     let bytes = std::fs::read(&a.file).map_err(|e| format!("{}: {e}", a.file))?;
-    match decode_refs_lines(&bytes) {
+    let vol = match a.keys.has_source() {
+        true => open(a).await?.vol,
+        false => Volume::plain(volume_id(&a.volume)),
+    };
+    match decode_refs_lines(&bytes, &vol) {
         Ok(lines) => {
             for l in lines {
                 println!("{l}");
             }
             Ok(0)
         }
+        Err(FormatError::SealedWherePlain { .. }) => Err(Failure::from(format!(
+            "{}: a sealed refs object: {}, with --endpoint, --bucket and --volume",
+            a.file,
+            keyed::ENCRYPTED_WORDS
+        ))),
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {}: {e}", a.file);
+            eprintln!("skyzfs-nodeb: {}: not a refs object: {e}", a.file);
             Ok(4)
         }
     }
@@ -1959,11 +2306,21 @@ async fn main() -> ExitCode {
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest|decode-refs|map|objects|fsck|rows (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest|decode-refs|map|objects|fsck|rows [--passphrase-file PATH [--slot N] | --plain] (see the source's header)");
             return ExitCode::from(2);
         }
     };
-    let r = match a.cmd.as_str() {
+    // A passphrase is read: the process is made not dumpable first, before
+    // anything else is read (the plan's §1.5).
+    if a.keys.has_source() {
+        if let Err(e) = skyzfs_keys::not_dumpable() {
+            eprintln!(
+                "skyzfs-nodeb: the process could not be made not dumpable (PR_SET_DUMPABLE): {e}"
+            );
+            return ExitCode::from(2);
+        }
+    }
+    let r: Result<u8, Failure> = match a.cmd.as_str() {
         "put" => put(&a).await.map(|()| 0),
         "refs" => list(&a).await.map(|()| 0),
         "row" => row(&a).await.map(|()| 0),
@@ -1980,7 +2337,7 @@ async fn main() -> ExitCode {
         "pins" => pins(&a).await.map(|()| 0),
         "clone-of" => clone_of(&a).await.map(|()| 0),
         "put-manifest" => put_manifest(&a).await,
-        "decode-refs" => decode_refs(&a),
+        "decode-refs" => decode_refs(&a).await,
         "map" => map::map(&a).await,
         "objects" => audit::objects(&a).await,
         "fsck" => audit::fsck(&a).await,
@@ -1990,8 +2347,8 @@ async fn main() -> ExitCode {
     match r {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}");
-            ExitCode::from(2)
+            eprintln!("skyzfs-nodeb: {}", e.why);
+            ExitCode::from(e.code)
         }
     }
 }
@@ -1999,6 +2356,7 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skynbd_engine::EngineConfig;
 
     /// The review of #134, G3: node B's row codec against the uploader's
     /// (`skyzfs_upload::row`). Each reads the other's rows of the three
@@ -2258,7 +2616,7 @@ mod tests {
         let out =
             std::env::temp_dir().join(format!("skyzfs-nodeb-snaprowkeys-{}.m", std::process::id()));
         let out = out.to_str().expect("path").to_string();
-        let lines = snap_row_lines(&store, &refs, vol, "t", &out)
+        let lines = snap_row_lines(&store, &refs, &Volume::plain(vol), "t", &out)
             .await
             .expect("snap-row");
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -2279,7 +2637,7 @@ mod tests {
         assert!(lines[2].ends_with("\tmatches"));
         assert_eq!(std::fs::read(&out).expect("the manifest written out"), m);
         // Another name is not there at all.
-        let other = snap_row_lines(&store, &refs, vol, "u", &out)
+        let other = snap_row_lines(&store, &refs, &Volume::plain(vol), "u", &out)
             .await
             .expect("snap-row");
         assert_eq!(
@@ -2290,7 +2648,7 @@ mod tests {
         let mut v257 = row.encode();
         v257[..2].copy_from_slice(&257u16.to_le_bytes());
         put_row(v257).await;
-        let lines = snap_row_lines(&store, &refs, vol, "t", &out)
+        let lines = snap_row_lines(&store, &refs, &Volume::plain(vol), "t", &out)
             .await
             .expect("snap-row");
         assert_eq!(lines.len(), 2, "{lines:?}");
@@ -2584,20 +2942,40 @@ mod tests {
             v2.as_deref().and_then(decode_row).and_then(|c| c.commit),
             Some(head)
         );
-        assert_eq!(set_row_on(&refs, vol, v2.clone(), None).await, Ok(true));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), v2.clone(), None).await,
+            Ok(true)
+        );
         let cut = row_spec(&format!("{s}:7:4242")).unwrap();
-        let now = expected_row(&refs, vol, &cut).await.expect("read");
+        let now = expected_row(&refs, &Volume::plain(vol), &cut)
+            .await
+            .expect("read");
         assert_eq!(now, Some(v2.clone()));
         // The row moves after the read: nothing changes under that guard.
         let other = put(&format!("{s}:8:4242"));
-        assert_eq!(set_row_on(&refs, vol, other.clone(), None).await, Ok(true));
-        assert_eq!(set_row_on(&refs, vol, None, now).await, Ok(false));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), other.clone(), None).await,
+            Ok(true)
+        );
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), None, now).await,
+            Ok(false)
+        );
         assert_eq!(refs.meta_get(vol, ROW_KEY).await.expect("meta_get"), other);
         // A cut the row does not name, or a version 1 row of it: as read.
-        assert_eq!(expected_row(&refs, vol, &cut).await, Ok(None));
+        assert_eq!(
+            expected_row(&refs, &Volume::plain(vol), &cut).await,
+            Ok(None)
+        );
         let v1 = put(&format!("v1:{s}:7:4242"));
-        assert_eq!(set_row_on(&refs, vol, v1.clone(), None).await, Ok(true));
-        assert_eq!(expected_row(&refs, vol, &cut).await, Ok(Some(v1)));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), v1.clone(), None).await,
+            Ok(true)
+        );
+        assert_eq!(
+            expected_row(&refs, &Volume::plain(vol), &cut).await,
+            Ok(Some(v1))
+        );
     }
 
     /// The other writer acts only on the row it read (the review of #119,
@@ -2615,27 +2993,30 @@ mod tests {
         let read = || async { refs.meta_get(vol, ROW_KEY).await.expect("meta_get") };
         // No row yet: expecting none sets it; expecting a row does not.
         assert_eq!(
-            set_row_on(&refs, vol, row(1, 4), Some(row(9, 9))).await,
+            set_row_on(&refs, &Volume::plain(vol), row(1, 4), Some(row(9, 9))).await,
             Ok(false)
         );
         assert_eq!(read().await, None);
         assert_eq!(
-            set_row_on(&refs, vol, row(1, 4), Some(None)).await,
+            set_row_on(&refs, &Volume::plain(vol), row(1, 4), Some(None)).await,
             Ok(true)
         );
         assert_eq!(read().await, row(1, 4));
         // The row as read: set; a stale one: nothing changes.
         assert_eq!(
-            set_row_on(&refs, vol, row(2, 5), row(1, 4).map(Some)).await,
+            set_row_on(&refs, &Volume::plain(vol), row(2, 5), row(1, 4).map(Some)).await,
             Ok(true)
         );
         assert_eq!(
-            set_row_on(&refs, vol, row(3, 6), row(1, 4).map(Some)).await,
+            set_row_on(&refs, &Volume::plain(vol), row(3, 6), row(1, 4).map(Some)).await,
             Ok(false)
         );
         assert_eq!(read().await, row(2, 5));
         // Unguarded, as before.
-        assert_eq!(set_row_on(&refs, vol, row(4, 7), None).await, Ok(true));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), row(4, 7), None).await,
+            Ok(true)
+        );
         assert_eq!(read().await, row(4, 7));
         // move-head: head moves with the row as read, and the row stays.
         let head = refs
@@ -2647,7 +3028,7 @@ mod tests {
         let moved = move_head_on(
             store.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             0,
             Some(1000),
             row(4, 7).map(Some),
@@ -2667,7 +3048,7 @@ mod tests {
         let stale = move_head_on(
             store.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             0,
             Some(1001),
             row(3, 6).map(Some),
@@ -2686,17 +3067,19 @@ mod tests {
         );
         // Deleting under a guard: the row held, then gone.
         assert_eq!(
-            set_row_on(&refs, vol, None, row(3, 6).map(Some)).await,
+            set_row_on(&refs, &Volume::plain(vol), None, row(3, 6).map(Some)).await,
             Ok(false)
         );
         assert_eq!(
-            set_row_on(&refs, vol, None, row(4, 7).map(Some)).await,
+            set_row_on(&refs, &Volume::plain(vol), None, row(4, 7).map(Some)).await,
             Ok(true)
         );
         assert_eq!(read().await, None);
-        assert!(move_head_on(store, refs, vol, 0, None, Some(None), None)
-            .await
-            .is_err());
+        assert!(
+            move_head_on(store, refs, &Volume::plain(vol), 0, None, Some(None), None)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -2761,7 +3144,10 @@ mod tests {
             .expect("head")
             .commit;
         let v2 = row_value(&row_spec(&format!("{s}:3:40")).unwrap(), Some(before)).unwrap();
-        assert_eq!(set_row_on(&refs, vol, v2.clone(), None).await, Ok(true));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), v2.clone(), None).await,
+            Ok(true)
+        );
         let v1 = move_head_row(&format!("v1:{s}:3:40")).expect("v1");
         // One write of the refs object is allowed; a second fails.
         faults
@@ -2770,7 +3156,7 @@ mod tests {
         let moved = move_head_on(
             faults.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             0,
             Some(40),
             Some(v2),
@@ -2810,7 +3196,7 @@ mod tests {
                 move_head_on(
                     self.inner.clone(),
                     refs,
-                    self.vol,
+                    &Volume::plain(self.vol),
                     BLOCK as u64,
                     Some(7),
                     None,
@@ -2870,10 +3256,18 @@ mod tests {
     /// another commit than `snap/t`.
     async fn new_head(store: &skynbd_store::MemoryStore, vol: VolumeId, group: u64) -> [u8; 32] {
         let refs = Arc::new(ObjectRefStore::new(store.clone()));
-        move_head_on(store.clone(), refs, vol, 0, Some(group), None, None)
-            .await
-            .expect("move-head")
-            .expect("its head")
+        move_head_on(
+            store.clone(),
+            refs,
+            &Volume::plain(vol),
+            0,
+            Some(group),
+            None,
+            None,
+        )
+        .await
+        .expect("move-head")
+        .expect("its head")
     }
 
     /// `log` walks head's parents to the first commit, from head down,
@@ -3005,12 +3399,18 @@ mod tests {
         );
         let out = out_file("log-swept");
         let path = out.to_str().expect("path");
-        let gone = get_commit(store.clone(), Arc::clone(&refs), vol, below, path)
-            .await
-            .expect("get");
+        let gone = get_commit(
+            store.clone(),
+            Arc::clone(&refs),
+            &Volume::plain(vol),
+            below,
+            path,
+        )
+        .await
+        .expect("get");
         assert_eq!(gone, Got::Absent);
         assert_eq!(get_commit_said(&below, &gone).1, 3);
-        let kept = get_commit(store, refs, vol, second, path)
+        let kept = get_commit(store, refs, &Volume::plain(vol), second, path)
             .await
             .expect("get");
         let _ = std::fs::remove_file(&out);
@@ -3043,7 +3443,7 @@ mod tests {
         let before = refs.list(vol).await.expect("list");
         let fresh = ObjectRefStore::new(store.clone());
         assert_eq!(
-            copy_ref_on(&fresh, vol, "head", "rig-base").await,
+            copy_ref_on(&fresh, &Volume::plain(vol), "head", "rig-base").await,
             Ok(Copied::Made(head))
         );
         let after = ObjectRefStore::new(store.clone());
@@ -3062,16 +3462,18 @@ mod tests {
         assert_eq!(named(&later, vol, "rig-base").await, Some(head));
         assert_eq!(named(&later, vol, "head").await, Some(moved));
         assert_eq!(
-            copy_ref_on(&later, vol, "head", "rig-base").await,
+            copy_ref_on(&later, &Volume::plain(vol), "head", "rig-base").await,
             Ok(Copied::There)
         );
         assert_eq!(named(&later, vol, "rig-base").await, Some(head));
         assert_eq!(
-            copy_ref_on(&later, vol, "snap/none", "rig-x").await,
+            copy_ref_on(&later, &Volume::plain(vol), "snap/none", "rig-x").await,
             Ok(Copied::Absent)
         );
         assert_eq!(named(&later, vol, "rig-x").await, None);
-        assert!(copy_ref_on(&later, vol, "head", "head").await.is_err());
+        assert!(copy_ref_on(&later, &Volume::plain(vol), "head", "head")
+            .await
+            .is_err());
     }
 
     #[test]
@@ -3131,7 +3533,7 @@ mod tests {
         let before = refs.list(vol).await.expect("list");
         let refs = ObjectRefStore::new(store.clone());
         assert_eq!(
-            move_snap_on(&refs, vol, "t", "head").await,
+            move_snap_on(&refs, &Volume::plain(vol), "t", "head").await,
             Ok(SnapMove::Moved(t, head))
         );
         let fresh = ObjectRefStore::new(store.clone());
@@ -3154,7 +3556,9 @@ mod tests {
             row
         );
         // Moved again to where it is: nothing would move.
-        assert!(move_snap_on(&fresh, vol, "t", "head").await.is_err());
+        assert!(move_snap_on(&fresh, &Volume::plain(vol), "t", "head")
+            .await
+            .is_err());
         assert_eq!(named(&fresh, vol, "snap/t").await, Some(head));
     }
 
@@ -3182,11 +3586,11 @@ mod tests {
         new_head(&store, vol, 901).await;
         let refs = ObjectRefStore::new(store.clone());
         assert_eq!(
-            move_snap_on(&refs, vol, "u", "head").await,
+            move_snap_on(&refs, &Volume::plain(vol), "u", "head").await,
             Ok(SnapMove::Absent("snap/u".into()))
         );
         assert_eq!(
-            move_snap_on(&refs, vol, "t", "snap/u").await,
+            move_snap_on(&refs, &Volume::plain(vol), "t", "snap/u").await,
             Ok(SnapMove::Absent("snap/u".into()))
         );
         assert_eq!(named(&refs, vol, "snap/t").await, Some(t));
@@ -3244,7 +3648,7 @@ mod tests {
             {
                 let other = ObjectRefStore::new(self.inner.clone());
                 assert!(matches!(
-                    move_snap_on(&other, self.vol, "t", "snap/u").await,
+                    move_snap_on(&other, &Volume::plain(self.vol), "t", "snap/u").await,
                     Ok(SnapMove::Moved(..))
                 ));
             }
@@ -3282,7 +3686,7 @@ mod tests {
         };
         let refs = ObjectRefStore::new(moves.clone());
         assert_eq!(
-            move_snap_on(&refs, vol, "t", "head").await,
+            move_snap_on(&refs, &Volume::plain(vol), "t", "head").await,
             Ok(SnapMove::Raced)
         );
         assert!(!moves.armed.load(std::sync::atomic::Ordering::SeqCst));
@@ -3305,7 +3709,10 @@ mod tests {
             armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let refs = Arc::new(ObjectRefStore::new(moves.clone()));
-        assert_eq!(set_row_on(&refs, vol, v1.clone(), None).await, Ok(true));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), v1.clone(), None).await,
+            Ok(true)
+        );
         let head = || async {
             refs.get(vol, "head")
                 .await
@@ -3318,7 +3725,7 @@ mod tests {
         let guarded = move_head_on(
             moves.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             0,
             Some(40),
             Some(v1.clone()),
@@ -3330,9 +3737,17 @@ mod tests {
         let other = head().await;
         assert_ne!(other, before, "the other writer's move landed");
         moves.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        let err = move_head_on(moves.clone(), Arc::clone(&refs), vol, 0, Some(40), None, v1)
-            .await
-            .expect_err("a lost swap without a guard is an error");
+        let err = move_head_on(
+            moves.clone(),
+            Arc::clone(&refs),
+            &Volume::plain(vol),
+            0,
+            Some(40),
+            None,
+            v1,
+        )
+        .await
+        .expect_err("a lost swap without a guard is an error");
         assert!(err.starts_with("commit: "), "{err}");
         assert_ne!(head().await, other, "the second other writer's move landed");
     }
@@ -3359,13 +3774,16 @@ mod tests {
         let read = || async { refs.meta_get(vol, ROW_KEY).await.expect("meta_get") };
         let before = head().await;
         let v2 = row_value(&row_spec(&format!("{s}:3:40")).unwrap(), Some(before)).unwrap();
-        assert_eq!(set_row_on(&refs, vol, v2.clone(), None).await, Ok(true));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), v2.clone(), None).await,
+            Ok(true)
+        );
         // The guard holds (the row as read, of version 2): head moves to
         // a commit of the row's group, and the row is now of version 1.
         let moved = move_head_on(
             store.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             0,
             Some(40),
             Some(v2.clone()),
@@ -3388,7 +3806,7 @@ mod tests {
         let stale = move_head_on(
             store.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             0,
             Some(1040),
             Some(v2),
@@ -3399,9 +3817,17 @@ mod tests {
         assert_eq!(stale, None);
         assert_eq!((head().await, read().await), (now, v1(3, 40)));
         // Unguarded: put with the commit.
-        let moved = move_head_on(store, Arc::clone(&refs), vol, 0, None, None, v1(4, 41))
-            .await
-            .expect("move-head");
+        let moved = move_head_on(
+            store,
+            Arc::clone(&refs),
+            &Volume::plain(vol),
+            0,
+            None,
+            None,
+            v1(4, 41),
+        )
+        .await
+        .expect("move-head");
         assert!(moved.is_some());
         assert_eq!(read().await, v1(4, 41));
         // The command takes only the forms whose bytes it knows before the
@@ -3412,7 +3838,7 @@ mod tests {
             )))
             .expect("parse");
             let err = move_head(&a).await.expect_err("refused");
-            assert!(err.contains("only v1:"), "{err}");
+            assert!(err.why.contains("only v1:"), "{err}");
         }
     }
 
@@ -3511,7 +3937,7 @@ mod tests {
         let got = get_ref(
             store.clone(),
             Arc::clone(&node_b),
-            vol,
+            &Volume::plain(vol),
             "snap/t",
             back.to_str().expect("path"),
         )
@@ -3525,7 +3951,7 @@ mod tests {
         let none = get_ref(
             store.clone(),
             Arc::clone(&node_b),
-            vol,
+            &Volume::plain(vol),
             "snap/u",
             back.to_str().expect("path"),
         )
@@ -3548,7 +3974,7 @@ mod tests {
         let got = get_ref(
             store.clone(),
             Arc::clone(&node_b),
-            vol,
+            &Volume::plain(vol),
             "snap/t",
             back.to_str().expect("path"),
         )
@@ -3559,9 +3985,15 @@ mod tests {
             std::fs::read(&back).expect("read back") == want,
             "snap/t read the head"
         );
-        let got = get_ref(store, node_b, vol, "head", back.to_str().expect("path"))
-            .await
-            .expect("get");
+        let got = get_ref(
+            store,
+            node_b,
+            &Volume::plain(vol),
+            "head",
+            back.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
         assert_eq!(got, Got::Read(head, size as u64));
         let mut moved = want.clone();
         moved[..BLOCK].fill(0xEE);
@@ -3608,7 +4040,9 @@ mod tests {
     async fn clone_of_reads_the_superblock_and_the_clone_base() {
         use skynbd_format::{CloneBase, Codec};
         let (store, _, vol, _) = put_small("cloneof").await;
-        let lines = clone_of_lines(&store, vol).await.expect("clone-of");
+        let lines = clone_of_lines(&store, &Volume::plain(vol))
+            .await
+            .expect("clone-of");
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[0], format!("volume\t{vol}"));
         assert!(
@@ -3630,7 +4064,9 @@ mod tests {
             .await
             .expect("put");
         assert_eq!(
-            clone_of_lines(&store, other).await.expect("clone-of"),
+            clone_of_lines(&store, &Volume::plain(other))
+                .await
+                .expect("clone-of"),
             vec![
                 format!("volume\t{other}"),
                 "superblock\tnone".to_string(),
@@ -3664,9 +4100,10 @@ mod tests {
             (m.clone(), "\tmatches"),
             ([&m[..], b"x"].concat(), "\tdiffers"),
         ] {
-            let (line, code) = put_manifest_on(&store, &refs, vol, "t", bytes.clone())
-                .await
-                .expect("put-manifest");
+            let (line, code) =
+                put_manifest_on(&store, &refs, &Volume::plain(vol), "t", bytes.clone())
+                    .await
+                    .expect("put-manifest");
             assert_eq!(code, 0);
             assert_eq!(
                 line,
@@ -3676,14 +4113,14 @@ mod tests {
                     blake3::hash(&bytes).to_hex()
                 )
             );
-            let lines = snap_row_lines(&store, &refs, vol, "t", &out)
+            let lines = snap_row_lines(&store, &refs, &Volume::plain(vol), "t", &out)
                 .await
                 .expect("snap-row");
             assert!(lines[2].ends_with(ends), "{lines:?}");
             assert_eq!(std::fs::read(&out).expect("written out"), bytes);
         }
         let _ = std::fs::remove_file(&out);
-        let (line, code) = put_manifest_on(&store, &refs, vol, "u", m)
+        let (line, code) = put_manifest_on(&store, &refs, &Volume::plain(vol), "u", m)
             .await
             .expect("put-manifest");
         assert_eq!((line.as_str(), code), ("snaprow\tnone", 3));
@@ -3754,9 +4191,15 @@ mod tests {
         assert!(n > 0, "nothing removed among {keys:?}");
         let out =
             std::env::temp_dir().join(format!("skyzfs-nodeb-{name}-{}.out", std::process::id()));
-        let got = get_ref(store, refs, vol, "snap/t", out.to_str().expect("path"))
-            .await
-            .expect("get");
+        let got = get_ref(
+            store,
+            refs,
+            &Volume::plain(vol),
+            "snap/t",
+            out.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
         let _ = std::fs::remove_file(&out);
         got
     }
@@ -3844,7 +4287,7 @@ mod tests {
         let moved = move_head_on(
             store.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             0,
             Some(9),
             None,
@@ -3854,9 +4297,12 @@ mod tests {
         .expect("move-head")
         .expect("moved");
         let row = row_value(&row_spec(&format!("{s}:3:9")).unwrap(), Some(moved)).unwrap();
-        assert_eq!(set_row_on(&refs, vol, row.clone(), None).await, Ok(true));
+        assert_eq!(
+            set_row_on(&refs, &Volume::plain(vol), row.clone(), None).await,
+            Ok(true)
+        );
         assert_ne!(moved, at_t);
-        let back = rollback_on(store.clone(), Arc::clone(&refs), vol, "t")
+        let back = rollback_on(store.clone(), Arc::clone(&refs), &Volume::plain(vol), "t")
             .await
             .expect("rollback");
         assert_eq!(
@@ -3871,7 +4317,7 @@ mod tests {
             .commit;
         assert_eq!(head, at_t);
         assert_eq!(refs.meta_get(vol, ROW_KEY).await.expect("meta_get"), row);
-        let none = rollback_on(store, Arc::clone(&refs), vol, "absent")
+        let none = rollback_on(store, Arc::clone(&refs), &Volume::plain(vol), "absent")
             .await
             .expect("rollback to no snapshot");
         assert_eq!(
@@ -4013,7 +4459,7 @@ mod tests {
         let got = get_commit(
             store.clone(),
             Arc::clone(&refs),
-            vol,
+            &Volume::plain(vol),
             c[1],
             out.to_str().expect("path"),
         )
@@ -4023,9 +4469,15 @@ mod tests {
         assert_eq!(first_block(&out), Some(2), "commit 1's, not the emap's");
 
         let out = out_file("get-emap-head");
-        let got = get_ref(store, refs, vol, "head", out.to_str().expect("path"))
-            .await
-            .expect("get");
+        let got = get_ref(
+            store,
+            refs,
+            &Volume::plain(vol),
+            "head",
+            out.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
         assert_eq!(got, Got::Read(c[2], 1 << 20));
         assert_eq!(first_block(&out), Some(3), "head's, not the emap's");
     }
@@ -4038,7 +4490,9 @@ mod tests {
         assert_eq!(named(&refs, vol, "head").await, Some(c[2]));
         let out = out_file("getc-middle");
         let path = out.to_str().expect("path");
-        let got = get_commit(store, refs, vol, c[1], path).await.expect("get");
+        let got = get_commit(store, refs, &Volume::plain(vol), c[1], path)
+            .await
+            .expect("get");
         assert_eq!(got, Got::Read(c[1], 1 << 20));
         let image = std::fs::read(&out).expect("image");
         let _ = std::fs::remove_file(&out);
@@ -4060,9 +4514,15 @@ mod tests {
         let (store, refs, vol, _) = three_commits("getc-unknown").await;
         let out = out_file("getc-unknown");
         let unknown = [0xabu8; 32];
-        let got = get_commit(store, refs, vol, unknown, out.to_str().expect("path"))
-            .await
-            .expect("get");
+        let got = get_commit(
+            store,
+            refs,
+            &Volume::plain(vol),
+            unknown,
+            out.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
         let _ = std::fs::remove_file(&out);
         assert_eq!(got, Got::Absent);
         assert_eq!(
@@ -4081,9 +4541,15 @@ mod tests {
         b[last] ^= 0x01;
         store.put(&key, b.into()).await.expect("put");
         let out = out_file("getc-altered");
-        let got = get_commit(store, refs, vol, c[1], out.to_str().expect("path"))
-            .await
-            .expect("get");
+        let got = get_commit(
+            store,
+            refs,
+            &Volume::plain(vol),
+            c[1],
+            out.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
         let _ = std::fs::remove_file(&out);
         assert!(matches!(got, Got::Unreadable(_)), "{got:?}");
         assert_eq!(get_commit_said(&c[1], &got), (None, 4));
@@ -4107,9 +4573,15 @@ mod tests {
                 .expect("delete");
         }
         let out = out_file("getc-noseg");
-        let got = get_commit(store, refs, vol, c[1], out.to_str().expect("path"))
-            .await
-            .expect("get");
+        let got = get_commit(
+            store,
+            refs,
+            &Volume::plain(vol),
+            c[1],
+            out.to_str().expect("path"),
+        )
+        .await
+        .expect("get");
         let _ = std::fs::remove_file(&out);
         assert!(
             matches!(got, Got::Unreadable(ref e) if e.starts_with("read at ")),
@@ -4299,7 +4771,7 @@ mod tests {
     fn decode_refs_prints_every_row() {
         use skynbd_format::Codec;
         let body = a_refs_object().encode().expect("encode");
-        let lines = decode_refs_lines(&body).expect("decode");
+        let lines = decode_refs_lines(&body, &Volume::plain(volume_id("any"))).expect("decode");
         assert_eq!(
             lines,
             vec![
@@ -4315,7 +4787,11 @@ mod tests {
             owner: None,
             ..a_refs_object()
         };
-        let lines = decode_refs_lines(&none.encode().expect("encode")).expect("decode");
+        let lines = decode_refs_lines(
+            &none.encode().expect("encode"),
+            &Volume::plain(volume_id("any")),
+        )
+        .expect("decode");
         assert_eq!(lines.last().map(String::as_str), Some("owner\tnone"));
     }
 
@@ -4338,7 +4814,10 @@ mod tests {
             .encode()
             .expect("encode")[..],
         ] {
-            assert!(decode_refs_lines(bad).is_err(), "{bad:?}");
+            assert!(
+                decode_refs_lines(bad, &Volume::plain(volume_id("any"))).is_err(),
+                "{bad:?}"
+            );
         }
     }
 
@@ -4372,7 +4851,7 @@ mod tests {
             .get(&skynbd_refs::refs_key(vol), None)
             .await
             .expect("refs object");
-        let lines = decode_refs_lines(&body).expect("decode");
+        let lines = decode_refs_lines(&body, &Volume::plain(volume_id("any"))).expect("decode");
         for (name, v) in refs.list(vol).await.expect("list") {
             let want = format!("ref\t{name}\t{}\t{}", hex(&v.commit), v.generation);
             assert!(lines.contains(&want), "{want} not in {lines:?}");
@@ -4390,8 +4869,8 @@ mod tests {
 
     /// `decode-refs` on a file: 0 for a body, 4 for one that does not
     /// decode, the rig's own error for a file that is not there.
-    #[test]
-    fn decode_refs_ends_with_0_or_4() {
+    #[tokio::test]
+    async fn decode_refs_ends_with_0_or_4() {
         use skynbd_format::Codec;
         let dir = std::env::temp_dir().join(format!("skyzfs-nodeb-decode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
@@ -4402,29 +4881,39 @@ mod tests {
         let with = |f: &std::path::Path| {
             parse(&args(&format!("decode-refs --file {}", f.display()))).expect("parse")
         };
-        assert_eq!(decode_refs(&with(&good)), Ok(0));
-        assert_eq!(decode_refs(&with(&bad)), Ok(4));
-        assert!(decode_refs(&with(&dir.join("absent.bin"))).is_err());
+        assert_eq!(decode_refs(&with(&good)).await, Ok(0));
+        assert_eq!(decode_refs(&with(&bad)).await, Ok(4));
+        assert!(decode_refs(&with(&dir.join("absent.bin"))).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A refs body framed with a version this build does not know (the
     /// codec's version is 1) is refused, and `decode-refs` ends with 4,
     /// not with a reading of rows it may misread (the review of #301).
-    #[test]
-    fn decode_refs_refuses_an_unknown_frame_version() {
+    #[tokio::test]
+    async fn decode_refs_refuses_an_unknown_frame_version() {
         use skynbd_format::Codec;
         let mut body = a_refs_object().encode().expect("encode");
         assert_eq!(u16::from_le_bytes([body[4], body[5]]), 1);
-        body[4..6].copy_from_slice(&2u16.to_le_bytes());
-        assert!(decode_refs_lines(&body).is_err());
+        // Version 2 is the sealed refs object's since M4.5e1: a plain
+        // read refuses it as encrypted (exit 2, M4.5f8); 3 is unknown.
         let dir =
             std::env::temp_dir().join(format!("skyzfs-nodeb-decode-v2-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let f = dir.join("v2.bin");
-        std::fs::write(&f, &body).expect("write");
-        let a = parse(&args(&format!("decode-refs --file {}", f.display()))).expect("parse");
-        assert_eq!(decode_refs(&a), Ok(4));
+        for (version, code) in [(3u16, 4u8), (2, 2)] {
+            body[4..6].copy_from_slice(&version.to_le_bytes());
+            assert!(decode_refs_lines(&body, &Volume::plain(volume_id("any"))).is_err());
+            let f = dir.join(format!("v{version}.bin"));
+            std::fs::write(&f, &body).expect("write");
+            let a = parse(&args(&format!("decode-refs --file {}", f.display()))).expect("parse");
+            match decode_refs(&a).await {
+                Ok(got) => assert_eq!((version, got), (version, code)),
+                Err(e) => {
+                    assert_eq!((version, e.code), (version, code), "{e}");
+                    assert!(e.why.contains(keyed::ENCRYPTED_WORDS), "{e}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

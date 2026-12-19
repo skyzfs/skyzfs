@@ -270,6 +270,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::keyed::Volume;
     use crate::map::{map_with, Kind, MapGot};
     use crate::{get_commit_with, get_ref_with, volume_id, Got, BLOCK, READ_CHUNK};
     use skynbd_engine::sweep::{sweep_volume, Open, SweepEnd, SweepParams};
@@ -492,7 +493,7 @@ mod tests {
         let got = get_ref_with(
             v.store.clone(),
             Arc::clone(&v.refs),
-            v.vol,
+            &Volume::plain(v.vol),
             "snap/t",
             out.to_str().expect("path"),
             &Reading::default(),
@@ -557,7 +558,7 @@ mod tests {
         let got = get_ref_with(
             v.store.clone(),
             Arc::clone(&v.refs),
-            v.vol,
+            &Volume::plain(v.vol),
             "snap/t",
             out.to_str().expect("path"),
             &Reading {
@@ -615,7 +616,7 @@ mod tests {
         let got = get_ref_with(
             v.store.clone(),
             Arc::clone(&v.refs),
-            v.vol,
+            &Volume::plain(v.vol),
             "snap/t",
             out.to_str().expect("path"),
             &plants(plant),
@@ -643,7 +644,7 @@ mod tests {
             let got = get_ref_with(
                 v.store.clone(),
                 Arc::clone(&v.refs),
-                v.vol,
+                &Volume::plain(v.vol),
                 "head",
                 out.to_str().expect("path"),
                 &plants(plant),
@@ -693,7 +694,7 @@ mod tests {
         let got = get_ref_with(
             v.store.clone(),
             Arc::clone(&v.refs),
-            v.vol,
+            &Volume::plain(v.vol),
             "head",
             out.to_str().expect("path"),
             &Reading {
@@ -743,7 +744,7 @@ mod tests {
         let older = get_commit_with(
             v.store.clone(),
             Arc::clone(&v.refs),
-            v.vol,
+            &Volume::plain(v.vol),
             c1,
             path,
             &Reading::default(),
@@ -773,7 +774,7 @@ mod tests {
         let head = get_commit_with(
             v.store.clone(),
             Arc::clone(&v.refs),
-            v.vol,
+            &Volume::plain(v.vol),
             c2,
             path,
             &Reading::default(),
@@ -820,9 +821,16 @@ mod tests {
                 }) as Fut
             }
         });
-        let got = map_with(&v.store, &v.refs, v.vol, c2, &Reading::default(), &mut hook)
-            .await
-            .expect("map");
+        let got = map_with(
+            &v.store,
+            &v.refs,
+            &Volume::plain(v.vol),
+            c2,
+            &Reading::default(),
+            &mut hook,
+        )
+        .await
+        .expect("map");
         let MapGot::Map(m) = got else {
             panic!("{got:?}");
         };
@@ -862,9 +870,16 @@ mod tests {
                 }
             });
             for c in [c1, c2] {
-                let got = map_with(&v.store, &v.refs, v.vol, c, &plants(plant), &mut hook)
-                    .await
-                    .expect("map");
+                let got = map_with(
+                    &v.store,
+                    &v.refs,
+                    &Volume::plain(v.vol),
+                    c,
+                    &plants(plant),
+                    &mut hook,
+                )
+                .await
+                .expect("map");
                 assert!(matches!(got, MapGot::Map(_)), "{got:?}");
             }
             assert_eq!(pinned.lock().expect("lock").clone(), vec![0, 1]);

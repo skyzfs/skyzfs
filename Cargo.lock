@@ -4374,8 +4374,11 @@ dependencies = [
  "skynbd-store",
  "skynbd-stream",
  "skynbd-types",
+ "skyzfs-crypt",
+ "skyzfs-keys",
  "skyzfs-local",
  "skyzfs-upload",
+ "tempfile",
  "tokio",
  "ulid",
 ]
