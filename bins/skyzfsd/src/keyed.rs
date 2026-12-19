@@ -18,7 +18,7 @@
 //! - `demote` and `rebase` unlock from the volume's `sb.copy`
 //!   ([`volume_key`], `serve`'s steps 3 to 5) and check the refs version
 //!   they act on against `refs.mark` ([`judged_head`]), read only: a
-//!   replayed head is refused (exit 2), and an authenticated failure of a
+//!   replayed head is refused (exit 20), and an authenticated failure of a
 //!   rule is recorded as a refusal, as at a start.
 //!
 //! Before its first request, each compares what its refs store expects
@@ -333,7 +333,7 @@ pub fn volume_key(
 
 /// The head of the refs version `refs` holds now for `vol`, judged by
 /// `mark` as a start judges it (§1.11.2 rules 1 to 4), read only: a
-/// version the mark refuses, or a refusal recorded already, is exit 2,
+/// version the mark refuses, or a refusal recorded already, is exit 20,
 /// the refusal recorded in `refs.mark` where a rule failed on an
 /// authenticated verdict; a walk with no verdict (a commit not found,
 /// the store) is exit 1, nothing recorded. `None`: the version names no
@@ -346,7 +346,7 @@ pub async fn judged_head<S: ObjectStore>(
 ) -> Result<Option<CommitHash>, Refused> {
     let replayed = |said: String| {
         refused(
-            Exit::Usage,
+            Exit::RefusedByMark,
             format!(
                 "{said}: the bucket's refs are not newer than the volume's refs.mark, and are not \
                  acted on. Nothing was done"

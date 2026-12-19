@@ -699,7 +699,7 @@ fn the_plants_are_said_and_planted() {
 /// given no passphrase is refused with 2 before object storage is read,
 /// every file as it was; given one, it is unlocked from `sb.copy` (no
 /// `sb/0` read, the process made not dumpable), and the look is given
-/// its key and mark; a look the mark refuses (a replayed head) is 2,
+/// its key and mark; a look the mark refuses (a replayed head) is 20,
 /// with nothing changed.
 #[test]
 fn demote_takes_the_key() {
@@ -753,11 +753,11 @@ fn demote_takes_the_key() {
     let output = run(&mut setup, &demoting, &mut |sealed| {
         assert!(sealed.is_some(), "the look is given the key");
         Err(Refused {
-            exit: Exit::Usage,
+            exit: Exit::RefusedByMark,
             why: "refs refused: rule 3 (head) at seq 2, head 4e4e: accept-refs".into(),
         })
     });
-    assert_eq!(output.exit, Exit::Usage, "{output:?}");
+    assert_eq!(output.exit, Exit::RefusedByMark, "{output:?}");
     assert!(output.err.contains("refs refused"), "{}", output.err);
     assert_eq!(setup.files(), before);
     // The key's look.

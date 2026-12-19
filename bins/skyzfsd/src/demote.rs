@@ -19,7 +19,7 @@
 //! | a passphrase source given for a plain volume, none for an encrypted one, or a `refs.mark` of another volume | 2 |
 //! | the passphrase does not open the volume's `sb.copy` | 19 |
 //! | the refs store expects other refs than the volume's | 1 |
-//! | the bucket's refs refused by `refs.mark` (a replayed head; the refusal recorded) | 2 |
+//! | the bucket's refs refused by `refs.mark` (a replayed head; the refusal recorded) | 20 |
 //! | object storage does not answer | 1 |
 //! | head's row absent, unreadable, naming another cut than the intent map's, or head not the row's commit | 2 |
 //! | the disk fails | 1 |

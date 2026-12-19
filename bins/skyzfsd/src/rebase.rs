@@ -22,7 +22,7 @@
 //! | a passphrase source given for a plain volume, none for an encrypted one, or a `refs.mark` of another volume | 2 |
 //! | the passphrase does not open the volume's `sb.copy` | 19 |
 //! | the refs store expects other refs than the volume's | 1 |
-//! | the bucket's refs refused by `refs.mark` (a replayed head; the refusal recorded) | 2 |
+//! | the bucket's refs refused by `refs.mark` (a replayed head; the refusal recorded) | 20 |
 //! | object storage or the disk fails | 1 |
 //!
 //! An encrypted volume (M4.5f step f7) is unlocked from its `sb.copy`
@@ -124,7 +124,7 @@ pub fn look_keyed_within(remote: &Remote, sealed: Option<&Sealed>) -> Result<Loo
 /// step f7): before its first request, what `refs` expects is compared
 /// with the refs `remote` names (`crate::keyed::agree`, exit 1); then
 /// the refs version is judged by the mark, read only
-/// ([`crate::keyed::judged_head`]: exit 2 for a version the mark
+/// ([`crate::keyed::judged_head`]: exit 20 for a version the mark
 /// refuses); then head is read with the key, and must be the head of the
 /// version judged (else the refs moved between the two reads: exit 1,
 /// run again).

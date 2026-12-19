@@ -50,6 +50,7 @@ fn the_exit_statuses_are_the_agreed_numbers() {
         (Exit::OldBase, 17),
         (Exit::NoSpace, 18),
         (Exit::DoesNotOpen, 19),
+        (Exit::RefusedByMark, 20),
     ];
     let table = HELP
         .split_once("Exit statuses:")

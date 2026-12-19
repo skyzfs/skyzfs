@@ -1050,6 +1050,10 @@ and run it again, or --abort);
 (serve, accept-refs, the key commands, and create, clone, delete
 --clone, rebase and demote of an encrypted volume): the same words for every cause, and nothing was locked,
 served or written.
+20 refs refused by refs.mark: see accept-refs; nothing was done
+(rebase and demote of an encrypted volume: the bucket's refs are not
+newer than the volume's mark, a replayed head; the refusal is recorded
+in refs.mark and holds until accept-refs).
 After a detach only 0 says that nothing of the volume is left attached
 on this node.";
 
@@ -1131,6 +1135,13 @@ pub enum Exit {
     /// Nothing was locked, and nothing asked of object storage but `sb/0`
     /// where the volume has no `sb.copy`.
     DoesNotOpen,
+    /// 20: refs refused by `refs.mark` (M4.5f step f7, the review of
+    /// #361): `rebase` or `demote` of an encrypted volume found the
+    /// bucket's refs not newer than the volume's mark (a replayed head,
+    /// §1.11.2 rules 1 to 4), or a refusal recorded already. The refusal
+    /// is recorded in `refs.mark` and holds until `accept-refs`; nothing
+    /// was done.
+    RefusedByMark,
 }
 
 impl Exit {
@@ -1154,6 +1165,7 @@ impl Exit {
             Exit::OldBase => 17,
             Exit::NoSpace => 18,
             Exit::DoesNotOpen => 19,
+            Exit::RefusedByMark => 20,
         }
     }
 
