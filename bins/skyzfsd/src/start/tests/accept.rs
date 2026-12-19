@@ -30,6 +30,10 @@ struct Seen {
     read: bool,
     /// The mark written.
     written: Option<MarkFile>,
+    /// How many times the process was made not dumpable, and whether
+    /// that is to fail.
+    dumpable: u32,
+    dumpable_fails: bool,
 }
 
 impl Seen {
@@ -42,11 +46,21 @@ impl Seen {
             bucket: None,
             read: false,
             written: None,
+            dumpable: 0,
+            dumpable_fails: false,
         }
     }
 }
 
 impl World for Seen {
+    fn not_dumpable(&mut self) -> std::io::Result<()> {
+        self.dumpable += 1;
+        if self.dumpable_fails {
+            return Err(std::io::Error::other("no prctl in this test"));
+        }
+        Ok(())
+    }
+
     fn unlock(
         &mut self,
         by: &Unlocker<'_>,
@@ -214,6 +228,27 @@ fn a_wrong_passphrase_is_19_before_the_channel() {
         assert_eq!(seen.written, None);
     }
     assert_eq!(mark_in(&v), refused_mark(identity()));
+}
+
+#[test]
+fn it_is_not_dumpable_before_anything_else() {
+    // A run clears the flag once, before the volume's files are read.
+    let v = volume(&passphrase());
+    let mut seen = Seen::new(true);
+    seen.bucket = Some((bucket_view(), Descent::By(2)));
+    let got = accept(&accepting(&v, false), &mut seen);
+    assert_eq!(got.exit, Exit::Done, "{got:?}");
+    assert_eq!(seen.dumpable, 1);
+    // A flag that cannot be cleared ends the command with the KDF not
+    // run, the channel not asked and the bucket not read.
+    let mut seen = Seen::new(true);
+    seen.dumpable_fails = true;
+    seen.bucket = Some((bucket_view(), Descent::By(2)));
+    let got = accept(&accepting(&v, true), &mut seen);
+    assert_eq!(got.exit, Exit::Error, "{got:?}");
+    assert!(got.err.contains("PR_SET_DUMPABLE"), "{got:?}");
+    assert_eq!(count(&seen.log.borrow(), &Event::Kdf), 0);
+    assert!(seen.asked.is_empty() && !seen.read && seen.written.is_none());
 }
 
 #[test]
