@@ -36,7 +36,9 @@ use skyzfs_local::inplace::CommittedCut;
 use super::common::*;
 use crate::gc::{GcPlants, InProcess, Roots};
 use crate::lease::StartChecked;
-use crate::mark::{Identity, Mark, MarkCheck, MarkFigures, MemoryFiles, Rule, SweepCheck};
+use crate::mark::{
+    rows_digest, snaps_of, Identity, Mark, MarkCheck, MarkFigures, MemoryFiles, Rule, SweepCheck,
+};
 use crate::publish::{encode_pin_row, manifest_key, pin_row_key, snap_row_key, SnapRow};
 
 /// A runtime for one check, on this thread (a plant is set per thread).
@@ -48,13 +50,16 @@ fn run<F: Future<Output = Result<(), String>>>(check: F) -> Result<(), String> {
         .block_on(check)
 }
 
-/// Which GET of the refs object a write is made inside of ([`Rig`]).
+/// Which request on the refs object a write is made inside of ([`Rig`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Read {
     /// A plain GET: the sweep's check reads its version so.
     Plain,
     /// A GET with its etag: a write's read of the version it is made on.
     Versioned,
+    /// A conditional PUT, after it landed and before its reply returns: a
+    /// write's reply that comes late.
+    Reply,
 }
 
 /// A write made inside a GET, and what it came to.
@@ -63,7 +68,9 @@ type During = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 /// The checks' object store: memory, whose GETs of keys holding a string
 /// can be made to fail with given words, and inside whose next GET of a
 /// key a write can be made once, after the bytes are read and before they
-/// are returned: a write that lands while that read is in flight.
+/// are returned: a write that lands while that read is in flight. A write
+/// can be made inside a conditional PUT's reply too, once the PUT landed:
+/// one that lands before a write's reply returns.
 #[derive(Clone, Default)]
 struct Rig {
     inner: MemoryStore,
@@ -158,7 +165,11 @@ impl ObjectStore for Rig {
         data: Bytes,
         pre: Precondition,
     ) -> Result<String, StoreError> {
-        self.inner.put_if(key, data, pre).await
+        let put = self.inner.put_if(key, data, pre).await;
+        if put.is_ok() {
+            self.made_during(key, Read::Reply).await;
+        }
+        put
     }
 }
 
@@ -455,32 +466,9 @@ impl Vol {
         Ok(keys)
     }
 
-    /// A sweep as `skyzfsd` makes one: the uploader's root policy, the
-    /// version read and judged by [`SweepCheck`], under `gate`.
+    /// A sweep as `skyzfsd` makes one ([`sweep_of`]), under `gate`.
     async fn sweep_gated(&self, gate: &dyn Gate) -> Result<SweepReport, String> {
-        let check = SweepCheck::new(Arc::clone(&self.mark), Arc::new(self.guarded()), self.vol);
-        let params = SweepParams {
-            age_margin_ms: 0,
-            version: Some(Arc::new(check)),
-            ..SweepParams::default()
-        };
-        let roots = Roots {
-            in_process: InProcess::default(),
-            margin_ms: 0,
-            instance: None,
-            plants: GcPlants::default(),
-        };
-        sweep_volume(
-            &self.store,
-            &self.guarded(),
-            self.vol,
-            &Encryption::Sealed(Arc::clone(&self.key)),
-            &roots,
-            &params,
-            gate,
-        )
-        .await
-        .map_err(|e| format!("the sweep: {e}"))
+        sweep_of(&self.store, self.vol, &self.key, &self.mark, gate).await
     }
 
     async fn sweep(&self) -> Result<SweepReport, String> {
@@ -516,6 +504,45 @@ impl Vol {
             )),
         }
     }
+}
+
+/// A sweep of `vol` as `skyzfsd` makes one: the uploader's root policy,
+/// the version read and judged by [`SweepCheck`] with `mark`, through
+/// refs guarded by it, under `gate`.
+async fn sweep_of(
+    store: &Rig,
+    vol: VolumeId,
+    key: &Arc<LineageKey>,
+    mark: &Arc<Mark>,
+    gate: &dyn Gate,
+) -> Result<SweepReport, String> {
+    let guarded = || {
+        ObjectRefStore::sealed(store.clone(), Arc::clone(key))
+            .with_guard(Arc::clone(mark) as Arc<dyn RefsGuard>)
+    };
+    let check = SweepCheck::new(Arc::clone(mark), Arc::new(guarded()), vol);
+    let params = SweepParams {
+        age_margin_ms: 0,
+        version: Some(Arc::new(check)),
+        ..SweepParams::default()
+    };
+    let roots = Roots {
+        in_process: InProcess::default(),
+        margin_ms: 0,
+        instance: None,
+        plants: GcPlants::default(),
+    };
+    sweep_volume(
+        store,
+        &guarded(),
+        vol,
+        &Encryption::Sealed(Arc::clone(key)),
+        &roots,
+        &params,
+        gate,
+    )
+    .await
+    .map_err(|e| format!("the sweep: {e}"))
 }
 
 /// `report` refused by the mark's `rule`, nothing deleted from `before`.
@@ -881,6 +908,133 @@ pub(crate) fn check_a_renewal_during_a_commits_read() -> Result<(), String> {
     })
 }
 
+/// B1's late reply (the review of #364): node A's renewal lands at seq N,
+/// and before its reply returns node B pins at N+1 and a sweep reads N+1,
+/// passes it and writes it to `refs.mark`. The renewal's completion, older
+/// than the mark, then takes nothing back: the mark stays at N+1, its body,
+/// rows, head and snapshots N+1's, in memory and in `refs.mark` after a
+/// flush; nothing is recorded, and node A's next commit and a sweep after
+/// it are made.
+pub(crate) fn check_a_late_reply_keeps_the_newer_mark() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(51).await?;
+        v.history().await?;
+        let snap = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 51));
+        v.publish(&v.guarded(), "t", snap).await?;
+        let before = v
+            .writer()
+            .version_view(v.vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        // Node B's pin and a sweep, made after the renewal's PUT landed and
+        // before its reply returns.
+        let (store, vol, key, mark, files) = (
+            v.store.clone(),
+            v.vol,
+            Arc::clone(&v.key),
+            Arc::clone(&v.mark),
+            v.files.clone(),
+        );
+        let node_b = v.writer();
+        let head = v.engine.head_commit_hash();
+        let during: During = Box::pin(async move {
+            std::thread::sleep(Duration::from_millis(5));
+            node_b
+                .transact(
+                    vol,
+                    vec![
+                        RefOp::Pin {
+                            name: "snap/t".into(),
+                            holder: "reader:node-b".into(),
+                        },
+                        RefOp::MetaPut {
+                            key: pin_row_key("t", "reader:node-b"),
+                            value: encode_pin_row(&head),
+                        },
+                    ],
+                )
+                .await
+                .map_err(|e| format!("node B's pin: {e}"))?;
+            // The sweep's future is not `Send` (its walk's closures), and
+            // the store's PUT is: it is made on a thread of its own, the
+            // PUT's reply held until it ends.
+            let report = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .block_on(sweep_of(&store, vol, &key, &mark, &Open))
+            })
+            .join()
+            .map_err(|_| "the sweep before the reply panicked".to_string())??;
+            if report.ended != Some(SweepEnd::Done) {
+                return Err(format!("the sweep before the reply: {:?}", report.ended));
+            }
+            let on_disk = files.mark().map(|f| f.seq);
+            if on_disk != Some(before.seq + 2) {
+                return Err(format!(
+                    "the mark on disk after the sweep: seq {on_disk:?}, not {}",
+                    before.seq + 2
+                ));
+            }
+            Ok(())
+        });
+        v.store.write_during(refs_key(v.vol), Read::Reply, during);
+        let what = "a renewal whose reply is late";
+        v.renew(&v.guarded(), "test/renewed", 1)
+            .await
+            .map_err(|e| format!("{what}: node A's renewal: {e}"))?;
+        v.store
+            .landed_during("node B's pin and the sweep before the renewal's reply")?;
+        let newer = v
+            .writer()
+            .version_view(v.vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        if newer.seq != before.seq + 2 {
+            return Err(format!(
+                "{what}: the bucket at seq {}, not {}: the race was not made",
+                newer.seq,
+                before.seq + 2
+            ));
+        }
+        v.mark.flush().map_err(|e| e.to_string())?;
+        let in_memory = v.mark.file().ok_or("no mark in memory")?;
+        let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+        for (at, f) in [("in memory", &in_memory), ("on disk", &on_disk)] {
+            if f.seq != newer.seq {
+                return Err(format!(
+                    "{what}: the mark {at} at seq {}, not {}",
+                    f.seq, newer.seq
+                ));
+            }
+            if f.body != newer.digest
+                || f.rows != rows_digest(&newer.rows)
+                || Some(f.head) != newer.rows.head()
+                || f.snaps != snaps_of(&newer.rows)
+                || f.inflight.is_some()
+            {
+                return Err(format!(
+                    "{what}: the mark {at} at seq {} is not that version's",
+                    f.seq
+                ));
+            }
+        }
+        v.nothing_recorded(what)?;
+        v.commit(7, BLOCK as usize, 52)
+            .await
+            .map_err(|e| format!("{what}: the next commit: {e}"))?;
+        v.touch(2).await?;
+        let report = v.sweep().await?;
+        if report.ended != Some(SweepEnd::Done) {
+            return Err(format!("{what}: the next sweep: {:?}", report.ended));
+        }
+        v.nothing_recorded("the next sweep")
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -989,6 +1143,11 @@ fn a_renewal_during_the_sweeps_read_is_no_verdict() {
 #[test]
 fn a_renewal_during_a_commits_read_is_made_again() {
     check_a_renewal_during_a_commits_read().expect("B1 on the write path");
+}
+
+#[test]
+fn a_late_reply_keeps_the_newer_mark() {
+    check_a_late_reply_keeps_the_newer_mark().expect("B1's late reply");
 }
 
 #[test]
