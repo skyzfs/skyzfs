@@ -120,11 +120,14 @@ PY_NODEB = re.compile(r'nodeb', re.IGNORECASE)
 PY_OTHER_TOOL = re.compile(r'skyzfsd|AGENT|skyzfs-agent', re.IGNORECASE)
 
 SEPARATOR_END = re.compile(r'''(?:^|[;&|({!]|\$\(|(?:^|\s)(?:do|then|else|if|while|until|elif))$''')
-WRAPPERS = [
-    re.compile(r'(?:^|\s)(?:timeout|lim)\s+\S+$'),
-    re.compile(r'(?:^|\s)(?:sudo|env|exec|nice|command|time)$'),
-    re.compile(r'(?:^|\s)[A-Za-z_]\w*=\S*$'),
-]
+# A wrapper word begins at the start, after a space, or right after a
+# separator or bracket (`$(timeout 90 ...`, `(sudo ...`): the separator
+# is left for SEPARATOR_END.
+WRAPPERS = [re.compile(r'(?<![^\s;&|({!])' + w) for w in (
+    r'(?:timeout|lim)\s+\S+$',
+    r'(?:sudo|env|exec|nice|command|time)$',
+    r'[A-Za-z_]\w*=\S*$',
+)]
 
 SH_ASSIGN = re.compile(r'^\s*(?:(?:local|declare|export|readonly)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)\+?=(.*)$', re.S)
 PY_ASSIGN = re.compile(r'^\s*((?:self\.)?[A-Za-z_]\w*)\s*\+?=(?!=)(.*)$', re.S)

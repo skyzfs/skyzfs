@@ -93,6 +93,20 @@ class Shell(unittest.TestCase):
                 self.assertEqual(found('x.sh', line.replace('--endpoint', '--passphrase-file P --endpoint')
                                        .replace('--file', '--passphrase-file P --file') + '\n'), [])
 
+    def test_a_wrapper_right_after_a_bracket_is_still_a_wrapper(self):
+        """`timeout N` (or `lim N`, `sudo`, `VAR=x`) right after `$(` or
+        `(` with no space: the command after it is in command position."""
+        create = 'out=$(timeout 90 "$SKYZFSD" create --dir D --endpoint E --volume V)\n'
+        self.assertEqual(found('x.sh', create), [1])
+        self.assertEqual(found('x.sh', create.replace('--volume V', '--volume V --no-encryption')), [])
+        nodeb = '(timeout 300 "$NODEB" refs --endpoint E --volume V) > out\n'
+        self.assertEqual(found('x.sh', nodeb), [1])
+        self.assertEqual(found('x.sh', nodeb.replace(' refs', ' refs --plain')), [])
+        for line in ('h=$(lim 30 "$NODEB" row --endpoint E)', '{ sudo "$NODEB" row --endpoint E; }',
+                     '(A=1 "$SKYZFSD" create --endpoint E)'):
+            with self.subTest(line):
+                self.assertEqual(found('x.sh', line + '\n'), [1])
+
     def test_node_b_as_an_argument_or_a_value_is_not_a_run(self):
         for line in ('python3 -I "$HERE/cut_watch.py" "$RDIR" "$NODEB" "$S3_ENDPOINT" "$S3_BUCKET"',
                      'sudo env CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_S3_ENDPOINT=x bash rig.sh',
