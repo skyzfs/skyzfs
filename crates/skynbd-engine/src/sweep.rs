@@ -80,7 +80,7 @@ use skynbd_store::{Listed, ObjectStore, StoreError};
 use skynbd_types::{CommitHash, NodeHash, SegmentId, VolumeId};
 use tokio::time::Instant;
 
-use crate::{keys, named_by, AuthFailed, Encryption, EngineError, Resolver, Result};
+use crate::{auth_failed, keys, named_by, AuthFailed, Encryption, EngineError, Resolver, Result};
 
 /// The DELETEs in flight at once within a phase: the walk's fan-out.
 pub const DELETE_CONCURRENCY: usize = crate::WALK_CONCURRENCY;
@@ -749,8 +749,7 @@ impl MarkEnd {
 
 impl From<EngineError> for MarkEnd {
     fn from(e: EngineError) -> Self {
-        // M4.5g: what failed its authentication is not named yet.
-        MarkEnd::GaveUp(e.to_string(), None)
+        MarkEnd::GaveUp(e.to_string(), auth_failed(&e))
     }
 }
 
@@ -763,37 +762,50 @@ async fn rows_of<R: RefStore>(
     vol: VolumeId,
     params: &SweepParams,
 ) -> std::result::Result<Rows, MarkEnd> {
+    let skip = params.plants.has(Plants::SKIP_BAD_ROOT);
+    let none = || Rows {
+        one_version: true,
+        ..Rows::default()
+    };
     match &params.version {
-        Some(_) => Err(MarkEnd::GaveUp(
-            "M4.5g: a version read and judged by the caller is not built".into(),
-            None,
-        )),
-        None => refs
-            .rows(vol)
-            .await
-            .map_err(|e| EngineError::Refs(e).into()),
+        Some(version) => match version.read(vol).await {
+            Ok(rows) => Ok(rows),
+            Err(Unread::Refused(why)) => Err(MarkEnd::Refused(why)),
+            Err(Unread::NoVerdict { auth: Some(_), .. }) if skip => Ok(none()),
+            Err(Unread::NoVerdict { why, auth }) => Err(MarkEnd::GaveUp(why, auth)),
+        },
+        None => match refs.rows(vol).await {
+            Ok(rows) => Ok(rows),
+            Err(e) => {
+                let e = EngineError::Refs(e);
+                if skip && auth_failed(&e).is_some() {
+                    return Ok(none());
+                }
+                Err(e.into())
+            }
+        },
     }
 }
 
 /// A clone's `base` object as `enc` reads it: plain, or sealed for
 /// `clone` (the volume under whose prefix it is) under the key.
 fn open_base(bytes: &[u8], enc: &Encryption, clone: VolumeId) -> Result<CloneBase> {
-    let _ = clone;
-    match enc {
-        Encryption::Plain => Ok(CloneBase::decode(bytes)?),
-        Encryption::Sealed(_) => Err(EngineError::InvalidIo(
-            "M4.5g: a sealed clone base is not built".into(),
-        )),
-    }
+    Ok(match enc {
+        Encryption::Plain => CloneBase::decode(bytes)?,
+        Encryption::Sealed(key) => CloneBase::open_sealed(bytes, key, clone)?,
+    })
 }
 
 /// The plaintext of a segment stored in `stored` bytes (n = T −
 /// 16·⌈T/(F+16)⌉ on an encrypted volume, the encryption note's §6), or
 /// `None` where no plaintext gives it.
 fn plain_size(stored: u64, enc: &Encryption, params: &SweepParams) -> Option<u64> {
-    // M4.5g: the plaintext of a sealed segment is not built.
-    let _ = (enc, params);
-    Some(stored)
+    match enc {
+        Encryption::Sealed(key) if !params.plants.has(Plants::STORED_SIZES) => {
+            key.frame().plain_len(stored)
+        }
+        _ => Some(stored),
+    }
 }
 
 /// The mark: rows, reference, roots, listings and walk.
@@ -941,7 +953,7 @@ async fn mark<S: ObjectStore, R: RefStore>(
                 Err(e) => {
                     return Err(MarkEnd::GaveUp(
                         format!("the young commit {} cannot be walked: {e}", l.key),
-                        None,
+                        auth_failed(&e),
                     ));
                 }
             }

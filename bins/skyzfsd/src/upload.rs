@@ -1721,9 +1721,12 @@ pub fn checked_sweeps<S: ObjectStore + 'static>(
     refs: &Arc<ObjectRefStore<S>>,
     vol: skynbd_types::VolumeId,
 ) -> Option<skyzfs_upload::Sweeps> {
-    // M4.5g: not built.
-    let _ = (mark, refs, vol);
-    sweeps
+    match (sweeps, mark) {
+        (Some(sweeps), Some(mark)) => Some(sweeps.checked_by(Arc::new(
+            skyzfs_upload::SweepCheck::new(Arc::clone(mark), Arc::clone(refs), vol),
+        ))),
+        (sweeps, _) => sweeps,
+    }
 }
 
 /// The sweeps' figures as the status file says them (M4.4, version

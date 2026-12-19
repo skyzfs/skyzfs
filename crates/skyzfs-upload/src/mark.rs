@@ -1147,9 +1147,67 @@ impl Mark {
     /// before this returns, so before the sweep's first DELETE; a write
     /// that fails is no verdict, and the sweep deletes nothing.
     pub fn check(&self, view: &VersionView) -> Result<(), Unread> {
-        let _ = (view, planted(Plant::SweepMarkUnwritten));
-        Err(Unread::NoVerdict {
-            why: "M4.5g: the sweep's check of the refs mark is not built".into(),
+        let mut inner = self.inner();
+        if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
+            return Err(Unread::Refused(refusal.said()));
+        }
+        if !inner.armed {
+            return Err(Unread::Refused(
+                "the refs mark has not accepted a version yet: nothing is swept".into(),
+            ));
+        }
+        let Some(file) = inner.file.clone() else {
+            return Err(Unread::Refused("no refs mark: nothing is swept".into()));
+        };
+        if let Some(rule) = Self::rules(&file, view) {
+            return Err(Unread::Refused(self.record(&mut inner, view, rule).said()));
+        }
+        // Rule 3, running: H, or a commit of H′ (a commit whose reply was
+        // lost, seen landed).
+        let mut h = file.head;
+        match view.rows.head() {
+            Some(c) if c == h => {}
+            Some(c) if inner.inflight_heads.contains(&c) => {
+                h = c;
+                inner.inflight_heads.clear();
+                inner.commits_since_write += 1;
+            }
+            _ if planted(Plant::MarkSeqOnly) => {}
+            _ => {
+                return Err(Unread::Refused(
+                    self.record(&mut inner, view, Rule::Head).said(),
+                ))
+            }
+        }
+        let rows = rows_digest(&view.rows);
+        let (settled, inflight) = if rows == file.rows {
+            (file.rows, file.inflight)
+        } else {
+            (rows, None)
+        };
+        inner.file = Some(MarkFile {
+            seq: file.seq.max(view.seq),
+            body: if view.seq >= file.seq {
+                view.digest
+            } else {
+                file.body
+            },
+            head: h,
+            rows: settled,
+            inflight,
+            snaps: if rows == file.rows {
+                file.snaps.clone()
+            } else {
+                snaps_of(&view.rows)
+            },
+            ..file
+        });
+        inner.figures.seq_high = inner.figures.seq_high.max(view.seq);
+        if planted(Plant::SweepMarkUnwritten) {
+            return Ok(());
+        }
+        self.write(&mut inner).map_err(|e| Unread::NoVerdict {
+            why: format!("refs.mark could not be written before the sweep: {e}"),
             auth: None,
         })
     }

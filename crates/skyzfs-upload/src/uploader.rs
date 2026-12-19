@@ -1075,8 +1075,7 @@ where
                     let margin_ms = sweeps.margin.as_millis() as u64;
                     // An encrypted volume's sweep reads its roots only
                     // from a version its mark checks (M4.5g).
-                    // M4.5g: not built.
-                    let unchecked = false;
+                    let unchecked = self.mark.is_some() && sweeps.params.version.is_none();
                     let (result, ended) = if unchecked {
                         let report = skynbd_engine::sweep::SweepReport {
                             ended: Some(skynbd_engine::sweep::SweepEnd::Refused(

@@ -824,8 +824,16 @@ impl<L: Local, R: Remote> Driver<L, R> {
             plants,
         };
         let result = self.remote.sweep(&roots, params, gate).await;
-        if let Err(e) = &result {
-            self.figures.count_error(e);
+        match &result {
+            Err(e) => self.figures.count_error(e),
+            // A sweep given up on something that failed its
+            // authentication is counted by its kind (M4.5g, the
+            // encryption note's §6).
+            Ok(report) => {
+                if let Some(kind) = report.auth {
+                    self.figures.auth_failures.count(kind.into());
+                }
+            }
         }
         result.map(Some)
     }
