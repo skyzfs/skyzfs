@@ -425,13 +425,16 @@ pub fn before<U: Undo + ?Sized>(
                 ],
             );
             undo(u, &r).map_err(|e| {
-                Error::Failed(format!(
+                let why = format!(
                     "the work directory held the record of a {} that was cut off ({}), and \
                      its undo failed: {e}. {}",
                     kind_word(r.kind),
                     state_word(r.state),
                     cleanup_of(&r, skyzfsd, work)
-                ))
+                );
+                // Not built (the review of #363).
+                let _ = e;
+                Error::Failed(why)
             })
         }
         Found::Present(r) => Err(Error::Refused(format!(

@@ -85,6 +85,28 @@ pub(crate) static STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
 /// ([module docs](self)).
 static STEP_STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
 
+/// The environment variables withheld from every child this process
+/// starts: an environment passphrase source's ([`withhold`]).
+static WITHHELD: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::new(Vec::new());
+
+/// Withhold the environment variable `name` from every child this
+/// process starts from now on, whatever the command ([`run_counted`],
+/// [`without_withheld`]): an environment passphrase source's, whose
+/// value is the passphrase (the daemon plan's §1.9: "every child is
+/// spawned with `env_remove` of an env source's name"; the review of
+/// #363). The agent's own `/proc/<pid>/environ` keeps it.
+pub fn withhold(name: &OsStr) {
+    // Not built (the review of #363).
+    let _ = (name, &WITHHELD);
+}
+
+/// `command` with every variable [`withhold`] named removed from its
+/// environment.
+pub fn without_withheld(command: &mut Command) -> &mut Command {
+    // Not built (the review of #363).
+    command
+}
+
 /// The children left running past their limit, now: those of
 /// [`Host::run`].
 pub fn stuck() -> usize {
@@ -321,8 +343,9 @@ fn ran_to_its_end(output: Option<Output>) -> io::Result<Output> {
 /// given up where `stop` says so, asked as soon as the child has begun
 /// and then every [`STOP_EVERY`] while it runs: `Ok(None)` once
 /// [`STOP_GRACE`] more has passed with the child still running, the
-/// child left running as at the limit. `withheld`, where given, is
-/// removed from the child's environment ([`Host::run_keyed`]).
+/// child left running as at the limit. Every variable [`withhold`]
+/// named, and `withheld` where given ([`Host::run_keyed`]), is removed
+/// from the child's environment.
 fn run_counted(
     stuck: &'static AtomicUsize,
     program: &str,
@@ -346,6 +369,7 @@ fn run_counted(
         ));
     }
     let mut command = Command::new(program);
+    without_withheld(&mut command);
     if let Some(name) = withheld {
         command.env_remove(name);
     }

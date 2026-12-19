@@ -907,6 +907,47 @@ mod tests {
         assert!(ran.is_empty() && !work.exists(), "{ran:?}");
     }
 
+    /// The review of #363: the undo of an earlier run's record runs
+    /// `delete --clone` with this run's key; where that key does not open
+    /// the earlier run's clone (`skyzfsd`'s 19), the run ends with 19 and
+    /// says that the earlier run's clone, and its record, are kept.
+    #[test]
+    fn an_earlier_clone_this_key_does_not_open_is_said_to_be_kept() {
+        use crate::fs::Disk;
+        let d = tempfile::tempdir().expect("dir");
+        let work = d.path().join("work");
+        let mut r = restore_in(&work, None);
+        r.keys = Keys {
+            source: Some(crate::keys::KeySource::File("/k/other".into())),
+            ..Keys::default()
+        };
+        fs::create_dir_all(work.join("vol")).expect("vol");
+        let rec = Record {
+            state: undo::State::Cloned,
+            guid: 4242,
+            ..template(true, &r)
+        };
+        undo::save(&Disk, &work, &rec).expect("save");
+        let list = "zpool list -H -p -o name,guid";
+        let delete = "skyzfsd delete --clone --endpoint http://e --bucket b --volume c --from pg \
+                      --passphrase-file /k/other";
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(list, "tank\t17\n");
+        host.fails(
+            delete,
+            19,
+            "skyzfsd: the passphrase does not open this volume, or its header is damaged",
+        );
+        let (code, err, ran, _) = execute_out(false, &r, host);
+        assert_eq!(code, exit::DOES_NOT_OPEN, "{err}");
+        assert_eq!(ran, [list.to_string(), delete.to_string()], "{err}");
+        assert!(
+            err.contains("The clone c of the earlier restore is kept, and so is its record"),
+            "{err}"
+        );
+        assert!(work.join(undo::RECORD).exists());
+    }
+
     /// The fake host, with the commands it ran kept outside it.
     struct Recorder(
         crate::host::fake::Fake,

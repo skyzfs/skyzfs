@@ -41,8 +41,11 @@
 //!
 //! **No passphrase is in any child's arguments or environment**, and an
 //! environment source's variable is removed from the environment of
-//! every child that takes the key ([`Keyed::withheld`]): `env_remove` on
-//! the child's command. The agent's own `/proc/<pid>/environ` keeps it,
+//! every child the process starts, `skyzfsd` or not (`zpool`, `zfs`,
+//! `mount`, `umount`): once read, its name is withheld for the process
+//! ([`crate::host::withhold`]), and every command the host starts, and
+//! the restore's serve, is run with `env_remove` of it; a `skyzfsd`
+//! child is also given it by [`Keyed::withheld`]. The agent's own `/proc/<pid>/environ` keeps it,
 //! which is why that source is weak (the encryption note's Q4).
 //!
 //! The agent never runs `skyzfs-nodeb` or `skyzfsd demote`: neither is
@@ -235,6 +238,9 @@ impl Keys {
             Some(KeySource::Env(name)) => {
                 let name = OsString::from(name);
                 let bytes = read_piped(&Source::Env(name.clone()))?;
+                // Withheld from every child of this process, not only
+                // those that take the key (§1.9; the review of #363).
+                crate::host::withhold(&name);
                 (Some(bytes), Some(name))
             }
         };
@@ -305,7 +311,7 @@ impl Keyed {
     /// The environment variable removed from the child's environment: an
     /// environment source's name.
     pub fn withheld(&self) -> Option<&OsStr> {
-        if plant::planted() {
+        if plant::planted(plant::Plant::EnvToChild) {
             return None;
         }
         self.withheld.as_deref()
@@ -339,43 +345,59 @@ impl std::fmt::Debug for Keyed {
     }
 }
 
-/// P16 `env-to-child` (the plan's §5.2): the environment source's name is
-/// not removed from a child's environment, which so inherits the
-/// passphrase. Only a test build has it; D-T10 catches it
-/// (`tests::plants`).
+/// The plants of this step (the plan's §5.2), each caught by a named
+/// test (`tests::plants`). Only a test build has them.
+///
+/// - P16 `env-to-child`: an environment source's variable removed from
+///   no child's environment, which so inherits the passphrase; D-T10
+///   catches it at the first `skyzfsd` child.
+/// - P17 `env-to-other-child` (this step's own, after the review of
+///   #363): the variable removed from the `skyzfsd` children only, as
+///   first built; every other child (`zpool`, `zfs`, `mount`, `umount`)
+///   inherits it. D-T10's look at those children catches it.
 pub(crate) mod plant {
-    #[cfg(test)]
-    thread_local! {
-        static PLANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A plant of this step.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Plant {
+        /// P16 `env-to-child`.
+        EnvToChild,
+        /// P17 `env-to-other-child`.
+        EnvToOtherChild,
     }
 
-    /// Whether the plant is set on this thread.
     #[cfg(test)]
-    pub(crate) fn planted() -> bool {
-        PLANTED.with(std::cell::Cell::get)
+    thread_local! {
+        static PLANTED: std::cell::Cell<Option<Plant>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Whether `plant` is set on this thread.
+    #[cfg(test)]
+    pub(crate) fn planted(plant: Plant) -> bool {
+        PLANTED.with(|p| p.get() == Some(plant))
     }
 
     /// Never, outside this crate's tests.
     #[cfg(not(test))]
-    pub(crate) const fn planted() -> bool {
+    pub(crate) const fn planted(_: Plant) -> bool {
         false
     }
 
-    /// The plant set on this thread until the guard is dropped.
+    /// `plant` set on this thread until the guard is dropped.
     #[cfg(test)]
-    pub(crate) fn plant() -> Planted {
-        PLANTED.with(|p| p.set(true));
+    pub(crate) fn plant(plant: Plant) -> Planted {
+        PLANTED.with(|p| p.set(Some(plant)));
         Planted
     }
 
-    /// The plant set; unset on drop.
+    /// A plant set; unset on drop.
     #[cfg(test)]
     pub(crate) struct Planted;
 
     #[cfg(test)]
     impl Drop for Planted {
         fn drop(&mut self) {
-            PLANTED.with(|p| p.set(false));
+            PLANTED.with(|p| p.set(None));
         }
     }
 }

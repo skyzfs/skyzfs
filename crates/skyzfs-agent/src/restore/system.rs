@@ -1385,6 +1385,7 @@ impl<H: Host> Ops for System<H> {
         };
         let (stdout, stderr) = (file(&out_path)?, file(&err_path)?);
         let mut command = Command::new(&s.skyzfsd);
+        crate::host::without_withheld(&mut command);
         if let Some(name) = self.keyed.withheld() {
             command.env_remove(name);
         }

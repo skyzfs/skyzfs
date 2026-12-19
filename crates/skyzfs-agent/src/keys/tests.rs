@@ -340,6 +340,65 @@ fn check_plain() -> Result<(), String> {
     Ok(())
 }
 
+/// D-T10, the children that are not `skyzfsd` (the review of #363):
+/// once an environment source is read, `zpool` and `umount` run through
+/// [`Host::run`], `zfs` through [`Host::run_step`] and `mount` through
+/// [`Host::run_step_until`] (the agent's every way of starting a
+/// command; each a stand-in by its path) have neither its variable nor
+/// the passphrase in their environment.
+fn check_other_children() -> Result<(), String> {
+    use crate::host::Host as _;
+    let name = "SKYZFS_AGENT_D_T10_FOUR";
+    let passphrase = "d-t10 other children 51c0";
+    std::env::set_var(name, passphrase);
+    let keys = Keys {
+        source: Some(KeySource::Env(name.into())),
+        ..Keys::default()
+    };
+    let read = keys.read().map(|_| ());
+    let ran = (|| -> Result<Vec<(String, String)>, String> {
+        read.map_err(|e| format!("the keys read: {e}"))?;
+        let d = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut seen = Vec::new();
+        for (i, program) in ["zpool", "zfs", "mount", "umount"].into_iter().enumerate() {
+            let path = d.path().join(program);
+            let env = d.path().join(format!("{program}.env"));
+            fs::write(&path, format!("#!/bin/sh\nenv > '{}'\n", env.display()))
+                .map_err(|e| e.to_string())?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+            let path = path.display().to_string();
+            let limit = Duration::from_secs(20);
+            let mut host = crate::host::System;
+            let ended = match i {
+                1 => host.run_step(&path, &["list"], &[], limit).map(|_| ()),
+                2 => host
+                    .run_step_until(&path, &["-a"], &[], limit, &mut |_| false)
+                    .map(|_| ()),
+                _ => host.run(&path, &["list"], &[], limit).map(|_| ()),
+            };
+            ended.map_err(|e| format!("{program}: {e}"))?;
+            seen.push((
+                program.to_string(),
+                fs::read_to_string(&env).map_err(|e| format!("{program}: {e}"))?,
+            ));
+        }
+        Ok(seen)
+    })();
+    std::env::remove_var(name);
+    for (program, env) in ran? {
+        if env.lines().any(|l| l.starts_with(&format!("{name}="))) {
+            return Err(format!(
+                "{program}: its environment holds the variable {name}"
+            ));
+        }
+        if env.contains(passphrase) {
+            return Err(format!("{program}: its environment holds the passphrase"));
+        }
+    }
+    Ok(())
+}
+
 /// D-T10, in full.
 fn check_d_t10() -> Result<(), String> {
     check_env_source(
@@ -349,13 +408,15 @@ fn check_d_t10() -> Result<(), String> {
         b"d-t10 env passphrase 7f3a",
     )?;
     check_file_sources()?;
-    check_plain()
+    check_plain()?;
+    check_other_children()
 }
 
 /// D-T10 (the daemon plan's §5.1): no passphrase in any child's arguments
 /// or environment; an environment source's variable removed from each;
 /// a file source passed by path; standard input and environment sources
-/// piped to each child; `--slot` and the lock's options passed to
+/// piped to each child; the variable removed from every other child too
+/// (`zpool`, `zfs`, `mount`, `umount`; the review of #363); `--slot` and the lock's options passed to
 /// `clone`, `serve`, `delete --clone` and `rebase`; `--plain` passes
 /// nothing (no `skyzfsd` command takes it).
 #[test]
@@ -753,10 +814,23 @@ mod plants {
     #[test]
     fn p16_env_to_child_is_caught_by_d_t10() {
         let _runs = crate::host::runs();
-        let _planted = plant::plant();
+        let _planted = plant::plant(plant::Plant::EnvToChild);
         assert_eq!(
             check_d_t10(),
             Err("clone: its environment holds the variable SKYZFS_AGENT_D_T10_ONE".into())
+        );
+    }
+
+    /// P17 `env-to-other-child` (the review of #363): the variable
+    /// withheld from the `skyzfsd` children only, as first built. D-T10's
+    /// look at the other children catches it at `zpool`.
+    #[test]
+    fn p17_env_to_other_child_is_caught_by_d_t10() {
+        let _runs = crate::host::runs();
+        let _planted = plant::plant(plant::Plant::EnvToOtherChild);
+        assert_eq!(
+            check_d_t10(),
+            Err("zpool: its environment holds the variable SKYZFS_AGENT_D_T10_FOUR".into())
         );
     }
 }

@@ -725,7 +725,8 @@ fn recording_skyzfsd(bin: &Path) -> String {
 
 /// D-T10 through the binary (M4.5f9): `rebase` with `--passphrase-stdin`
 /// and with `--passphrase-env` gives `skyzfsd rebase` the passphrase on
-/// its standard input only, the variable removed from its environment;
+/// its standard input only, the variable removed from its environment
+/// and from the pool check's `zpool`'s;
 /// `skyzfsd`'s 19 is the agent's 19 (not 16), its 12 still 16, its 20 the
 /// agent's 20; an empty passphrase is exit 2 with no `skyzfsd` run.
 #[test]
@@ -737,9 +738,11 @@ fn rebase_pipes_the_passphrase_through_the_binary() {
     fs::create_dir(&bin).expect("bin");
     let skyzfsd = recording_skyzfsd(&bin);
     let zpool = bin.join("zpool");
+    // It writes its environment down: the review of #363 (every child
+    // of the agent, not only skyzfsd, is run without the variable).
     fs::write(
         &zpool,
-        "#!/bin/sh\n[ \"$*\" = 'list -H -p -o name,guid' ] || exit 1\n",
+        "#!/bin/sh\nenv >> \"$0.env\"\n[ \"$*\" = 'list -H -p -o name,guid' ] || exit 1\n",
     )
     .expect("zpool");
     fs::set_permissions(&zpool, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -800,6 +803,12 @@ fn rebase_pipes_the_passphrase_through_the_binary() {
                 fs::read(d.join("rebase.stdin")).expect("stdin"),
                 secret.as_bytes()
             );
+            let zpool_env = fs::read_to_string(bin.join("zpool.env")).expect("zpool's env");
+            assert!(
+                !zpool_env.contains("SKYZFS_BIN_PW=") && !zpool_env.contains(secret),
+                "zpool: {zpool_env}"
+            );
+            fs::remove_file(bin.join("zpool.env")).expect("cleared");
         }
     }
     let _ = fs::remove_dir_all(&d);
@@ -816,7 +825,7 @@ fn rebase_pipes_the_passphrase_through_the_binary() {
 /// `skyzfsd clone` ends with 19 ends with 19 and is undone; the clone
 /// was given `--passphrase-stdin` and the passphrase on its standard
 /// input, and the environment source's variable was not in its
-/// environment.
+/// environment, nor in that of the `zpool` the browse ran.
 #[test]
 fn a_browse_whose_clone_does_not_open_exits_19_through_the_binary() {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -826,9 +835,11 @@ fn a_browse_whose_clone_does_not_open_exits_19_through_the_binary() {
     let skyzfsd = recording_skyzfsd(&bin);
     fs::write(bin.join("skyzfsd.status"), "19\n").expect("status");
     let zpool = bin.join("zpool");
+    // It writes its environment down: the review of #363 (every child
+    // of the agent, not only skyzfsd, is run without the variable).
     fs::write(
         &zpool,
-        "#!/bin/sh\n[ \"$*\" = 'list -H -p -o name,guid' ] || exit 1\n",
+        "#!/bin/sh\nenv >> \"$0.env\"\n[ \"$*\" = 'list -H -p -o name,guid' ] || exit 1\n",
     )
     .expect("zpool");
     fs::set_permissions(&zpool, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -884,5 +895,10 @@ fn a_browse_whose_clone_does_not_open_exits_19_through_the_binary() {
     assert_eq!(
         fs::read(d.join("clone.stdin")).expect("stdin"),
         secret.as_bytes()
+    );
+    let zpool_env = fs::read_to_string(bin.join("zpool.env")).expect("zpool's env");
+    assert!(
+        !zpool_env.contains("SKYZFS_BIN_BROWSE_PW=") && !zpool_env.contains(secret),
+        "zpool: {zpool_env}"
     );
 }
