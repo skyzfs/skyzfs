@@ -90,11 +90,11 @@ static STEP_STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
 static WITHHELD: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::new(Vec::new());
 
 /// Withhold the environment variable `name` from every child this
-/// process starts from now on, whatever the command ([`run_counted`],
-/// [`without_withheld`]): an environment passphrase source's, whose
-/// value is the passphrase (the daemon plan's §1.9: "every child is
-/// spawned with `env_remove` of an env source's name"; the review of
-/// #363). The agent's own `/proc/<pid>/environ` keeps it.
+/// process starts from now on, whatever the command (every run of
+/// [`System`], [`without_withheld`]): an environment passphrase
+/// source's, whose value is the passphrase (the daemon plan's §1.9:
+/// "every child is spawned with `env_remove` of an env source's
+/// name"; the review of #363). The agent's own `/proc/<pid>/environ` keeps it.
 pub fn withhold(name: &OsStr) {
     let mut names = WITHHELD
         .lock()
