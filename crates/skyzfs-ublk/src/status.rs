@@ -426,7 +426,7 @@
 //! | 2336 | 8 | `key_id`: the volume key's id in its lineage; 0 plain |
 //! | 2344 | 8 | `put_bytes_crypto`: the bytes encryption added within the bytes PUT (`put_bytes_*`): frames' tags, sealed objects' salt, tag and envelope, by the meter's function (M4.5e6), every view |
 //! | 2352 | 8 | `auth_failures_frame`: the steps of the uploader that failed on a segment's frame that did not authenticate |
-//! | 2360 | 8 | `auth_failures_object`: those that failed on a sealed object that did not authenticate (the refs object, a manifest, a clone base), or a plain one where a sealed one was expected |
+//! | 2360 | 8 | `auth_failures_object`: those that failed on a sealed object that did not authenticate (the refs object, a manifest, a clone base), or a plain one where a sealed one was expected. Every refs object refused at its opening (`RefError::Format`) is counted here, at a cut, a start's check and a sweep's check alike, so a refs object truncated or garbled by a store fault counts too |
 //! | 2368 | 8 | `auth_failures_superblock`: the superblocks that failed their MAC: at step 8 of the start, and at an open of the uploader's engine |
 //! | 2376 | 8 | `auth_failures_hash`: the steps that failed on a commit or a node whose bytes are not of its hash |
 //! | 2384 | 8 | `refs_seq_high`: the highest refs `seq` accepted this serve (step f4) |
