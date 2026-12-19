@@ -585,7 +585,11 @@ async fn open_on<S: ObjectStore + Clone>(
         say,
     )
     .await?;
-    let refs = vol.refs(store.clone());
+    let refs = if keyed::plant::planted(keyed::plant::Plant::PlainStore) {
+        Arc::new(ObjectRefStore::new(store.clone()))
+    } else {
+        vol.refs(store.clone())
+    };
     Ok(Opened { store, refs, vol })
 }
 
@@ -1134,6 +1138,9 @@ fn manifest_of(stored: &[u8], vol: &Volume) -> Result<Vec<u8>, String> {
     let Some(key) = &vol.key else {
         return Ok(stored.to_vec());
     };
+    if keyed::plant::planted(keyed::plant::Plant::ManifestAsStored) {
+        return Ok(stored.to_vec());
+    }
     if stored.get(..4) != Some(&skynbd_format::magic::ZFS_MANIFEST[..]) {
         return Err("not a sealed ZFS manifest (SZMN)".to_string());
     }

@@ -205,10 +205,16 @@ impl Volume {
 /// The refs store `refs` against the volume `vol` (D-T16): refused with
 /// no request made where the store reads the other kind of refs object.
 pub(crate) fn agree<R: RefStore + ?Sized>(refs: &R, vol: &Volume) -> Result<(), String> {
-    match (refs.expectation(), vol.expectation()) {
-        (RefExpectation::Plain, RefExpectation::Plain) => Ok(()),
-        _ => Err("agreement of a sealed refs store: not built".to_string()),
+    if planted(Plant::NoAgreement) {
+        return Ok(());
     }
+    let (have, want) = (refs.expectation(), vol.expectation());
+    if have != want {
+        return Err(format!(
+            "the refs store expects {have:?} and the volume's refs are {want:?}: no request made"
+        ));
+    }
+    Ok(())
 }
 
 /// The words of a plain superblock given a passphrase.
@@ -248,8 +254,42 @@ pub(crate) async fn volume<S: ObjectStore>(
     let Choice::Passphrase(path) = &args.choice else {
         return Ok(Volume::plain(id));
     };
-    let _ = (store, name, command, path, kdf, say);
-    Err(Failure::from("--passphrase-file: not built".to_string()))
+    let lock = args.lock()?;
+    let unlocking = passphrase(path)?;
+    let at = skynbd_engine::keys::superblock(id, 0);
+    let bytes = match store.get(&at, None).await {
+        Ok(bytes) => bytes,
+        Err(StoreError::NotFound(_)) => {
+            return Err(Failure::from(format!(
+                "object storage holds no superblock ({at}) of the volume {name}: there is \
+                 nothing to open"
+            )))
+        }
+        Err(e) => return Err(Failure::from(format!("{at}: {e}"))),
+    };
+    if plain_superblock(&bytes) && !planted(Plant::PlainNotChecked) {
+        return Err(Failure::from(plain_words(name)));
+    }
+    let slot = if planted(Plant::SlotDropped) {
+        None
+    } else {
+        args.slot
+    };
+    let opening = Opening {
+        kdf,
+        lock: &lock,
+        holder: Holder {
+            command,
+            volume: name,
+        },
+        volume: id,
+        slot,
+        expect: None,
+    };
+    let unlocked = opening
+        .unlock(unlocking, &bytes, say)
+        .map_err(|e| Failure::new(e.exit_status(), e.to_string()))?;
+    Ok(Volume::sealed(id, Arc::new(unlocked.key)))
 }
 
 /// A volume `put` makes encrypted, before any request: its key, S (its
@@ -278,8 +318,109 @@ pub(crate) fn new_volume(
     kdf: &dyn Kdf,
     say: &mut dyn FnMut(&str),
 ) -> Result<NewVolume, Failure> {
-    let _ = (name, id, size, args, kdf, say);
-    Err(Failure::from("put of an encrypted volume: not built".to_string()))
+    let Choice::Passphrase(path) = &args.choice else {
+        return Err(Failure::from(
+            "put of an encrypted volume needs --passphrase-file".to_string(),
+        ));
+    };
+    let Some(recovery) = &args.recovery else {
+        return Err(Failure::from(
+            "put with --passphrase-file needs --recovery-key-file PATH or --no-recovery-key"
+                .to_string(),
+        ));
+    };
+    let lock = args.lock()?;
+    let unlocking = passphrase(path)?;
+    let failed = |what: &str, e: &dyn std::fmt::Display| {
+        Failure::new(exit::ERROR, format!("{what}: {e}. Nothing was made"))
+    };
+    let key = Arc::new(LineageKey::new(
+        VolumeKey::generate().map_err(|e| failed("a new volume key", &e))?,
+        id.0.to_bytes(),
+        KeyId::FIRST,
+        Suite::One,
+        FrameSize::K64,
+    ));
+    let recovery_pass = match recovery {
+        Recovery::File(_) => Some(
+            skyzfs_keys::generate_passphrase().map_err(|e| failed("a recovery passphrase", &e))?,
+        ),
+        Recovery::None => None,
+    };
+    let position = |n: u8| SlotPosition::new(n).ok_or_else(|| failed("a slot", &"no position"));
+    let mut slots: [Option<Slot>; SLOT_POSITIONS] = Default::default();
+    {
+        let command = "skyzfs-nodeb put";
+        let held = skyzfs_keys::acquire(
+            &lock,
+            &Holder {
+                command,
+                volume: name,
+            },
+            say,
+        )
+        .map_err(|e| Failure::new(e.exit_status(), e.to_string()))?;
+        if let Lock::Unlocked { why } = &held {
+            say(why);
+        }
+        let slot = |pass: &Passphrase, at: u8, params: SlotParams| {
+            make_passphrase_slot(kdf, pass, &key, position(at)?, params)
+                .map_err(|e| failed("a slot", &e))
+        };
+        slots[usize::from(OPERATOR_SLOT)] = Some(slot(
+            unlocking.passphrase(),
+            OPERATOR_SLOT,
+            SlotParams::DEFAULT,
+        )?);
+        if let Some(pass) = &recovery_pass {
+            slots[usize::from(RECOVERY_SLOT)] =
+                Some(slot(pass, RECOVERY_SLOT, SlotParams::GENERATED)?);
+        }
+        drop(unlocking);
+        drop(held);
+    }
+    let created_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let superblock = NewSuperblock {
+        plain: Superblock {
+            vol_id: id,
+            size,
+            format_major: 1,
+            created_at_ms,
+            shard_bytes: EngineConfig::default().shard_bytes,
+        },
+        generation: 1,
+        slots,
+    }
+    .encode(&key, id)
+    .map_err(|e| failed("the superblock", &e))?;
+    let written = match (recovery, &recovery_pass) {
+        (Recovery::File(path), Some(pass)) => {
+            RecoveryFile {
+                volume: name.to_owned(),
+                id,
+                position: position(RECOVERY_SLOT)?,
+                superblock: superblock.clone(),
+            }
+            .write(path, pass)
+            .map_err(|e| {
+                Failure::from(format!(
+                    "{}: the recovery key file could not be made ({e}). Nothing was made",
+                    path.display()
+                ))
+            })?;
+            Some(path.clone())
+        }
+        _ => None,
+    };
+    Ok(NewVolume {
+        vol: Volume::sealed(id, key),
+        superblock,
+        recovery: written,
+    })
 }
 
 /// S of `new` put where there is none (`IfNoneMatch`): on a 412, `sb/0`
