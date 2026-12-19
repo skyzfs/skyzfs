@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests of tests/lib/skz-plain.sh (M4.5f10-rigs): the choice of
-# encryption a rig gives `skyzfsd create --endpoint`, on made-up builds.
+# encryption a rig gives `skyzfsd create --endpoint` and the agent's
+# restore, browse and rebase, on made-up builds.
 # No kernel is needed.
 # Run: bash tests/lib/test_skz_plain.sh
 set -euo pipefail
@@ -58,6 +59,28 @@ is "each call sets it afresh" "${#SKZ_PLAIN_CREATE[@]}" 0
 # Under set -u, an empty choice expands to no word.
 set -- "${SKZ_PLAIN_CREATE[@]}"
 is "an empty choice is no word under set -u" "$#" 0
+
+# The agent's: an agent of M4.5f9 or later names --plain in its help.
+fake "$T/agent" "  KEY: (--passphrase-file PATH | --recovery-key-file PATH) [--slot N], or --plain" 0
+fake "$T/agent-older" "  skyzfs-agent restore --endpoint URL --bucket B --source NAME" 0
+agent_got() { # agent options... -> the words SKZ_PLAIN_AGENT holds
+    : > "$T/calls"
+    skz_plain_agent "$@"
+    echo "${SKZ_PLAIN_AGENT[*]:-none}"
+}
+is "an agent that offers it is given --plain" "$(agent_got "$T/agent" --log l)" --plain
+is "... asked of its help once" "$(agent_got "$T/agent" > /dev/null; cat "$T/calls")" help
+is "an agent from before M4.5f9 is given nothing" "$(agent_got "$T/agent-older")" none
+is "an agent that is not there gives nothing" "$(agent_got "$T/missing")" none
+for c in --plain --passphrase-stdin "--passphrase-file p" --passphrase-file=p "--passphrase-env N" \
+        --passphrase-env=N "--recovery-key-file r" --recovery-key-file=r; do
+    # shellcheck disable=SC2086  # the choice and its value as two words
+    is "agent options that give $c already are given nothing" "$(agent_got "$T/agent" --discard-local $c)" none
+    # shellcheck disable=SC2086
+    is "... and the help is not asked" "$(agent_got "$T/agent" $c > /dev/null; cat "$T/calls")" ""
+done
+# --no-encryption is the daemon's create's, not a choice of the agent's.
+is "the daemon's --no-encryption is not the agent's choice" "$(agent_got "$T/agent" --no-encryption)" --plain
 
 if [ "$fails" != 0 ]; then echo "$fails failed"; exit 1; fi
 echo "all passed"

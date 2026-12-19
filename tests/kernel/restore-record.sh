@@ -105,6 +105,11 @@
 # The names this file uses that cut-record.sh and agent-record.sh set are
 # not visible to shellcheck.
 # shellcheck disable=SC2034,SC2153,SC2329
+# skz_plain_agent (tests/lib/skz-plain.sh): the agent's choice of
+# encryption. Sourced here too, so that a test that sources this file
+# alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
 RESTORE_LATER=skz-later
 for r in $RECS; do
     [[ " $RESTORE_NAMED " == *" $r "* ]] || continue
@@ -423,6 +428,9 @@ restore_run() {
         extra+=(--log "$WORK/ralog-$label.img")
     fi
     RESTORE_LEFT=("$pool" "$work" "$label")
+    # Plain, unless the options after T give a choice (M4.5f10).
+    skz_plain_agent "$AGENT" "${extra[@]}"
+    extra+=("${SKZ_PLAIN_AGENT[@]}")
     mark "restore-$label-begin"
     lim 1500 python3 -I "$HERE/restore_check.py" drive "$CDIR" "$label" "$CDIR/points-$label.txt" trace -- \
         "$AGENT" "$cmd" --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_BUCKET" --source "cut-$NAME" \

@@ -109,6 +109,59 @@ class Shell(unittest.TestCase):
         self.assertEqual(found('w.yml', text.replace('--volume v', '--volume v --no-encryption')), [])
 
 
+class Agent(unittest.TestCase):
+    """skyzfs-agent restore, browse and rebase (M4.5f10 refuses them with
+    no choice); its other commands open no key and are not judged."""
+
+    def test_each_command_with_no_choice_is_caught(self):
+        for line in ('lim 1800 "$AGENT" restore --endpoint E --bucket B --source S --snapshot t "$@" > out',
+                     '    "$AGENT" browse --endpoint E --source S',
+                     '"$CUT_AGENT" rebase --volume "$VOL" --run "$RUN" --dir "$d" --skyzfsd "$SKYZFSD" "$@"',
+                     'target/release/skyzfs-agent rebase --volume V --discard-local',
+                     # Handed to a driver after `--`, its command a variable.
+                     'lim 1500 python3 -I d.py drive "$CDIR" -- "$AGENT" "$cmd" --endpoint E --source "cut-$NAME"'):
+            with self.subTest(line):
+                self.assertEqual(found('a.sh', line + '\n'), [1])
+                for c in ('--plain', '--passphrase-file P', '--passphrase-env N', '--passphrase-stdin',
+                          '--recovery-key-file R', '"${SKZ_PLAIN_AGENT[@]}"'):
+                    self.assertEqual(found('a.sh', f'{line} {c}\n'), [], c)
+                # A create's or node B's choice is not the agent's... but
+                # --plain is node B's too: --no-encryption is not.
+                self.assertEqual(found('a.sh', line + ' --no-encryption\n'), [1])
+
+    def test_continued_lines_and_a_variable_are_followed(self):
+        text = ('kp_agent() {\n'
+                '    "$CUT_AGENT" rebase --volume "$VOL" --run "$RUN" \\\n'
+                '        --skyzfsd "$SKYZFSD" "$@"\n'
+                '}\n')
+        self.assertEqual(found('a.sh', text), [2])
+        self.assertEqual(found('a.sh', text.replace('"$@"', '"$@" "${SKZ_PLAIN_AGENT[@]}"')), [])
+        self.assertEqual(found('a.sh', 'k=(--plain)\n' + text.replace('"$@"', '"$@" "${k[@]}"')), [])
+
+    def test_other_commands_and_messages_are_not_judged(self):
+        for line in ('timeout 900 env "${ACMD_ENV[@]}" "$AGENT" "$cmd" --volume "$VOL" --run "$RUN" --dir "$ADIR"',
+                     'timeout 300 "$AGENT" publish --volume "$VOL" --run "$RUN" --dir "$adir"',
+                     'timeout "$BAR_AGENT_S" "$AGENT" zpool --volume "$VOL" -- scrub "$POOL"',
+                     'rig_error "skyzfs-agent restore failed: --endpoint E"',
+                     'echo "AGENT_BIN=$PWD/target/release/skyzfs-agent" >> "$GITHUB_ENV"'):
+            with self.subTest(line):
+                self.assertEqual(found('a.sh', line + '\n'), [])
+
+    def test_a_python_argv_is_caught(self):
+        text = ('def args(self, cmd, label):\n'
+                "    return [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['E'], '--bucket', b,\n"
+                "            '--source', s]\n")
+        self.assertEqual(found('r.py', text), [2])
+        self.assertEqual(found('r.py', text.replace("'--source', s]", "'--source', s] + plain_agent(a)")), [])
+        self.assertEqual(found('r.py', text.replace("'--source', s]", "'--source', s, '--plain']")), [])
+        literal = "p = subprocess.run([AGENT, 'rebase', '--volume', v])\n"
+        self.assertEqual(found('r.py', literal), [1])
+        self.assertEqual(found('r.py', literal.replace("v]", "v, '--plain']")), [])
+        # Its other commands, and a call of a function named AGENT_..., are not judged.
+        self.assertEqual(found('r.py', "p = subprocess.run([AGENT, 'publish', '--volume', v])\n"), [])
+        self.assertEqual(found('r.py', "x = AGENT_OF, len(a)\n"), [])
+
+
 class Python(unittest.TestCase):
     def test_a_node_b_run_is_caught(self):
         text = ('def tool_run(self, args, timeout=600):\n'
@@ -131,7 +184,7 @@ class Python(unittest.TestCase):
         text = ('def f(node, args):\n'
                 "    argv = [node.e['CUT_CLONE_SKYZFSD'], 'clone', '--endpoint', e, '--volume', v]\n"
                 '    code, out, err = rc.run(argv, 300)\n'
-                "    a = run([self.e['CUT_AGENT'], 'restore', '--endpoint', e])\n")
+                "    a = run([self.e['CUT_AGENT'], 'restore', '--endpoint', e, '--plain'])\n")
         self.assertEqual(found('k.py', text), [])
 
     def test_a_python_create_is_caught(self):
@@ -183,15 +236,19 @@ class Tree(unittest.TestCase):
             self.assertIn(f'{p}:1: skyzfsd create', r.stdout)
 
     def test_every_choice_in_the_tree_is_needed(self):
-        """Each "${SKZ_PLAIN_CREATE[@]}" and each node B --plain, taken
-        away alone, is caught: no site is clean by accident."""
+        """Each "${SKZ_PLAIN_CREATE[@]}", each node B --plain and each
+        agent's "${SKZ_PLAIN_AGENT[@]}" or plain_agent(), taken away alone,
+        is caught: no site is clean by accident."""
         sites = 0
         for f in self.files:
+            if f.startswith('tests/lib/'):
+                continue  # the helper's own option lists, not runs
             text = self.text(f)
             if f.endswith('.py'):
-                pats = [re.compile(r"'--plain',\s*")]
+                pats = [re.compile(r"'--plain',\s*"), re.compile(r"\s*\+\s*plain_agent\([^\n]*\)")]
             else:
-                pats = [re.compile(r'\s?"\$\{SKZ_PLAIN_CREATE\[@\]\}"'), re.compile(r' --plain(?![\w-])')]
+                pats = [re.compile(r'\s?"\$\{SKZ_PLAIN_CREATE\[@\]\}"'), re.compile(r' --plain(?![\w-])'),
+                        re.compile(r'\s?"\$\{SKZ_PLAIN_AGENT\[@\]\}"')]
             for pat in pats:
                 for m in pat.finditer(text):
                     line = text[text.rfind('\n', 0, m.start()) + 1:].split('\n', 1)[0]
@@ -201,9 +258,9 @@ class Tree(unittest.TestCase):
                     sites += 1
                     with self.subTest(f=f, at=text[:m.start()].count('\n') + 1):
                         self.assertNotEqual(found(f, planted), [])
-        # 27 creates and 7 node B runs (M4.5f10-rigs): a site lost or
-        # added is a change to this count, made on purpose.
-        self.assertEqual(sites, 34)
+        # 27 creates, 7 node B runs and 6 agent runs (M4.5f10-rigs): a
+        # site lost or added is a change to this count, made on purpose.
+        self.assertEqual(sites, 40)
 
 
 if __name__ == '__main__':

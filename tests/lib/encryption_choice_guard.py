@@ -2,19 +2,23 @@
 """Every rig and benchmark script gives an explicit choice of encryption
 where step M4.5f10 refuses a run without one (M4.5f10-rigs).
 
-f10 makes two command lines exit 2 that today only warn or read plain:
+f10 makes three kinds of command line exit 2 that today only warn or
+read plain:
 
 - `skyzfsd create` with `--endpoint` and none of `--no-encryption`,
   `--passphrase-file`, `--passphrase-env`, `--passphrase-stdin` and
   `--generate-passphrase-file`;
 - any `skyzfs-nodeb` command with neither `--plain` nor
-  `--passphrase-file`.
+  `--passphrase-file`;
+- `skyzfs-agent restore`, `browse` and `rebase` with neither `--plain`
+  nor a passphrase source (`--passphrase-file`, `--passphrase-env`,
+  `--passphrase-stdin`, `--recovery-key-file`).
 
 This guard reads the scripts and fails (exit 1, one line per finding:
 FILE:LINE: what) where such a run gives no choice, so that a rig changed
 after f10 cannot lose it unseen. `skyzfsd clone` takes no choice (its
 encryption follows its source's) and is not judged; nor are the agent's
-commands.
+other commands (publish, run, zpool, ...), which open no volume's key.
 
 Usage: encryption_choice_guard.py [FILE...]
   With no FILE: the files git lists under tests/ and .github/workflows/
@@ -47,13 +51,25 @@ or Python parser):
   calls `run(`, `subprocess.` or `Popen(` and either names node B
   (`nodeb`, `NODEB`) or gives `--endpoint` and names neither skyzfsd
   nor the agent (on the line or in a variable it uses, as below).
+- An agent run, in shell: a word naming the agent as a variable or a
+  path (`$AGENT`, `"${CUT_AGENT}"`, `.../skyzfs-agent`; not the bare
+  word, which is what a message says), anywhere on the line (the rigs
+  hand it to a driver after `--`), followed by `restore`, `browse` or
+  `rebase`, or by a variable (`"$cmd"`) where the line gives `--endpoint`
+  or `--source` (restore's and browse's options; `"$AGENT" "$cmd"
+  --volume ...` of publish and the like is not judged). In Python: an
+  item naming the agent (`self.e['CUT_AGENT']`) followed by one of the
+  three as a string, or by a name where the line gives `--endpoint` or
+  `--source`. A rebase whose command word is a variable is not seen.
 - A run "gives `--endpoint`" or "gives a choice" where the option is on
   its logical line, or where the line uses a variable (`$x`, `${x[@]}`;
   in Python `x`, `self.x`) that is assigned, anywhere in the same file,
   a value holding the option. A variable assigned in another file (a
   sourced one) is not followed: put the option on the run's line or in
   a variable of its own file. `"${SKZ_PLAIN_CREATE[@]}"`
-  (tests/lib/skz-plain.sh) counts as a create's choice.
+  (tests/lib/skz-plain.sh) counts as a create's choice, and
+  `"${SKZ_PLAIN_AGENT[@]}"` and, in Python, `plain_agent(`
+  (restore_check.py) as the agent's.
 - Files named test_* are not read: they hold made-up builds and
   patterns, not runs. The guard's own files are not read either.
 """
@@ -68,6 +84,8 @@ CREATE_CHOICES = ('--no-encryption', '--passphrase-file', '--passphrase-env',
                   '--passphrase-stdin', '--generate-passphrase-file')
 CREATE_HELPER = 'SKZ_PLAIN_CREATE'
 NODEB_CHOICES = ('--plain', '--passphrase-file')
+AGENT_CHOICES = ('--plain', '--passphrase-file', '--passphrase-env', '--passphrase-stdin',
+                 '--recovery-key-file')
 
 SELF = {'tests/lib/encryption_choice_guard.py', 'tests/lib/test_encryption_choice_guard.py'}
 
@@ -79,6 +97,11 @@ def option_re(name):
 ENDPOINT = option_re('--endpoint')
 CREATE_CHOICE_RES = [option_re(c) for c in CREATE_CHOICES] + [re.compile(r'\b' + CREATE_HELPER + r'\b')]
 NODEB_CHOICE_RES = [option_re(c) for c in NODEB_CHOICES]
+AGENT_CHOICE_RES = [option_re(c) for c in AGENT_CHOICES] + [re.compile(r'\bSKZ_PLAIN_AGENT\b'),
+                                                            re.compile(r'\bplain_agent\(')]
+# restore's and browse's options: an agent run whose command word is a
+# variable is one of them where the line gives either.
+AGENT_PLACED_RES = [ENDPOINT, option_re('--source')]
 
 # A word naming the daemon, then `create`: shell.
 SH_CREATE = re.compile(r'''(["']?(?:\$\{?\w*SKYZFSD\w*\}?|[\w./-]*/skyzfsd|\bskyzfsd)["']?)\s+["']?create["']?(?![\w-])''')
@@ -86,6 +109,12 @@ SH_CREATE = re.compile(r'''(["']?(?:\$\{?\w*SKYZFSD\w*\}?|[\w./-]*/skyzfsd|\bsky
 SH_NODEB = re.compile(r'''(["']?(?:\$\{?\w*NODEB\w*\}?|[\w./-]*/skyzfs-nodeb|\bskyzfs-nodeb)["']?)\s+(?=\S)''')
 # Python: an expression naming the daemon, then 'create' as the next item.
 PY_CREATE = re.compile(r'''skyzfsd\w*['"\]]*\)?\s*,\s*['"]create['"]''', re.IGNORECASE)
+# A word naming the agent, then restore, browse or rebase (group 1), or
+# a variable: shell.
+SH_AGENT = re.compile(r'''["']?(?:\$\{?\w*AGENT\w*\}?|[\w./-]*/skyzfs-agent)["']?\s+'''
+                      r'''(?:["']?(restore|browse|rebase)["']?(?![\w-])|"?\$\{?\w+\}?"?(?=\s|$))''')
+# Python: an item naming the agent, then one of the three (group 1) or a name.
+PY_AGENT = re.compile(r'''AGENT\w*['"\]]*\)?\s*,\s*(?:['"](restore|browse|rebase)['"]|[A-Za-z_]\w*\b(?!\())''')
 PY_RUN = re.compile(r'''\brun\(|\bsubprocess\.|\bPopen\(''')
 PY_NODEB = re.compile(r'nodeb', re.IGNORECASE)
 PY_OTHER_TOOL = re.compile(r'skyzfsd|AGENT|skyzfs-agent', re.IGNORECASE)
@@ -212,6 +241,11 @@ def check_text(path, text):
     values = variables(lines, python)
     found = []
     for n, line in lines:
+        agent_ms = list((PY_AGENT if python else SH_AGENT).finditer(line))
+        if not python:  # not inside a word: `X="$PWD/.../skyzfs-agent"`
+            agent_ms = [m for m in agent_ms
+                        if m.start() == 0 or line[m.start() - 1].isspace() or line[m.start() - 1] in ';&|({!']
+        agent = any(m.group(1) or gives(line, AGENT_PLACED_RES, values, python) for m in agent_ms)
         if python:
             create = bool(PY_CREATE.search(line))
             nodeb = bool(PY_RUN.search(line)) and (
@@ -226,6 +260,9 @@ def check_text(path, text):
                              '(--no-encryption, a passphrase source, or "${SKZ_PLAIN_CREATE[@]}")'))
         if nodeb and not gives(line, NODEB_CHOICE_RES, values, python):
             found.append((n, 'skyzfs-nodeb run with neither --plain nor --passphrase-file'))
+        if agent and not gives(line, AGENT_CHOICE_RES, values, python):
+            found.append((n, 'skyzfs-agent restore, browse or rebase with neither --plain nor a passphrase '
+                             'source ("${SKZ_PLAIN_AGENT[@]}" or plain_agent())'))
     return found
 
 

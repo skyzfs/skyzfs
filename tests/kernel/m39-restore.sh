@@ -455,9 +455,10 @@ restore_cold() {
     cold_caches
     RESTORE_LEFT=$label
     t0=$(date +%s%N)
+    skz_plain_agent "$AGENT" "$@"
     lim 1800 "$AGENT" restore --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --source "$p-src" --snapshot "$t" \
         --clone "c-$label" --pool "r$label" --altroot "$alt" --work "$work" --log "$WORK/rlog-$label.img" \
-        --launcher "$LAUNCHER" --reguid "$REGUID" --skyzfsd "$SKYZFSD" --run-dir "$CRUN" "$@" \
+        --launcher "$LAUNCHER" --reguid "$REGUID" --skyzfsd "$SKYZFSD" --run-dir "$CRUN" "$@" "${SKZ_PLAIN_AGENT[@]}" \
         > "$d/restore.out" 2> "$d/restore.err" || rc=$?
     t1=$(date +%s%N)
     if [ "$rc" = 0 ] && lim 120 head -c 64 "$alt$WORK/$p-pg/data/PG_VERSION" > "$d/pg_version.txt" 2>&1 \

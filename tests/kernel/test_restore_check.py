@@ -785,6 +785,46 @@ sys.exit(int(code) if code != 'hang' else 0)
 '''
 
 
+class PlainAgentTests(unittest.TestCase):
+    """plain_agent and Node.args (M4.5f10-rigs): --plain where the agent's
+    help names it, nothing for an agent from before M4.5f9."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        rc._PLAIN_AGENT.clear()
+        self.addCleanup(rc._PLAIN_AGENT.clear)
+
+    def agent(self, name, help_text):
+        p = os.path.join(self.d, name)
+        with open(p, 'w') as f:
+            f.write('#!/bin/sh\necho "$1" >> "$0.calls"\n'
+                    f'[ "$1" = help ] && printf "%s\\n" "{help_text}"\nexit 0\n')
+        os.chmod(p, 0o755)
+        return p
+
+    def test_an_agent_that_offers_it_is_given_plain_once(self):
+        a = self.agent('new', '  KEY: (--passphrase-file PATH) [--slot N], or --plain')
+        self.assertEqual(rc.plain_agent(a), ['--plain'])
+        self.assertEqual(rc.plain_agent(a), ['--plain'])
+        with open(a + '.calls') as f:
+            self.assertEqual(f.read(), 'help\n')
+
+    def test_an_older_agent_or_none_is_given_nothing(self):
+        self.assertEqual(rc.plain_agent(self.agent('old', 'skyzfs-agent restore --endpoint URL')), [])
+        self.assertEqual(rc.plain_agent(os.path.join(self.d, 'missing')), [])
+
+    def test_the_command_line_ends_with_the_choice(self):
+        a = self.agent('new', 'or --plain')
+        node = mock.Mock(e={'CUT_AGENT': a, 'SKZ_S3_ENDPOINT': 'e', 'SKZ_S3_BUCKET': 'b', 'CUT_LAUNCHER': 'l',
+                            'CUT_REGUID': 'r', 'CUT_CLONE_SKYZFSD': 's'}, work=self.d)
+        node.name = 'n'
+        args = rc.Node.args(node, 'restore', 'x', 'p', 't', 'alt', 'w')
+        self.assertEqual(args[:2], [a, 'restore'])
+        self.assertEqual(args[-1], '--plain')
+        self.assertEqual(rc.restore_kill.option(args, '--source'), 'cut-n')
+
+
 class DriveTests(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix='restore-drive-')

@@ -275,8 +275,9 @@ rb_skz() { "$SKYZFSD" rebase --dir "$VOL" --run-dir "$RUN" --discard-local "$@";
 rb_agent() {
     local ag=$1
     shift
+    skz_plain_agent "$AGENT" "$@"
     "$AGENT" rebase --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$WORK/crebase-ag$ag" \
-        --discard-local --skyzfsd "$SKYZFSD" "$@"
+        --discard-local --skyzfsd "$SKYZFSD" "$@" "${SKZ_PLAIN_AGENT[@]}"
 }
 # LABEL COMMAND ARGS...: node B's COMMAND into DIR/r/LABEL, its status in
 # LABEL.rc; any status but 0, 3, 4 and 6 is the rig's error.

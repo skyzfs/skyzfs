@@ -212,8 +212,9 @@ kp_agent() {
     local d=$WORK/ckeep-ag$1
     shift
     mkdir -p "$d"
+    skz_plain_agent "$CUT_AGENT" "$@"
     "$CUT_AGENT" rebase --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$d" \
-        --skyzfsd "$SKYZFSD" "$@"
+        --skyzfsd "$SKYZFSD" "$@" "${SKZ_PLAIN_AGENT[@]}"
 }
 # N SECONDS: a publish by the agent of record WORK/ckeep-agN, within
 # SECONDS (agN-publish.*), and the record after it (agN-record.txt).
