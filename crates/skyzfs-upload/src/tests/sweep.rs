@@ -833,6 +833,54 @@ pub(crate) fn check_a_renewal_during_the_sweeps_read() -> Result<(), String> {
     })
 }
 
+/// B1 on the write path: node A's renewal lands while node A's commit
+/// reads the version it is made on, so that the commit's guard is asked
+/// to admit a version one below the mark the renewal moved. That is no
+/// replay (the commit's PUT would lose its etag race): the commit is made
+/// again on a fresh read and lands, nothing is recorded, and a sweep after
+/// it is made. The control: a replay below the mark as it stood when the
+/// commit's read began, with node A's renewal landing during the read
+/// (the good version put back first), is still refused by rule 1 and
+/// recorded.
+pub(crate) fn check_a_renewal_during_a_commits_read() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(49).await?;
+        v.history().await?;
+        v.renew_during(Read::Versioned, None, 1);
+        let what = "a renewal during a commit's read";
+        let c = v
+            .commit(5, BLOCK as usize, 50)
+            .await
+            .map_err(|e| format!("{what}: {e}"))?;
+        v.store
+            .landed_during("the renewal during the commit's read")?;
+        v.nothing_recorded(what)?;
+        if v.mark.file().map(|f| f.head) != Some(c) {
+            return Err(format!("{what}: the mark's head is not the commit's"));
+        }
+        v.touch(2).await?;
+        swept(&v.sweep().await?, "the sweep after it")?;
+        v.nothing_recorded("the sweep after it")?;
+
+        // The control: a replay below the mark the read began at.
+        let mut v = Vol::new(50).await?;
+        v.history().await?;
+        let old = v.bytes().await?;
+        v.touch(1).await?;
+        let good = v.bytes().await?;
+        v.replay(old).await?;
+        v.renew_during(Read::Versioned, Some(good), 2);
+        let what = "a replay read by a commit while a renewal lands";
+        match v.commit(5, BLOCK as usize, 51).await {
+            Err(e) if e.contains("rule 1") => {}
+            other => return Err(format!("{what}: {other:?}, not refused by rule 1")),
+        }
+        v.store
+            .landed_during("the renewal during the replay's read")?;
+        v.recorded(Rule::Seq, what)
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -936,6 +984,11 @@ fn pins_and_their_rows_are_not_refused_at_the_sweep() {
 #[test]
 fn a_renewal_during_the_sweeps_read_is_no_verdict() {
     check_a_renewal_during_the_sweeps_read().expect("B1 at the sweep");
+}
+
+#[test]
+fn a_renewal_during_a_commits_read_is_made_again() {
+    check_a_renewal_during_a_commits_read().expect("B1 on the write path");
 }
 
 #[test]
