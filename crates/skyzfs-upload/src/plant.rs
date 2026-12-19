@@ -64,6 +64,10 @@ pub(crate) enum Plant {
     /// the mark past during the read is refused by rule 1, as first built.
     /// Caught by B1's tests, at the sweep and on the write path.
     MovedMarkRefused,
+    /// P-G4 `late-reply-taken` (M4.5g, B1): a write's completion older
+    /// than the mark replaces it, as first built. Caught by B1's late
+    /// reply test (the mark in memory and on disk taken back).
+    LateReplyTaken,
 }
 
 #[cfg(test)]

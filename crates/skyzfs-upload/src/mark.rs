@@ -1417,11 +1417,21 @@ impl RefsGuard for Mark {
         Ok(Admitted::Yes)
     }
 
+    /// A write of this daemon landed at `written`. A completion older
+    /// than the mark changes nothing (B1, the late reply): its reply came
+    /// after a newer version was judged and the mark moved to it (a sweep's
+    /// check, or another write of this daemon), and that version was made
+    /// on this one, so taking the mark back to it would only reopen what
+    /// the mark has closed. Its head is H's or behind it, and H′ was
+    /// settled when the newer version was.
     fn landed(&self, _: VolumeId, written: &VersionView) {
         let mut inner = self.inner();
         let Some(file) = inner.file.clone() else {
             return;
         };
+        if written.seq < file.seq && !planted(Plant::LateReplyTaken) {
+            return;
+        }
         let head = written.rows.head().unwrap_or(file.head);
         if head != file.head {
             inner.inflight_heads.clear();
