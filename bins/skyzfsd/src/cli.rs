@@ -1973,6 +1973,9 @@ pub enum Command {
     Ask(Ask),
     /// `accept-refs` (M4.5f step f4, `crate::accept`).
     AcceptRefs(Accepting),
+    /// `key add`, `key remove`, `key change` or `key restore-header`
+    /// (M4.5f step f6, `crate::key`).
+    Key(Box<KeyCommand>),
     /// `help`, `--help` or `-h`: print [`HELP`].
     Help,
 }
@@ -1988,6 +1991,65 @@ pub struct Accepting {
     pub key: KeyOptions,
     /// `--yes`: write (or have the daemon write) the mark.
     pub yes: bool,
+}
+
+/// `key add`, `key remove`, `key change` and `key restore-header` (M4.5f
+/// step f6, `crate::key`): a slot of an encrypted volume's superblock
+/// changed, or the superblock put back, by a process of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCommand {
+    /// `--dir DIR`: node A's directory of the volume, with `remote`
+    /// (version 2, its expectation) and `sb.copy`.
+    pub dir: PathBuf,
+    /// The passphrase's source, `--slot` and the KDF lock. Always a
+    /// source: `restore-header` given none takes the recovery key file
+    /// of `--from` as its source.
+    pub key: KeyOptions,
+    /// Which command, and its own options.
+    pub action: KeyAction,
+}
+
+/// What a `key` command does ([`KeyCommand`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyAction {
+    /// `key add`: a new slot at the lowest empty position.
+    Add(NewSlot),
+    /// `key remove --position N [--yes]`: the slot at N removed; the slot
+    /// the source opened only with `--yes`.
+    Remove {
+        /// `--position N` (0 to 7).
+        position: skyzfs_crypt::SlotPosition,
+        /// `--yes`.
+        yes: bool,
+    },
+    /// `key change --new-passphrase-file PATH`: the slot the source
+    /// opened replaced in place by a slot of the new passphrase.
+    Change {
+        /// `--new-passphrase-file PATH`.
+        passphrase: PathBuf,
+    },
+    /// `key restore-header --from FILE [--generation N]`: `sb/0` put back
+    /// from `sb.copy` where the directory has one, else from the recovery
+    /// key file `FILE`, at a generation above every one known.
+    RestoreHeader {
+        /// `--from FILE`: the recovery key file.
+        from: PathBuf,
+        /// `--generation N`: the highest generation known elsewhere (node
+        /// A's status key `sb_generation`).
+        generation: Option<u64>,
+    },
+}
+
+/// The new slot of `key add`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewSlot {
+    /// `--new-passphrase-file PATH`: an operator's passphrase, read as
+    /// `--passphrase-file` reads one.
+    Passphrase(PathBuf),
+    /// `--new-recovery-key-file PATH`: a generated recovery passphrase,
+    /// written with its position and the new superblock to a new file at
+    /// `PATH`.
+    RecoveryKey(PathBuf),
 }
 
 /// `cuts`, `publish`, `publish-progress`, `withdraw`, `look` and
@@ -2020,6 +2082,12 @@ impl Command {
             Command::Demote(_) => "demote",
             Command::Status(_) => "status",
             Command::AcceptRefs(_) => "accept-refs",
+            Command::Key(key) => match key.action {
+                KeyAction::Add(_) => "key add",
+                KeyAction::Remove { .. } => "key remove",
+                KeyAction::Change { .. } => "key change",
+                KeyAction::RestoreHeader { .. } => "key restore-header",
+            },
             Command::Ask(ask) => match ask.request {
                 crate::control::Request::Cuts => "cuts",
                 crate::control::Request::Publish(_) => "publish",
@@ -2206,6 +2274,40 @@ const ACCEPT_REFS: &[Opt] = &[
     opt("--kdf-lock-dir", true, false),
     opt("--kdf-lock-wait-s", true, false),
 ];
+
+/// The options every `key` command takes (M4.5f step f6): the directory,
+/// the passphrase's source, `--slot` and the KDF lock.
+macro_rules! key_options {
+    ($($more:expr),* $(,)?) => {
+        &[
+            opt("--dir", true, false),
+            opt("--passphrase-file", true, false),
+            opt("--passphrase-env", true, false),
+            opt("--passphrase-stdin", false, false),
+            opt("--recovery-key-file", true, false),
+            opt("--slot", true, false),
+            opt("--kdf-lock-dir", true, false),
+            opt("--kdf-lock-wait-s", true, false),
+            $($more),*
+        ]
+    };
+}
+
+/// The options of `key add`.
+const KEY_ADD: &[Opt] = key_options![
+    opt("--new-passphrase-file", true, false),
+    opt("--new-recovery-key-file", true, false),
+];
+
+/// The options of `key remove`.
+const KEY_REMOVE: &[Opt] = key_options![opt("--position", true, false), opt("--yes", false, false)];
+
+/// The options of `key change`.
+const KEY_CHANGE: &[Opt] = key_options![opt("--new-passphrase-file", true, false)];
+
+/// The options of `key restore-header`.
+const KEY_RESTORE: &[Opt] =
+    key_options![opt("--from", true, false), opt("--generation", true, false),];
 
 /// The options of `sweep` (M4.4).
 const SWEEP: &[Opt] = &[
@@ -2396,6 +2498,15 @@ fn kill_at_sweep(text: &str) -> Result<KillAtSweep, UsageError> {
 /// The key's options ([`KeyOptions`]): at most one source; `--slot`,
 /// `--kdf-lock-dir` and `--kdf-lock-wait-s` only with one.
 fn key_options(given: &Given) -> Result<KeyOptions, UsageError> {
+    key_options_or(given, None)
+}
+
+/// [`key_options`], with `default` the source where none is given (so
+/// that `--slot` and the lock's options are taken with it).
+fn key_options_or(
+    given: &Given,
+    default: Option<skyzfs_keys::Source>,
+) -> Result<KeyOptions, UsageError> {
     use skyzfs_keys::Source;
     let mut sources = Vec::new();
     if let Some(path) = given.get("--passphrase-file") {
@@ -2421,7 +2532,7 @@ fn key_options(given: &Given) -> Result<KeyOptions, UsageError> {
             "{one} and {other}: give one passphrase source"
         )));
     }
-    let source = sources.pop().map(|(_, source)| source);
+    let source = sources.pop().map(|(_, source)| source).or(default);
     if source.is_none() {
         for name in ["--slot", "--kdf-lock-dir", "--kdf-lock-wait-s"] {
             if given.get(name).is_some() {
@@ -2956,6 +3067,21 @@ fn volume(given: &Given) -> Result<Volume, UsageError> {
     })
 }
 
+/// `key add|remove|change|restore-header` and its options (M4.5f step
+/// f6): a passphrase source always (`restore-header`'s the recovery key
+/// file of `--from` where none is given).
+fn key_command(mut args: impl Iterator<Item = String>, hooks: bool) -> Result<Command, UsageError> {
+    let _ = (
+        args.next(),
+        hooks,
+        KEY_ADD,
+        KEY_REMOVE,
+        KEY_CHANGE,
+        KEY_RESTORE,
+    );
+    Err(UsageError::Refused("key: not built".into()))
+}
+
 fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Command, UsageError> {
     let mut args = args.into_iter();
     let command = args.next().ok_or(UsageError::Command)?;
@@ -3446,6 +3572,7 @@ fn parse_with(args: impl IntoIterator<Item = String>, hooks: bool) -> Result<Com
                 yes: given.flag("--yes"),
             }))
         }
+        "key" => key_command(args, hooks),
         "cuts" => Ok(Command::Ask(Ask {
             volume: volume(&Given::collect(VOLUME, args, hooks)?)?,
             request: crate::control::Request::Cuts,

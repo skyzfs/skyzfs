@@ -43,6 +43,8 @@ pub mod delay;
 pub mod demote;
 pub mod depth;
 pub mod encrypted;
+#[cfg(target_os = "linux")]
+pub mod key;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod kill;
 #[cfg(unix)]

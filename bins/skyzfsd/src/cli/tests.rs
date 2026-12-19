@@ -3111,3 +3111,118 @@ fn create_takes_one_choice_of_encryption() {
     assert!(HOOKS_USAGE.contains("--slot-params floor"));
     assert!(HOOKS_USAGE.contains("--kill-at-create recovery|sbcopy|put|reserved"));
 }
+
+/// The key commands (M4.5f step f6): each with its own options, a
+/// passphrase source always (`restore-header`'s the recovery key file of
+/// `--from` where none is given), the usage and the help naming them.
+#[test]
+fn key_commands_take_their_options() {
+    use skyzfs_keys::Source;
+    let key = |line: &str| match plain(line) {
+        Ok(Command::Key(command)) => *command,
+        other => panic!("{line}: {other:?}"),
+    };
+    let at = |n: u8| skyzfs_crypt::SlotPosition::new(n).expect("a position");
+
+    let add = key("key add --dir /v --passphrase-file /p --new-passphrase-file /n --slot 3");
+    assert_eq!(add.dir, Path::new("/v"));
+    assert_eq!(add.key.source, Some(Source::File("/p".into())));
+    assert_eq!(add.key.slot, Some(at(3)));
+    assert_eq!(add.action, KeyAction::Add(NewSlot::Passphrase("/n".into())));
+    let add = key("key add --dir /v --passphrase-stdin --new-recovery-key-file /r");
+    assert_eq!(
+        add.action,
+        KeyAction::Add(NewSlot::RecoveryKey("/r".into()))
+    );
+    let name = |line: &str| plain(line).map(|c| c.name());
+    assert_eq!(
+        name("key add --dir /v --passphrase-stdin --new-recovery-key-file /r"),
+        Ok("key add")
+    );
+
+    let remove = key("key remove --dir /v --recovery-key-file /r --position 0 --yes");
+    assert_eq!(
+        remove.action,
+        KeyAction::Remove {
+            position: at(0),
+            yes: true
+        }
+    );
+    assert_eq!(remove.key.source, Some(Source::Recovery("/r".into())));
+    let remove = key("key remove --dir /v --passphrase-env P --position 7");
+    assert_eq!(
+        remove.action,
+        KeyAction::Remove {
+            position: at(7),
+            yes: false
+        }
+    );
+
+    let change = key("key change --dir /v --passphrase-file /p --new-passphrase-file /n");
+    assert_eq!(
+        change.action,
+        KeyAction::Change {
+            passphrase: "/n".into()
+        }
+    );
+
+    let restore = key("key restore-header --dir /v --from /r --generation 3 --kdf-lock-dir /l");
+    assert_eq!(
+        restore.action,
+        KeyAction::RestoreHeader {
+            from: "/r".into(),
+            generation: Some(3)
+        }
+    );
+    assert_eq!(restore.key.source, Some(Source::Recovery("/r".into())));
+    assert_eq!(restore.key.lock.dir, Path::new("/l"));
+    let restore = key("key restore-header --dir /v --from /r --passphrase-file /p --slot 0");
+    assert_eq!(restore.key.source, Some(Source::File("/p".into())));
+    assert_eq!(restore.key.slot, Some(at(0)));
+    assert_eq!(
+        name("key restore-header --dir /v --from /r"),
+        Ok("key restore-header")
+    );
+
+    for line in [
+        "key",
+        "key rotate --dir /v --passphrase-stdin",
+        "key add --dir /v --new-passphrase-file /n",
+        "key add --dir /v --passphrase-stdin",
+        "key add --dir /v --passphrase-stdin --new-passphrase-file /n --new-recovery-key-file /r",
+        "key add --dir /v --passphrase-stdin --new-passphrase-file /n --position 2",
+        "key add --passphrase-stdin --new-passphrase-file /n",
+        "key remove --dir /v --passphrase-stdin",
+        "key remove --dir /v --passphrase-stdin --position 8",
+        "key remove --dir /v --position 1",
+        "key remove --dir /v --passphrase-stdin --passphrase-file /p --position 1",
+        "key change --dir /v --passphrase-stdin",
+        "key change --dir /v --passphrase-stdin --new-passphrase-file /n --yes",
+        "key restore-header --dir /v",
+        "key restore-header --dir /v --from /r --generation 0",
+        "key restore-header --dir /v --from /r --new-passphrase-file /n",
+        "key add --dir /v --slot 1 --new-passphrase-file /n",
+    ] {
+        assert!(plain(line).is_err(), "{line}: {:?}", plain(line));
+    }
+
+    for words in [
+        "skyzfsd key add --dir DIR SOURCE [--slot N]",
+        "(--new-passphrase-file PATH | --new-recovery-key-file PATH)",
+        "skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]",
+        "skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH",
+        "skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]",
+    ] {
+        assert!(USAGE.contains(words), "{words}");
+        assert!(HELP.contains(words), "{words}");
+    }
+    let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+    for words in [
+        "A slot change revokes nothing",
+        "the slots revert to those it holds",
+        "sb.copy only after it",
+        "the last slot is never removed",
+    ] {
+        assert!(help.contains(words), "{words}");
+    }
+}

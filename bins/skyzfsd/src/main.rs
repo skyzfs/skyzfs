@@ -128,6 +128,19 @@ fn run(command: &Command) -> Output {
         }
         #[cfg(not(target_os = "linux"))]
         Command::AcceptRefs(_) => failed("accept-refs serves Linux volumes only".into()),
+        // A key command makes its slots with the real KDF, and asks
+        // object storage itself (M4.5f step f6).
+        #[cfg(target_os = "linux")]
+        Command::Key(command) => skyzfsd::key::key(
+            command,
+            &mut skyzfsd::key::Run {
+                kdf: &skyzfs_crypt::Argon2id,
+                storage: &mut skyzfsd::key::InStorage,
+                not_dumpable: &skyzfs_keys::not_dumpable,
+            },
+        ),
+        #[cfg(not(target_os = "linux"))]
+        Command::Key(_) => failed("the key commands serve Linux volumes only".into()),
         // `serve` prints for itself: see `main`.
         Command::Serve(_) => failed("serve is run by main".into()),
     }
