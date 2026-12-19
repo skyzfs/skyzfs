@@ -694,8 +694,11 @@ pub fn clone_placed(
 /// `sb/0` is read within the place's limit and unlocked outside it
 /// (`crate::keyed::source_key`, exit 19 where the passphrase opens
 /// nothing, 2 for a plain source); a `refs.mark` of another volume in
-/// the directory is removed, saying so, before anything else is looked
-/// at there; then the clone is placed with the key, and its file
+/// a directory that holds no volume is removed, saying so, before the
+/// directory is looked at, and one beside a volume only once the
+/// directory is accepted as this clone's (a directory of another volume
+/// is refused with its mark as it was); the clone is placed with the
+/// key, and its file
 /// `remote` is version 2, pinning the source's lineage, key id and KCV,
 /// written after `sb.copy` (the clone's own `sb/0`, read back) and
 /// before `refs.mark` (its refs version's mark).
@@ -738,29 +741,22 @@ pub fn clone_keyed(
         Ok(encryption) => encryption,
         Err(why) => return Output::error(why),
     };
-    // A mark of another volume, lineage or key: removed now, so that
-    // the directory is looked at without it, and replaced by this
-    // clone's once its refs land (§1.11.8).
+    // A mark of another volume, lineage or key, in a directory that
+    // holds no volume: removed now, so that the directory is looked at
+    // without it, and replaced by this clone's once its refs land
+    // (§1.11.8). Where a volume is there, its mark is not touched before
+    // the directory is accepted as this clone's (`look_here`): a
+    // directory of another volume is refused with its mark as it was.
     let mut replaced = String::new();
     let identity = match crate::encrypted::identity_of(cloning.remote.id, &key) {
         Ok(identity) => identity,
         Err(e) => return Output::error(format_args!("the key's identity: {e}")),
     };
-    match skyzfs_upload::mark::keep_or_replace(
-        &crate::encrypted::DirFiles(cloning.dir.clone()),
-        Some(&identity),
-    ) {
-        Ok(skyzfs_upload::mark::Kept::Replaced(why)) => {
-            let _ = writeln!(
-                replaced,
-                "skyzfsd: {shown}: refs.mark was not this volume's ({why}): removed"
-            );
-        }
-        Ok(_) => {}
-        Err(e) => {
+    if holds_no_volume(&cloning.dir) {
+        if let Err(e) = replace_mark(&cloning.dir, &identity, &mut replaced) {
             return Output::error(format_args!(
                 "{shown}: its refs.mark could not be read or removed: {e}. Nothing was done"
-            ))
+            ));
         }
     }
     let cloning = &Cloning {
@@ -788,10 +784,17 @@ pub fn clone_keyed(
     let mut output = clone_with(cloning, id, boot, place, write, |step| {
         crate::clone::reached(cloning.kill_at, step)
     });
-    // A volume found here with its `remote` written by an earlier run
-    // that was cut off before its mark: the mark of this run's refs
-    // version.
+    // The directory was accepted, and holds this clone's volume: a mark
+    // of another volume there is replaced; and where an earlier run was
+    // cut off after `remote` and before its mark, the mark of this run's
+    // refs version is written.
     if output.exit == Exit::Done {
+        if let Err(e) = replace_mark(&cloning.dir, &identity, &mut replaced) {
+            let _ = writeln!(
+                output.err,
+                "skyzfsd: {shown}: its refs.mark could not be read or replaced: {e}"
+            );
+        }
         let files = crate::encrypted::DirFiles(cloning.dir.clone());
         let none = matches!(skyzfs_upload::mark::read_mark(&files), Ok(None));
         if let (true, Some(sealed)) = (none, sealed.borrow().as_ref()) {
@@ -802,6 +805,39 @@ pub fn clone_keyed(
     }
     output.err.insert_str(0, &replaced);
     output
+}
+
+/// Whether `dir` holds no volume file, of today's name or the legacy
+/// one (it may not exist): a mark there guards no volume. Where it
+/// cannot be told, it holds one.
+fn holds_no_volume(dir: &Path) -> bool {
+    [VOLUME_NAME, LEGACY_NAME]
+        .iter()
+        .all(|name| matches!(dir.join(name).try_exists(), Ok(false)))
+}
+
+/// `dir`'s `refs.mark` kept where it is of `identity`, else removed and
+/// said in `said`; the error where it cannot be read or removed.
+fn replace_mark(
+    dir: &Path,
+    identity: &skyzfs_upload::mark::Identity,
+    said: &mut String,
+) -> Result<(), skyzfs_upload::mark::MarkError> {
+    let shown = dir.display();
+    match skyzfs_upload::mark::keep_or_replace(
+        &crate::encrypted::DirFiles(dir.to_path_buf()),
+        Some(identity),
+    ) {
+        Ok(skyzfs_upload::mark::Kept::Replaced(why)) => {
+            let _ = writeln!(
+                said,
+                "skyzfsd: {shown}: refs.mark was not this volume's ({why}): removed"
+            );
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// [`clone_placed`], with the file `remote` written by `write`, and
@@ -941,8 +977,9 @@ fn clone_with_blocks(
         .map_or_else(String::new, |warning| format!("skyzfsd: {warning}\n"));
     // A refs mark of another volume in the directory (M4.5f step f4):
     // replaced. A plain clone has no mark of its own; an encrypted clone
-    // (step f7, [`clone_keyed`]) removed a mark of another volume before
-    // it looked at the directory, and wrote its own beside `remote`.
+    // (step f7, [`clone_keyed`]) replaces a mark of another volume
+    // itself, before the look where no volume is there and after it
+    // otherwise, and writes its own beside `remote`.
     let kept = match &cloning.remote.encryption {
         Some(_) => Ok(skyzfs_upload::mark::Kept::Own),
         None => skyzfs_upload::mark::keep_or_replace(
