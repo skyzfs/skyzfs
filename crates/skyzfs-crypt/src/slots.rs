@@ -469,6 +469,20 @@ pub fn unlock(
     choice: SlotChoice,
     expect: Option<&Expectation>,
 ) -> Result<LineageKey, CryptError> {
+    unlock_slot(kdf, passphrase, header, mac, choice, expect).map(|(key, _)| key)
+}
+
+/// [`unlock`], with the position whose slot the passphrase opened: the
+/// slot a `key change` replaces, and a `key remove` asks `--yes` for
+/// (M4.5f step f6).
+pub fn unlock_slot(
+    kdf: &dyn Kdf,
+    passphrase: &Passphrase,
+    header: &KeyHeader,
+    mac: HeaderMac<'_>,
+    choice: SlotChoice,
+    expect: Option<&Expectation>,
+) -> Result<(LineageKey, SlotPosition), CryptError> {
     let (suite, frame) = header.bounded().ok_or(CryptError::DoesNotOpen)?;
     let key_id = KeyId(header.key_id);
     let tried: Vec<SlotPosition> = match choice {
@@ -482,17 +496,17 @@ pub fn unlock(
         };
         match open_slot(kdf, passphrase, slot, &header.lineage, key_id, at) {
             Ok(key) => {
-                vk = Some(key);
+                vk = Some((key, at));
                 break;
             }
             Err(CryptError::Kdf(why)) => return Err(CryptError::Kdf(why)),
             Err(_) => continue,
         }
     }
-    let vk = vk.ok_or(CryptError::DoesNotOpen)?;
+    let (vk, at) = vk.ok_or(CryptError::DoesNotOpen)?;
     let key = LineageKey::new(vk, header.lineage, key_id, suite, frame);
     match verify_mac_kcv(&key, header, mac, expect) {
-        Ok(()) => Ok(key),
+        Ok(()) => Ok((key, at)),
         Err(_) => Err(CryptError::DoesNotOpen),
     }
 }

@@ -108,6 +108,9 @@ pub struct Unlocked {
     pub key: LineageKey,
     /// The KDF ran without the node's lock (`serve`'s `kdf_unlocked`).
     pub kdf_unlocked: bool,
+    /// The position whose slot the passphrase opened (the slot a `key
+    /// change` replaces, M4.5f step f6).
+    pub position: SlotPosition,
 }
 
 impl Opening<'_> {
@@ -130,7 +133,7 @@ impl Opening<'_> {
             say(why);
         }
         let kdf_unlocked = lock.unlocked();
-        let opened = parsed.unlock(
+        let opened = parsed.unlock_slot(
             self.kdf,
             unlocking.passphrase(),
             self.volume,
@@ -140,10 +143,11 @@ impl Opening<'_> {
         drop(unlocking);
         drop(lock);
         match opened {
-            Ok((superblock, key)) => Ok(Unlocked {
+            Ok((superblock, key, position)) => Ok(Unlocked {
                 superblock,
                 key,
                 kdf_unlocked,
+                position,
             }),
             Err(FormatError::Crypt(CryptError::Kdf(why))) => Err(UnlockError::Kdf(why)),
             Err(_) => Err(UnlockError::DoesNotOpen),

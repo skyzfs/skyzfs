@@ -35,6 +35,7 @@ use crate::cli::{Exit, Serve};
 use crate::remote::{Encryption, Remote};
 
 mod accept;
+mod key;
 
 /// What the start did, in order: its steps, the KDF's runs, its
 /// requests of object storage and what it said.
@@ -440,6 +441,7 @@ pub(super) fn check_the_start_order() -> Result<(), String> {
                     superblock,
                     key,
                     mark: None,
+                    ..
                 },
             remote: Some(r),
         }) => {
@@ -853,6 +855,11 @@ fn one_kdf_at_a_time_on_a_node() {
     }
 }
 
+/// Held by every test that makes this process not dumpable and reads
+/// it back (`PR_SET_DUMPABLE` is the process's, and tests run on
+/// threads of one process).
+static DUMPABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Sets this process dumpable again when dropped, so that the rest of
 /// the tests run as before.
 struct DumpableAgain;
@@ -869,6 +876,7 @@ impl Drop for DumpableAgain {
 /// is the rig's (M4.5T1).
 #[test]
 fn not_dumpable_not_dumped() {
+    let _one = DUMPABLE.lock().unwrap_or_else(|e| e.into_inner());
     let _again = DumpableAgain;
     for (what, vk, sb) in [
         ("encrypted", Some(7), Some(superblock())),

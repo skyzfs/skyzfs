@@ -52,6 +52,9 @@ use crate::start::{Key, Unlocker};
 /// to 5, in this process), the volume's lock, the channel, the bucket and
 /// the mark's file. The daemon's own ([`InWorld`]), or a test's.
 pub trait World {
+    /// `PR_SET_DUMPABLE` 0: the first thing `accept-refs` does, as the
+    /// other commands that read a passphrase do.
+    fn not_dumpable(&mut self) -> std::io::Result<()>;
     /// The volume's key, unlocked as `by` says, with its `refs.mark`.
     fn unlock(
         &mut self,
@@ -125,6 +128,12 @@ fn summary(s: &Summary) -> String {
 
 /// `accept-refs`.
 pub fn accept(accepting: &Accepting, world: &mut dyn World) -> Output {
+    if let Err(e) = world.not_dumpable() {
+        return said(
+            Exit::Error,
+            format!("the process could not be made not dumpable (PR_SET_DUMPABLE): {e}"),
+        );
+    }
     let dir = &accepting.volume.dir;
     let shown = dir.display();
     let remote = match crate::remote::read(dir) {
@@ -329,6 +338,10 @@ pub struct InWorld {
 
 #[cfg(target_os = "linux")]
 impl World for InWorld {
+    fn not_dumpable(&mut self) -> std::io::Result<()> {
+        skyzfs_keys::not_dumpable()
+    }
+
     fn unlock(
         &mut self,
         by: &Unlocker<'_>,

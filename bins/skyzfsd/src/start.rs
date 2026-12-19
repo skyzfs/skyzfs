@@ -159,6 +159,9 @@ pub enum Key {
         /// `refs.mark` as read, this volume's (step f4); `None` where
         /// there is none.
         mark: Option<Box<skyzfs_upload::mark::MarkFile>>,
+        /// The position whose slot the passphrase opened (the key
+        /// commands', step f6).
+        position: skyzfs_crypt::SlotPosition,
     },
     /// An encrypted volume whose key could not be had (no `sb.copy`, and
     /// object storage did not give `sb/0`), served with no upload under
@@ -179,7 +182,7 @@ impl Key {
 }
 
 /// Who unlocks a volume, and with what: `serve`'s start, or `accept-refs`
-/// in its own process (step f4).
+/// (step f4) and the key commands (step f6) in their own process.
 #[derive(Debug, Clone, Copy)]
 pub struct Unlocker<'a> {
     /// The volume's directory.
@@ -207,7 +210,7 @@ impl<'a> Unlocker<'a> {
 /// An encrypted volume's key from its `sb.copy` (or `sb/0`) and the
 /// passphrase `by` gives, with its `refs.mark` read: steps 3 to 5 of
 /// `serve`'s start, for a command that unlocks in its own process
-/// (`accept-refs`, step f4). Every failure of the note's steps 3 to 5 is
+/// (`accept-refs`, step f4; the key commands, step f6). Every failure of the note's steps 3 to 5 is
 /// [`Exit::DoesNotOpen`].
 pub fn unlock_by(
     by: &Unlocker<'_>,
@@ -483,6 +486,7 @@ fn opened(
         superblock: Box::new(unlocked.superblock),
         kdf_unlocked: unlocked.kdf_unlocked,
         mark: mark.map(Box::new),
+        position: unlocked.position,
     })
 }
 
