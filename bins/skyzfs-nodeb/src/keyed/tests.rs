@@ -1184,6 +1184,261 @@ fn node_b_reads_an_encrypted_volume() {
     check_node_b_reads_an_encrypted_volume().expect("D-T19");
 }
 
+/// How [`Faulty`] answers a conditional put.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PutIf {
+    /// As the store under it.
+    Pass,
+    /// 412 whatever is there (the reply to a put that landed was lost,
+    /// or another put got there first).
+    Lost,
+    /// Another store error.
+    Fails,
+}
+
+/// A store in memory whose conditional put and read can fail on demand.
+#[derive(Clone)]
+struct Faulty {
+    inner: MemoryStore,
+    put_if: PutIf,
+    get_fails: bool,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Faulty {
+    async fn put(&self, key: &str, data: Bytes) -> skynbd_store::Result<()> {
+        self.inner.put(key, data).await
+    }
+
+    async fn get(&self, key: &str, range: Option<Range<u64>>) -> skynbd_store::Result<Bytes> {
+        if self.get_fails {
+            return Err(skynbd_store::StoreError::Backend(
+                "the read back does not answer".into(),
+            ));
+        }
+        self.inner.get(key, range).await
+    }
+
+    async fn exists(&self, key: &str) -> skynbd_store::Result<bool> {
+        self.inner.exists(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> skynbd_store::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> skynbd_store::Result<()> {
+        self.inner.delete(key).await
+    }
+
+    async fn get_versioned(&self, key: &str) -> skynbd_store::Result<(Bytes, String)> {
+        self.inner.get_versioned(key).await
+    }
+
+    async fn put_if(
+        &self,
+        key: &str,
+        data: Bytes,
+        pre: Precondition,
+    ) -> skynbd_store::Result<String> {
+        match self.put_if {
+            PutIf::Pass => self.inner.put_if(key, data, pre).await,
+            PutIf::Lost => Err(skynbd_store::StoreError::PreconditionFailed(key.into())),
+            PutIf::Fails => Err(skynbd_store::StoreError::Backend(
+                "the put does not answer".into(),
+            )),
+        }
+    }
+}
+
+/// An encrypted volume `put` made in `dir` before any request, with its
+/// recovery key file (or none with `--no-recovery-key`), and its
+/// command line.
+fn made_in(dir: &Dir, recovery: bool) -> Result<(Args, crate::Making), String> {
+    let (image, _) = dir.image();
+    let pass = dir.ours();
+    let file = dir.text("recovery");
+    let choice: &[&str] = if recovery {
+        &["--recovery-key-file", &file]
+    } else {
+        &["--no-recovery-key"]
+    };
+    let mut more = choice.to_vec();
+    more.extend(["--image", &image, "--snapshot", "t"]);
+    let a = keyed(dir, "put", &pass, &more);
+    let made = making(&a, &Stub::default(), &mut |_| {}).map_err(|f| f.why)?;
+    Ok((a, made))
+}
+
+/// The review of #362, item 1: `reserve`'s outcomes. Only a 412 whose
+/// `sb/0` is another's removes a file, and only the one this run wrote.
+fn check_reserve_keeps_or_removes_the_recovery_file() -> Result<(), String> {
+    let other = eight_slots(&key_of(9, id()), id());
+    // (what, the store's answer, sb/0 there before, read back fails,
+    // with a recovery key file, Ok, the file left)
+    let cases = [
+        ("put", PutIf::Pass, None, false, true, true, true),
+        (
+            "412, sb/0 ours",
+            PutIf::Lost,
+            Some(true),
+            false,
+            true,
+            true,
+            true,
+        ),
+        (
+            "412, sb/0 another's",
+            PutIf::Lost,
+            Some(false),
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "412, no recovery file, sb/0 another's",
+            PutIf::Lost,
+            Some(false),
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "412, the read back fails",
+            PutIf::Lost,
+            Some(true),
+            true,
+            true,
+            false,
+            true,
+        ),
+        (
+            "the put fails",
+            PutIf::Fails,
+            None,
+            false,
+            true,
+            false,
+            true,
+        ),
+    ];
+    for (what, put_if, there, get_fails, recovery, ok, left) in cases {
+        let dir = Dir::new();
+        let (_, made) = made_in(&dir, recovery)?;
+        let crate::Making::Sealed(new) = &made else {
+            return Err(format!("{what}: put made a plain volume"));
+        };
+        if new.recovery.is_some() != recovery {
+            return Err(format!("{what}: recovery file {:?}", new.recovery));
+        }
+        let file = dir.path("recovery");
+        // A file this run did not write, beside it: never removed.
+        let beside = dir.path("pass");
+        let store = MemoryStore::new();
+        let at = skynbd_engine::keys::superblock(id(), 0);
+        if let Some(ours) = there {
+            let bytes = if ours {
+                new.superblock.clone()
+            } else {
+                other.clone()
+            };
+            block(store.put(&at, Bytes::from(bytes))).map_err(|e| e.to_string())?;
+        }
+        let faulty = Faulty {
+            inner: store.clone(),
+            put_if,
+            get_fails,
+        };
+        let got = block(reserve(&faulty, "pg-data", new));
+        match (&got, ok) {
+            (Ok(()), true) => {
+                let sb0 = block(store.get(&at, None)).map_err(|e| e.to_string())?;
+                if sb0[..] != new.superblock[..] {
+                    return Err(format!("{what}: sb/0 is not S"));
+                }
+            }
+            (Err(f), false) => {
+                let words = if there == Some(false) {
+                    "exists already".to_string()
+                } else {
+                    format!("The recovery key file {} is kept", file.display())
+                };
+                if f.code != 2 || !f.why.contains(&words) {
+                    return Err(format!(
+                        "{what}: exit {} ({}), not 2 ({words})",
+                        f.code, f.why
+                    ));
+                }
+            }
+            _ => return Err(format!("{what}: {got:?}")),
+        }
+        if recovery && file.exists() != left {
+            return Err(format!(
+                "{what}: the recovery key file {}",
+                if left { "removed" } else { "left" }
+            ));
+        }
+        if !beside.exists() {
+            return Err(format!("{what}: a file this run did not write was removed"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reserve_keeps_or_removes_the_recovery_file() {
+    check_reserve_keeps_or_removes_the_recovery_file().expect("reserve's outcomes");
+}
+
+/// The review of #362, item 2: a `put` that fails after the volume's key
+/// was made, at the keys or at the bucket, says it left the recovery key
+/// file; a plain one's words are as before.
+fn check_a_failed_put_says_what_it_left() -> Result<(), String> {
+    let dir = Dir::new();
+    let (a, made) = made_in(&dir, true)?;
+    let file = dir.path("recovery");
+    let kept = format!(". The recovery key file {} is kept", file.display());
+    let unreachable = || {
+        block(skynbd_store::S3Store::new(
+            "http://127.0.0.1:1",
+            "volumes",
+            "access",
+            "secret",
+            "us-east-1",
+            true,
+        ))
+    };
+    let no_keys = || Err("AWS_ACCESS_KEY_ID is not set".to_string());
+    let got = block(crate::put_in(&a, &made, no_keys()));
+    match got {
+        Err(f) if f.code == 2 && f.why == format!("AWS_ACCESS_KEY_ID is not set{kept}") => {}
+        got => return Err(format!("no keys: {:?}", got.map(drop))),
+    }
+    let got = block(crate::put_in(&a, &made, Ok(Arc::new(unreachable()))));
+    match got {
+        Err(f) if f.code == 2 && f.why.starts_with("bucket: ") && f.why.ends_with(&kept) => {}
+        got => return Err(format!("the bucket: {:?}", got.map(drop))),
+    }
+    if !file.exists() {
+        return Err("the recovery key file was removed".into());
+    }
+    let (image, _) = dir.image();
+    let plain = command("put", &["--plain", "--image", &image, "--snapshot", "t"]);
+    let got = block(crate::put_in(&plain, &crate::Making::Plain, no_keys()));
+    match got {
+        Err(f) if f.code == 2 && f.why == "AWS_ACCESS_KEY_ID is not set" => {}
+        got => return Err(format!("plain, no keys: {:?}", got.map(drop))),
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_put_says_what_it_left() {
+    check_a_failed_put_says_what_it_left().expect("put's failures");
+}
+
 mod plants {
     use super::*;
 

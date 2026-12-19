@@ -669,6 +669,26 @@ fn making(a: &Args, kdf: &dyn Kdf, say: &mut dyn FnMut(&str)) -> Result<Making, 
     Ok(Making::Sealed(new))
 }
 
+/// `put` of `made` in the bucket: the bucket made where it is not there,
+/// then the volume. A failure to reach the store (`store`, the keys) or to
+/// make the bucket says what the run left: an encrypted volume's
+/// recovery key file, as `keyed::reserve`'s failures do.
+async fn put_in(a: &Args, made: &Making, store: Result<S3, String>) -> Result<Put, Failure> {
+    let left = |e: String| {
+        let kept = match made {
+            Making::Plain => String::new(),
+            Making::Sealed(new) => format!(".{}", new.kept()),
+        };
+        Failure::from(format!("{e}{kept}"))
+    };
+    let store = store.map_err(left)?;
+    store
+        .ensure_bucket()
+        .await
+        .map_err(|e| left(format!("bucket: {e}")))?;
+    put_made(store, a, made).await
+}
+
 /// `put` of `made` on any store.
 async fn put_made<S: ObjectStore + Clone + 'static>(
     store: S,
@@ -741,13 +761,8 @@ async fn put(a: &Args) -> Result<(), Failure> {
     let made = making(a, &skyzfs_crypt::Argon2id, &mut |line| {
         eprintln!("skyzfs-nodeb: {line}")
     })?;
-    let store = s3(a).await?;
-    store
-        .ensure_bucket()
-        .await
-        .map_err(|e| format!("bucket: {e}"))?;
     let vol = volume_id(&a.volume);
-    let p = put_made(store, a, &made).await?;
+    let p = put_in(a, &made, s3(a).await).await?;
     println!("volume\t{}\t{vol}\t{}", a.volume, p.size);
     println!("written\t{}", p.written);
     println!("holes\t{}", a.holes.len());

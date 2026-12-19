@@ -305,6 +305,17 @@ pub(crate) struct NewVolume {
     pub(crate) recovery: Option<PathBuf>,
 }
 
+impl NewVolume {
+    /// What a failure after the volume was made says it left: the
+    /// recovery key file this run wrote, or nothing.
+    pub(crate) fn kept(&self) -> String {
+        match &self.recovery {
+            Some(path) => format!(" The recovery key file {} is kept", path.display()),
+            None => String::new(),
+        }
+    }
+}
+
 /// `put`'s new encrypted volume `name` (id `id`) of `size` bytes, as
 /// `skyzfsd create`'s first attempt makes one with no local files but
 /// the recovery key file: a new volume key of the lineage `id` (key id
@@ -433,10 +444,7 @@ pub(crate) async fn reserve<S: ObjectStore>(
     new: &NewVolume,
 ) -> Result<(), Failure> {
     let at = skynbd_engine::keys::superblock(new.vol.id, 0);
-    let kept = || match &new.recovery {
-        Some(path) => format!(" The recovery key file {} is kept", path.display()),
-        None => String::new(),
-    };
+    let kept = || new.kept();
     match store
         .put_if(
             &at,
