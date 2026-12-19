@@ -16,9 +16,20 @@
 //! | `--bound` under the least for the volume's size | 2 |
 //! | `zfs_dirty_data_max` cannot be read, where `--bound` is given | 1 |
 //! | no place in object storage (no file `remote`) | 1 |
+//! | a passphrase source given for a plain volume, none for an encrypted one, or a `refs.mark` of another volume | 2 |
+//! | the passphrase does not open the volume's `sb.copy` | 19 |
+//! | the refs store expects other refs than the volume's | 1 |
+//! | the bucket's refs refused by `refs.mark` (a replayed head; the refusal recorded) | 2 |
 //! | object storage does not answer | 1 |
 //! | head's row absent, unreadable, naming another cut than the intent map's, or head not the row's commit | 2 |
 //! | the disk fails | 1 |
+//!
+//! An encrypted volume (M4.5f step f7) is unlocked from its `sb.copy`
+//! (the process made not dumpable first, the KDF under the node's lock),
+//! and head is read through stores sealed under its key, its refs
+//! version first judged by the volume's `refs.mark`, read only
+//! ([`crate::keyed::judged_head`]): demote adopts head as its base, so a
+//! replayed head is refused.
 //!
 //! Head and its row are read without the lease, as `rebase` reads them.
 //! Head is the base only where the row names the cut the intent map
@@ -66,7 +77,9 @@ use skyzfs_upload::Row;
 
 use crate::cli::{Demoting, Exit, Volume};
 use crate::commands::{Output, LOCK_PAUSE, LOCK_RETRIES};
+use crate::keyed::{KeyRun, Sealed};
 use crate::rebase::Looked;
+use crate::start::Refused;
 
 /// The dry run's line on what the first step does (M4.2).
 pub(crate) const NAMES_EVERY_REGION: &str =
@@ -97,29 +110,38 @@ impl Mutants {
     }
 }
 
-/// `demote`: see the [module documentation](self). `look` reads object
-/// storage ([`crate::rebase::look_within`]); `reached` is told each step
+/// `demote`: see the [module documentation](self). `keys` unlocks an
+/// encrypted volume; `look` reads object storage
+/// ([`crate::rebase::look_keyed_within`]); `reached` is told each step
 /// of the demotion, and may break off after it (the test hook
 /// `--kill-at-demote`).
 pub fn demote(
     demoting: &Demoting,
     control: &mut dyn Control,
     boot: [u8; 16],
-    look: impl FnOnce(&Remote) -> Result<Looked, String>,
+    keys: &mut KeyRun<'_>,
+    look: impl FnOnce(&Remote, Option<&Sealed>) -> Result<Looked, Refused>,
     reached: demote::Reached<'_>,
 ) -> Output {
-    demote_with(demoting, control, boot, look, reached, Mutants::default())
+    demote_with(
+        demoting,
+        control,
+        (boot, keys),
+        look,
+        reached,
+        Mutants::default(),
+    )
 }
 
 pub(crate) fn demote_with(
     demoting: &Demoting,
     control: &mut dyn Control,
-    boot: [u8; 16],
-    look: impl FnOnce(&Remote) -> Result<Looked, String>,
+    (boot, keys): ([u8; 16], &mut KeyRun<'_>),
+    look: impl FnOnce(&Remote, Option<&Sealed>) -> Result<Looked, Refused>,
     reached: demote::Reached<'_>,
     mutants: Mutants,
 ) -> Output {
-    match demote_or(demoting, control, boot, look, reached, mutants) {
+    match demote_or(demoting, control, (boot, keys), look, reached, mutants) {
         Ok(output) => output,
         Err(output) if demoting.dry_run => dry_refused(output, mutants),
         Err(output) => output,
@@ -160,11 +182,14 @@ fn said(exit: Exit, err: impl std::fmt::Display) -> Output {
 fn demote_or(
     demoting: &Demoting,
     control: &mut dyn Control,
-    boot: [u8; 16],
-    look: impl FnOnce(&Remote) -> Result<Looked, String>,
+    (boot, keys): ([u8; 16], &mut KeyRun<'_>),
+    look: impl FnOnce(&Remote, Option<&Sealed>) -> Result<Looked, Refused>,
     reached: demote::Reached<'_>,
     mutants: Mutants,
 ) -> Result<Output, Output> {
+    let refused = |r: Refused| said(r.exit, r.why);
+    // The first thing a command given a passphrase does.
+    crate::keyed::not_dumpable_if(keys, &demoting.key).map_err(refused)?;
     let Volume { dir: path, .. } = &demoting.volume;
     let mut records = crate::commands::files(&demoting.volume, boot)?;
     let dir =
@@ -209,7 +234,9 @@ fn demote_or(
                  reads what it does not hold from there. Nothing was done",
             )
         })?;
-    let looked = look(&remote).map_err(|why| said(Exit::Error, why))?;
+    let sealed =
+        crate::keyed::volume_key(keys, path, &demoting.key, "demote", &remote).map_err(refused)?;
+    let looked = look(&remote, sealed.as_ref()).map_err(refused)?;
     let row = Row::of(looked.row.as_deref());
     head_is_the_cut(&row, looked.head, found.committed, mutants)
         .map_err(|why| said(Exit::Usage, format!("{why}. Nothing was done")))?;

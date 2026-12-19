@@ -1666,6 +1666,7 @@ fn a_bounded_clone_run_again_after_dirty_data_max_was_raised_is_done_as_it_was()
         kill_at: None,
         bound: Some(bound),
         dirty_data_max: parameter.clone(),
+        key: crate::cli::KeyOptions::default(),
     };
     let first = asked("volume", "pg-bounded");
     let made = clone_here(&world, &first);

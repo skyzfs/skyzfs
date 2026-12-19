@@ -365,7 +365,32 @@ where
     S: ObjectStore,
     R: RefStore,
 {
+    delete_keyed(store, refs, remote, source, now_ms, reached, None).await
+}
+
+/// [`delete`] of a clone of an encrypted source, with `key` (M4.5f step
+/// f7): `remote` is the clone's place pinning `key` (version 2), and
+/// `refs` a store sealed under it. Before its first request the delete
+/// compares what `refs` expects with the refs `remote` names
+/// (`crate::keyed::agree`), as the lease's keeper does; the clone base is
+/// opened with the key. What is deleted is named by keys, and needs no
+/// key to delete.
+pub async fn delete_keyed<S, R>(
+    store: &S,
+    refs: &R,
+    remote: &Remote,
+    source: &str,
+    now_ms: u64,
+    reached: &dyn Fn(DeleteStep),
+    key: Option<&skyzfs_crypt::LineageKey>,
+) -> Result<Deleted, NotDeleted>
+where
+    S: ObjectStore,
+    R: RefStore,
+{
     let named = format!("the clone {} of {source}", remote.name);
+    crate::keyed::agree(refs, remote)
+        .map_err(|why| NotDeleted::Refused(format!("{named}: {why}. Nothing was deleted")))?;
     let source_id = crate::remote::volume_id(source);
     let vol = remote.id;
     if source_id == vol {
@@ -553,7 +578,11 @@ where
                 .get(&base_key, None)
                 .await
                 .map_err(|e| failed("its clone base", &e))?;
-            Some(CloneBase::decode(&bytes).map_err(|e| failed("its clone base", &e))?)
+            let base = match key {
+                None => CloneBase::decode(&bytes),
+                Some(key) => CloneBase::open_sealed(&bytes, key, vol),
+            };
+            Some(base.map_err(|e| failed("its clone base", &e))?)
         }
     };
     let superblock_key = keys::superblock(vol, 0);
@@ -984,6 +1013,7 @@ pub fn now_ms() -> u64 {
 pub fn delete_within(
     remote: &Remote,
     source: &str,
+    key: Option<std::sync::Arc<skyzfs_crypt::LineageKey>>,
     kill_at: Option<DeleteStep>,
 ) -> Result<Deleted, NotDeleted> {
     let reached = move |step: DeleteStep| {
@@ -992,17 +1022,19 @@ pub fn delete_within(
             super::kill::sigkill()(step.name());
         }
     };
-    connected_within(
-        remote,
-        source,
+    let sealed = key.clone();
+    connected_keyed(
+        (remote, source),
         crate::upload::PLACE_LIMIT,
-        || crate::upload::connect(remote, None),
+        || crate::upload::connect(remote, sealed),
         &reached,
+        key.as_deref(),
     )
 }
 
 /// [`delete`] on what `connect` connects to, within `limit`: the body of
 /// [`delete_within`], which the tests run on a store in memory.
+#[cfg(test)]
 pub(super) fn connected_within<S, R, Fut>(
     remote: &Remote,
     source: &str,
@@ -1015,9 +1047,25 @@ where
     R: RefStore,
     Fut: std::future::Future<Output = (S, R)>,
 {
+    connected_keyed((remote, source), limit, connect, reached, None)
+}
+
+/// [`connected_within`] with `key` ([`delete_keyed`]).
+pub(super) fn connected_keyed<S, R, Fut>(
+    (remote, source): (&Remote, &str),
+    limit: std::time::Duration,
+    connect: impl FnOnce() -> Fut,
+    reached: &dyn Fn(DeleteStep),
+    key: Option<&skyzfs_crypt::LineageKey>,
+) -> Result<Deleted, NotDeleted>
+where
+    S: ObjectStore,
+    R: RefStore,
+    Fut: std::future::Future<Output = (S, R)>,
+{
     crate::upload::within(limit, async {
         let (objects, refs) = connect().await;
-        Ok(delete(&objects, &refs, remote, source, now_ms(), reached).await)
+        Ok(delete_keyed(&objects, &refs, remote, source, now_ms(), reached, key).await)
     })
     .unwrap_or_else(|why| {
         Err(NotDeleted::Failed(format!(

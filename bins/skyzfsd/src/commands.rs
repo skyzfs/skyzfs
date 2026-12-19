@@ -149,7 +149,10 @@
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+
+use skyzfs_crypt::LineageKey;
 
 use crate::remote::Remote;
 use crate::upload::Placed;
@@ -168,7 +171,7 @@ use skyzfs_ublk::volume::StoreVolume;
 use crate::cli::{Ask, Cloning, Create, Deleting, Exit, Volume};
 use crate::clone::delete::{Deleted, NotDeleted};
 use crate::clone::record::{Record, CLONE};
-use crate::clone::{Cloned, Labels, NotCloned, Placing, Source, Step};
+use crate::clone::{Cloned, Labels, NotCloned, PlacedClone, Placing, Source, Step};
 use crate::control::{Reply, Request};
 
 /// How often a locked volume is tried again: 20 times.
@@ -685,6 +688,122 @@ pub fn clone_placed(
     })
 }
 
+/// `clone` with the key (M4.5f step f7; the daemon plan's §1.8): with
+/// no passphrase source, [`clone_placed`] as before (`place` given no
+/// key). With one, the process is made not dumpable first; the source's
+/// `sb/0` is read within the place's limit and unlocked outside it
+/// (`crate::keyed::source_key`, exit 19 where the passphrase opens
+/// nothing, 2 for a plain source); a `refs.mark` of another volume in
+/// the directory is removed, saying so, before anything else is looked
+/// at there; then the clone is placed with the key, and its file
+/// `remote` is version 2, pinning the source's lineage, key id and KCV,
+/// written after `sb.copy` (the clone's own `sb/0`, read back) and
+/// before `refs.mark` (its refs version's mark).
+pub fn clone_keyed(
+    cloning: &Cloning,
+    id: [u8; 16],
+    boot: Option<[u8; 16]>,
+    keys: &mut crate::keyed::KeyRun<'_>,
+    place: impl FnOnce(
+        &Remote,
+        &Source,
+        Placing,
+        Option<Arc<LineageKey>>,
+    ) -> Result<PlacedClone, NotCloned>,
+) -> Output {
+    if cloning.key.source.is_none() {
+        return clone_placed(cloning, id, boot, |remote, source, placing| {
+            place(remote, source, placing, None).map(|(cloned, labels, _)| (cloned, labels))
+        });
+    }
+    let refused = |r: crate::start::Refused| Output::said(r.exit, "", &r.why);
+    if let Err(r) = crate::keyed::not_dumpable_if(keys, &cloning.key) {
+        return refused(r);
+    }
+    let shown = cloning.dir.display();
+    let source = match Remote::new(
+        &cloning.remote.endpoint,
+        &cloning.remote.bucket,
+        &cloning.source.name,
+    ) {
+        Ok(source) => source,
+        Err(why) => return Output::error(why),
+    };
+    let key = match crate::keyed::source_key(keys, &cloning.key, &source) {
+        Ok(Some(key)) => key,
+        Ok(None) => return Output::error("no passphrase source is given"),
+        Err(r) => return refused(r),
+    };
+    let encryption = match crate::keyed::pinned(&key) {
+        Ok(encryption) => encryption,
+        Err(why) => return Output::error(why),
+    };
+    // A mark of another volume, lineage or key: removed now, so that
+    // the directory is looked at without it, and replaced by this
+    // clone's once its refs land (§1.11.8).
+    let mut replaced = String::new();
+    let identity = match crate::encrypted::identity_of(cloning.remote.id, &key) {
+        Ok(identity) => identity,
+        Err(e) => return Output::error(format_args!("the key's identity: {e}")),
+    };
+    match skyzfs_upload::mark::keep_or_replace(
+        &crate::encrypted::DirFiles(cloning.dir.clone()),
+        Some(&identity),
+    ) {
+        Ok(skyzfs_upload::mark::Kept::Replaced(why)) => {
+            let _ = writeln!(
+                replaced,
+                "skyzfsd: {shown}: refs.mark was not this volume's ({why}): removed"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Output::error(format_args!(
+                "{shown}: its refs.mark could not be read or removed: {e}. Nothing was done"
+            ))
+        }
+    }
+    let cloning = &Cloning {
+        remote: cloning.remote.clone().encrypted(encryption),
+        ..cloning.clone()
+    };
+    let sealed = std::cell::RefCell::new(None);
+    let place = |remote: &Remote, source: &Source, placing: Placing| {
+        let (cloned, labels, made) = place(remote, source, placing, Some(Arc::clone(&key)))?;
+        *sealed.borrow_mut() = made;
+        Ok((cloned, labels))
+    };
+    let write = |dir: &Path, remote: &Remote| {
+        let sealed = sealed.borrow();
+        let Some(sealed) = sealed.as_ref() else {
+            return Err(io::Error::other("the clone's superblock was not read back"));
+        };
+        skyzfs_keys::write_replacing(dir, crate::encrypted::SB_COPY, &sealed.superblock)?;
+        crate::remote::write(dir, remote)?;
+        skyzfs_upload::mark::MarkFiles::write(
+            &crate::encrypted::DirFiles(dir.to_path_buf()),
+            &sealed.mark.encode(),
+        )
+    };
+    let mut output = clone_with(cloning, id, boot, place, write, |step| {
+        crate::clone::reached(cloning.kill_at, step)
+    });
+    // A volume found here with its `remote` written by an earlier run
+    // that was cut off before its mark: the mark of this run's refs
+    // version.
+    if output.exit == Exit::Done {
+        let files = crate::encrypted::DirFiles(cloning.dir.clone());
+        let none = matches!(skyzfs_upload::mark::read_mark(&files), Ok(None));
+        if let (true, Some(sealed)) = (none, sealed.borrow().as_ref()) {
+            if let Err(e) = skyzfs_upload::mark::MarkFiles::write(&files, &sealed.mark.encode()) {
+                let _ = writeln!(output.err, "skyzfsd: {shown}: refs.mark not written: {e}");
+            }
+        }
+    }
+    output.err.insert_str(0, &replaced);
+    output
+}
+
 /// [`clone_placed`], with the file `remote` written by `write`, and
 /// `reached` told of each step in the directory (`--kill-at`).
 fn clone_with(
@@ -821,13 +940,17 @@ fn clone_with_blocks(
         .and_then(|boot| create_warning(&cloning.dir, &cloning.run_dir, &boot))
         .map_or_else(String::new, |warning| format!("skyzfsd: {warning}\n"));
     // A refs mark of another volume in the directory (M4.5f step f4):
-    // replaced. This clone is plain, and has no mark of its own; an
-    // encrypted clone (step f7) keeps its own and writes it once its refs
-    // land.
-    match skyzfs_upload::mark::keep_or_replace(
-        &crate::encrypted::DirFiles(cloning.dir.clone()),
-        None,
-    ) {
+    // replaced. A plain clone has no mark of its own; an encrypted clone
+    // (step f7, [`clone_keyed`]) removed a mark of another volume before
+    // it looked at the directory, and wrote its own beside `remote`.
+    let kept = match &cloning.remote.encryption {
+        Some(_) => Ok(skyzfs_upload::mark::Kept::Own),
+        None => skyzfs_upload::mark::keep_or_replace(
+            &crate::encrypted::DirFiles(cloning.dir.clone()),
+            None,
+        ),
+    };
+    match kept {
         Ok(skyzfs_upload::mark::Kept::Replaced(why)) => {
             let _ = writeln!(
                 warning,
@@ -930,6 +1053,72 @@ pub fn delete_clone(
             Output::said(Exit::Error, "", &why)
         }
     }
+}
+
+/// `delete --clone` with the key (M4.5f step f7): with no passphrase
+/// source, [`delete_clone`] as before, but for a `--dir` whose `remote`
+/// names encryption, which is refused with exit 2 before anything is
+/// asked. With one, the process is made not dumpable first, the key is
+/// unlocked from `--dir`'s `sb.copy`, else the clone's `sb/0`, else the
+/// source's (`crate::keyed::clone_key`), and the clone is deleted
+/// through stores sealed under it, its place pinning the key.
+pub fn delete_clone_keyed(
+    deleting: &Deleting,
+    keys: &mut crate::keyed::KeyRun<'_>,
+    delete: impl FnOnce(&Remote, &str, Option<Arc<LineageKey>>) -> Result<Deleted, NotDeleted>,
+) -> Output {
+    let refused = |r: crate::start::Refused| Output::said(r.exit, "", &r.why);
+    if deleting.key.source.is_none() {
+        if let Some(dir) = &deleting.dir {
+            if let Ok(Some(Remote {
+                encryption: Some(_),
+                ..
+            })) = crate::remote::read(dir)
+            {
+                return Output::said(
+                    Exit::Usage,
+                    "",
+                    &format!(
+                        "{}: the clone is encrypted (its file remote names encryption): give \
+                         its passphrase (--passphrase-file, --passphrase-env, \
+                         --passphrase-stdin or --recovery-key-file). Nothing was deleted",
+                        dir.display()
+                    ),
+                );
+            }
+        }
+        return delete_clone(deleting, |remote, source| delete(remote, source, None));
+    }
+    if let Err(r) = crate::keyed::not_dumpable_if(keys, &deleting.key) {
+        return refused(r);
+    }
+    let remote = &deleting.remote;
+    let source = match Remote::new(&remote.endpoint, &remote.bucket, &deleting.source) {
+        Ok(source) => source,
+        Err(why) => return Output::error(why),
+    };
+    let key = match crate::keyed::clone_key(
+        keys,
+        &deleting.key,
+        deleting.dir.as_deref(),
+        remote,
+        &source,
+    ) {
+        Ok(Some(key)) => key,
+        Ok(None) => return Output::error("no passphrase source is given"),
+        Err(r) => return refused(r),
+    };
+    let encryption = match crate::keyed::pinned(&key) {
+        Ok(encryption) => encryption,
+        Err(why) => return Output::error(why),
+    };
+    let deleting = Deleting {
+        remote: remote.clone().encrypted(encryption),
+        ..deleting.clone()
+    };
+    delete_clone(&deleting, |remote, source| {
+        delete(remote, source, Some(key))
+    })
 }
 
 /// The lock of the volume in `path` for [`delete_clone`]: none where

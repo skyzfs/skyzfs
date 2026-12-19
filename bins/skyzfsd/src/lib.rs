@@ -45,6 +45,7 @@ pub mod depth;
 pub mod encrypted;
 #[cfg(target_os = "linux")]
 pub mod key;
+pub mod keyed;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub mod kill;
 #[cfg(unix)]

@@ -240,6 +240,13 @@ pub struct Refused {
     pub why: String,
 }
 
+impl From<String> for Refused {
+    /// Words with exit 1: what is neither a usage error nor exit 19.
+    fn from(why: String) -> Self {
+        refused(Exit::Error, why)
+    }
+}
+
 fn refused(exit: Exit, why: impl Into<String>) -> Refused {
     Refused {
         exit,
@@ -248,7 +255,7 @@ fn refused(exit: Exit, why: impl Into<String>) -> Refused {
 }
 
 /// The exit of a status `skyzfs_keys` gives: 2, 19, else 1.
-fn exit_of(status: u8) -> Exit {
+pub(crate) fn exit_of(status: u8) -> Exit {
     match status {
         skyzfs_keys::exit::USAGE => Exit::Usage,
         skyzfs_keys::exit::DOES_NOT_OPEN => Exit::DoesNotOpen,
@@ -565,7 +572,7 @@ fn no_key(
 
 /// `sb.copy`'s bytes, `None` where the directory has none; at most
 /// [`SB_COPY_READ`] of them.
-fn read_sb_copy(dir: &Path) -> Result<Option<Vec<u8>>, Refused> {
+pub(crate) fn read_sb_copy(dir: &Path) -> Result<Option<Vec<u8>>, Refused> {
     let path = dir.join(SB_COPY);
     let failed = |e: io::Error| refused(Exit::Error, format!("{}: {e}", path.display()));
     let file = match std::fs::File::open(&path) {

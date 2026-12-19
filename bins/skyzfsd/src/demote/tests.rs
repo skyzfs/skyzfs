@@ -193,6 +193,7 @@ impl Setup {
                 kill_at: None,
                 plants: Vec::new(),
                 dry_run: false,
+                key: crate::cli::KeyOptions::default(),
             },
             keep,
             kernel: Kernel::default(),
@@ -240,7 +241,7 @@ impl Setup {
 
     fn run_with(&mut self, demoting: &Demoting, at: Option<Step>, mutants: Mutants) -> Output {
         let looked = self.looked.clone();
-        let look = |_: &Remote| Ok(looked);
+        let look = |_: &Remote, _: Option<&crate::keyed::Sealed>| Ok(looked);
         let mut reached = |step: Step| {
             if Some(step) == at {
                 ControlFlow::Break(())
@@ -251,7 +252,7 @@ impl Setup {
         demote_with(
             demoting,
             &mut self.kernel,
-            BOOT,
+            (BOOT, &mut crate::keyed::own_keys()),
             look,
             &mut reached,
             mutants,
@@ -497,8 +498,10 @@ fn a_volume_not_known_to_be_uploaded_or_with_no_place_is_refused() {
     let output = demote_with(
         &demoting,
         &mut setup.kernel,
-        BOOT,
-        |_: &Remote| Err("object storage did not answer".to_string()),
+        (BOOT, &mut crate::keyed::own_keys()),
+        |_: &Remote, _: Option<&crate::keyed::Sealed>| {
+            Err("object storage did not answer".to_string().into())
+        },
         &mut |_| ControlFlow::Continue(()),
         Mutants::default(),
     );
@@ -690,4 +693,88 @@ fn the_plants_are_said_and_planted() {
             "{output:?}"
         );
     }
+}
+
+/// D-T18, `demote` with the key (M4.5f step f7): an encrypted volume
+/// given no passphrase is refused with 2 before object storage is read,
+/// every file as it was; given one, it is unlocked from `sb.copy` (no
+/// `sb/0` read, the process made not dumpable), and the look is given
+/// its key and mark; a look the mark refuses (a replayed head) is 2,
+/// with nothing changed.
+#[test]
+fn demote_takes_the_key() {
+    use crate::keyed::testing::{self, Bucket, Stub};
+    use crate::keyed::{KeyRun, Sealed};
+    let mut setup = Setup::new(false);
+    let dir = setup.demoting.volume.dir.clone();
+    let plain = crate::remote::read(&dir).expect("read").expect("a place");
+    let key = testing::key_of(9, plain.id);
+    let remote = plain.encrypted(crate::keyed::pinned(&key).expect("pinned"));
+    crate::remote::write(&dir, &remote).expect("the place");
+    let superblock =
+        testing::superblock(&key, remote.id, SIZE_MIB << 20, crate::upload::SHARD_BYTES);
+    std::fs::write(dir.join(crate::encrypted::SB_COPY), &superblock).expect("sb.copy");
+    // The passphrase and the KDF lock outside the volume's files.
+    let keys_dir = tempfile::tempdir().expect("a directory");
+    let options = testing::options(keys_dir.path());
+    let kdf = Stub::default();
+    let mut steps = Bucket::new(skynbd_store::MemoryStore::new());
+    let mut run =
+        |setup: &mut Setup,
+         demoting: &Demoting,
+         look: &mut dyn FnMut(Option<&Sealed>) -> Result<Looked, Refused>| {
+            demote_with(
+                demoting,
+                &mut setup.kernel,
+                (
+                    BOOT,
+                    &mut KeyRun {
+                        steps: &mut steps,
+                        kdf: &kdf,
+                    },
+                ),
+                |_: &Remote, sealed: Option<&Sealed>| look(sealed),
+                &mut |_| ControlFlow::Continue(()),
+                Mutants::default(),
+            )
+        };
+    let before = setup.files();
+    // No passphrase.
+    let demoting = setup.demoting.clone();
+    let output = run(&mut setup, &demoting, &mut |_| panic!("looked"));
+    assert_eq!(output.exit, Exit::Usage, "{output:?}");
+    assert!(output.err.contains("give its passphrase"), "{}", output.err);
+    assert_eq!(setup.files(), before);
+    // A replayed head, as the look says it.
+    let demoting = Demoting {
+        key: options,
+        ..setup.demoting.clone()
+    };
+    let output = run(&mut setup, &demoting, &mut |sealed| {
+        assert!(sealed.is_some(), "the look is given the key");
+        Err(Refused {
+            exit: Exit::Usage,
+            why: "refs refused: rule 3 (head) at seq 2, head 4e4e: accept-refs".into(),
+        })
+    });
+    assert_eq!(output.exit, Exit::Usage, "{output:?}");
+    assert!(output.err.contains("refs refused"), "{}", output.err);
+    assert_eq!(setup.files(), before);
+    // The key's look.
+    let looked = setup.looked.clone();
+    let kcv = key.kcv().expect("a KCV");
+    let output = run(&mut setup, &demoting, &mut |sealed| {
+        let sealed = sealed.expect("the key");
+        assert_eq!(sealed.key.kcv().expect("a KCV"), kcv);
+        Ok(looked.clone())
+    });
+    assert_eq!(output.exit, Exit::Done, "{output:?}");
+    assert_eq!(kdf.ran(), 2, "one KDF run a run");
+    assert!(
+        steps.asked.is_empty(),
+        "sb.copy, no sb/0: {:?}",
+        steps.asked
+    );
+    assert!(steps.not_dumpable);
+    assert_eq!(setup.volume_file().policy, Policy::Cache);
 }
