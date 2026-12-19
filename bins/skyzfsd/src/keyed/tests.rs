@@ -43,7 +43,7 @@ fn marked(volume: &SealedVolume, dir: &std::path::Path) -> Sealed {
 
 /// D-T18: the look of `demote` and `rebase` with the key reads head
 /// where the bucket's refs are as new as the mark; where an older refs
-/// object is put back (a replay), it is refused (exit 2), the refusal
+/// object is put back (a replay), it is refused (exit 20), the refusal
 /// recorded in `refs.mark`, and refused again once the newer one is
 /// back (the refusal is sticky until `accept-refs`). With no key it is
 /// refused before any request ("no request made").
@@ -90,7 +90,7 @@ fn demote_and_rebase_refuse_a_replayed_head() {
         .expect("put back");
     let replayed = look(Some(&sealed));
     assert!(
-        matches!(&replayed, Err(r) if r.exit == Exit::Usage && r.why.contains("refs refused")),
+        matches!(&replayed, Err(r) if r.exit.status() == 20 && r.why.contains("refs refused")),
         "{replayed:?}"
     );
     let file = read_mark(&DirFiles(keep.path().to_path_buf()))
@@ -103,7 +103,7 @@ fn demote_and_rebase_refuse_a_replayed_head() {
         .expect("put back");
     let again = look(Some(&sealed));
     assert!(
-        matches!(&again, Err(r) if r.exit == Exit::Usage),
+        matches!(&again, Err(r) if r.exit.status() == 20),
         "{again:?}"
     );
 }

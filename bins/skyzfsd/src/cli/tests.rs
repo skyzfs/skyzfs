@@ -72,6 +72,10 @@ fn the_exit_statuses_are_the_agreed_numbers() {
     assert!(HELP.contains("17 rebase --keep-local: the old base cannot be read"));
     assert!(HELP.contains("18 rebase --keep-local: not enough free space"));
     assert!(HELP.contains("19 the passphrase does not open this volume, or its header is damaged"));
+    assert!(
+        HELP.contains("\n20 refs refused by refs.mark: see accept-refs; nothing was done"),
+        "the help's table lacks 20"
+    );
     assert_eq!(
         Exit::DoesNotOpen.status(),
         skyzfs_keys::exit::DOES_NOT_OPEN,

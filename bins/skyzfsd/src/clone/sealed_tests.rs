@@ -299,9 +299,49 @@ fn clones_and_tools_take_the_key() {
     assert_eq!(std::fs::read(dir.join(SB_COPY)).expect("sb.copy"), sb0);
 }
 
+/// D-T18: a directory that holds another volume (its volume file and
+/// its mark) is refused, and its mark is left as it was: a clone replaces
+/// a mark only in a directory it has accepted (one with no volume, or
+/// this clone's own).
+#[test]
+fn a_refused_directory_keeps_its_mark() {
+    let world = World::new();
+    let keep = tempfile::tempdir().expect("a directory");
+    let dir = keep.path().join("another");
+    std::fs::create_dir(&dir).expect("the directory");
+    std::fs::write(
+        dir.join(skyzfs_local::volume::VOLUME_NAME),
+        b"another volume's file",
+    )
+    .expect("a volume file");
+    let theirs = foreign_mark(&world);
+    DirFiles(dir.clone())
+        .write(&theirs.encode())
+        .expect("a mark of another volume");
+    let options = testing::options(keep.path());
+    let asked = cloning(keep.path(), &dir, "pg-sealed", options);
+    let kdf = Stub::default();
+    let mut steps = Bucket::new(world.store());
+    let output = clone_command(&world, &asked, &mut steps, &kdf);
+    assert_eq!(output.exit, Exit::Error, "{output:?}");
+    assert!(
+        output.err.contains("holds a volume with no clone's record"),
+        "{}",
+        output.err
+    );
+    assert!(!output.err.contains("refs.mark"), "{}", output.err);
+    assert_eq!(
+        read_mark(&DirFiles(dir.clone())).expect("read"),
+        Some(theirs),
+        "the other volume's mark is left as it was"
+    );
+    assert!(world.pins("t").is_empty(), "nothing pinned");
+}
+
 /// D-T18: a clone of an encrypted source given no passphrase is
-/// refused, with nothing pinned or written; one given a passphrase for
-/// a plain source is a usage error before anything is placed.
+/// refused, saying so, with nothing pinned or written; one given a
+/// passphrase for a plain source is a usage error before anything is
+/// placed.
 #[test]
 fn a_clone_needs_the_key_of_its_source() {
     let world = World::new();
@@ -313,12 +353,23 @@ fn a_clone_needs_the_key_of_its_source() {
     let output = clone_command(&world, &asked, &mut steps, &kdf);
     assert_eq!(output.exit, Exit::Error, "{output:?}");
     assert!(
-        output.err.contains("looking up the snapshot"),
+        output
+            .err
+            .contains("the source is encrypted: give its passphrase"),
+        "{}",
+        output.err
+    );
+    assert!(
+        !output.err.contains("looking up the snapshot"),
         "{}",
         output.err
     );
     assert!(world.pins("t").is_empty());
-    assert!(!dir.join(SB_COPY).exists());
+    assert!(!dir.exists(), "nothing written");
+    assert!(
+        world.sb0(clone_remote("pg-keyless").id).is_none(),
+        "nothing made in object storage"
+    );
     // A plain source, given a passphrase.
     let plain = super::tests::World::new();
     let options = testing::options(keep.path());
