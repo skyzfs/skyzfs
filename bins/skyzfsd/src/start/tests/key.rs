@@ -1188,6 +1188,39 @@ pub(super) fn check_lost_replies() -> Result<(), String> {
         )
     })?;
 
+    // The same, another node replacing the new slot after it, at a
+    // later generation: the readback cannot say whether the PUT landed
+    // first, so it is not known: exit 1, the file kept.
+    let v = volume_with(Some(&s()));
+    let store = bucket(Some(&s()));
+    let mut mem = Mem::new(&store, &v);
+    mem.lost_reply = true;
+    mem.after_put = Some(Box::new(|store: &MemoryStore| {
+        let (ours, version) = block(store.get_versioned(&sb_key())).expect("sb/0");
+        let theirs = with_slot(&ours, 2, b"node B's replacement").expect("node B's change");
+        block(store.put_if(&sb_key(), theirs.into(), Precondition::IfMatch(version)))
+            .expect("node B's change");
+    }));
+    let path = v.keep.path().join("new-recovery");
+    let got = run_logged(
+        &command(&v, &recovery_line(&path), "pass"),
+        &mut mem,
+        &Log::default(),
+    );
+    ensure(
+        got.exit == Exit::Error
+            && got.err.contains("not known")
+            && RecoveryFile::read(&path).is_ok()
+            && sb_copy_of(&v) == Some(s()),
+        || {
+            format!(
+                "a PUT's reply lost, its slot replaced by a later change: the file removed, or \
+                 sb.copy changed: {}",
+                shown(&got)
+            )
+        },
+    )?;
+
     // A PUT that did lose (another change first): the file removed.
     let v = volume_with(Some(&s()));
     let store = bucket(Some(&s()));
