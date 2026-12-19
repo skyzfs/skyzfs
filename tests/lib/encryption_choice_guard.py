@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Every rig and benchmark script gives an explicit choice of encryption
+where step M4.5f10 refuses a run without one (M4.5f10-rigs).
+
+f10 makes two command lines exit 2 that today only warn or read plain:
+
+- `skyzfsd create` with `--endpoint` and none of `--no-encryption`,
+  `--passphrase-file`, `--passphrase-env`, `--passphrase-stdin` and
+  `--generate-passphrase-file`;
+- any `skyzfs-nodeb` command with neither `--plain` nor
+  `--passphrase-file`.
+
+This guard reads the scripts and fails (exit 1, one line per finding:
+FILE:LINE: what) where such a run gives no choice, so that a rig changed
+after f10 cannot lose it unseen. `skyzfsd clone` takes no choice (its
+encryption follows its source's) and is not judged; nor are the agent's
+commands.
+
+Usage: encryption_choice_guard.py [FILE...]
+  With no FILE: the files git lists under tests/ and .github/workflows/
+  (*.sh, *.py, *.yml), run from the repository's root. Exit 0 clean,
+  1 findings, 2 the guard's own error.
+
+How it reads, and its limits (it is a grep with some care, not a shell
+or Python parser):
+
+- Shell and workflow files: a line ending in a backslash is joined with
+  the next, and an array assignment whose `(` is not closed on its line
+  (`x=(` ... `)`) is joined until it is. Lines whose first word is a
+  comment are skipped; a `#` later on a line is not stripped.
+- Python files: the logical lines of the tokenizer (brackets and
+  backslashes joined), comments dropped, and a statement that is only a
+  string (a docstring) skipped.
+- A create is the word `create` after a word naming skyzfsd (`$SKYZFSD`,
+  `${CUT_SKYZFSD}`, `.../skyzfsd`; in Python `X_SKYZFSD..., 'create'`)
+  in command position: at the start of the line or after `;`, `&&`,
+  `||`, `|`, `(`, `{`, `$(`, `!`, `do`, `then`, `else`, `if`, `while`,
+  past `timeout N`, `lim N`, `sudo`, `env`, `exec` and `VAR=value`
+  words. A create in a message (`rig_error "skyzfsd create failed"`) is
+  not in command position and is not judged. A build named by a
+  variable without `SKYZFSD` in its name is not seen.
+- A node B run, in shell: a word naming node B (`$NODEB`,
+  `"${SKZ_NODEB}"`, `.../skyzfs-nodeb`) in command position followed by
+  an argument; `"$NODEB"` passed as an argument to another program is
+  not a run. A wrapper function (`nodeb() { "$NODEB" "$1" ... "$@"; }`)
+  is judged at its body, not at its calls. In Python: a statement that
+  calls `run(`, `subprocess.` or `Popen(` and either names node B
+  (`nodeb`, `NODEB`) or gives `--endpoint` and names neither skyzfsd
+  nor the agent (on the line or in a variable it uses, as below).
+- A run "gives `--endpoint`" or "gives a choice" where the option is on
+  its logical line, or where the line uses a variable (`$x`, `${x[@]}`;
+  in Python `x`, `self.x`) that is assigned, anywhere in the same file,
+  a value holding the option. A variable assigned in another file (a
+  sourced one) is not followed: put the option on the run's line or in
+  a variable of its own file. `"${SKZ_PLAIN_CREATE[@]}"`
+  (tests/lib/skz-plain.sh) counts as a create's choice.
+- Files named test_* are not read: they hold made-up builds and
+  patterns, not runs. The guard's own files are not read either.
+"""
+import io
+import os
+import re
+import subprocess
+import sys
+import tokenize
+
+CREATE_CHOICES = ('--no-encryption', '--passphrase-file', '--passphrase-env',
+                  '--passphrase-stdin', '--generate-passphrase-file')
+CREATE_HELPER = 'SKZ_PLAIN_CREATE'
+NODEB_CHOICES = ('--plain', '--passphrase-file')
+
+SELF = {'tests/lib/encryption_choice_guard.py', 'tests/lib/test_encryption_choice_guard.py'}
+
+
+def option_re(name):
+    return re.compile(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])')
+
+
+ENDPOINT = option_re('--endpoint')
+CREATE_CHOICE_RES = [option_re(c) for c in CREATE_CHOICES] + [re.compile(r'\b' + CREATE_HELPER + r'\b')]
+NODEB_CHOICE_RES = [option_re(c) for c in NODEB_CHOICES]
+
+# A word naming the daemon, then `create`: shell.
+SH_CREATE = re.compile(r'''(["']?(?:\$\{?\w*SKYZFSD\w*\}?|[\w./-]*/skyzfsd|\bskyzfsd)["']?)\s+["']?create["']?(?![\w-])''')
+# A word naming node B, then an argument: shell.
+SH_NODEB = re.compile(r'''(["']?(?:\$\{?\w*NODEB\w*\}?|[\w./-]*/skyzfs-nodeb|\bskyzfs-nodeb)["']?)\s+(?=\S)''')
+# Python: an expression naming the daemon, then 'create' as the next item.
+PY_CREATE = re.compile(r'''skyzfsd\w*['"\]]*\)?\s*,\s*['"]create['"]''', re.IGNORECASE)
+PY_RUN = re.compile(r'''\brun\(|\bsubprocess\.|\bPopen\(''')
+PY_NODEB = re.compile(r'nodeb', re.IGNORECASE)
+PY_OTHER_TOOL = re.compile(r'skyzfsd|AGENT|skyzfs-agent', re.IGNORECASE)
+
+SEPARATOR_END = re.compile(r'''(?:^|[;&|({!]|\$\(|(?:^|\s)(?:do|then|else|if|while|until|elif))$''')
+WRAPPERS = [
+    re.compile(r'(?:^|\s)(?:timeout|lim)\s+\S+$'),
+    re.compile(r'(?:^|\s)(?:sudo|env|exec|nice|command|time)$'),
+    re.compile(r'(?:^|\s)[A-Za-z_]\w*=\S*$'),
+]
+
+SH_ASSIGN = re.compile(r'^\s*(?:(?:local|declare|export|readonly)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)\+?=(.*)$', re.S)
+PY_ASSIGN = re.compile(r'^\s*((?:self\.)?[A-Za-z_]\w*)\s*\+?=(?!=)(.*)$', re.S)
+
+
+def in_command_position(prefix):
+    """Whether a word that follows PREFIX on a logical line is where a
+    command begins."""
+    if prefix and not prefix[-1].isspace() and prefix[-1] not in ';&|({!':
+        return False  # inside a word: `VAR="$PWD/.../skyzfs-nodeb"`
+    p = prefix.rstrip()
+    for _ in range(20):
+        if SEPARATOR_END.search(p):
+            return True
+        for w in WRAPPERS:
+            m = w.search(p)
+            if m:
+                p = p[:m.start()].rstrip()
+                break
+        else:
+            return False
+    return False
+
+
+def shell_lines(text):
+    """[(first line number, logical line)] of a shell script or workflow."""
+    out = []
+    lines = text.split('\n')
+    i = 0
+    while i < len(lines):
+        start = i + 1
+        line = lines[i]
+        i += 1
+        if line.lstrip().startswith('#'):
+            continue
+        parts = [line]
+        while True:
+            cur = parts[-1]
+            if cur.endswith('\\') and i < len(lines):
+                parts[-1] = cur[:-1]
+                parts.append(lines[i])
+                i += 1
+                continue
+            joined = ' '.join(parts)
+            if re.search(r'^\s*(?:local\s+)?\w+\+?=\(', joined) and joined.count('(') > joined.count(')') \
+                    and i < len(lines) and len(parts) < 200:
+                nxt = lines[i]
+                i += 1
+                if not nxt.lstrip().startswith('#'):
+                    parts.append(nxt)
+                continue
+            break
+        out.append((start, ' '.join(parts)))
+    return out
+
+
+def python_lines(text):
+    """[(first line number, logical line)] of a Python file, comments
+    dropped and docstrings skipped. A file that does not tokenize is
+    read as shell is."""
+    out = []
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return shell_lines(text)
+    cur, start, kinds, end = [], None, [], None
+    skip = {tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING}
+    for t in toks:
+        if t.type in skip:
+            continue
+        if t.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+            if cur and kinds != [tokenize.STRING] * len(kinds):
+                out.append((start, ''.join(cur)))
+            cur, start, kinds, end = [], None, [], None
+            continue
+        if start is None:
+            start = t.start[0]
+        elif t.start != end:
+            cur.append(' ')  # whitespace or a line break in the source
+        cur.append(t.string)
+        kinds.append(t.type)
+        end = t.end
+    return out
+
+
+def variables(lines, python):
+    """{name: the text of every value assigned to it} over LINES."""
+    found = {}
+    pat = PY_ASSIGN if python else SH_ASSIGN
+    for _, line in lines:
+        m = pat.match(line)
+        if m:
+            found[m.group(1)] = found.get(m.group(1), '') + ' ' + m.group(2)
+    return found
+
+
+def uses(line, name, python):
+    if python:
+        return re.search(r'(?<![\w.])' + re.escape(name) + r'\b', line) is not None
+    return re.search(r'\$\{?' + re.escape(name) + r'\b', line) is not None
+
+
+def gives(line, res, values, python):
+    """Whether LINE, or a variable it uses, holds one of RES."""
+    if any(r.search(line) for r in res):
+        return True
+    return any(any(r.search(v) for r in res) and uses(line, n, python) for n, v in values.items())
+
+
+def check_text(path, text):
+    """[(line, what)] of TEXT, read as PATH's kind."""
+    python = path.endswith('.py')
+    lines = python_lines(text) if python else shell_lines(text)
+    values = variables(lines, python)
+    found = []
+    for n, line in lines:
+        if python:
+            create = bool(PY_CREATE.search(line))
+            nodeb = bool(PY_RUN.search(line)) and (
+                bool(PY_NODEB.search(line))
+                or (gives(line, [ENDPOINT], values, True) and not gives(line, [PY_OTHER_TOOL], values, True)))
+        else:
+            create = any(in_command_position(line[:m.start()]) for m in SH_CREATE.finditer(line))
+            nodeb = any(in_command_position(line[:m.start()]) for m in SH_NODEB.finditer(line))
+        if create and gives(line, [ENDPOINT], values, python) \
+                and not gives(line, CREATE_CHOICE_RES, values, python):
+            found.append((n, 'skyzfsd create with --endpoint and no choice of encryption '
+                             '(--no-encryption, a passphrase source, or "${SKZ_PLAIN_CREATE[@]}")'))
+        if nodeb and not gives(line, NODEB_CHOICE_RES, values, python):
+            found.append((n, 'skyzfs-nodeb run with neither --plain nor --passphrase-file'))
+    return found
+
+
+def default_files():
+    out = subprocess.run(['git', 'ls-files', '--', 'tests', '.github/workflows'],
+                         capture_output=True, text=True, check=True).stdout.split('\n')
+    return [f for f in out if f.endswith(('.sh', '.py', '.yml', '.yaml'))
+            and not os.path.basename(f).startswith('test_') and f not in SELF]
+
+
+def main(argv):
+    try:
+        files = argv or default_files()
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f'encryption_choice_guard: cannot list the files: {e}', file=sys.stderr)
+        return 2
+    bad = 0
+    for f in files:
+        try:
+            with open(f, encoding='utf-8', errors='replace') as fh:
+                text = fh.read()
+        except OSError as e:
+            print(f'encryption_choice_guard: {f}: {e}', file=sys.stderr)
+            return 2
+        for n, what in check_text(f, text):
+            print(f'{f}:{n}: {what}')
+            bad += 1
+    if bad:
+        print(f'encryption_choice_guard: {bad} run(s) with no choice of encryption; '
+              'step M4.5f10 refuses them (exit 2)', file=sys.stderr)
+        return 1
+    print(f'encryption_choice_guard: {len(files)} files, every run gives its choice')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
