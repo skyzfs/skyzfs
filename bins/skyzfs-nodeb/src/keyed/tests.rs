@@ -1439,6 +1439,172 @@ fn a_failed_put_says_what_it_left() {
     check_a_failed_put_says_what_it_left().expect("put's failures");
 }
 
+/// The review of #362, thread 1: a plain `put` (`--plain`, or neither)
+/// onto a name that holds a volume, encrypted or plain, is refused as
+/// "exists already" and writes nothing: `sb/0` is left byte for byte,
+/// and the encrypted volume still reads.
+fn check_a_plain_put_never_takes_a_name() -> Result<(), String> {
+    let at = skynbd_engine::keys::superblock(id(), 0);
+    for (what, choice) in [("--plain", Some("--plain")), ("neither", None)] {
+        // Over an encrypted volume.
+        let dir = Dir::new();
+        let store = MemoryStore::new();
+        let (_, bytes) = put_encrypted(&store, &dir)?;
+        let sb0 = block(store.get(&at, None)).map_err(|e| e.to_string())?;
+        let keys = block(store.list("")).map_err(|e| e.to_string())?;
+        let (image, _) = dir.image();
+        let mut more: Vec<&str> = choice.into_iter().collect();
+        more.extend(["--image", &image, "--snapshot", "t"]);
+        let a = command("put", &more);
+        let made = making(&a, &Stub::default(), &mut |_| {}).map_err(|f| f.why)?;
+        match block(put_made(store.clone(), &a, &made)) {
+            Err(f) if f.code == 2 && f.why.contains("exists already") => {}
+            got => {
+                return Err(format!(
+                    "{what} over an encrypted volume: {:?}",
+                    got.map(|_| ())
+                ))
+            }
+        }
+        let after = block(store.get(&at, None)).map_err(|e| e.to_string())?;
+        if after != sb0 {
+            return Err(format!("{what} over an encrypted volume: sb/0 overwritten"));
+        }
+        if block(store.list("")).map_err(|e| e.to_string())? != keys {
+            return Err(format!("{what} over an encrypted volume: objects written"));
+        }
+        let o = opened(
+            store.clone(),
+            &keyed(&dir, "refs", &dir.ours(), &[]),
+            &Stub::default(),
+        )
+        .map_err(|f| format!("{what}: the encrypted volume no longer opens: {}", f.why))?;
+        let out = dir.text("out.img");
+        block(get_ref(o.store, o.refs, &o.vol, "snap/t", &out))
+            .map_err(|e| format!("{what}: the encrypted volume no longer reads: {e}"))?;
+        if std::fs::read(&out).map_err(|e| e.to_string())? != bytes {
+            return Err(format!("{what}: the encrypted volume reads other bytes"));
+        }
+        // Over a plain volume.
+        let dir = Dir::new();
+        let store = MemoryStore::new();
+        put_plain(&store, &dir)?;
+        let sb0 = block(store.get(&at, None)).map_err(|e| e.to_string())?;
+        let (image, _) = dir.image();
+        let mut more: Vec<&str> = choice.into_iter().collect();
+        more.extend(["--image", &image, "--snapshot", "t"]);
+        let a = command("put", &more);
+        match block(put_made(store.clone(), &a, &crate::Making::Plain)) {
+            Err(f) if f.code == 2 && f.why.contains("exists already") => {}
+            got => return Err(format!("{what} over a plain volume: {:?}", got.map(|_| ()))),
+        }
+        if block(store.get(&at, None)).map_err(|e| e.to_string())? != sb0 {
+            return Err(format!("{what} over a plain volume: sb/0 overwritten"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plain_put_never_takes_a_name() {
+    check_a_plain_put_never_takes_a_name().expect("a plain put over a volume");
+}
+
+/// The review of #362, thread 2: an image whose length is not a volume's
+/// (empty, or not a multiple of 512) is refused by `making`, before any
+/// request and before a recovery key file is made; the same put with a
+/// corrected image then makes the volume.
+fn check_an_image_of_a_bad_size_makes_nothing() -> Result<(), String> {
+    for (what, recovery) in [("encrypted", Some(true)), ("plain", None)] {
+        for len in [0usize, 1000, (1 << 20) + 1] {
+            let dir = Dir::new();
+            let image = dir.text("in.img");
+            std::fs::write(&image, vec![0x5a_u8; len]).map_err(|e| e.to_string())?;
+            let pass = dir.ours();
+            let file = dir.text("recovery");
+            let a = match recovery {
+                Some(_) => keyed(
+                    &dir,
+                    "put",
+                    &pass,
+                    &[
+                        "--recovery-key-file",
+                        &file,
+                        "--image",
+                        &image,
+                        "--snapshot",
+                        "t",
+                    ],
+                ),
+                None => command("put", &["--plain", "--image", &image, "--snapshot", "t"]),
+            };
+            let kdf = Stub::default();
+            match making(&a, &kdf, &mut |_| {}) {
+                Err(f) if f.code == 2 && f.why.contains("not a volume's size") => {}
+                got => {
+                    return Err(format!(
+                        "{what}, an image of {len} bytes: {:?}",
+                        got.map(|_| ()).map_err(|f| f.why)
+                    ))
+                }
+            }
+            if dir.path("recovery").exists() || kdf.ran() != 0 {
+                return Err(format!(
+                    "{what}, an image of {len} bytes: a recovery key file or a KDF run"
+                ));
+            }
+            // Corrected, the same put makes the volume.
+            let (fixed, bytes) = dir.image();
+            let a = match recovery {
+                Some(_) => keyed(
+                    &dir,
+                    "put",
+                    &pass,
+                    &[
+                        "--recovery-key-file",
+                        &file,
+                        "--image",
+                        &fixed,
+                        "--snapshot",
+                        "t",
+                    ],
+                ),
+                None => command("put", &["--plain", "--image", &fixed, "--snapshot", "t"]),
+            };
+            let store = MemoryStore::new();
+            let made = making(&a, &Stub::default(), &mut |_| {})
+                .map_err(|f| format!("{what}, corrected: {}", f.why))?;
+            block(put_made(store.clone(), &a, &made))
+                .map_err(|f| format!("{what}, corrected: {}", f.why))?;
+            let o = match recovery {
+                Some(_) => opened(
+                    store.clone(),
+                    &keyed(&dir, "refs", &pass, &[]),
+                    &Stub::default(),
+                ),
+                None => opened(
+                    store.clone(),
+                    &command("refs", &["--plain"]),
+                    &Stub::default(),
+                ),
+            }
+            .map_err(|f| format!("{what}, corrected: {}", f.why))?;
+            let out = dir.text("out.img");
+            block(get_ref(o.store, o.refs, &o.vol, "snap/t", &out))
+                .map_err(|e| format!("{what}, corrected: {e}"))?;
+            if std::fs::read(&out).map_err(|e| e.to_string())? != bytes {
+                return Err(format!("{what}, corrected: other bytes"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_image_of_a_bad_size_makes_nothing() {
+    check_an_image_of_a_bad_size_makes_nothing().expect("an image of a bad size");
+}
+
 mod plants {
     use super::*;
 
