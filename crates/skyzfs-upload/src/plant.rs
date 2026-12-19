@@ -59,6 +59,11 @@ pub(crate) enum Plant {
     /// DELETEs. Caught by the encryption note's test 14 (the mark on disk
     /// at the first DELETE).
     SweepMarkUnwritten,
+    /// P-G3 `moved-mark-refused` (M4.5g, B1): the mark's `seq` before a
+    /// read is not used, so that a version this daemon's own write moved
+    /// the mark past during the read is refused by rule 1, as first built.
+    /// Caught by B1's tests, at the sweep and on the write path.
+    MovedMarkRefused,
 }
 
 #[cfg(test)]

@@ -94,7 +94,9 @@ use std::time::{Duration, Instant};
 
 use skynbd_engine::sweep::{RootsVersion, Unread};
 use skynbd_format::{Codec, Commit};
-use skynbd_refs::{ObjectRefStore, RefError, RefsGuard, RefsRows, Refused, Rows, VersionView};
+use skynbd_refs::{
+    Admitted, ObjectRefStore, RefError, RefsGuard, RefsRows, Refused, Rows, VersionView,
+};
 use skynbd_store::{ObjectStore, StoreError};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_crypt::{LineageKey, ACCEPT_REFS_CHALLENGE_LEN};
@@ -940,6 +942,26 @@ impl Mark {
         None
     }
 
+    /// The mark's `seq` as it stands, 0 with none: taken before a read of
+    /// the refs object whose version is judged after (the sweep's check, a
+    /// guarded write), so that a version below the mark only because a
+    /// write of this daemon landed while the read was in flight is told
+    /// from a replay ([`Self::moved_during`]; M4.5g, B1).
+    fn seq_before_read(&self) -> u64 {
+        self.inner().file.as_ref().map_or(0, |f| f.seq)
+    }
+
+    /// Whether `view`, read from a read begun with the mark at `since`,
+    /// is below the mark only because a write of this daemon (a lease's
+    /// renewal, a commit) landed during the read and moved it: its `seq`
+    /// at or above `since` and below the mark's. That is no verdict, and
+    /// nothing is recorded: the mark judged no version below `since`, and
+    /// the daemon itself made every version from there to the mark. A
+    /// version below `since` is a replay, refused by rule 1.
+    fn moved_during(file: &MarkFile, view: &VersionView, since: u64) -> bool {
+        view.seq < file.seq && view.seq >= since && !planted(Plant::MovedMarkRefused)
+    }
+
     /// A start's judgement of `view` by rules 1, 2 and 4 ([`Judged`]); a
     /// failure is recorded.
     pub fn judge_start(&self, view: &VersionView) -> Judged {
@@ -1145,8 +1167,12 @@ impl Mark {
     /// settled where its rows are S′; S′ kept where they are S, since an
     /// outcome not seen may still land) and is written to `refs.mark`
     /// before this returns, so before the sweep's first DELETE; a write
-    /// that fails is no verdict, and the sweep deletes nothing.
-    pub fn check(&self, view: &VersionView) -> Result<(), Unread> {
+    /// that fails is no verdict, and the sweep deletes nothing. `since` is
+    /// the mark's `seq` taken before `view` was read: a version below the
+    /// mark and not below `since` was moved past by this daemon's own
+    /// write during the read, and is no verdict either (B1): the sweep
+    /// gives up and is made again at the next.
+    pub fn check(&self, view: &VersionView, since: u64) -> Result<(), Unread> {
         let mut inner = self.inner();
         if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
             return Err(Unread::Refused(refusal.said()));
@@ -1159,6 +1185,16 @@ impl Mark {
         let Some(file) = inner.file.clone() else {
             return Err(Unread::Refused("no refs mark: nothing is swept".into()));
         };
+        if Self::moved_during(&file, view, since) {
+            return Err(Unread::NoVerdict {
+                why: format!(
+                    "the sweep's check: the refs read gave seq {}, and a write of this daemon \
+                     moved the mark from seq {since} to {} during the read: swept at the next",
+                    view.seq, file.seq
+                ),
+                auth: None,
+            });
+        }
         if let Some(rule) = Self::rules(&file, view) {
             return Err(Unread::Refused(self.record(&mut inner, view, rule).said()));
         }
@@ -1254,6 +1290,9 @@ impl<S: ObjectStore> SweepCheck<S> {
                 self.vol
             )));
         }
+        // The mark as the read begins: a renewal of this daemon's own may
+        // land during it (B1).
+        let since = self.mark.seq_before_read();
         let view = match self.refs.version_view(vol).await {
             Ok(Some(view)) => view,
             Ok(None) => {
@@ -1277,7 +1316,7 @@ impl<S: ObjectStore> SweepCheck<S> {
                 });
             }
         };
-        self.mark.check(&view)?;
+        self.mark.check(&view, since)?;
         Ok(rows_of(view))
     }
 }
@@ -1292,7 +1331,17 @@ impl<S: ObjectStore> RootsVersion for SweepCheck<S> {
 }
 
 impl RefsGuard for Mark {
-    fn admit(&self, _: VolumeId, read: &VersionView, after: &RefsRows) -> Result<(), Refused> {
+    fn before_read(&self, _: VolumeId) -> u64 {
+        self.seq_before_read()
+    }
+
+    fn admit(
+        &self,
+        _: VolumeId,
+        read: &VersionView,
+        since: u64,
+        after: &RefsRows,
+    ) -> Result<Admitted, Refused> {
         let mut inner = self.inner();
         if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
             if !planted(Plant::RefusalNotSticky) {
@@ -1307,6 +1356,11 @@ impl RefsGuard for Mark {
         let Some(file) = inner.file.clone() else {
             return Err(Refused("no refs mark".into()));
         };
+        // A write of this daemon landed during the read (B1): nothing is
+        // recorded, and the write is read again, as after a lost etag race.
+        if Self::moved_during(&file, read, since) {
+            return Ok(Admitted::Moved);
+        }
         if let Some(rule) = Self::rules(&file, read) {
             return Err(Refused(self.record(&mut inner, read, rule).said()));
         }
@@ -1360,7 +1414,7 @@ impl RefsGuard for Mark {
                 inner.inflight_heads.insert(c);
             }
         }
-        Ok(())
+        Ok(Admitted::Yes)
     }
 
     fn landed(&self, _: VolumeId, written: &VersionView) {

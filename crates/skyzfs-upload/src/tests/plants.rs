@@ -14,6 +14,7 @@ use crate::plant::{plant, Plant};
 
 use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bound};
 use super::sweep::{
+    check_a_renewal_during_a_commits_read, check_a_renewal_during_the_sweeps_read,
     check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
     check_the_mark_is_written_before_the_first_delete,
 };
@@ -237,5 +238,30 @@ fn p_g1_sweep_mark_unwritten_is_caught_by_test_14() {
         Plant::SweepMarkUnwritten,
         check_the_mark_is_written_before_the_first_delete,
         "the mark on disk at the first DELETE: seq Some(",
+    );
+}
+
+/// P-G3 `moved-mark-refused` (M4.5g, B1), caught at the sweep: a renewal
+/// that lands during the sweep's read has the version read refused by
+/// rule 1.
+#[test]
+fn p_g3_moved_mark_refused_is_caught_at_the_sweep() {
+    caught(
+        Plant::MovedMarkRefused,
+        check_a_renewal_during_the_sweeps_read,
+        "a renewal during the sweep's read: the sweep Some(Refused(\"refs refused: rule 1",
+    );
+}
+
+/// P-G3 `moved-mark-refused` (M4.5g, B1), caught on the write path: a
+/// renewal that lands during a commit's read has the commit refused by
+/// rule 1.
+#[test]
+fn p_g3_moved_mark_refused_is_caught_on_the_write_path() {
+    caught(
+        Plant::MovedMarkRefused,
+        check_a_renewal_during_a_commits_read,
+        "a renewal during a commit's read: node A's commit: refs: refs version refused by \
+         this node's mark: refs refused: rule 1",
     );
 }
