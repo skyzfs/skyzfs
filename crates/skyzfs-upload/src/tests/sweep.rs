@@ -681,8 +681,9 @@ pub(crate) fn check_a_sweep_checks_its_version() -> Result<(), String> {
 /// Test 17 (i) at the sweep: a store error and a timeout on the refs GET
 /// of the sweep's check, and on a commit GET of the sweep's own walk,
 /// give the sweep up with nothing deleted and nothing recorded; a refs
-/// object that fails its tag gives it up with a sealed object named (for
-/// `auth_failures`) and nothing recorded; the sweep is made again once the
+/// object that fails its tag, and one shorter than its frame's header,
+/// give it up with a sealed object named (for `auth_failures`) and nothing
+/// recorded; the sweep is made again once the
 /// store answers; and a rule failing in the same run, after a timeout, is
 /// recorded.
 pub(crate) fn check_no_verdict_at_the_sweep_records_nothing() -> Result<(), String> {
@@ -714,6 +715,14 @@ pub(crate) fn check_no_verdict_at_the_sweep_records_nothing() -> Result<(), Stri
         gave_up(&report, Some(AuthFailed::Object), "a tag that fails")?;
         v.nothing_recorded("a tag that fails")?;
         nothing_deleted(&v, &report, &before, "a tag that fails").await?;
+        // An object shorter than its frame's header (a store fault, or a
+        // forger): refused at its opening as a tag that fails is, and
+        // named the same, as a start's check counts it.
+        v.replay(good.slice(..4)).await?;
+        let report = v.sweep().await?;
+        gave_up(&report, Some(AuthFailed::Object), "a short header")?;
+        v.nothing_recorded("a short header")?;
+        nothing_deleted(&v, &report, &before, "a short header").await?;
         // The store answers again: swept.
         v.replay(good).await?;
         v.touch(2).await?;

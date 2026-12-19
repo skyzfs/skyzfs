@@ -836,6 +836,12 @@ mod tests {
                 RefError::Format(plain_where_sealed()).into(),
                 Some(AuthFailure::Object),
             ),
+            // A refs object refused at its opening for any other reason,
+            // a short header among them, as a start's check counts it.
+            (
+                RefError::Format(FormatError::Truncated).into(),
+                Some(AuthFailure::Object),
+            ),
             (
                 EngineError::Format(plain_where_sealed()),
                 Some(AuthFailure::Object),
@@ -895,9 +901,9 @@ mod tests {
                 expected.superblock,
                 expected.hash
             ),
-            (1, 4, 1, 1)
+            (1, 5, 1, 1)
         );
-        assert_eq!(figures.errors, 11);
+        assert_eq!(figures.errors, 12);
         assert_eq!(figures.segment_id_reused, 0);
 
         let id = skynbd_types::SegmentId(ulid::Ulid::from(5u128));
