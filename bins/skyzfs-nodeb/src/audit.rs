@@ -41,6 +41,8 @@ use skynbd_refs::{refs_key, RefStore};
 use skynbd_store::{Listed, ObjectStore};
 use skynbd_types::VolumeId;
 
+use crate::keyed::{Failure, Volume};
+
 /// What a command prints on stdout, and its exit code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Said {
@@ -102,16 +104,16 @@ fn is_no_answer(why: &str) -> bool {
     why.starts_with("backend error: ") || why.contains("store: backend error: ")
 }
 
-/// `fsck`'s lines and exit code for the volume `vol`.
+/// `fsck`'s lines and exit code for the volume `vol`, with its key
+/// where it is encrypted (M4.5f step f8).
 pub(crate) async fn fsck_on<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
-    vol: VolumeId,
+    vol: &Volume,
 ) -> Result<Said, String> {
-    let report =
-        skynbd_engine::maintenance::fsck(store, refs, vol, &skynbd_engine::Encryption::Plain)
-            .await
-            .map_err(|e| format!("fsck: {e}"))?;
+    let report = skynbd_engine::maintenance::fsck(store, refs, vol.id, &vol.encryption())
+        .await
+        .map_err(|e| format!("fsck: {e}"))?;
     let mut missing = BTreeSet::new();
     let mut bad = Vec::new();
     for (name, why) in &report.refs {
@@ -143,22 +145,18 @@ pub(crate) async fn fsck_on<S: ObjectStore, R: RefStore>(
 }
 
 /// `fsck --exact`'s lines and exit code for the volume `vol`, under
-/// SkyZFS's roots with none of an uploader's own.
+/// SkyZFS's roots with none of an uploader's own, with the volume's key
+/// where it is encrypted (M4.5f step f8; the sweep over an encrypted
+/// volume is M4.5g's).
 pub(crate) async fn fsck_exact_on<S: ObjectStore, R: RefStore>(
     store: &S,
     refs: &R,
-    vol: VolumeId,
+    vol: &Volume,
 ) -> Result<Said, String> {
     let roots = skyzfs_upload::gc::Roots::default();
-    let report = skynbd_engine::sweep::fsck_exact(
-        store,
-        refs,
-        vol,
-        &skynbd_engine::Encryption::Plain,
-        &roots,
-    )
-    .await
-    .map_err(|e| format!("fsck --exact: {e}"))?;
+    let report = skynbd_engine::sweep::fsck_exact(store, refs, vol.id, &vol.encryption(), &roots)
+        .await
+        .map_err(|e| format!("fsck --exact: {e}"))?;
     if let Some(why) = &report.refused {
         // The mark gives up on a store that does not answer, and
         // `fsck_exact` says so as a refusal: that is not a finding.
@@ -202,10 +200,22 @@ pub(crate) fn meta_line(key: &str, value: &[u8]) -> String {
     )
 }
 
-/// `rows`' lines: the meta rows of the refs object `body` under `prefix`.
-pub(crate) fn rows_lines(body: &[u8], prefix: &str) -> Result<Vec<String>, String> {
-    use skynbd_format::{Codec, RefsObject};
-    let o = RefsObject::decode(body).map_err(|e| format!("not a refs object: {e}"))?;
+/// `rows`' lines: the meta rows of the refs object `body` of `vol` under
+/// `prefix`: an SREF v2 opened under the volume's key where it is
+/// encrypted (M4.5f step f8), an SREF v1 where it is plain.
+pub(crate) fn rows_lines(body: &[u8], vol: &Volume, prefix: &str) -> Result<Vec<String>, String> {
+    use skynbd_format::{Codec, FormatError, RefsObject, SealedRefs};
+    let o = match &vol.key {
+        None => RefsObject::decode(body).map_err(|e| match e {
+            FormatError::SealedWherePlain { .. } => crate::keyed::ENCRYPTED_WORDS.to_string(),
+            e => format!("not a refs object: {e}"),
+        })?,
+        Some(key) => {
+            SealedRefs::open(body, key, vol.id)
+                .map_err(|e| format!("not a refs object of the volume under its key: {e}"))?
+                .rows
+        }
+    };
     Ok(o.meta
         .iter()
         .filter(|(key, _)| key.starts_with(prefix))
@@ -216,34 +226,33 @@ pub(crate) fn rows_lines(body: &[u8], prefix: &str) -> Result<Vec<String>, Strin
 /// `rows`' lines for the volume `vol`, from one GET of its refs object.
 pub(crate) async fn rows_on<S: ObjectStore>(
     store: &S,
-    vol: VolumeId,
+    vol: &Volume,
     prefix: &str,
 ) -> Result<Vec<String>, String> {
-    let key = refs_key(vol);
+    let key = refs_key(vol.id);
     let body = store
         .get(&key, None)
         .await
         .map_err(|e| format!("{key}: {e}"))?;
-    rows_lines(&body, prefix).map_err(|e| format!("{key}: {e}"))
+    rows_lines(&body, vol, prefix).map_err(|e| format!("{key}: {e}"))
 }
 
 /// `objects`.
-pub(crate) async fn objects(a: &crate::Args) -> Result<u8, String> {
-    let (store, _) = crate::open(a).await?;
-    for line in objects_on(&store, crate::volume_id(&a.volume)).await? {
+pub(crate) async fn objects(a: &crate::Args) -> Result<u8, Failure> {
+    let crate::Opened { store, vol, .. } = crate::open(a).await?;
+    for line in objects_on(&store, vol.id).await? {
         println!("{line}");
     }
     Ok(0)
 }
 
 /// `fsck` and `fsck --exact`.
-pub(crate) async fn fsck(a: &crate::Args) -> Result<u8, String> {
-    let (store, refs) = crate::open(a).await?;
-    let vol = crate::volume_id(&a.volume);
+pub(crate) async fn fsck(a: &crate::Args) -> Result<u8, Failure> {
+    let crate::Opened { store, refs, vol } = crate::open(a).await?;
     let said = if a.exact {
-        fsck_exact_on(&store, refs.as_ref(), vol).await?
+        fsck_exact_on(&store, refs.as_ref(), &vol).await?
     } else {
-        fsck_on(&store, refs.as_ref(), vol).await?
+        fsck_on(&store, refs.as_ref(), &vol).await?
     };
     for line in said.lines {
         println!("{line}");
@@ -252,10 +261,10 @@ pub(crate) async fn fsck(a: &crate::Args) -> Result<u8, String> {
 }
 
 /// `rows --prefix P`.
-pub(crate) async fn rows(a: &crate::Args) -> Result<u8, String> {
-    let (store, _) = crate::open(a).await?;
+pub(crate) async fn rows(a: &crate::Args) -> Result<u8, Failure> {
+    let crate::Opened { store, vol, .. } = crate::open(a).await?;
     let prefix = a.prefix.as_deref().unwrap_or("");
-    for line in rows_on(&store, crate::volume_id(&a.volume), prefix).await? {
+    for line in rows_on(&store, &vol, prefix).await? {
         println!("{line}");
     }
     Ok(0)
@@ -435,7 +444,9 @@ mod tests {
     #[tokio::test]
     async fn fsck_of_a_whole_volume_is_clean() {
         let (store, refs, vol) = volume("fsck-clean").await;
-        let said = fsck_on(&store, refs.as_ref(), vol).await.expect("fsck");
+        let said = fsck_on(&store, refs.as_ref(), &Volume::plain(vol))
+            .await
+            .expect("fsck");
         assert_eq!(
             said,
             Said {
@@ -456,7 +467,9 @@ mod tests {
         let segs = keys_of(&store, vol, "/seg/").await;
         assert_eq!(segs.len(), 1, "{segs:?}");
         store.delete(&segs[0]).await.expect("delete");
-        let said = fsck_on(&store, refs.as_ref(), vol).await.expect("fsck");
+        let said = fsck_on(&store, refs.as_ref(), &Volume::plain(vol))
+            .await
+            .expect("fsck");
         assert_eq!(
             said,
             Said {
@@ -477,7 +490,9 @@ mod tests {
             .commit;
         let key = skynbd_engine::keys::commit(vol, &head);
         store.delete(&key).await.expect("delete");
-        let said = fsck_on(&store, refs.as_ref(), vol).await.expect("fsck");
+        let said = fsck_on(&store, refs.as_ref(), &Volume::plain(vol))
+            .await
+            .expect("fsck");
         assert_eq!(said.code, 1);
         assert_eq!(said.lines[0], format!("missing\t{key}"));
         assert_eq!(
@@ -499,7 +514,9 @@ mod tests {
                 .await
                 .expect("put");
         }
-        let said = fsck_on(&store, refs.as_ref(), vol).await.expect("fsck");
+        let said = fsck_on(&store, refs.as_ref(), &Volume::plain(vol))
+            .await
+            .expect("fsck");
         assert_eq!(said.code, 1, "{said:?}");
         let bad: Vec<&String> = said
             .lines
@@ -541,8 +558,12 @@ mod tests {
         let (store, refs, vol) = volume("fsck-down").await;
         let faulty = FaultStore::new(store);
         faulty.arm(FaultOp::Any, "/seg/", 0).await;
-        assert!(fsck_on(&faulty, refs.as_ref(), vol).await.is_err());
-        assert!(fsck_exact_on(&faulty, refs.as_ref(), vol).await.is_err());
+        assert!(fsck_on(&faulty, refs.as_ref(), &Volume::plain(vol))
+            .await
+            .is_err());
+        assert!(fsck_exact_on(&faulty, refs.as_ref(), &Volume::plain(vol))
+            .await
+            .is_err());
     }
 
     /// Swept to its roots, the volume is exact.
@@ -550,7 +571,7 @@ mod tests {
     async fn fsck_exact_of_a_swept_volume_is_clean() {
         let (store, refs, vol) = volume("exact-clean").await;
         swept(&store, &refs, vol).await;
-        let said = fsck_exact_on(&store, refs.as_ref(), vol)
+        let said = fsck_exact_on(&store, refs.as_ref(), &Volume::plain(vol))
             .await
             .expect("fsck --exact");
         assert_eq!(
@@ -576,7 +597,7 @@ mod tests {
             skynbd_engine::keys::volume_prefix(vol)
         );
         store.put(&planted, vec![0u8; 8].into()).await.expect("put");
-        let said = fsck_exact_on(&store, refs.as_ref(), vol)
+        let said = fsck_exact_on(&store, refs.as_ref(), &Volume::plain(vol))
             .await
             .expect("fsck --exact");
         assert_eq!(
@@ -593,7 +614,7 @@ mod tests {
         let segs = keys_of(&store, vol, "/seg/").await;
         assert_eq!(segs.len(), 1, "{segs:?}");
         store.delete(&segs[0]).await.expect("delete");
-        let said = fsck_exact_on(&store, refs.as_ref(), vol)
+        let said = fsck_exact_on(&store, refs.as_ref(), &Volume::plain(vol))
             .await
             .expect("fsck --exact");
         assert_eq!(said.code, 1);
@@ -618,11 +639,12 @@ mod tests {
     /// that the returned commit is neither a ref, head, nor head's
     /// parent; with `pinned`, a reader's row not expired holds it first.
     async fn passed_by(store: &MemoryStore, refs: &Refs, vol: VolumeId, pinned: bool) -> [u8; 32] {
+        let volume = Volume::plain(vol);
         let moved = |group| {
             crate::move_head_on(
                 store.clone(),
                 Arc::clone(refs),
-                vol,
+                &volume,
                 0,
                 Some(group),
                 None,
@@ -670,7 +692,7 @@ mod tests {
         swept(&store, &refs, vol).await;
         let key = skynbd_engine::keys::commit(vol, &passed);
         assert!(store.exists(&key).await.expect("exists"), "kept by the pin");
-        let said = fsck_exact_on(&store, refs.as_ref(), vol)
+        let said = fsck_exact_on(&store, refs.as_ref(), &Volume::plain(vol))
             .await
             .expect("fsck --exact");
         assert_eq!(said.lines, ["fsck\tclean"], "{said:?}");
@@ -684,7 +706,7 @@ mod tests {
         )
         .await
         .expect("a row that does not read");
-        let said = fsck_exact_on(&store, refs.as_ref(), vol)
+        let said = fsck_exact_on(&store, refs.as_ref(), &Volume::plain(vol))
             .await
             .expect("fsck --exact");
         assert_eq!(said.code, 1, "{said:?}");
@@ -722,11 +744,12 @@ mod tests {
         .await
         .expect("rows");
         let body = store.get(&refs_key(vol), None).await.expect("the object");
-        let every: Vec<String> = crate::decode_refs_lines(&body)
-            .expect("decodes")
-            .into_iter()
-            .filter(|l| l.starts_with("meta\t"))
-            .collect();
+        let every: Vec<String> =
+            crate::decode_refs_lines(&body, &Volume::plain(crate::volume_id("any")))
+                .expect("decodes")
+                .into_iter()
+                .filter(|l| l.starts_with("meta\t"))
+                .collect();
         let under = |p: &str| -> Vec<String> {
             every
                 .iter()
@@ -734,7 +757,9 @@ mod tests {
                 .cloned()
                 .collect()
         };
-        let got = rows_on(&store, vol, "skyzfs/reader/").await.expect("rows");
+        let got = rows_on(&store, &Volume::plain(vol), "skyzfs/reader/")
+            .await
+            .expect("rows");
         assert_eq!(got, under("skyzfs/reader/"));
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.contains(&format!(
@@ -745,13 +770,25 @@ mod tests {
             "meta\tskyzfs/reader/b\t7\t{}",
             blake3::hash(&[2; 7]).to_hex()
         )));
-        assert_eq!(rows_on(&store, vol, "").await.expect("rows"), every);
         assert_eq!(
-            rows_on(&store, vol, "nothing/").await.expect("rows"),
+            rows_on(&store, &Volume::plain(vol), "")
+                .await
+                .expect("rows"),
+            every
+        );
+        assert_eq!(
+            rows_on(&store, &Volume::plain(vol), "nothing/")
+                .await
+                .expect("rows"),
             Vec::<String>::new()
         );
         assert_eq!(
-            rows_lines(&body, "skyzfs/snap/").expect("rows"),
+            rows_lines(
+                &body,
+                &Volume::plain(crate::volume_id("any")),
+                "skyzfs/snap/"
+            )
+            .expect("rows"),
             under("skyzfs/snap/")
         );
     }
@@ -762,13 +799,13 @@ mod tests {
     async fn rows_of_no_refs_object_is_an_error() {
         let store = MemoryStore::new();
         let vol = crate::volume_id("rows-none");
-        assert!(rows_on(&store, vol, "").await.is_err());
+        assert!(rows_on(&store, &Volume::plain(vol), "").await.is_err());
         store
             .put(&refs_key(vol), b"not a refs object".to_vec().into())
             .await
             .expect("put");
-        assert!(rows_on(&store, vol, "").await.is_err());
-        assert!(rows_lines(b"x", "").is_err());
+        assert!(rows_on(&store, &Volume::plain(vol), "").await.is_err());
+        assert!(rows_lines(b"x", &Volume::plain(crate::volume_id("any")), "").is_err());
     }
 
     fn args(s: &str) -> Vec<String> {
