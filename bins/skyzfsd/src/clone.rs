@@ -698,8 +698,32 @@ fn opened_manifest(
     row: &SnapRow,
     of: &str,
 ) -> Result<Vec<u8>, String> {
-    let _ = (bytes, key, vol, row);
-    Err(format!("the manifest of {of}: not built"))
+    use skynbd_format::FormatError;
+    if plant::planted(plant::Plant::ManifestUnchecked) {
+        let (header, sealed) = bytes.split_at(FRAME_LEN.min(bytes.len()));
+        return key
+            .open_object(
+                skyzfs_crypt::ObjectKind::ZfsManifest,
+                &skynbd_format::crypt_id(vol),
+                header,
+                sealed,
+            )
+            .map_err(|e| format!("the manifest of {of} does not open: {e}"));
+    }
+    match skynbd_format::open_zfs_manifest(bytes, key, vol, row.manifest_len, &row.manifest_hash) {
+        Ok(manifest) => Ok(manifest),
+        Err(FormatError::Length { got, .. }) => Err(format!(
+            "the manifest of {of} holds {got} bytes sealed, and its row says {} bytes of \
+             manifest ({} sealed): it is not the one the publish wrote",
+            row.manifest_len,
+            u64::from(row.manifest_len) + skynbd_format::SEALED_OVERHEAD as u64
+        )),
+        Err(FormatError::Mismatch { .. }) => Err(format!(
+            "the manifest of {of} does not have the hash its row records: it is not the one the \
+             publish wrote"
+        )),
+        Err(e) => Err(format!("the manifest of {of} does not open: {e}")),
+    }
 }
 
 /// The plain fields of the superblock `bytes` of `vol`: decoded, or with
@@ -712,10 +736,10 @@ fn decoded_superblock(
 ) -> Result<Superblock, skynbd_format::FormatError> {
     match key {
         None => Superblock::decode(bytes),
-        Some(_) => {
-            let _ = vol;
-            Err(skynbd_format::FormatError::Encode("not built".into()))
-        }
+        Some(key) => Ok(UnverifiedSuperblock::parse(bytes)?
+            .verify(key, vol, None)?
+            .plain()
+            .clone()),
     }
 }
 
@@ -728,10 +752,7 @@ fn decoded_base(
 ) -> Result<CloneBase, skynbd_format::FormatError> {
     match key {
         None => CloneBase::decode(bytes),
-        Some(_) => {
-            let _ = vol;
-            Err(skynbd_format::FormatError::Encode("not built".into()))
-        }
+        Some(key) => CloneBase::open_sealed(bytes, key, vol),
     }
 }
 
@@ -1210,8 +1231,20 @@ pub async fn sealed_clone<S: ObjectStore>(
     remote: &Remote,
     key: &LineageKey,
 ) -> Result<SealedClone, String> {
-    let _ = (objects, refs, remote, key);
-    Err("not built".into())
+    let named = format!("the clone {} in object storage", remote.name);
+    let bytes = objects
+        .get(&keys::superblock(remote.id, 0), None)
+        .await
+        .map_err(|e| format!("reading the superblock of {named}: {e}"))?;
+    let expect = remote.encryption.as_ref().map(|e| &e.expect);
+    let verified = UnverifiedSuperblock::parse(&bytes)
+        .and_then(|parsed| parsed.verify(key, remote.id, expect))
+        .map_err(|e| format!("the superblock of {named}: {e}"))?;
+    let mark = crate::upload::marked(refs, remote, key).await?;
+    Ok(SealedClone {
+        superblock: verified.bytes().to_vec(),
+        mark,
+    })
 }
 
 /// `done`, a place and its labels, with [`SealedClone`] where `key` is

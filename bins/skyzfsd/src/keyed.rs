@@ -94,7 +94,14 @@ fn refused(exit: Exit, why: impl Into<String>) -> Refused {
 /// before a command's first request. A store of the other kind is
 /// refused in the keeper's words, with no request made.
 pub fn agree<R: RefStore + ?Sized>(refs: &R, remote: &Remote) -> Result<(), String> {
-    let _ = (refs, remote);
+    let expect = crate::encrypted::ref_expectation(remote);
+    let have = refs.expectation();
+    if have != expect {
+        return Err(format!(
+            "the refs store expects {have:?} and the volume's refs are {expect:?}: no request \
+             made"
+        ));
+    }
     Ok(())
 }
 
@@ -203,8 +210,23 @@ pub fn source_key(
     if options.source.is_none() {
         return Ok(None);
     }
-    let _ = (keys, source);
-    Err(refused(Exit::Error, "not built"))
+    let bytes = superblock_of(keys, source)?.ok_or_else(|| {
+        refused(
+            Exit::Error,
+            format!(
+                "object storage holds no superblock (sb/0) of the source {}: nothing was done",
+                source.name
+            ),
+        )
+    })?;
+    let key = opened(
+        keys,
+        options,
+        ("clone", &source.name, source.id),
+        &bytes,
+        None,
+    )?;
+    Ok(Some(Arc::new(key)))
 }
 
 /// `delete --clone`'s key: from `dir`'s `sb.copy` where `dir` is given
@@ -222,8 +244,37 @@ pub fn clone_key(
     if options.source.is_none() {
         return Ok(None);
     }
-    let _ = (keys, dir, clone, source);
-    Err(refused(Exit::Error, "not built"))
+    let named = ("delete --clone", clone.name.as_str(), clone.id);
+    if let Some(dir) = dir {
+        if let Some(bytes) = crate::start::read_sb_copy(dir)? {
+            let there = crate::remote::read(dir)
+                .map_err(|why| refused(Exit::Error, why))?
+                .and_then(|remote| remote.encryption);
+            let expect = there.as_ref().map(|e| &e.expect);
+            return opened(keys, options, named, &bytes, expect).map(|key| Some(Arc::new(key)));
+        }
+    }
+    if let Some(bytes) = superblock_of(keys, clone)? {
+        return opened(keys, options, named, &bytes, None).map(|key| Some(Arc::new(key)));
+    }
+    let bytes = superblock_of(keys, source)?.ok_or_else(|| {
+        refused(
+            Exit::Error,
+            format!(
+                "object storage holds no superblock (sb/0) of the clone {} or of its source {}: \
+                 there is no key to open. Nothing was deleted",
+                clone.name, source.name
+            ),
+        )
+    })?;
+    let key = opened(
+        keys,
+        options,
+        ("delete --clone", &source.name, source.id),
+        &bytes,
+        None,
+    )?;
+    Ok(Some(Arc::new(key)))
 }
 
 /// `demote`'s and `rebase`'s key, as `command`: for a volume whose
@@ -239,11 +290,45 @@ pub fn volume_key(
     command: &'static str,
     remote: &Remote,
 ) -> Result<Option<Sealed>, Refused> {
-    let _ = (keys, dir, command);
-    if remote.encryption.is_none() && options.source.is_none() {
+    let Some(encryption) = remote.encryption else {
+        if options.source.is_some() {
+            return Err(refused(
+                Exit::Usage,
+                format!(
+                    "{}: a passphrase source is given, and the volume's file remote names no \
+                     encryption: a plain volume takes none. Nothing was done",
+                    dir.display()
+                ),
+            ));
+        }
         return Ok(None);
-    }
-    Err(refused(Exit::Error, "not built"))
+    };
+    let by = Unlocker {
+        dir,
+        key: options,
+        serve_without_upload: false,
+        command,
+    };
+    let (key, file) = match crate::start::unlock_by(&by, keys.steps, keys.kdf, remote, &encryption)?
+    {
+        Key::Unlocked { key, mark, .. } => (key, mark.map(|m| *m)),
+        Key::Plain | Key::Unavailable => {
+            return Err(refused(
+                Exit::Error,
+                format!("{}: the volume's key could not be had", dir.display()),
+            ))
+        }
+    };
+    let identity = crate::encrypted::identity_of(remote.id, &key)
+        .map_err(|e| refused(Exit::Error, format!("the key's check value: {e}")))?;
+    let mark = Mark::new(
+        identity,
+        file,
+        Box::new(crate::encrypted::DirFiles(dir.to_path_buf())),
+        Duration::from_secs(1),
+    )
+    .map_err(|e| refused(Exit::Usage, format!("{}: {e}", dir.display())))?;
+    Ok(Some(Sealed { key, mark }))
 }
 
 /// The head of the refs version `refs` holds now for `vol`, judged by
@@ -259,8 +344,59 @@ pub async fn judged_head<S: ObjectStore>(
     vol: VolumeId,
     mark: &Mark,
 ) -> Result<Option<CommitHash>, Refused> {
-    let _ = (objects, refs, vol, mark);
-    Err(refused(Exit::Error, "not built"))
+    let replayed = |said: String| {
+        refused(
+            Exit::Usage,
+            format!(
+                "{said}: the bucket's refs are not newer than the volume's refs.mark, and are not \
+                 acted on. Nothing was done"
+            ),
+        )
+    };
+    if let Some(refusal) = mark.refused() {
+        return Err(replayed(refusal.said()));
+    }
+    let view = refs
+        .version_view(vol)
+        .await
+        .map_err(|e| refused(Exit::Error, format!("reading the refs: {e}")))?
+        .ok_or_else(|| refused(Exit::Error, "the bucket holds no refs object of the volume"))?;
+    match mark.judge_start(&view) {
+        Judged::Refused(refusal) => return Err(replayed(refusal.said())),
+        Judged::First => {}
+        Judged::Walk { to } => {
+            let Some(head) = view.rows.head() else {
+                return Err(replayed(mark.refuse_head(&view).said()));
+            };
+            match walk(objects, vol, head, to, WALK_LIMIT).await {
+                Walked::Met(_) => {}
+                Walked::NoParent(_) | Walked::Limit => {
+                    return Err(replayed(mark.refuse_head(&view).said()))
+                }
+                Walked::Missing { commit, depth } => {
+                    return Err(refused(
+                        Exit::Error,
+                        format!(
+                            "commit {} of the refs walk was not found (depth {depth} from \
+                             head): no verdict on the bucket's refs; run it again. Nothing was \
+                             done",
+                            skyzfs_upload::mark::hex(&commit[..8])
+                        ),
+                    ))
+                }
+                Walked::Store(why) | Walked::Hash(why) => {
+                    return Err(refused(
+                        Exit::Error,
+                        format!(
+                            "the refs walk: {why}: no verdict on the bucket's refs; run it \
+                             again. Nothing was done"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+    Ok(view.rows.head())
 }
 
 #[cfg(test)]
