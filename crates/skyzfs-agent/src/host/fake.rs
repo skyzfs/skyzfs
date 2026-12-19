@@ -45,6 +45,9 @@ pub(crate) struct Fake {
     /// How each hanging command ended: given up at the stop's ask of
     /// that number, or `None` where it took its whole limit.
     pub(crate) given_up: Vec<(String, Option<usize>)>,
+    /// By the words of each command run with [`Host::run_keyed`], the
+    /// environment variable it was to be run without.
+    pub(crate) withheld: Vec<(String, Option<std::ffi::OsString>)>,
 }
 
 impl Fake {
@@ -78,6 +81,21 @@ pub(crate) fn output(code: i32, stdout: &str, stderr: &str) -> Output {
 }
 
 impl Host for Fake {
+    fn run_keyed(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        withheld: Option<&std::ffi::OsStr>,
+        limit: Duration,
+    ) -> io::Result<Output> {
+        let mut words = vec![program];
+        words.extend(args);
+        self.withheld
+            .push((words.join(" "), withheld.map(std::ffi::OsStr::to_os_string)));
+        self.run(program, args, stdin, limit)
+    }
+
     fn run(
         &mut self,
         program: &str,

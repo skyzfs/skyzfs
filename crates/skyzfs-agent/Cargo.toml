@@ -14,9 +14,21 @@ serde_json = "1"
 # Kills a timed-out command's process group (`host`).
 rustix = { version = "1", features = ["fs", "process", "time"] }
 skyzfs-control = { workspace = true }
+# The secret page the passphrase piped to the agent's children is kept on
+# (`keys`; `docs/skyzfs-m4-encryption-daemon-plan.md` §1.9, M4.5f9).
+# Already in the closure through skyzfs-keys.
+skyzfs-crypt = { workspace = true }
+# The passphrase sources of restore, browse and rebase, read with the
+# daemon's own reader (the plan's §3 table and Q1: the agent reads a
+# stdin or environment source once, to pipe it to each child; it runs no
+# KDF).
+skyzfs-keys = { workspace = true }
 # The clone's labels and the configuration the GUID tool reads (M3.5).
 skyzfs-nvlist = { workspace = true }
 thiserror = { workspace = true }
+# A child's standard input copied for its writer thread is cleared when
+# the thread is done with it (`host`; the plan's §1.9).
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # The recorded pools' records (`tests/fixtures/pools`), which are gzipped.

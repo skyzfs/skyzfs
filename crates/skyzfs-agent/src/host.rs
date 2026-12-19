@@ -60,6 +60,7 @@
 //! on Ubuntu 24.04 the reopen hung in 2 of 4 runs, and the report came
 //! about 10.6 s after the note, its limit and a look).
 
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -83,6 +84,41 @@ pub(crate) static STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
 /// The children of [`Host::run_step`] left running past their limit
 /// ([module docs](self)).
 static STEP_STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
+
+/// The environment variables withheld from every child this process
+/// starts: an environment passphrase source's ([`withhold`]).
+static WITHHELD: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::new(Vec::new());
+
+/// Withhold the environment variable `name` from every child this
+/// process starts from now on, whatever the command (every run of
+/// [`System`], [`without_withheld`]): an environment passphrase
+/// source's, whose value is the passphrase (the daemon plan's §1.9:
+/// "every child is spawned with `env_remove` of an env source's
+/// name"; the review of #363). The agent's own `/proc/<pid>/environ` keeps it.
+pub fn withhold(name: &OsStr) {
+    let mut names = WITHHELD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_os_string());
+    }
+}
+
+/// `command` with every variable [`withhold`] named removed from its
+/// environment.
+pub fn without_withheld(command: &mut Command) -> &mut Command {
+    use crate::keys::plant::{planted, Plant};
+    if planted(Plant::EnvToChild) || planted(Plant::EnvToOtherChild) {
+        return command;
+    }
+    let names = WITHHELD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for name in names.iter() {
+        command.env_remove(name);
+    }
+    command
+}
 
 /// The children left running past their limit, now: those of
 /// [`Host::run`].
@@ -146,6 +182,22 @@ pub trait Host {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output>;
+    /// As [`Host::run`], for a child that takes the volume's key
+    /// ([`crate::keys`]): `stdin` the passphrase piped to it, or nothing,
+    /// and `withheld`, an environment source's variable, removed from its
+    /// environment. The default, for the tests' hosts that start no
+    /// process, is [`Host::run`].
+    fn run_keyed(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        withheld: Option<&OsStr>,
+        limit: Duration,
+    ) -> io::Result<Output> {
+        let _ = withheld;
+        self.run(program, args, stdin, limit)
+    }
     /// As [`Host::run`], for a command of the step on a lost volume: its
     /// children left running are counted apart from those of
     /// [`Host::run`] ([module docs](self)).
@@ -215,7 +267,28 @@ impl Host for System {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output> {
-        run_counted(&STUCK_NOW, program, args, stdin, limit, &mut || false).and_then(ran_to_its_end)
+        run_counted(&STUCK_NOW, program, args, stdin, None, limit, &mut || false)
+            .and_then(ran_to_its_end)
+    }
+
+    fn run_keyed(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        withheld: Option<&OsStr>,
+        limit: Duration,
+    ) -> io::Result<Output> {
+        run_counted(
+            &STUCK_NOW,
+            program,
+            args,
+            stdin,
+            withheld,
+            limit,
+            &mut || false,
+        )
+        .and_then(ran_to_its_end)
     }
 
     fn run_step(
@@ -225,8 +298,16 @@ impl Host for System {
         stdin: &[u8],
         limit: Duration,
     ) -> io::Result<Output> {
-        run_counted(&STEP_STUCK_NOW, program, args, stdin, limit, &mut || false)
-            .and_then(ran_to_its_end)
+        run_counted(
+            &STEP_STUCK_NOW,
+            program,
+            args,
+            stdin,
+            None,
+            limit,
+            &mut || false,
+        )
+        .and_then(ran_to_its_end)
     }
 
     fn run_step_until(
@@ -237,9 +318,15 @@ impl Host for System {
         limit: Duration,
         stop: &mut dyn FnMut(&mut Self) -> bool,
     ) -> io::Result<Option<Output>> {
-        run_counted(&STEP_STUCK_NOW, program, args, stdin, limit, &mut || {
-            stop(self)
-        })
+        run_counted(
+            &STEP_STUCK_NOW,
+            program,
+            args,
+            stdin,
+            None,
+            limit,
+            &mut || stop(self),
+        )
     }
 
     fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
@@ -269,12 +356,15 @@ fn ran_to_its_end(output: Option<Output>) -> io::Result<Output> {
 /// given up where `stop` says so, asked as soon as the child has begun
 /// and then every [`STOP_EVERY`] while it runs: `Ok(None)` once
 /// [`STOP_GRACE`] more has passed with the child still running, the
-/// child left running as at the limit.
+/// child left running as at the limit. Every variable [`withhold`]
+/// named, and `withheld` where given ([`Host::run_keyed`]), is removed
+/// from the child's environment.
 fn run_counted(
     stuck: &'static AtomicUsize,
     program: &str,
     args: &[&str],
     stdin: &[u8],
+    withheld: Option<&OsStr>,
     limit: Duration,
     stop: &mut dyn FnMut() -> bool,
 ) -> io::Result<Option<Output>> {
@@ -291,7 +381,12 @@ fn run_counted(
             format!("{STUCK}: {held}, the most there may be"),
         ));
     }
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    without_withheld(&mut command);
+    if let Some(name) = withheld {
+        command.env_remove(name);
+    }
+    let mut child = command
         .args(args)
         .env("LC_ALL", "C")
         .process_group(0)
@@ -307,7 +402,9 @@ fn run_counted(
     // one while the other is read does not stall, and so that a child
     // that never ends holds only its threads.
     if let Some(mut input) = child.stdin.take() {
-        let bytes = stdin.to_vec();
+        // The copy the thread writes is cleared when it is dropped: it
+        // may be a passphrase (the daemon plan's §1.9).
+        let bytes = zeroize::Zeroizing::new(stdin.to_vec());
         thread::spawn(move || {
             // A child that exits before reading all of it closes the
             // pipe; its exit code says what it made of it.

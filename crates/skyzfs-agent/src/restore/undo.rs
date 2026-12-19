@@ -425,13 +425,26 @@ pub fn before<U: Undo + ?Sized>(
                 ],
             );
             undo(u, &r).map_err(|e| {
-                Error::Failed(format!(
+                let why = format!(
                     "the work directory held the record of a {} that was cut off ({}), and \
                      its undo failed: {e}. {}",
                     kind_word(r.kind),
                     state_word(r.state),
                     cleanup_of(&r, skyzfsd, work)
-                ))
+                );
+                match e {
+                    // `skyzfsd delete --clone`'s 19: this run's key does
+                    // not open the earlier run's clone (M4.5f9; the
+                    // review of #363). Passed through as 19, saying what
+                    // is kept.
+                    Error::DoesNotOpen(_) => Error::DoesNotOpen(format!(
+                        "{why} The clone {} of the earlier {} is kept, and so is its record: \
+                         its delete needs the passphrase it was made with",
+                        r.clone,
+                        kind_word(r.kind)
+                    )),
+                    _ => Error::Failed(why),
+                }
             })
         }
         Found::Present(r) => Err(Error::Refused(format!(

@@ -15,8 +15,19 @@
 //! skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
 //!                      --pool POOL --altroot ALT --work WORK --log LOG
 //!                      --launcher PATH --reguid PATH [--skyzfsd PATH] [--run-dir RUN]
+//!                      [KEY]
 //! skyzfs-agent browse  (the same, without --log)
 //! ```
+//!
+//! `KEY` (M4.5f9) is the source's passphrase source, `--slot` and the KDF
+//! lock's options, or `--plain` ([`crate::keys`]). The agent opens
+//! nothing with it: each `skyzfsd clone`, `serve` and `delete --clone`
+//! it runs, its undo's too, is given it, never in an argument or an
+//! environment. A source on standard input or in the environment is
+//! read before anything is looked at; a source refused is exit 2 with
+//! nothing made. The undo of a run cut off runs `delete --clone` in the
+//! next run's process, with that run's `KEY`: the record names no
+//! secret.
 //!
 //! What each checks before it makes anything is in [`command`]; the
 //! steps are [`run`]'s, on the machine through [`system`]. In `WORK`, a
@@ -108,7 +119,13 @@
 //! log-add, so the undo that follows clears no label, and what it made
 //! is undone as after any other error). The undo's `zpool labelclear`
 //! is not barred: it is not among M3.8a's commands, and it takes no
-//! imported pool's config lock.
+//! imported pool's config lock. 2 a passphrase source refused (not set,
+//! more than 4096 bytes, empty), before anything is made. 19 and 20
+//! (M4.5f9) are `skyzfsd`'s, of a `clone`, `serve` or `delete --clone`,
+//! passed through with their meanings ([`command::exit_of`]): 19 the
+//! passphrase does not open the clone or its source, or its header is
+//! damaged; 20 the refs refused by a `refs.mark` (see `skyzfsd
+//! accept-refs`). What the run made is undone as after any other error.
 //!
 //! # Test hooks
 //!

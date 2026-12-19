@@ -60,6 +60,7 @@ fn asked(onto: Option<[u8; 32]>, yes: bool) -> Rebase {
         onto,
         yes,
         skyzfsd: "skyzfsd".into(),
+        keys: Default::default(),
     }
 }
 
@@ -234,6 +235,9 @@ fn skyzfsd_s_status_is_mapped_onto_the_agent_s() {
         (Some(13), exit::ERROR),
         (Some(3), exit::ERROR),
         (Some(14), exit::ERROR),
+        (Some(19), exit::DOES_NOT_OPEN),
+        (Some(20), exit::REFS_REFUSED),
+        (Some(21), exit::ERROR),
         (None, exit::ERROR),
     ];
     for (status, code) in cases {
@@ -897,7 +901,9 @@ fn a_keep_s_statuses_are_mapped_and_17_and_18_passed_through() {
         (Some(13), exit::ERROR),
         (Some(14), exit::ERROR),
         (Some(16), exit::ERROR),
-        (Some(19), exit::ERROR),
+        (Some(19), exit::DOES_NOT_OPEN),
+        (Some(20), exit::REFS_REFUSED),
+        (Some(21), exit::ERROR),
         (None, exit::ERROR),
     ];
     for asked in [
@@ -1204,5 +1210,93 @@ fn a_keep_is_let_run_longer_than_a_discard() {
         ),
         [SKYZFSD_LIMIT],
         "the mutant is caught"
+    );
+}
+
+/// M4.5f9 (the daemon plan's §1.9): `skyzfsd rebase` is given the key's
+/// words after its own, for a discard, a keep and an abort; with a
+/// source on standard input or in the environment, `--passphrase-stdin`,
+/// the passphrase piped and the variable withheld; and the dry run's
+/// `approve` line names the agent's own key options, never a passphrase.
+#[test]
+fn the_key_is_handed_to_skyzfsd_rebase_and_named_in_the_approve_line() {
+    use crate::keys::{KeySource, Keys};
+    let file = Keys {
+        source: Some(KeySource::File("/k/pass".into())),
+        slot: Some(4),
+        ..Keys::default()
+    };
+    let with = |mut asked: Rebase, keys: &Keys| {
+        asked.keys = keys.clone();
+        asked
+    };
+    for asked in [
+        with(asked(Some(HEAD), true), &file),
+        with(asked_keep(None, false), &file),
+        with(asked_abort(), &file),
+    ] {
+        let args = skyzfsd_args(&asked);
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--passphrase-file", "/k/pass", "--slot", "4"],
+            "{args:?}"
+        );
+    }
+    let plain = Keys {
+        plain: true,
+        ..Keys::default()
+    };
+    assert_eq!(
+        skyzfsd_args(&with(asked(Some(HEAD), true), &plain)),
+        skyzfsd_args(&asked(Some(HEAD), true)),
+        "--plain gives skyzfsd nothing"
+    );
+
+    let name = "SKYZFS_AGENT_REBASE_FAKE";
+    std::env::set_var(name, "rebase fake passphrase\n");
+    let env = Keys {
+        source: Some(KeySource::Env(name.into())),
+        ..Keys::default()
+    };
+    let piped = with(asked(Some(HEAD), true), &env);
+    let host = answering(&piped, 0, "rebased\n");
+    let (out, err) = (Shared::default(), Shared::default());
+    let mut host = host;
+    let code = rebase_with(
+        &piped,
+        || Ok(VOLUME),
+        |_: &Path| Ok(keep_of(Some(&enrolled()))),
+        &mut FakeZfs(exported()),
+        &mut host,
+        &mut out.clone(),
+        &mut err.clone(),
+        Mutants::default(),
+    );
+    std::env::remove_var(name);
+    assert_eq!(code, exit::PUBLISHED, "{}", err.text());
+    assert!(words(&piped).ends_with(" --passphrase-stdin"));
+    assert_eq!(host.ran.len(), 1);
+    assert_eq!(host.ran[0].stdin, b"rebase fake passphrase");
+    assert_eq!(
+        host.withheld,
+        [(words(&piped), Some(std::ffi::OsString::from(name)))]
+    );
+
+    let dry = with(asked_keep(None, false), &env);
+    let shown = super::said_out(&dry, "head ab\napprove x\n", Mutants::default());
+    assert!(
+        shown.ends_with(&format!(
+            "--keep-local --onto ab --yes --passphrase-env {name}\n"
+        )),
+        "{shown}"
+    );
+    let shown = super::said_out(
+        &with(asked(None, false), &file),
+        "head ab\napprove x\n",
+        Mutants::default(),
+    );
+    assert!(
+        shown.ends_with("--onto ab --yes --passphrase-file /k/pass --slot 4\n"),
+        "{shown}"
     );
 }

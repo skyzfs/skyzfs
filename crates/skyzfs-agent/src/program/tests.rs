@@ -5331,6 +5331,7 @@ fn rebase_is_parsed_with_its_options() {
             onto: Some([0xab; 32]),
             yes: true,
             skyzfsd: "/bin/skyzfsd".into(),
+            keys: Default::default(),
         }))
     );
     assert_eq!(
@@ -5346,6 +5347,7 @@ fn rebase_is_parsed_with_its_options() {
             onto: None,
             yes: false,
             skyzfsd: "skyzfsd".into(),
+            keys: Default::default(),
         }))
     );
     for (line, says) in [
@@ -5411,6 +5413,7 @@ fn rebase_keep_local_is_parsed_with_its_options() {
             onto,
             yes,
             skyzfsd: "skyzfsd".into(),
+            keys: Default::default(),
         }))
     };
     assert_eq!(
