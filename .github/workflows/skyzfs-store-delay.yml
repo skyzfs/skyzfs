@@ -71,6 +71,12 @@ jobs:
       OUT: ${{ github.workspace }}/store-delay
     steps:
       - uses: actions/checkout@v6
+      # The MinIO image by its pinned digest: our copy on ghcr.io, else
+      # Docker Hub (tests/lib/minio-image.sh; the pin is in
+      # tests/lib/minio-image.env), in a step of its own so that its words
+      # reach the log and the summary; `minio.sh up` then finds it present.
+      - name: MinIO image
+        run: bash tests/lib/minio-image.sh
       - name: MinIO
         run: |
           if ! [[ $DELAY_MS =~ ^[1-9][0-9]{0,2}$ ]] || [ "$DELAY_MS" -lt 2 ]; then echo "::error::delay_ms is 2 to 999: '$DELAY_MS'"; exit 64; fi

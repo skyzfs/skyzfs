@@ -1,0 +1,36 @@
+SkyZFS: notices for third-party software
+=========================================
+
+MinIO server image (used by continuous integration only)
+--------------------------------------------------------
+
+The project's CI jobs run a MinIO server in a container as a stand-in
+for object storage. The image is pinned by digest in
+tests/lib/minio-image.env and is taken from either of:
+
+  - ghcr.io/skyzfs/minio: a copy kept by this project of the image
+    below, unchanged: the same index digest, so the same index and every
+    manifest, config and layer under it (until the copy is made, every
+    job takes the image below);
+  - docker.io/pgsty/minio: the image as published upstream, a community
+    fork of MinIO.
+
+  Release tag: RELEASE.2026-08-04T00-00-00Z
+  Index digest:
+    sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+
+The digest is the one Docker Hub's API gave for that tag on 2026-12-16
+(docs/skyzfs-ci-minio-mirror-plan.md); it has not yet been confirmed by
+a pull from this project.
+
+MinIO is licensed under the GNU Affero General Public License, version 3
+(AGPL-3.0). The source of MinIO is at its upstream repository,
+https://github.com/minio/minio; the source of the fork's release named
+above is to be had from the fork's maintainers. This project does not
+modify the image, and no crate or Dockerfile of this repository takes
+MinIO code: MinIO only runs beside the tests, as a separate program
+reached over HTTP.
+
+The image's own labels (source, revision, licence) were not read when
+this notice was written. Where they and this notice differ, the labels
+and the fork's published source are authoritative.
