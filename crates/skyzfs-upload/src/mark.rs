@@ -788,6 +788,10 @@ struct Inner {
     inflight_heads: BTreeSet<CommitHash>,
     commits_since_write: u64,
     last_write: Instant,
+    /// Whether the mark in memory holds what `refs.mark` may not: the
+    /// last write of the file failed (M4.5g, B1, the review of #364).
+    /// Cleared by a write that succeeds, which writes the whole mark.
+    unsaved: bool,
     figures: MarkFigures,
     challenge: Option<Pending>,
 }
@@ -844,6 +848,7 @@ impl Mark {
                 inflight_heads: BTreeSet::new(),
                 commits_since_write: 0,
                 last_write: Instant::now(),
+                unsaved: false,
                 figures,
                 challenge: None,
             }),
@@ -901,7 +906,11 @@ impl Mark {
         let Some(file) = &inner.file else {
             return Ok(());
         };
-        self.files.write(&file.encode())?;
+        if let Err(e) = self.files.write(&file.encode()) {
+            inner.unsaved = true;
+            return Err(e);
+        }
+        inner.unsaved = false;
         inner.figures.seq_mark = file.seq;
         inner.commits_since_write = 0;
         inner.last_write = Instant::now();
@@ -1392,6 +1401,17 @@ impl RefsGuard for Mark {
         // and this write then loses the etag race and reads its version
         // again; it may lose to this write, whose landing settles S. A
         // newer version read settles S as its rows say, as before.
+        //
+        // A write that changes the rows writes the mark before its PUT
+        // also where the mark in memory holds its S′ already, if the last
+        // write of the file failed (B1, the review of #364): the same
+        // publish made again after its S′ could not be
+        // written computes the same S′, which is in memory and not on
+        // disk. A write that leaves the rows as they are makes a version
+        // whose rows the mark on disk accepts already (S and S′ in memory
+        // are rows read from versions judged, or an S′ written before its
+        // PUT, but for an S′ whose write failed, whose PUT was not sent),
+        // so it is not refused because a write of the file failed.
         let rows_read = rows_digest(&read.rows);
         let rows_after = rows_digest(after);
         let on_the_marks =
@@ -1404,6 +1424,8 @@ impl RefsGuard for Mark {
             None
         };
         let rows_changed = file.rows != rows_read || file.inflight != inflight;
+        let unsaved =
+            inner.unsaved && rows_after != rows_read && !planted(Plant::UnsavedSPrimeTrusted);
         let next = MarkFile {
             seq: file.seq.max(read.seq),
             body: if read.seq >= file.seq {
@@ -1423,7 +1445,7 @@ impl RefsGuard for Mark {
         };
         inner.file = Some(next);
         inner.figures.seq_high = inner.figures.seq_high.max(read.seq);
-        if rows_changed {
+        if rows_changed || unsaved {
             self.write(&mut inner)
                 .map_err(|e| Refused(format!("refs.mark could not be written: {e}")))?;
         }
@@ -1487,7 +1509,7 @@ impl RefsGuard for Mark {
         inner.figures.seq_high = inner.figures.seq_high.max(written.seq);
         let lazy_due = inner.commits_since_write >= LAZY_COMMITS
             || (inner.commits_since_write > 0 && inner.last_write.elapsed() >= self.lazy);
-        if rows_changed || lazy_due {
+        if rows_changed || lazy_due || inner.unsaved {
             // A write that fails is made again at the next.
             let _ = self.write(&mut inner);
         }

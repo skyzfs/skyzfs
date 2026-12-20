@@ -14,9 +14,9 @@ use crate::plant::{plant, Plant};
 
 use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bound};
 use super::sweep::{
-    check_a_late_reply_keeps_the_newer_mark, check_a_renewal_during_a_commits_read,
-    check_a_renewal_during_the_sweeps_read, check_a_reply_already_read_keeps_s_prime,
-    check_a_write_on_the_marks_version_keeps_s_prime,
+    check_a_failed_mark_write_then_the_same_publish, check_a_late_reply_keeps_the_newer_mark,
+    check_a_renewal_during_a_commits_read, check_a_renewal_during_the_sweeps_read,
+    check_a_reply_already_read_keeps_s_prime, check_a_write_on_the_marks_version_keeps_s_prime,
     check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
     check_the_mark_is_written_before_the_first_delete,
 };
@@ -304,5 +304,19 @@ fn p_g6_unchanged_write_settles_is_caught() {
         check_a_write_on_the_marks_version_keeps_s_prime,
         "a renewal made on the version a publish read: node A's renewal: refs version refused \
          by this node's mark: refs refused: rule 4 (rows)",
+    );
+}
+
+/// P-G7 `unsaved-s-prime-trusted` (M4.5g, B1), caught by the test of a
+/// failed write of the mark, then the same publish: the publish made again
+/// finds its S′ in memory, writes nothing and sends its PUT, and a start
+/// on the mark reopened at its held reply refuses the bucket's version by
+/// rule 4.
+#[test]
+fn p_g7_unsaved_s_prime_trusted_is_caught() {
+    caught(
+        Plant::UnsavedSPrimeTrusted,
+        check_a_failed_mark_write_then_the_same_publish,
+        "a start on the mark reopened at the held reply: refused by rule 4 at seq 2",
     );
 }

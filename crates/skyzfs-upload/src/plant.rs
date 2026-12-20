@@ -79,6 +79,13 @@ pub(crate) enum Plant {
     /// built. Caught by the test of a renewal made on the version a
     /// publish read (its retry refused by rule 4).
     UnchangedWriteSettles,
+    /// P-G7 `unsaved-s-prime-trusted` (M4.5g, B1): a write that changes
+    /// the snapshot rows writes the mark only where its S′ differs from
+    /// the mark's in memory, as first built, so an S′ whose write failed
+    /// is taken as saved. Caught by the test of a failed write of the
+    /// mark, then the same publish (a start at its held reply refused by
+    /// rule 4).
+    UnsavedSPrimeTrusted,
 }
 
 #[cfg(test)]

@@ -1490,6 +1490,12 @@ pub(crate) fn check_a_failed_mark_write_then_the_same_publish() -> Result<(), St
             .map_err(|e| e.to_string())?;
             match reopened.judge_start(&now) {
                 crate::mark::Judged::Walk { .. } => Ok(()),
+                crate::mark::Judged::Refused(r) => Err(format!(
+                    "a start on the mark reopened at the held reply: refused by rule {} at \
+                     seq {}, not passed",
+                    r.rule.number(),
+                    r.seq
+                )),
                 other => Err(format!(
                     "a start on the mark reopened at the held reply: {other:?}, not passed"
                 )),
