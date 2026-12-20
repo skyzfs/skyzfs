@@ -1489,6 +1489,99 @@ pub(crate) fn check_a_failed_mark_write_then_the_same_publish() -> Result<(), St
     })
 }
 
+/// A store whose conditional PUTs time out at the client and are kept, to
+/// land later ([`Rig`] beneath): a PUT whose outcome is not seen.
+#[derive(Clone)]
+struct Late {
+    rig: Rig,
+    kept: Arc<Mutex<Option<Bytes>>>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Late {
+    async fn put(&self, key: &str, data: Bytes) -> Result<(), StoreError> {
+        self.rig.put(key, data).await
+    }
+    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, StoreError> {
+        self.rig.get(key, range).await
+    }
+    async fn exists(&self, key: &str) -> Result<bool, StoreError> {
+        self.rig.exists(key).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        self.rig.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.rig.delete(key).await
+    }
+    async fn list_with_mtime(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, StoreError> {
+        self.rig.list_with_mtime(prefix).await
+    }
+    async fn list_sized(&self, prefix: &str) -> Result<Vec<skynbd_store::Listed>, StoreError> {
+        self.rig.list_sized(prefix).await
+    }
+    async fn get_versioned(&self, key: &str) -> Result<(Bytes, String), StoreError> {
+        self.rig.get_versioned(key).await
+    }
+    async fn put_if(&self, _: &str, data: Bytes, _: Precondition) -> Result<String, StoreError> {
+        *self.kept.lock().expect("the PUT kept") = Some(data);
+        Err(StoreError::Backend("timed out".into()))
+    }
+}
+
+/// N1 of the review of #364 (deferred by the lead's ruling): S′ is one
+/// slot. Node A's publish p1 is admitted on seq N with S′ its rows, and its
+/// conditional PUT times out at the client, its outcome not seen. Publish
+/// p2 (a retire would do the same) reads N and is admitted on N, which
+/// replaces S′ with p2's rows. p1's PUT then lands (its condition on N
+/// still holds) before p2's; p2 loses the etag race, and its retry reads
+/// N+1, whose rows are p1's, in neither S nor S′: refused by rule 4, a
+/// sticky refusal of the daemon's own write. Expected to fail until N1 is
+/// fixed (see `a_late_publish_after_the_next_rows_write`).
+fn check_a_late_publish_after_the_next_rows_write() -> Result<(), String> {
+    run(async {
+        let v = Vol::new(55).await?;
+        let vol = v.vol;
+        let what = "a late publish after the next write of the rows";
+        let ops1 = v
+            .publish_ops("p1", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 551)))
+            .await?;
+        let ops2 = v
+            .publish_ops("p2", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 552)))
+            .await?;
+        let late = Late {
+            rig: v.store.clone(),
+            kept: Arc::default(),
+        };
+        let p1 = ObjectRefStore::sealed(late.clone(), Arc::clone(&v.key))
+            .with_guard(Arc::clone(&v.mark) as Arc<dyn RefsGuard>);
+        match p1.transact(vol, ops1).await {
+            Err(e) if e.to_string().contains("timed out") => {}
+            other => return Err(format!("{what}: p1 did not time out: {other:?}")),
+        }
+        let bytes = late
+            .kept
+            .lock()
+            .map_err(|_| "the PUT kept")?
+            .take()
+            .ok_or("no PUT kept")?;
+        // p2 reads N; p1's PUT lands inside that read, before p2's PUT.
+        let store = v.store.inner.clone();
+        let key = refs_key(vol);
+        let landing: During =
+            Box::pin(async move { store.put(&key, bytes).await.map_err(|e| e.to_string()) });
+        v.store
+            .write_during(refs_key(vol), Read::Versioned, landing);
+        let p2 = v.guarded().transact(vol, ops2).await;
+        v.store.landed_during("p1's late PUT")?;
+        p2.map_err(|e| format!("{what}: p2 after p1's late PUT: {e}"))?;
+        v.nothing_recorded(what)
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -1619,6 +1712,21 @@ fn a_write_on_the_marks_version_keeps_s_prime() {
 fn a_failed_mark_write_then_the_same_publish() {
     check_a_failed_mark_write_then_the_same_publish()
         .expect("B1's S′ not saved, the same publish made again");
+}
+
+/// N1, expected to fail: deferred by the lead's ruling. It needs a refs
+/// PUT that the client gave up on and that lands after the next write of
+/// the rows was admitted, and no store request in `skyzfs-upload` or
+/// `skynbd-store` has a client timeout or is cancelled once sent, so the
+/// uploader cannot reach it today (its steps are never dropped,
+/// `Uploader::keeping`). When store timeouts are added, N1 is fixed with
+/// the serialising of guarded transactions (a bounded set of S′ in flight,
+/// as H′ is, or one such write per mark at a time), and this test is no
+/// longer ignored. The M4 notes, "M4.5g: as built", record it.
+#[test]
+#[ignore = "N1 (expected to fail): needs a store request that times out and lands late"]
+fn a_late_publish_after_the_next_rows_write() {
+    check_a_late_publish_after_the_next_rows_write().expect("N1, a late publish");
 }
 
 #[test]
