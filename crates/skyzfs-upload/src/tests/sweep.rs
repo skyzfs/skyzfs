@@ -17,6 +17,7 @@
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ use skyzfs_local::inplace::CommittedCut;
 
 use super::common::*;
 use crate::gc::{GcPlants, InProcess, Roots};
-use crate::lease::{Keeper, LeaseState, StartChecked};
+use crate::lease::{Chain, Keeper, LeaseState, StartCheck, StartChecked};
 use crate::mark::{
     read_mark, rows_digest, snaps_of, walk, AcceptDesk, AcceptOn, Answer, Identity, Judged, Mark,
     MarkCheck, MarkFigures, MarkFile, MemoryFiles, Rule, SweepCheck, Walked, WALK_LIMIT,
@@ -2218,16 +2219,110 @@ async fn idle_in_the_window(
 /// is on disk (nothing flushed), with no H′, and its keeper with the
 /// start's check ([`MarkCheck`]) through [`Keeper::keep`].
 fn restarted(v: &mut Vol) -> Result<Keeper<Refs>, String> {
+    let check = reopened(v)?;
+    Ok(Keeper::new(v.guarded(), v.vol, "node-a", 30_000).with_start_check(Box::new(check)))
+}
+
+/// Node A's mark read again from `refs.mark` as it is on disk, with no H′,
+/// and the start's check of it.
+fn reopened(v: &mut Vol) -> Result<MarkCheck<Rig>, String> {
     let on_disk = read_mark(&v.files).map_err(|e| e.to_string())?;
     v.mark = Mark::new(v.mark.identity(), on_disk, Box::new(v.files.clone()), LAZY)
         .map_err(|e| e.to_string())?;
-    let check = MarkCheck::new(
+    Ok(MarkCheck::new(
         Arc::clone(&v.mark),
         Arc::new(v.writer()),
         v.store.clone(),
         v.vol,
-    );
-    Ok(Keeper::new(v.guarded(), v.vol, "node-a", 30_000).with_start_check(Box::new(check)))
+    ))
+}
+
+/// A start check that passes each time and counts its calls: step 8 of an
+/// encrypted volume, before the mark's check in `skyzfsd`'s chain.
+struct Step8(Arc<AtomicU64>);
+
+impl StartCheck for Step8 {
+    fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { StartChecked::Passed })
+    }
+}
+
+/// A walk that cannot be made once in the start's window, through the
+/// chain `skyzfsd` gives its keeper (step 8, then the mark's check), not
+/// the mark's check alone (the review of #364, thread 4992101824): node A
+/// restarts from `refs.mark` at seq N, head H; both checks pass N, and
+/// its commit c1 on H lands inside the lease's take's read (no verdict,
+/// the guard disarmed). At the next keep the chain makes the mark's check
+/// again, and its walk from c1 fails on the store (the commit's GET
+/// answers 503): nothing is judged, the lease is not taken and the guard
+/// stays disarmed. The store answers again: the next keep makes the mark's
+/// check again, not step 8, its walk meets H, and the take lands at N+2,
+/// the guard armed. As first built, the keeper took the chain as passed
+/// after the walk's failure, made no check at any keep after it, and the
+/// guard stayed disarmed: no take, commit, publish or sweep for good.
+pub(crate) fn check_a_failed_walk_in_the_start_window() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(66).await?;
+        let vol = v.vol;
+        let what = "a failed walk in the start's window, through the chain";
+        let before = bucket(&v).await?;
+        let h = before.rows.head().ok_or("no head")?;
+        let c1 = put_commit(&v, h, 1).await?;
+        let mark = reopened(&mut v)?;
+        let step8 = Arc::new(AtomicU64::new(0));
+        let chain = Chain::new(vec![Box::new(Step8(Arc::clone(&step8))), Box::new(mark)]);
+        let mut keeper =
+            Keeper::new(v.guarded(), vol, "node-a", 30_000).with_start_check(Box::new(chain));
+        // Keep 1: c1 lands inside the take's read; no verdict.
+        head_moved_during(&v, h, c1);
+        let state = keeper.keep().await.clone();
+        v.store.landed_during("c1 inside the take's read")?;
+        let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+        idle_in_the_window(&v, &state, &on_disk, &format!("{what}: at the no verdict")).await?;
+        // Keep 2: the mark's check made again, its walk failing on the store.
+        v.store
+            .fail_gets(&keys::commit(vol, &c1), "503 Service Unavailable");
+        let state = keeper.keep().await.clone();
+        v.store.heal();
+        match &state {
+            LeaseState::None(why) if why.contains("the mark's walk") => {}
+            other => {
+                return Err(format!(
+                    "{what}: keep 2, the walk failing: {other:?}, not the walk's no verdict"
+                ))
+            }
+        }
+        v.nothing_recorded(what)?;
+        if v.mark.armed() {
+            return Err(format!("{what}: the guard armed after the walk failed"));
+        }
+        // Keep 3: the walk made again, and the take lands.
+        let state = keeper.keep().await.clone();
+        if !matches!(state, LeaseState::Held { .. }) {
+            return Err(format!(
+                "{what}: keep 3, the store answering again: {state:?}, not Held"
+            ));
+        }
+        let calls = step8.load(Ordering::SeqCst);
+        if calls != 1 {
+            return Err(format!("{what}: step 8 made {calls} times, not once"));
+        }
+        if !v.mark.armed() {
+            return Err(format!("{what}: the guard not armed once the take landed"));
+        }
+        v.nothing_recorded(what)?;
+        let now = bucket(&v).await?;
+        if (now.seq, now.rows.head()) != (before.seq + 2, Some(c1)) {
+            return Err(format!(
+                "{what}: the bucket at seq {} after the take, not at seq {} with head c1",
+                now.seq,
+                before.seq + 2
+            ));
+        }
+        the_mark_on_disk_passes(&v, &format!("{what}: after the take landed")).await?;
+        reopened_passes(&v, what).await
+    })
 }
 
 /// H′ across a restart (the lead's question after thread 4991587837 of
@@ -2811,6 +2906,12 @@ fn a_restart_on_a_dropped_commit_that_never_lands() {
 #[test]
 fn a_fork_in_the_start_window_is_refused_by_the_walk() {
     check_a_fork_in_the_start_window().expect("a fork in the start's window");
+}
+
+#[test]
+fn a_failed_walk_in_the_start_window_is_made_again() {
+    check_a_failed_walk_in_the_start_window()
+        .expect("a failed walk in the start's window, through the chain");
 }
 
 #[test]
