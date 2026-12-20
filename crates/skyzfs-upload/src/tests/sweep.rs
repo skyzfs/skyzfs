@@ -1044,6 +1044,190 @@ pub(crate) fn check_a_late_reply_keeps_the_newer_mark() -> Result<(), String> {
     })
 }
 
+/// How long a step of [`check_a_reply_already_read_keeps_s_prime`] waits
+/// for the other thread before it gives up.
+const STEP_LIMIT: Duration = Duration::from_secs(30);
+
+/// B1's late reply, for a version already read (the review of #364): node
+/// A's renewal lands at seq N, and before its reply returns node A's
+/// publish of `snap/u` reads N, writes S′ to the mark with seq N and N's
+/// body, and lands at N+1. The renewal's reply then comes, before the
+/// publish's: a completion already observed (N's seq and body), it settles
+/// nothing, so S′ is kept in memory and on disk, and a start that reopens
+/// the mark from disk passes N+1 by rule 4. The publish's reply then
+/// settles S to N+1's rows.
+pub(crate) fn check_a_reply_already_read_keeps_s_prime() -> Result<(), String> {
+    run(async {
+        let v = Vol::new(52).await?;
+        let vol = v.vol;
+        let snap = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 52));
+        let head = v.engine.head_commit_hash();
+        for key in [manifest_key(vol, snap), keys::snapshot(vol, snap)] {
+            v.store
+                .inner
+                .put(
+                    &key,
+                    Bytes::from_static(b"a sealed manifest the sweep never opens"),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let row = SnapRow {
+            cut: CommittedCut {
+                state: [7; 16],
+                number: 1,
+                group: 1,
+            },
+            commit: head,
+            snap,
+            manifest_len: 1,
+            manifest_hash: [0; 32],
+        };
+        let ops = vec![
+            RefOp::CasRef {
+                name: "snap/u".into(),
+                expected: None,
+                new_commit: Some(head),
+            },
+            RefOp::MetaPut {
+                key: snap_row_key("u"),
+                value: row.encode(),
+            },
+        ];
+        let before = v
+            .writer()
+            .version_view(vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        // The publish's thread, and the word that lets its reply return.
+        type Publish = (
+            std::thread::JoinHandle<Result<(), String>>,
+            std::sync::mpsc::Sender<()>,
+        );
+        let publishing: Arc<Mutex<Option<Publish>>> = Arc::default();
+        let (store, publish_refs, kept) = (v.store.clone(), v.guarded(), Arc::clone(&publishing));
+        // Inside the renewal's reply: node A's publish, on a thread of its
+        // own, until its PUT landed; its reply is held there until the
+        // test lets it go.
+        let during: During = Box::pin(async move {
+            let (landed_tx, landed_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let held: During = Box::pin(async move {
+                landed_tx
+                    .send(())
+                    .map_err(|_| "the publish's PUT landed: no one to tell".to_string())?;
+                go_rx
+                    .recv_timeout(STEP_LIMIT)
+                    .map_err(|_| "the publish's reply was never let go".to_string())
+            });
+            store.write_during(refs_key(vol), Read::Reply, held);
+            let thread = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .block_on(async move {
+                        match publish_refs.transact(vol, ops).await {
+                            Ok(TxnOutcome::Committed) => Ok(()),
+                            other => Err(format!("the publish of u: {other:?}")),
+                        }
+                    })
+            });
+            let landed = landed_rx.recv_timeout(STEP_LIMIT);
+            *kept.lock().map_err(|_| "the publish's thread")? = Some((thread, go_tx));
+            landed.map_err(|_| "the publish's PUT did not land in the renewal's reply".to_string())
+        });
+        v.store.write_during(refs_key(vol), Read::Reply, during);
+        let what = "a renewal whose reply comes after a publish read its version";
+        let renewed = v.renew(&v.guarded(), "test/renewed", 1).await;
+        let publish = publishing
+            .lock()
+            .map_err(|_| "the publish's thread")?
+            .take();
+        let checked = async {
+            renewed.map_err(|e| format!("{what}: node A's renewal: {e}"))?;
+            v.store
+                .landed_during("node A's publish before the renewal's reply")?;
+            let published = v
+                .writer()
+                .version_view(vol)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("no refs object")?;
+            if published.seq != before.seq + 2 {
+                return Err(format!(
+                    "{what}: the bucket at seq {}, not {}: the race was not made",
+                    published.seq,
+                    before.seq + 2
+                ));
+            }
+            let s_prime = rows_digest(&published.rows);
+            let in_memory = v.mark.file().ok_or("no mark in memory")?;
+            let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+            for (at, f) in [("in memory", &in_memory), ("on disk", &on_disk)] {
+                if f.rows == s_prime {
+                    return Err(format!("{what}: the mark {at} has S settled already"));
+                }
+                if f.inflight != Some(s_prime) {
+                    return Err(format!(
+                        "{what}: the mark {at} at seq {} has S′ {}, not the publish's",
+                        f.seq,
+                        if f.inflight.is_some() {
+                            "another"
+                        } else {
+                            "none"
+                        }
+                    ));
+                }
+            }
+            // A start before the publish's reply: the mark reopened from
+            // disk judges the bucket's version.
+            let reopened = Mark::new(
+                v.mark.identity(),
+                Some(on_disk),
+                Box::new(MemoryFiles::default()),
+                LAZY,
+            )
+            .map_err(|e| e.to_string())?;
+            match reopened.judge_start(&published) {
+                crate::mark::Judged::Walk { .. } => {}
+                other => {
+                    return Err(format!(
+                        "{what}: a start on the mark reopened: {other:?}, not passed"
+                    ))
+                }
+            }
+            v.nothing_recorded(what)
+        }
+        .await;
+        // The publish's reply let go, and the publish ended, whatever the
+        // checks found.
+        let (thread, go) = publish.ok_or("the publish was never made")?;
+        let _ = go.send(());
+        let published = thread
+            .join()
+            .map_err(|_| "the publish's thread panicked".to_string())?;
+        checked?;
+        published.map_err(|e| format!("{what}: {e}"))?;
+        v.store.landed_during("the publish's held reply")?;
+        let last = v
+            .writer()
+            .version_view(vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        let f = v.mark.file().ok_or("no mark in memory")?;
+        if f.seq != last.seq || f.rows != rows_digest(&last.rows) || f.inflight.is_some() {
+            return Err(format!(
+                "{what}: after the publish's reply the mark is at seq {}, not {} with S settled",
+                f.seq, last.seq
+            ));
+        }
+        v.nothing_recorded("after the publish's reply")
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -1157,6 +1341,11 @@ fn a_renewal_during_a_commits_read_is_made_again() {
 #[test]
 fn a_late_reply_keeps_the_newer_mark() {
     check_a_late_reply_keeps_the_newer_mark().expect("B1's late reply");
+}
+
+#[test]
+fn a_reply_already_read_keeps_s_prime() {
+    check_a_reply_already_read_keeps_s_prime().expect("B1's late reply, its version already read");
 }
 
 #[test]
