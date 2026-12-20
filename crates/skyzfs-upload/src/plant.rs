@@ -106,6 +106,14 @@ pub(crate) enum Plant {
     /// test of a fork in the start's window (the fork accepted and the
     /// lease taken on it).
     RewalkAnyHead,
+    /// P-G11 `start-passed-kept` (M4.5g, the review of #364, thread
+    /// 4992101824): the keeper keeps its start check as passed while the
+    /// check made again runs, so a check made again that does not pass is
+    /// made again only where it still asks, as first built; a chain no
+    /// longer counts the mark's check as passed and does not ask. Caught by
+    /// the test of a failed walk in the start's window (the lease never
+    /// taken once the store answers again).
+    StartPassedKept,
 }
 
 #[cfg(test)]

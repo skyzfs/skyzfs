@@ -44,7 +44,8 @@
 //!   check that passed is made again before a take where it asks to be
 //!   ([`StartCheck::again`]): the refs mark's, where its guard was
 //!   disarmed in the start's window (M4.5g, H′ across a kill;
-//!   [`crate::mark`]).
+//!   [`crate::mark`]). A check made again is not passed until it passes
+//!   again, and is made before each take until it does.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -54,6 +55,8 @@ use std::time::Duration;
 use skynbd_refs::{LeaseOutcome, RefExpectation, RefStore, RenewOutcome};
 use skynbd_types::VolumeId;
 use tokio::time::Instant;
+
+use crate::plant::{planted, Plant};
 
 /// Where the lease stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,7 +273,8 @@ pub struct Keeper<R> {
     /// The check before the first take, until a take ends.
     start_check: Option<Box<dyn StartCheck>>,
     /// Whether `start_check` has passed: it is made again only where it
-    /// asks ([`StartCheck::again`]).
+    /// asks ([`StartCheck::again`]), and is not passed while it is made
+    /// again.
     start_passed: bool,
     /// Why the keeper does nothing more, where it does not.
     refused: Option<Refused>,
@@ -335,6 +339,12 @@ impl<R: RefStore> Keeper<R> {
             .as_mut()
             .filter(|c| !self.start_passed || c.again())
         {
+            // Not passed until it passes again: a check made again that
+            // does not pass is made at the next take, whether or not it
+            // still asks (a chain no longer counts it as passed).
+            if !planted(Plant::StartPassedKept) {
+                self.start_passed = false;
+            }
             match check.check().await {
                 StartChecked::Passed => self.start_passed = true,
                 StartChecked::Retry(why) => return Some(LeaseState::None(why)),

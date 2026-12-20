@@ -14,13 +14,13 @@ use crate::plant::{plant, Plant};
 
 use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bound};
 use super::sweep::{
-    check_a_failed_mark_write_then_the_same_publish, check_a_fork_in_the_start_window,
-    check_a_late_publish_after_the_next_rows_write, check_a_late_reply_keeps_the_newer_mark,
-    check_a_renewal_during_a_commits_read, check_a_renewal_during_the_sweeps_read,
-    check_a_reply_already_read_keeps_s_prime, check_a_restart_on_a_dropped_publish,
-    check_a_write_on_the_marks_version_keeps_s_prime, check_accept_refs_on_a_dropped_publish,
-    check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
-    check_the_mark_is_written_before_the_first_delete,
+    check_a_failed_mark_write_then_the_same_publish, check_a_failed_walk_in_the_start_window,
+    check_a_fork_in_the_start_window, check_a_late_publish_after_the_next_rows_write,
+    check_a_late_reply_keeps_the_newer_mark, check_a_renewal_during_a_commits_read,
+    check_a_renewal_during_the_sweeps_read, check_a_reply_already_read_keeps_s_prime,
+    check_a_restart_on_a_dropped_publish, check_a_write_on_the_marks_version_keeps_s_prime,
+    check_accept_refs_on_a_dropped_publish, check_no_verdict_at_the_sweep_records_nothing,
+    check_pins_are_not_the_rows_at_the_sweep, check_the_mark_is_written_before_the_first_delete,
 };
 
 /// Run `check` with `which` planted: it must fail, and with the failure
@@ -377,5 +377,21 @@ fn p_g10_rewalk_any_head_is_caught() {
         check_a_fork_in_the_start_window,
         "a fork in the start's window: the lease's take after the start's check made again: \
          Held",
+    );
+}
+
+/// P-G11 `start-passed-kept` (M4.5g, the review of #364, thread
+/// 4992101824), caught by the test of a failed walk in the start's window,
+/// through the chain: the mark's check made again fails its walk on the
+/// store, the keeper keeps the chain as passed and the chain does not ask
+/// again, so no check is made once the store answers and the take is
+/// refused by the disarmed guard.
+#[test]
+fn p_g11_start_passed_kept_is_caught() {
+    caught(
+        Plant::StartPassedKept,
+        check_a_failed_walk_in_the_start_window,
+        "keep 3, the store answering again: None(\"refs version refused by this node's mark: \
+         the refs mark has not accepted a version yet",
     );
 }
