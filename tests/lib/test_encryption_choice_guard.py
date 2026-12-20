@@ -122,6 +122,26 @@ class Shell(unittest.TestCase):
         self.assertEqual(found('w.yml', text), [5])
         self.assertEqual(found('w.yml', text.replace('--volume v', '--volume v --no-encryption')), [])
 
+    def test_a_workflow_s_one_line_run_is_read_as_shell(self):
+        """`run: CMD` and `- run: CMD` on one line: the command after the
+        key is in command position, as in a `run: |` block, and keeps
+        its line number."""
+        head = 'jobs:\n  a:\n    steps:\n'
+        for step, choice in (
+                ('      - run: skyzfs-nodeb bucket --endpoint e --bucket b --volume v', ' --plain'),
+                ('      - run: "$SKZ_NODEB" bucket --endpoint e --bucket b --volume v', ' --plain'),
+                ('      - run: skyzfsd create --dir d --endpoint e --bucket b --volume v', ' --no-encryption'),
+                ('        run: timeout 90 "$SKYZFSD" create --dir d --endpoint e --volume v', ' --no-encryption'),
+                ('      - name: x\n        run: "$AGENT" restore --endpoint e --source s', ' --plain')):
+            for ext in ('w.yml', 'w.yaml'):
+                with self.subTest(step=step, ext=ext):
+                    text = head + step + '\n'
+                    self.assertEqual(found(ext, text), [text.count('\n')])
+                    self.assertEqual(found(ext, head + step + choice + '\n'), [])
+        # The key alone, or a value that names no run, is nothing.
+        self.assertEqual(found('w.yml', head + '      - run: echo "skyzfsd create --endpoint e"\n'), [])
+        self.assertEqual(found('w.yml', head + '      - run: |\n          echo hi\n'), [])
+
 
 class Agent(unittest.TestCase):
     """skyzfs-agent restore, browse and rebase (M4.5f10 refuses them with

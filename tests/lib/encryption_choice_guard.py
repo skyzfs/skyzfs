@@ -31,7 +31,9 @@ or Python parser):
 - Shell and workflow files: a line ending in a backslash is joined with
   the next, and an array assignment whose `(` is not closed on its line
   (`x=(` ... `)`) is joined until it is. Lines whose first word is a
-  comment are skipped; a `#` later on a line is not stripped.
+  comment are skipped; a `#` later on a line is not stripped. In a
+  workflow, a step's `run:` or `- run:` key is taken off its line, so
+  that a one-line `run: CMD` is read as a line of a `run: |` block is.
 - Python files: the logical lines of the tokenizer (brackets and
   backslashes joined), comments dropped, and a statement that is only a
   string (a docstring) skipped.
@@ -128,6 +130,9 @@ WRAPPERS = [re.compile(r'(?<![^\s;&|({!])' + w) for w in (
     r'(?:sudo|env|exec|nice|command|time)$',
     r'[A-Za-z_]\w*=\S*$',
 )]
+
+# The key of a workflow step's one-line command, with its indentation.
+YAML_RUN = re.compile(r'^\s*(?:-\s+)?run:\s*')
 
 SH_ASSIGN = re.compile(r'^\s*(?:(?:local|declare|export|readonly)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)\+?=(.*)$', re.S)
 PY_ASSIGN = re.compile(r'^\s*((?:self\.)?[A-Za-z_]\w*)\s*\+?=(?!=)(.*)$', re.S)
@@ -241,6 +246,10 @@ def check_text(path, text):
     """[(line, what)] of TEXT, read as PATH's kind."""
     python = path.endswith('.py')
     lines = python_lines(text) if python else shell_lines(text)
+    if path.endswith(('.yml', '.yaml')):
+        # A step's one-line `run: CMD` or `- run: CMD`: CMD begins a
+        # command, as a line of a `run: |` block does.
+        lines = [(n, YAML_RUN.sub('', line, count=1)) for n, line in lines]
     values = variables(lines, python)
     found = []
     for n, line in lines:
