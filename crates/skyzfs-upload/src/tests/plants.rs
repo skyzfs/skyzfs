@@ -14,7 +14,8 @@ use crate::plant::{plant, Plant};
 
 use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bound};
 use super::sweep::{
-    check_a_failed_mark_write_then_the_same_publish, check_a_late_reply_keeps_the_newer_mark,
+    check_a_failed_mark_write_then_the_same_publish,
+    check_a_late_publish_after_the_next_rows_write, check_a_late_reply_keeps_the_newer_mark,
     check_a_renewal_during_a_commits_read, check_a_renewal_during_the_sweeps_read,
     check_a_reply_already_read_keeps_s_prime, check_a_write_on_the_marks_version_keeps_s_prime,
     check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
@@ -318,5 +319,19 @@ fn p_g7_unsaved_s_prime_trusted_is_caught() {
         Plant::UnsavedSPrimeTrusted,
         check_a_failed_mark_write_then_the_same_publish,
         "a start on the mark reopened at the held reply: refused by rule 4 at seq 2",
+    );
+}
+
+/// P-G8 `different-change-admitted` (M4.5g, N1), caught by the N1 test: the
+/// second publish, made on the version the first was admitted on while the
+/// first's outcome is not seen, replaces its S′; the first lands, and the
+/// second's retry on its version is refused by rule 4.
+#[test]
+fn p_g8_different_change_admitted_is_caught() {
+    caught(
+        Plant::DifferentChangeAdmitted,
+        check_a_late_publish_after_the_next_rows_write,
+        "p2 made on the version p1 was admitted on: Err(Refused(\"refs refused: rule 4 (rows) at \
+         seq 2",
     );
 }

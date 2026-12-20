@@ -86,6 +86,11 @@ pub(crate) enum Plant {
     /// mark, then the same publish (a start at its held reply refused by
     /// rule 4).
     UnsavedSPrimeTrusted,
+    /// P-G8 `different-change-admitted` (M4.5g, N1): another change of the
+    /// snapshot rows, made on the version an unresolved S′ was admitted
+    /// on, is admitted and replaces S′, as first built. Caught by the N1
+    /// test (the second publish's retry refused by rule 4).
+    DifferentChangeAdmitted,
 }
 
 #[cfg(test)]

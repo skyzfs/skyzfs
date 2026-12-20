@@ -56,8 +56,11 @@
 //! the snapshot rows (a publish, a retire) is admitted only once the mark
 //! is written with S′ = the rows it makes, and once its outcome is known
 //! (it landed, or a later read shows the rows) S is that outcome and S′
-//! is cleared, written again. A start that finds S′ accepts S or S′ and
-//! writes the bucket's as S before anything else.
+//! is cleared, written again. S′ is one slot: another change of the rows,
+//! made on the version an unresolved S′ was admitted on, is deferred (no
+//! verdict, nothing sent) until a newer version settles S′ (N1, the review
+//! of #364). A start that finds S′ accepts S or S′ and writes the bucket's
+//! as S before anything else.
 //!
 //! **Only an authenticated verdict is recorded** (the lead's ruling on
 //! #318's vet, item 1): a store error or a timeout on the refs GET or on
@@ -1378,6 +1381,41 @@ impl RefsGuard for Mark {
         if let Some(rule) = Self::rules(&file, read) {
             return Err(Refused(self.record(&mut inner, read, rule).said()));
         }
+        let rows_read = rows_digest(&read.rows);
+        let rows_after = rows_digest(after);
+        let on_the_marks =
+            (read.seq, read.digest) == (file.seq, file.body) && rows_read == file.rows;
+        // N1 (the review of #364): S′ is one slot. A write that changes
+        // the snapshot rows, made on the version the mark holds while an S′
+        // admitted there is unresolved, and whose rows are not that S′, is
+        // deferred: nothing is recorded, nothing is sent, and S′ is kept.
+        // The write S′ is of may still land (its PUT's connection dropped
+        // after the body was sent, and the server may commit it under its
+        // If-Match on this version); replacing S′ would leave its rows in
+        // neither S nor S′, and the next read of them refused by rule 4.
+        // The deferred write is made again by its caller later (a publish
+        // backs off, a retire is answered with the error and made when asked again),
+        // and is admitted once a newer version is read or one of this
+        // daemon's writes lands past this one, either of which settles S′:
+        // a conditional PUT on this version cannot land after it. The
+        // lease's renewal and a commit leave the rows as they are and are
+        // never deferred, so a renewal, due every third of the lease's
+        // term, settles S′ whether the write landed or never will. The
+        // same change made again (its rows S′) is admitted.
+        if let Some(pending) = file.inflight {
+            if on_the_marks
+                && rows_after != rows_read
+                && rows_after != pending
+                && !planted(Plant::DifferentChangeAdmitted)
+            {
+                return Err(Refused(format!(
+                    "refs write deferred: another change of the snapshot rows was admitted on \
+                     seq {} and its outcome is not seen; made again once a newer version \
+                     settles it",
+                    file.seq
+                )));
+            }
+        }
         // Rule 3, running: H, or a commit of H′.
         let head = read.rows.head();
         let mut h = file.head;
@@ -1411,10 +1449,6 @@ impl RefsGuard for Mark {
         // are rows read from versions judged, or an S′ written before its
         // PUT, but for an S′ whose write failed, whose PUT was not sent),
         // so it is not refused because a write of the file failed.
-        let rows_read = rows_digest(&read.rows);
-        let rows_after = rows_digest(after);
-        let on_the_marks =
-            (read.seq, read.digest) == (file.seq, file.body) && rows_read == file.rows;
         let inflight = if rows_after != rows_read {
             Some(rows_after)
         } else if on_the_marks && !planted(Plant::UnchangedWriteSettles) {
