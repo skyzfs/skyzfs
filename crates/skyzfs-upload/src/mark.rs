@@ -60,7 +60,11 @@
 //! made on the version an unresolved S′ was admitted on, is deferred (no
 //! verdict, nothing sent) until a newer version settles S′ (N1, the review
 //! of #364). A start that finds S′ accepts S or S′ and writes the bucket's
-//! as S before anything else.
+//! as S before anything else, but where it reads the very version S′ was
+//! admitted on (its `seq` and body), whose If-Match the write's PUT still
+//! holds: S′ is kept there, and settled by the lease's take, the first
+//! guarded write, before any uploader work ([`MarkFile::accepting`]; the
+//! review of #364, thread 4991587837). `accept-refs` does the same.
 //!
 //! **Only an authenticated verdict is recorded** (the lead's ruling on
 //! #318's vet, item 1): a store error or a timeout on the refs GET or on
@@ -269,6 +273,33 @@ impl MarkFile {
             refused: None,
             snaps: snaps_of(&view.rows),
         })
+    }
+
+    /// The mark that accepts `view` in place of `previous` (a start's
+    /// check, `accept-refs` on a serving daemon or in its own process):
+    /// [`Self::of`], no refusal, and S′ settled, unless `previous` holds
+    /// that very version (its `seq` and body digest) and an S′. A write
+    /// whose S′ was admitted on that version may still land: its PUT's
+    /// connection dropped after the body was sent, or the daemon was
+    /// killed in it, and its If-Match on that version still holds. S′ is
+    /// then kept (the review of #364, thread 4991587837), and settled when
+    /// a newer version is read or a write of the daemon lands past it,
+    /// as on a serving daemon; the lease's take, the first guarded write
+    /// after a start and before any uploader work, does either.
+    pub fn accepting(
+        identity: Identity,
+        view: &VersionView,
+        previous: Option<&MarkFile>,
+    ) -> Option<Self> {
+        let mut file = Self::of(identity, view)?;
+        if let Some(previous) = previous {
+            if (previous.seq, previous.body) == (view.seq, view.digest)
+                && !planted(Plant::StartSettlesUnchanged)
+            {
+                file.inflight = previous.inflight;
+            }
+        }
+        Some(file)
     }
 
     /// Which of volume, lineage and KCV differ from `identity`'s, in
@@ -1013,11 +1044,13 @@ impl Mark {
 
     /// A start's acceptance of `view`: S′ settled (S the bucket's rows,
     /// no S′), the mark moved to it, written, and the guard armed with H
-    /// its head. `Err` where the file cannot be written: nothing is
-    /// armed, and the check is made again.
+    /// its head. Where `view` is the very version the mark holds and S′
+    /// was admitted on, S′ is kept, written, and settled by the lease's
+    /// take ([`MarkFile::accepting`]). `Err` where the file cannot be
+    /// written: nothing is armed, and the check is made again.
     pub fn accept_start(&self, view: &VersionView) -> io::Result<()> {
         let mut inner = self.inner();
-        let Some(mut file) = MarkFile::of(self.identity, view) else {
+        let Some(mut file) = MarkFile::accepting(self.identity, view, inner.file.as_ref()) else {
             return Err(io::Error::other("the refs object names no head"));
         };
         if planted(Plant::InflightNotSettled) {
@@ -1113,7 +1146,9 @@ impl Mark {
     /// back: refused as moved), the mark is written from V, the refusal
     /// cleared, and the guard armed on V. The commits in flight H′ are
     /// kept where V's head is H (they were made on it and may still
-    /// land), and emptied where it is not (none of them can land).
+    /// land), and emptied where it is not (none of them can land); S′ is
+    /// kept where V is the very version the mark holds, and settled
+    /// otherwise ([`MarkFile::accepting`]).
     pub fn finish_accept(
         &self,
         pending: &Pending,
@@ -1147,8 +1182,6 @@ impl Mark {
                 current.seq, v.seq
             )));
         }
-        let file = MarkFile::of(self.identity, v)
-            .ok_or_else(|| AcceptRefused::Failed("the refs object names no head".into()))?;
         let mut inner = self.inner();
         let first_built = planted(Plant::AcceptOverAMovingMark);
         let mark_now = inner.file.as_ref().map(|f| (f.seq, f.body));
@@ -1158,6 +1191,11 @@ impl Mark {
                 mark_now.map_or(0, |(seq, _)| seq)
             )));
         }
+        // S′ kept where V is the very version the mark holds and S′ was
+        // admitted on: that write may still land (the audit after thread
+        // 4991587837 of the review of #364).
+        let file = MarkFile::accepting(self.identity, v, inner.file.as_ref())
+            .ok_or_else(|| AcceptRefused::Failed("the refs object names no head".into()))?;
         let head_kept = inner.file.as_ref().map(|f| f.head) == Some(file.head);
         let previous = inner.file.replace(file);
         if let Err(e) = self.write(&mut inner) {

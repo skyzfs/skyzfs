@@ -33,7 +33,8 @@ pub(crate) enum Plant {
     /// D-T14 (i).
     RefusalOnStoreError,
     /// P39 `inflight-not-settled`: a start accepts S or S′ and leaves S′
-    /// in the mark. Caught by D-T14 (d).
+    /// in the mark, also on a version past the one S′ was admitted on.
+    /// Caught by D-T14 (d), the publish landed.
     InflightNotSettled,
     /// P40 `rows-digest-has-pins`: the rows digest covers the pins and
     /// the `skyzfs/pin/` rows. Caught by D-T14 (j).
@@ -91,6 +92,13 @@ pub(crate) enum Plant {
     /// on, is admitted and replaces S′, as first built. Caught by the N1
     /// test (the second publish's retry refused by rule 4).
     DifferentChangeAdmitted,
+    /// P-G9 `start-settles-unchanged` (M4.5g, the review of #364, thread
+    /// 4991587837): a start's check, and `accept-refs`, that read the very
+    /// version an unresolved S′ was admitted on settle S′ all the same, as
+    /// first built ([`crate::mark::MarkFile::accepting`]). Caught by the
+    /// test of a restart on a dropped publish (the lease's take refused by
+    /// rule 4 once the publish lands between its read and its PUT).
+    StartSettlesUnchanged,
 }
 
 #[cfg(test)]

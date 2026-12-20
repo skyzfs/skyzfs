@@ -17,7 +17,8 @@ use super::sweep::{
     check_a_failed_mark_write_then_the_same_publish,
     check_a_late_publish_after_the_next_rows_write, check_a_late_reply_keeps_the_newer_mark,
     check_a_renewal_during_a_commits_read, check_a_renewal_during_the_sweeps_read,
-    check_a_reply_already_read_keeps_s_prime, check_a_write_on_the_marks_version_keeps_s_prime,
+    check_a_reply_already_read_keeps_s_prime, check_a_restart_on_a_dropped_publish,
+    check_a_write_on_the_marks_version_keeps_s_prime, check_accept_refs_on_a_dropped_publish,
     check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
     check_the_mark_is_written_before_the_first_delete,
 };
@@ -133,12 +134,15 @@ fn p38_refusal_on_store_error_is_caught_by_d_t14_i() {
     );
 }
 
-/// P39 `inflight-not-settled`, caught by D-T14 (d).
+/// P39 `inflight-not-settled`, caught by D-T14 (d), the publish landed:
+/// the start reads a version past the one S′ was admitted on. Where it did
+/// not land, the start reads that version, and S′ is rightly kept there
+/// (P-G9).
 #[test]
 fn p39_inflight_not_settled_is_caught_by_d_t14_d() {
     caught(
         Plant::InflightNotSettled,
-        || check_a_kill_between_s_prime_and_the_publish(false),
+        || check_a_kill_between_s_prime_and_the_publish(true),
         "not settled at the start: inflight Some(",
     );
 }
@@ -333,5 +337,31 @@ fn p_g8_different_change_admitted_is_caught() {
         check_a_late_publish_after_the_next_rows_write,
         "p2 made on the version p1 was admitted on: Err(Refused(\"refs refused: rule 4 (rows) at \
          seq 2",
+    );
+}
+
+/// P-G9 `start-settles-unchanged` (M4.5g, the review of #364, thread
+/// 4991587837), caught by the test of a restart on a dropped publish: the
+/// start reads the version the publish was admitted on and clears its S′;
+/// the publish lands between the lease's read and its PUT, and the take's
+/// retry on the publish's version is refused by rule 4.
+#[test]
+fn p_g9_start_settles_unchanged_is_caught() {
+    caught(
+        Plant::StartSettlesUnchanged,
+        || check_a_restart_on_a_dropped_publish(true),
+        "the lease's take: None(\"refs version refused by this node's mark: refs refused: rule 4 \
+         (rows) at seq 2",
+    );
+}
+
+/// P-G9 at a serving daemon's `accept-refs` of the version a dropped
+/// publish was admitted on: S′ cleared by the answer.
+#[test]
+fn p_g9_start_settles_unchanged_is_caught_at_accept_refs() {
+    caught(
+        Plant::StartSettlesUnchanged,
+        check_accept_refs_on_a_dropped_publish,
+        "S′ in memory is not a1's after the accept of seq 1",
     );
 }
