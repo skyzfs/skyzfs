@@ -1388,6 +1388,130 @@ pub(crate) fn check_a_write_on_the_marks_version_keeps_s_prime() -> Result<(), S
     })
 }
 
+/// A mark kept in memory whose next write fails once it is armed to
+/// ([`MemoryFiles`] beneath): a disk that refuses one write of
+/// `refs.mark`.
+#[derive(Clone, Default)]
+struct FailOnce {
+    files: MemoryFiles,
+    fail: Arc<Mutex<bool>>,
+}
+
+impl FailOnce {
+    fn fail_next(&self) {
+        *self.fail.lock().expect("the fault") = true;
+    }
+}
+
+impl crate::mark::MarkFiles for FailOnce {
+    fn read(&self) -> std::io::Result<Option<Vec<u8>>> {
+        crate::mark::MarkFiles::read(&self.files)
+    }
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if std::mem::take(&mut *self.fail.lock().expect("the fault")) {
+            return Err(std::io::Error::other("the disk said no"));
+        }
+        crate::mark::MarkFiles::write(&self.files, bytes)
+    }
+    fn remove(&self) -> std::io::Result<()> {
+        crate::mark::MarkFiles::remove(&self.files)
+    }
+}
+
+/// B1's S′ not saved (the review of #364, thread 4991206028): node A's
+/// publish of `snap/w` is admitted, and the write of its S′ to `refs.mark`
+/// fails, so the publish is refused and sends no PUT. The same publish is
+/// made again, with the same S′; the mark must write S′ before the PUT,
+/// although its memory already holds it. A start that reopens `refs.mark`
+/// while the PUT's reply is held judges the bucket's version, whose rows
+/// are S′, and passes it.
+pub(crate) fn check_a_failed_mark_write_then_the_same_publish() -> Result<(), String> {
+    run(async {
+        let v = Vol::new(54).await?;
+        let vol = v.vol;
+        let what = "a failed write of refs.mark, then the same publish";
+        let files = FailOnce::default();
+        let mark = Mark::new(
+            v.mark.identity(),
+            v.mark.file(),
+            Box::new(files.clone()),
+            LAZY,
+        )
+        .map_err(|e| e.to_string())?;
+        let view = v
+            .writer()
+            .version_view(vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        mark.accept_start(&view).map_err(|e| e.to_string())?;
+        let guarded = v
+            .writer()
+            .with_guard(Arc::clone(&mark) as Arc<dyn RefsGuard>);
+        let snap = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 54));
+        let ops = v.publish_ops("w", snap).await?;
+        files.fail_next();
+        match guarded.transact(vol, ops.clone()).await {
+            Err(e) if e.to_string().contains("could not be written") => {}
+            other => return Err(format!("{what}: the first publish: {other:?}")),
+        }
+        let unchanged = v
+            .writer()
+            .version_view(vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        if (unchanged.seq, unchanged.digest) != (view.seq, view.digest) {
+            return Err(format!(
+                "{what}: the refused publish sent its PUT (the bucket at seq {})",
+                unchanged.seq
+            ));
+        }
+        // The same publish again; at its held reply, a start reopens the
+        // mark on disk and judges the bucket's version.
+        let (disk, store, identity, key) = (
+            files.files.clone(),
+            v.store.inner.clone(),
+            v.mark.identity(),
+            Arc::clone(&v.key),
+        );
+        let judged: During = Box::pin(async move {
+            let now = ObjectRefStore::sealed(store, key)
+                .version_view(vol)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("no refs object")?;
+            let reopened = Mark::new(
+                identity,
+                disk.mark(),
+                Box::new(MemoryFiles::default()),
+                LAZY,
+            )
+            .map_err(|e| e.to_string())?;
+            match reopened.judge_start(&now) {
+                crate::mark::Judged::Walk { .. } => Ok(()),
+                other => Err(format!(
+                    "a start on the mark reopened at the held reply: {other:?}, not passed"
+                )),
+            }
+        });
+        v.store.write_during(refs_key(vol), Read::Reply, judged);
+        let out = guarded
+            .transact(vol, ops)
+            .await
+            .map_err(|e| format!("{what}: the publish made again: {e}"))?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("{what}: the publish made again: {out:?}"));
+        }
+        v.store
+            .landed_during(&format!("{what}: the publish's held reply"))?;
+        if mark.refused().is_some() || files.files.mark().and_then(|f| f.refused).is_some() {
+            return Err(format!("{what}: a refusal recorded"));
+        }
+        Ok(())
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -1512,6 +1636,12 @@ fn a_reply_already_read_keeps_s_prime() {
 fn a_write_on_the_marks_version_keeps_s_prime() {
     check_a_write_on_the_marks_version_keeps_s_prime()
         .expect("B1's S′, a write made on the version the mark holds");
+}
+
+#[test]
+fn a_failed_mark_write_then_the_same_publish() {
+    check_a_failed_mark_write_then_the_same_publish()
+        .expect("B1's S′ not saved, the same publish made again");
 }
 
 #[test]
