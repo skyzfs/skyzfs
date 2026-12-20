@@ -1384,10 +1384,25 @@ impl RefsGuard for Mark {
             }
         }
         // S′: a write that changes the snapshot rows is admitted once the
-        // file holds S′ = the rows it makes; the rows read settle S.
+        // file holds S′ = the rows it makes; the rows read settle S. A
+        // write that leaves the rows as they are, made on the version the
+        // mark holds (its seq and body), keeps an S′ the mark has (B1, the
+        // review of #364): another write of this daemon was admitted on
+        // that version, and its outcome is not seen. It may have landed,
+        // and this write then loses the etag race and reads its version
+        // again; it may lose to this write, whose landing settles S. A
+        // newer version read settles S as its rows say, as before.
         let rows_read = rows_digest(&read.rows);
         let rows_after = rows_digest(after);
-        let inflight = (rows_after != rows_read).then_some(rows_after);
+        let on_the_marks =
+            (read.seq, read.digest) == (file.seq, file.body) && rows_read == file.rows;
+        let inflight = if rows_after != rows_read {
+            Some(rows_after)
+        } else if on_the_marks && !planted(Plant::UnchangedWriteSettles) {
+            file.inflight
+        } else {
+            None
+        };
         let rows_changed = file.rows != rows_read || file.inflight != inflight;
         let next = MarkFile {
             seq: file.seq.max(read.seq),

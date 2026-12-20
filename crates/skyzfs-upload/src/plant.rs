@@ -73,6 +73,12 @@ pub(crate) enum Plant {
     /// settles S′, as first built. Caught by the test of a reply that
     /// comes after a publish read its version (the publish's S′ cleared).
     ObservedReplyTaken,
+    /// P-G6 `unchanged-write-settles` (M4.5g, B1): a write that leaves
+    /// the snapshot rows as they are, made on the version the mark holds,
+    /// clears the S′ of another write whose outcome is not seen, as first
+    /// built. Caught by the test of a renewal made on the version a
+    /// publish read (its retry refused by rule 4).
+    UnchangedWriteSettles,
 }
 
 #[cfg(test)]

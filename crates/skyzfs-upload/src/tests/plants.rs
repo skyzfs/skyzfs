@@ -16,6 +16,7 @@ use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bo
 use super::sweep::{
     check_a_late_reply_keeps_the_newer_mark, check_a_renewal_during_a_commits_read,
     check_a_renewal_during_the_sweeps_read, check_a_reply_already_read_keeps_s_prime,
+    check_a_write_on_the_marks_version_keeps_s_prime,
     check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
     check_the_mark_is_written_before_the_first_delete,
 };
@@ -289,5 +290,19 @@ fn p_g5_observed_reply_taken_is_caught() {
         check_a_reply_already_read_keeps_s_prime,
         "a renewal whose reply comes after a publish read its version: the mark in memory at \
          seq",
+    );
+}
+
+/// P-G6 `unchanged-write-settles` (M4.5g, B1), caught by the test of a
+/// renewal made on the version a publish read: the renewal's admission
+/// clears the publish's S′, and its retry on the publish's version is
+/// refused by rule 4.
+#[test]
+fn p_g6_unchanged_write_settles_is_caught() {
+    caught(
+        Plant::UnchangedWriteSettles,
+        check_a_write_on_the_marks_version_keeps_s_prime,
+        "a renewal made on the version a publish read: node A's renewal: refs version refused \
+         by this node's mark: refs refused: rule 4 (rows)",
     );
 }
