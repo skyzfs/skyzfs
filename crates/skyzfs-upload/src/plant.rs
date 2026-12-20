@@ -68,6 +68,11 @@ pub(crate) enum Plant {
     /// than the mark replaces it, as first built. Caught by B1's late
     /// reply test (the mark in memory and on disk taken back).
     LateReplyTaken,
+    /// P-G5 `observed-reply-taken` (M4.5g, B1): a write's completion at
+    /// the mark's `seq` and body, a version the mark already observed,
+    /// settles S′, as first built. Caught by the test of a reply that
+    /// comes after a publish read its version (the publish's S′ cleared).
+    ObservedReplyTaken,
 }
 
 #[cfg(test)]

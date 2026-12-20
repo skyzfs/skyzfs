@@ -15,8 +15,9 @@ use crate::plant::{plant, Plant};
 use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bound};
 use super::sweep::{
     check_a_late_reply_keeps_the_newer_mark, check_a_renewal_during_a_commits_read,
-    check_a_renewal_during_the_sweeps_read, check_no_verdict_at_the_sweep_records_nothing,
-    check_pins_are_not_the_rows_at_the_sweep, check_the_mark_is_written_before_the_first_delete,
+    check_a_renewal_during_the_sweeps_read, check_a_reply_already_read_keeps_s_prime,
+    check_no_verdict_at_the_sweep_records_nothing, check_pins_are_not_the_rows_at_the_sweep,
+    check_the_mark_is_written_before_the_first_delete,
 };
 
 /// Run `check` with `which` planted: it must fail, and with the failure
@@ -275,5 +276,18 @@ fn p_g4_late_reply_taken_is_caught() {
         Plant::LateReplyTaken,
         check_a_late_reply_keeps_the_newer_mark,
         "a renewal whose reply is late: the mark in memory at seq",
+    );
+}
+
+/// P-G5 `observed-reply-taken` (M4.5g, B1), caught by the test of a reply
+/// that comes after a publish read its version: node A's renewal's reply
+/// clears the publish's S′.
+#[test]
+fn p_g5_observed_reply_taken_is_caught() {
+    caught(
+        Plant::ObservedReplyTaken,
+        check_a_reply_already_read_keeps_s_prime,
+        "a renewal whose reply comes after a publish read its version: the mark in memory at \
+         seq",
     );
 }

@@ -954,12 +954,13 @@ impl Mark {
     }
 
     /// Whether `view`, read from a read begun with the mark at `since`,
-    /// is below the mark only because a write of this daemon (a lease's
-    /// renewal, a commit) landed during the read and moved it: its `seq`
-    /// at or above `since` and below the mark's. That is no verdict, and
-    /// nothing is recorded: the mark judged no version below `since`, and
-    /// the daemon itself made every version from there to the mark. A
-    /// version below `since` is a replay, refused by rule 1.
+    /// is a version the mark moved past during the read: its `seq` at or
+    /// above `since` and below the mark's. The mark moves during a read
+    /// when a write of this daemon (a lease's renewal, a commit) lands, or
+    /// when another read of this daemon is judged, which may be of another
+    /// writer's version (node B's pin). That is no verdict, and nothing is
+    /// recorded: the mark judged no version below `since`. A version below
+    /// `since` is a replay, refused by rule 1.
     fn moved_during(file: &MarkFile, view: &VersionView, since: u64) -> bool {
         view.seq < file.seq && view.seq >= since && !planted(Plant::MovedMarkRefused)
     }
@@ -1427,13 +1428,25 @@ impl RefsGuard for Mark {
     /// check, or another write of this daemon), and that version was made
     /// on this one, so taking the mark back to it would only reopen what
     /// the mark has closed. Its head is H's or behind it, and H′ was
-    /// settled when the newer version was.
+    /// settled when the newer version was. A completion the mark has
+    /// already observed (its `seq` and body digest the mark's) changes
+    /// nothing either: the mark moved to it when a read judged it (a
+    /// sweep's check, or the read of a later write of this daemon, whose
+    /// S′ the mark may now hold), so it has nothing to settle, and settling
+    /// would clear the later write's S′ before that write's outcome is
+    /// known.
     fn landed(&self, _: VolumeId, written: &VersionView) {
         let mut inner = self.inner();
         let Some(file) = inner.file.clone() else {
             return;
         };
         if written.seq < file.seq && !planted(Plant::LateReplyTaken) {
+            return;
+        }
+        if written.seq == file.seq
+            && written.digest == file.body
+            && !planted(Plant::ObservedReplyTaken)
+        {
             return;
         }
         let head = written.rows.head().unwrap_or(file.head);
