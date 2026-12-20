@@ -1489,16 +1489,40 @@ pub(crate) fn check_a_failed_mark_write_then_the_same_publish() -> Result<(), St
     })
 }
 
-/// A store whose conditional PUTs time out at the client and are kept, to
-/// land later ([`Rig`] beneath): a PUT whose outcome is not seen.
+/// A store whose next conditional PUT has its connection closed after the
+/// whole body was sent, on every attempt of the client ([`Rig`] beneath;
+/// the review of #364, thread 4991428966): the client is told a dispatch
+/// failure, as `S3Store::put_if` tells one, and the outcome is not seen.
+/// The body is kept with its condition, the If-Match on the version the
+/// write read, which the client's attempts all sent: the server may commit
+/// it later under that condition ([`land`]), or never.
 #[derive(Clone)]
-struct Late {
+struct Dropped {
     rig: Rig,
-    kept: Arc<Mutex<Option<Bytes>>>,
+    kept: Arc<Mutex<Option<(Bytes, Precondition)>>>,
+}
+
+impl Dropped {
+    fn new(rig: &Rig) -> Self {
+        Self {
+            rig: rig.clone(),
+            kept: Arc::default(),
+        }
+    }
+
+    /// The PUT whose connection dropped, taken out: its body and its
+    /// condition.
+    fn take(&self) -> Result<(Bytes, Precondition), String> {
+        self.kept
+            .lock()
+            .map_err(|_| "the PUT kept")?
+            .take()
+            .ok_or_else(|| "no PUT kept".to_string())
+    }
 }
 
 #[async_trait::async_trait]
-impl ObjectStore for Late {
+impl ObjectStore for Dropped {
     async fn put(&self, key: &str, data: Bytes) -> Result<(), StoreError> {
         self.rig.put(key, data).await
     }
@@ -1526,22 +1550,82 @@ impl ObjectStore for Late {
     async fn get_versioned(&self, key: &str) -> Result<(Bytes, String), StoreError> {
         self.rig.get_versioned(key).await
     }
-    async fn put_if(&self, _: &str, data: Bytes, _: Precondition) -> Result<String, StoreError> {
-        *self.kept.lock().expect("the PUT kept") = Some(data);
-        Err(StoreError::Backend("timed out".into()))
+    async fn put_if(&self, _: &str, data: Bytes, pre: Precondition) -> Result<String, StoreError> {
+        *self.kept.lock().expect("the PUT kept") = Some((data, pre));
+        Err(StoreError::Backend(
+            "put_if: dispatch failure: the connection closed after the body was sent".into(),
+        ))
     }
 }
 
-/// N1 of the review of #364 (deferred by the lead's ruling): S′ is one
-/// slot. Node A's publish p1 is admitted on seq N with S′ its rows, and its
-/// conditional PUT times out at the client, its outcome not seen. Publish
-/// p2 (a retire would do the same) reads N and is admitted on N, which
-/// replaces S′ with p2's rows. p1's PUT then lands (its condition on N
-/// still holds) before p2's; p2 loses the etag race, and its retry reads
-/// N+1, whose rows are p1's, in neither S nor S′: refused by rule 4, a
-/// sticky refusal of the daemon's own write. Expected to fail until N1 is
-/// fixed (see `a_late_publish_after_the_next_rows_write`).
-fn check_a_late_publish_after_the_next_rows_write() -> Result<(), String> {
+/// A PUT whose connection dropped ([`Dropped`]), committed by the server
+/// now under the condition it was sent with: it lands where the object is
+/// still the version it was made on, and is refused by its condition
+/// otherwise.
+async fn land(
+    store: &MemoryStore,
+    vol: VolumeId,
+    put: (Bytes, Precondition),
+) -> Result<(), StoreError> {
+    let (bytes, pre) = put;
+    store.put_if(&refs_key(vol), bytes, pre).await.map(|_| ())
+}
+
+/// The bucket's version now, read by a writer with the key.
+async fn bucket(v: &Vol) -> Result<skynbd_refs::VersionView, String> {
+    v.writer()
+        .version_view(v.vol)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no refs object".to_string())
+}
+
+/// `out` is a write deferred by the mark (N1): refused with nothing
+/// recorded and nothing sent, as a write that is made again later.
+fn deferred(out: Result<TxnOutcome, skynbd_refs::RefError>, what: &str) -> Result<(), String> {
+    match out {
+        Err(skynbd_refs::RefError::Refused(why)) if why.contains("deferred") => Ok(()),
+        other => Err(format!("{what}: {other:?}, not deferred")),
+    }
+}
+
+/// A start on `refs.mark` as it is on disk passes the bucket's version,
+/// and nothing is recorded in memory or on disk.
+async fn reopened_passes(v: &Vol, what: &str) -> Result<(), String> {
+    let now = bucket(v).await?;
+    let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+    let reopened = Mark::new(
+        v.mark.identity(),
+        Some(on_disk),
+        Box::new(MemoryFiles::default()),
+        LAZY,
+    )
+    .map_err(|e| e.to_string())?;
+    match reopened.judge_start(&now) {
+        crate::mark::Judged::Walk { .. } => {}
+        other => {
+            return Err(format!(
+                "{what}: a start on the mark reopened at seq {}: {other:?}, not passed",
+                now.seq
+            ))
+        }
+    }
+    v.nothing_recorded(what)
+}
+
+/// N1 of the review of #364: node A's publish p1 is admitted on seq N with
+/// S′ its rows, and its conditional PUT's connection drops after the body
+/// was sent ([`Dropped`]), its outcome not seen. Publish p2 (a retire would
+/// do the same), another change of the rows, reads N, and p1's PUT lands
+/// inside that read under its If-Match on N, before p2's PUT. Made on the
+/// version p1 was admitted on while p1's S′ is unresolved, p2 is deferred:
+/// nothing is sent and nothing recorded, and S′ is not replaced. p2 made
+/// again reads N+1, p1's rows, which are S′: S settles to them, p2 lands,
+/// nothing is recorded, and a start on the mark reopened passes the
+/// bucket's version. First built, S′ was one slot that p2 replaced, and
+/// p2's retry on N+1 was refused by rule 4, a sticky refusal of the
+/// daemon's own write.
+pub(crate) fn check_a_late_publish_after_the_next_rows_write() -> Result<(), String> {
     run(async {
         let v = Vol::new(55).await?;
         let vol = v.vol;
@@ -1552,33 +1636,183 @@ fn check_a_late_publish_after_the_next_rows_write() -> Result<(), String> {
         let ops2 = v
             .publish_ops("p2", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 552)))
             .await?;
-        let late = Late {
-            rig: v.store.clone(),
-            kept: Arc::default(),
-        };
-        let p1 = ObjectRefStore::sealed(late.clone(), Arc::clone(&v.key))
+        let dropped = Dropped::new(&v.store);
+        let p1 = ObjectRefStore::sealed(dropped.clone(), Arc::clone(&v.key))
             .with_guard(Arc::clone(&v.mark) as Arc<dyn RefsGuard>);
         match p1.transact(vol, ops1).await {
-            Err(e) if e.to_string().contains("timed out") => {}
-            other => return Err(format!("{what}: p1 did not time out: {other:?}")),
+            Err(e) if e.to_string().contains("dispatch failure") => {}
+            other => return Err(format!("{what}: p1's connection did not drop: {other:?}")),
         }
-        let bytes = late
-            .kept
-            .lock()
-            .map_err(|_| "the PUT kept")?
-            .take()
-            .ok_or("no PUT kept")?;
+        let put = dropped.take()?;
         // p2 reads N; p1's PUT lands inside that read, before p2's PUT.
         let store = v.store.inner.clone();
-        let key = refs_key(vol);
-        let landing: During =
-            Box::pin(async move { store.put(&key, bytes).await.map_err(|e| e.to_string()) });
+        let landing: During = Box::pin(async move {
+            land(&store, vol, put)
+                .await
+                .map_err(|e| format!("p1's PUT under its If-Match: {e}"))
+        });
         v.store
             .write_during(refs_key(vol), Read::Versioned, landing);
-        let p2 = v.guarded().transact(vol, ops2).await;
+        let first = v.guarded().transact(vol, ops2.clone()).await;
         v.store.landed_during("p1's late PUT")?;
-        p2.map_err(|e| format!("{what}: p2 after p1's late PUT: {e}"))?;
-        v.nothing_recorded(what)
+        deferred(
+            first,
+            &format!("{what}: p2 made on the version p1 was admitted on"),
+        )?;
+        v.nothing_recorded(what)?;
+        let out = v
+            .guarded()
+            .transact(vol, ops2)
+            .await
+            .map_err(|e| format!("{what}: p2 made again: {e}"))?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("{what}: p2 made again: {out:?}"));
+        }
+        let now = bucket(&v).await?;
+        for t in ["snap/p1", "snap/p2"] {
+            if !now.rows.refs.contains_key(t) {
+                return Err(format!("{what}: the bucket's version has no {t}"));
+            }
+        }
+        reopened_passes(&v, what).await
+    })
+}
+
+/// N1 through the lease's renewal (the review of #364, thread 4991428966):
+/// node A's publish d1 is admitted on seq N, S′ its rows written to
+/// `refs.mark`, and its PUT's connection drops after the body was sent.
+/// Publish d2, another change of the rows, reads N: deferred, it sends
+/// nothing, records nothing and leaves S′ d1's, in memory and on disk. The
+/// lease's renewal, which leaves the rows as they are, is not deferred and
+/// moves the version past N. Where `landed`, d1's PUT is committed by the
+/// server inside the renewal's read under its If-Match on N: the renewal
+/// loses the etag race, is made again on N+1, whose rows are S′, and lands
+/// at N+2. Otherwise the renewal lands at N+1, and d1's PUT committed
+/// after it is refused by its If-Match: it never lands. Either way S′ is
+/// settled to the bucket's rows, d2 made again lands, nothing is recorded,
+/// and a start on the mark reopened passes the bucket's version.
+pub(crate) fn check_a_dropped_publish_then_another(landed: bool) -> Result<(), String> {
+    run(async move {
+        let v = Vol::new(if landed { 56 } else { 57 }).await?;
+        let vol = v.vol;
+        let what = if landed {
+            "a publish whose connection dropped, landed late"
+        } else {
+            "a publish whose connection dropped, never landed"
+        };
+        let ops1 = v
+            .publish_ops("d1", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 561)))
+            .await?;
+        let ops2 = v
+            .publish_ops("d2", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 562)))
+            .await?;
+        let before = bucket(&v).await?;
+        let dropped = Dropped::new(&v.store);
+        let d1 = ObjectRefStore::sealed(dropped.clone(), Arc::clone(&v.key))
+            .with_guard(Arc::clone(&v.mark) as Arc<dyn RefsGuard>);
+        match d1.transact(vol, ops1).await {
+            Err(e) if e.to_string().contains("dispatch failure") => {}
+            other => return Err(format!("{what}: d1's connection did not drop: {other:?}")),
+        }
+        let put = dropped.take()?;
+        let pending = v.mark.file().and_then(|f| f.inflight);
+        if pending.is_none() || v.files.mark().and_then(|f| f.inflight) != pending {
+            return Err(format!(
+                "{what}: d1's S′ not in the mark, in memory and on disk"
+            ));
+        }
+        // d2 on N, d1's outcome not seen.
+        deferred(
+            v.guarded().transact(vol, ops2.clone()).await,
+            &format!("{what}: d2 made on the version d1 was admitted on"),
+        )?;
+        let now = bucket(&v).await?;
+        if (now.seq, now.digest) != (before.seq, before.digest) {
+            return Err(format!(
+                "{what}: the deferred d2 sent its PUT (the bucket at seq {})",
+                now.seq
+            ));
+        }
+        for (on, inflight) in [
+            ("in memory", v.mark.file().and_then(|f| f.inflight)),
+            ("on disk", v.files.mark().and_then(|f| f.inflight)),
+        ] {
+            if inflight != pending {
+                return Err(format!("{what}: S′ {on} is not d1's after d2 was deferred"));
+            }
+        }
+        v.nothing_recorded(what)?;
+        // The lease's renewal moves the version past N.
+        let renewal = format!("{what}: the lease's renewal");
+        if landed {
+            let store = v.store.inner.clone();
+            let landing: During = Box::pin(async move {
+                land(&store, vol, put)
+                    .await
+                    .map_err(|e| format!("d1's PUT under its If-Match: {e}"))
+            });
+            v.store
+                .write_during(refs_key(vol), Read::Versioned, landing);
+            v.renew(&v.guarded(), "test/renewed", 1)
+                .await
+                .map_err(|e| format!("{renewal}: {e}"))?;
+            v.store
+                .landed_during("d1's late PUT inside the renewal's read")?;
+        } else {
+            v.renew(&v.guarded(), "test/renewed", 1)
+                .await
+                .map_err(|e| format!("{renewal}: {e}"))?;
+            match land(&v.store.inner, vol, put).await {
+                Err(StoreError::PreconditionFailed(_)) => {}
+                other => {
+                    return Err(format!(
+                        "{what}: d1's PUT after the renewal: {other:?}, not refused by its If-Match"
+                    ))
+                }
+            }
+        }
+        let now = bucket(&v).await?;
+        let seq = before.seq + if landed { 2 } else { 1 };
+        if now.seq != seq
+            || now.rows.refs.contains_key("snap/d1") != landed
+            || !now.rows.meta.contains_key("test/renewed")
+        {
+            return Err(format!(
+                "{what}: the bucket at seq {} with snap/d1 {} after the renewal, not at seq \
+                 {seq} with it {landed}",
+                now.seq,
+                now.rows.refs.contains_key("snap/d1")
+            ));
+        }
+        let settled = v.mark.file().ok_or("no mark in memory")?;
+        if settled.inflight.is_some() || settled.rows != rows_digest(&now.rows) {
+            return Err(format!(
+                "{what}: S′ not settled by the renewal (S′ {}, S the bucket's {})",
+                if settled.inflight.is_some() {
+                    "kept"
+                } else {
+                    "none"
+                },
+                settled.rows == rows_digest(&now.rows)
+            ));
+        }
+        v.nothing_recorded(what)?;
+        let out = v
+            .guarded()
+            .transact(vol, ops2)
+            .await
+            .map_err(|e| format!("{what}: d2 made again: {e}"))?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("{what}: d2 made again: {out:?}"));
+        }
+        let now = bucket(&v).await?;
+        if !now.rows.refs.contains_key("snap/d2") || now.rows.refs.contains_key("snap/d1") != landed
+        {
+            return Err(format!(
+                "{what}: the bucket's version after d2 is not as made"
+            ));
+        }
+        reopened_passes(&v, what).await
     })
 }
 
@@ -1714,19 +1948,21 @@ fn a_failed_mark_write_then_the_same_publish() {
         .expect("B1's S′ not saved, the same publish made again");
 }
 
-/// N1, expected to fail: deferred by the lead's ruling. It needs a refs
-/// PUT that the client gave up on and that lands after the next write of
-/// the rows was admitted, and no store request in `skyzfs-upload` or
-/// `skynbd-store` has a client timeout or is cancelled once sent, so the
-/// uploader cannot reach it today (its steps are never dropped,
-/// `Uploader::keeping`). When store timeouts are added, N1 is fixed with
-/// the serialising of guarded transactions (a bounded set of S′ in flight,
-/// as H′ is, or one such write per mark at a time), and this test is no
-/// longer ignored. The M4 notes, "M4.5g: as built", record it.
 #[test]
-#[ignore = "N1 (expected to fail): needs a store request that times out and lands late"]
 fn a_late_publish_after_the_next_rows_write() {
     check_a_late_publish_after_the_next_rows_write().expect("N1, a late publish");
+}
+
+#[test]
+fn a_dropped_publish_that_lands_late_then_another() {
+    check_a_dropped_publish_then_another(true)
+        .expect("N1 through the renewal, the dropped PUT landed late");
+}
+
+#[test]
+fn a_dropped_publish_that_never_lands_then_another() {
+    check_a_dropped_publish_then_another(false)
+        .expect("N1 through the renewal, the dropped PUT never landed");
 }
 
 #[test]
