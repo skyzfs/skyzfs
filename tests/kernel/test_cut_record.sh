@@ -147,6 +147,9 @@ started() { # pre-serve-body
         printf 'import os, sys\nopen(sys.argv[1] + "/seen", "w").write("paused" if os.path.exists(os.environ["CUT_WATCH_PAUSE"]) else "not paused")\n' \
             > "$HERE/cut_watch.py"
         UPLOAD=1; HOLD=0; VDEV_MB=1; DEV=d; SKYZFSD=true; NODEB=true; S3_ENDPOINT=e; S3_BUCKET=b
+        # As cut-record.sh sources it: `true help` offers no choice.
+        # shellcheck source=tests/lib/skz-plain.sh
+        . "$KDIR/../lib/skz-plain.sh"
         log() { :; }
         nodeb() { :; }
         serve_start() { :; }

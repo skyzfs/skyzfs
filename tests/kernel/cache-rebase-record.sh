@@ -134,6 +134,12 @@
 # linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
 
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
+
 # --- The course's figures. ---
 # How long the directory must stay the same before a refusal: past
 # zfs_txg_timeout (5 s), so that a pool imported does not sync between
@@ -269,8 +275,9 @@ rb_skz() { "$SKYZFSD" rebase --dir "$VOL" --run-dir "$RUN" --discard-local "$@";
 rb_agent() {
     local ag=$1
     shift
+    skz_plain_agent "$AGENT" "$@"
     "$AGENT" rebase --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$WORK/crebase-ag$ag" \
-        --discard-local --skyzfsd "$SKYZFSD" "$@"
+        --discard-local --skyzfsd "$SKYZFSD" "$@" "${SKZ_PLAIN_AGENT[@]}"
 }
 # LABEL COMMAND ARGS...: node B's COMMAND into DIR/r/LABEL, its status in
 # LABEL.rc; any status but 0, 3, 4 and 6 is the rig's error.
@@ -481,8 +488,9 @@ rb_begin() {
     VOL=$RB_EXT4/vol
     rm -rf "${VOL:?}" "$VOL.ready" "${WORK:?}/crebase-ag1" "$WORK/crebase-ag2"
     mkdir -p "$WORK/crebase-ag1" "$WORK/crebase-ag2"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" \
         > "$CDIR/create-cache.log" 2>&1 \
         || rig_error "skyzfsd create of the cache volume failed: $(tail -n 2 "$CDIR/create-cache.log")"
     # A lease long enough for MinIO's stops.

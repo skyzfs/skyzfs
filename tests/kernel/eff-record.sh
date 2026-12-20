@@ -55,6 +55,10 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=tests/lib/lim.sh
 . "$HERE/../lib/lim.sh"
+# skz_plain_create: the choice of encryption (--no-encryption) of a
+# create with --endpoint, where the build offers it (M4.5f10).
+# shellcheck source=tests/lib/skz-plain.sh
+. "$HERE/../lib/skz-plain.sh"
 
 K=${EFF_K:-20}
 RATE=${EFF_RATE_MIB:-6}
@@ -227,7 +231,7 @@ store_check() {
 swap_seq() {
     local s h
     while read -r s; do
-        h=$("$NODEB" decode-refs --file "$OUT/refs-bodies/$s.bin" 2> /dev/null | awk -F'\t' '$1 == "ref" && $2 == "head" {print $3}')
+        h=$("$NODEB" decode-refs --file "$OUT/refs-bodies/$s.bin" --plain 2> /dev/null | awk -F'\t' '$1 == "ref" && $2 == "head" {print $3}')
         if [ "$h" = "$1" ]; then echo "$s"; return 0; fi
     done < <(awk -F'\t' -v k="$REFS_KEY" '$4 == "PUT" && $5 == k && $10 == "ok" {print $1}' "$OUT/put-log.tsv")
     return 1
@@ -277,7 +281,7 @@ rig_error() {
 }
 info() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "$INFO"; }
 z() { local s=$1; shift; lim "$s" "$@" || rig_error "$* failed (status $?)"; }
-nodeb() { "$NODEB" "$1" --endpoint "$S3" --bucket "$BUCKET" --volume "$VOLNAME" "${@:2}"; }
+nodeb() { "$NODEB" "$1" --plain --endpoint "$S3" --bucket "$BUCKET" --volume "$VOLNAME" "${@:2}"; }
 # PID SECS: wait for a child of this shell to end, at most SECS seconds
 # -> its status, or 124 when it has not ended (lim cannot wait for a
 # child of this shell: its command runs in a subshell).
@@ -363,8 +367,9 @@ PROXY_PID=$!
 for _ in $(seq 1 50); do grep -q '^listening ' "$OUT/proxy.out" && break; sleep 0.2; done
 grep -q '^listening ' "$OUT/proxy.out" || rig_error "the proxy did not listen: $(tail -n 2 "$OUT/proxy.err")"
 mkdir -p "$RUN"
+skz_plain_create "$SKYZFSD"
 timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VOL_GIB << 30)) --run-dir "$RUN" \
-    --endpoint "http://127.0.0.1:$PORT" --bucket "$BUCKET" --volume "$VOLNAME" > "$OUT/create.log" 2>&1 \
+    --endpoint "http://127.0.0.1:$PORT" --bucket "$BUCKET" --volume "$VOLNAME" "${SKZ_PLAIN_CREATE[@]}" > "$OUT/create.log" 2>&1 \
     || rig_error "skyzfsd create failed: $(tail -n 2 "$OUT/create.log")"
 
 # K: serve the volume, the K-th instance; DEV is its device.
@@ -707,7 +712,7 @@ for f in "$OUT"/refs-bodies/*.bin; do
     [ -e "$f" ] || continue
     s=$(basename "$f" .bin)
     rc=0
-    "$NODEB" decode-refs --file "$f" > "$OUT/refs-decoded/$s.tsv" 2> /dev/null || rc=$?
+    "$NODEB" decode-refs --file "$f" --plain > "$OUT/refs-decoded/$s.tsv" 2> /dev/null || rc=$?
     echo "$rc" > "$OUT/refs-decoded/$s.rc"
 done
 cp "$OUT/log.tsv" "$OUT/commits.tsv"

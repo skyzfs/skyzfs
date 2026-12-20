@@ -76,6 +76,13 @@ jobs:
       # the check it tests. Their tools are made up; nothing is set up.
       - run: sudo bash tests/lib/test_skz_store.sh
       - run: bash tests/lib/test_skz_room.sh
+      # Every create with --endpoint and every node B run gives its
+      # choice of encryption, which step M4.5f10 requires (exit 2
+      # without): the guard over the rigs, its test, and the helper
+      # that gives the plain choice where the build offers it.
+      - run: python3 tests/lib/encryption_choice_guard.py
+      - run: python3 tests/lib/test_encryption_choice_guard.py
+      - run: bash tests/lib/test_skz_plain.sh
       - run: bash tests/bench/test_copy_limit.sh
       - run: bash tests/bench/test_agent_beside.sh
       - run: bash tests/kernel/test_zfs_stuck.sh

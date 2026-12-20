@@ -1008,6 +1008,25 @@ def table_look():
 STRACE = ['strace', '-I1', '-f', '-ff', '-yy', '--pidns-translation']
 
 
+_PLAIN_AGENT = {}
+
+
+def plain_agent(agent):
+    """['--plain'] where AGENT's help names it, else [] (M4.5f10-rigs, as
+    tests/lib/skz-plain.sh's skz_plain_agent): f10 refuses the agent's
+    restore and browse with no choice of encryption, and an agent from
+    before M4.5f9 (the rig's agent_ref) refuses --plain as unknown. The
+    answer is kept for each AGENT."""
+    if agent not in _PLAIN_AGENT:
+        try:
+            p = subprocess.run([agent, 'help'], capture_output=True, text=True, timeout=30)
+            said = p.stdout + p.stderr
+        except (OSError, subprocess.SubprocessError):
+            said = ''
+        _PLAIN_AGENT[agent] = ['--plain'] if '--plain' in said else []
+    return list(_PLAIN_AGENT[agent])
+
+
 def drive(cdir, label, points, cmd, trace=False, limit=DRIVE_LIMIT_S, look=table_look):
     """Run CMD (the agent's restore or browse) paused at each of POINTS,
     looking at each pause; see the module's docs. -> its exit status, or
@@ -2065,12 +2084,14 @@ class Node:
 
     def args(self, cmd, label, pool, t, alt, work):
         """The agent's command line for a run LABEL (its clone's name is
-        the label's), without --log."""
+        the label's), without --log; plain where the agent offers the
+        choice (plain_agent)."""
         return [self.e['CUT_AGENT'], cmd, '--endpoint', self.e['SKZ_S3_ENDPOINT'], '--bucket',
                 self.e['SKZ_S3_BUCKET'], '--source', f'cut-{self.name}', '--snapshot', t,
                 '--clone', f'{self.name}-{label.replace("_", "-")}', '--pool', pool, '--altroot', alt,
                 '--work', work, '--launcher', self.e['CUT_LAUNCHER'], '--reguid', self.e['CUT_REGUID'],
-                '--skyzfsd', self.e['CUT_CLONE_SKYZFSD'], '--run-dir', os.path.join(self.work, 'crun')]
+                '--skyzfsd', self.e['CUT_CLONE_SKYZFSD'], '--run-dir', os.path.join(self.work, 'crun')
+                ] + plain_agent(self.e['CUT_AGENT'])
 
     def log(self, label):
         """A new log device's file for a restore LABEL, 256 MiB."""

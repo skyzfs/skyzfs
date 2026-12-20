@@ -124,7 +124,7 @@ def row_cut(row):
 class Watcher:
     def __init__(self, out, nodeb, endpoint, bucket, volume):
         self.out, self.nodeb = out, nodeb
-        self.base = ['--endpoint', endpoint, '--bucket', bucket, '--volume', volume]
+        self.base = ['--plain', '--endpoint', endpoint, '--bucket', bucket, '--volume', volume]
         self.image = os.path.join(out, 'watch.img')
         self.last = None        # (head, row, commit, token) of the last cut fetched
         self.blocks = {}        # its blocks that are not zeros
