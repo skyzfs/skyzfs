@@ -614,8 +614,12 @@ pub(crate) fn check_undone_publish_and_retire() -> Result<(), String> {
 
 /// D-T14 (d), second half: a kill between S′ and the publish's
 /// transaction, which `landed` says, accepted at the restart and settled
-/// (the bucket's rows S, no S′, before anything else); then a replay to
-/// the other outcome, refused by rule 4.
+/// (the bucket's rows S, no S′, before anything else): at the start where
+/// the publish landed, and where it did not, at the lease's take, the first
+/// guarded write, since the start reads the version the publish was
+/// admitted on and its PUT may still land (S′ kept until then, the review
+/// of #364, thread 4991587837); then a replay to the other outcome,
+/// refused by rule 4.
 pub(crate) fn check_a_kill_between_s_prime_and_the_publish(landed: bool) -> Result<(), String> {
     run(async move {
         let mut v = Vol::new(if landed { 8 } else { 9 }).await?;
@@ -648,6 +652,18 @@ pub(crate) fn check_a_kill_between_s_prime_and_the_publish(landed: bool) -> Resu
         };
         v.restart()?;
         v.started().await?;
+        if !landed {
+            // The start reads the version the publish was admitted on, whose
+            // If-Match its PUT leaves valid: S′ is kept (the review of #364,
+            // thread 4991587837), and settled once the first guarded write,
+            // the lease's take, lands past it.
+            if v.files.mark().and_then(|f| f.inflight) != on_disk.inflight {
+                return Err("S′ not kept at a start on the version it was admitted on".into());
+            }
+            v.renew(&v.guarded(), 0)
+                .await
+                .map_err(|e| format!("the lease's take on the version: {e}"))?;
+        }
         let settled = v.files.mark().ok_or("no refs.mark")?;
         let bucket = rows_digest(&v.view().await?.rows);
         if settled.inflight.is_some() || settled.rows != bucket {

@@ -35,9 +35,10 @@ use skyzfs_local::inplace::CommittedCut;
 
 use super::common::*;
 use crate::gc::{GcPlants, InProcess, Roots};
-use crate::lease::StartChecked;
+use crate::lease::{Keeper, LeaseState, StartChecked};
 use crate::mark::{
-    rows_digest, snaps_of, Identity, Mark, MarkCheck, MarkFigures, MemoryFiles, Rule, SweepCheck,
+    read_mark, rows_digest, snaps_of, AcceptDesk, AcceptOn, Answer, Identity, Mark, MarkCheck,
+    MarkFigures, MarkFile, MemoryFiles, Rule, SweepCheck,
 };
 use crate::publish::{encode_pin_row, manifest_key, pin_row_key, snap_row_key, SnapRow};
 
@@ -1816,6 +1817,276 @@ pub(crate) fn check_a_dropped_publish_then_another(landed: bool) -> Result<(), S
     })
 }
 
+/// What the lease's read saw ([`check_a_restart_on_a_dropped_publish`]):
+/// `refs.mark` on disk, and the bucket's version once d1 landed or not.
+type AtTheTake = Arc<Mutex<Option<(Option<MarkFile>, skynbd_refs::VersionView)>>>;
+
+/// S′ across a restart (the review of #364, thread 4991587837): node A's
+/// publish d1 is admitted on seq N, S′ its rows written to `refs.mark`,
+/// and its PUT's connection drops after the body was sent; d2 is deferred.
+/// Node A is killed, and its keeper restarts from `refs.mark` as it is on
+/// disk: its start's check ([`MarkCheck`], through [`Keeper::keep`]) reads
+/// N, the very version d1's PUT was admitted on, whose If-Match it leaves
+/// valid. S′ is kept, in memory and on disk, while the start sees that
+/// version. Where `landed`, d1's PUT is committed by the server between
+/// the lease's GET and its PUT: the take loses the etag race and is made
+/// again on N+1, whose rows are S′, and lands at N+2; a start on the mark
+/// as it was on disk when d1 landed passes N+1. Otherwise the take lands
+/// at N+1 and d1's PUT committed after it is refused by its If-Match.
+/// Either way the take is not refused, S′ is settled to the bucket's rows
+/// by the take's landing, in memory and on disk, before any uploader work,
+/// d2 made again lands, nothing is recorded, and a start on the mark
+/// reopened passes the bucket's version. First built, the start cleared
+/// S′ on N, and the take's retry on N+1 was refused by rule 4, a sticky
+/// refusal of the daemon's own write.
+pub(crate) fn check_a_restart_on_a_dropped_publish(landed: bool) -> Result<(), String> {
+    run(async move {
+        let mut v = Vol::new(if landed { 58 } else { 59 }).await?;
+        let vol = v.vol;
+        let what = if landed {
+            "a restart on a dropped publish, landed between the take's read and its PUT"
+        } else {
+            "a restart on a dropped publish, never landed"
+        };
+        let ops1 = v
+            .publish_ops("d1", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 581)))
+            .await?;
+        let ops2 = v
+            .publish_ops("d2", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 582)))
+            .await?;
+        let before = bucket(&v).await?;
+        let dropped = Dropped::new(&v.store);
+        let d1 = ObjectRefStore::sealed(dropped.clone(), Arc::clone(&v.key))
+            .with_guard(Arc::clone(&v.mark) as Arc<dyn RefsGuard>);
+        match d1.transact(vol, ops1).await {
+            Err(e) if e.to_string().contains("dispatch failure") => {}
+            other => return Err(format!("{what}: d1's connection did not drop: {other:?}")),
+        }
+        let put = dropped.take()?;
+        let pending = v.files.mark().and_then(|f| f.inflight);
+        if pending.is_none() {
+            return Err(format!("{what}: d1's S′ not on disk"));
+        }
+        deferred(
+            v.guarded().transact(vol, ops2.clone()).await,
+            &format!("{what}: d2 made on the version d1 was admitted on"),
+        )?;
+        // `kill -9`: the keeper restarts from `refs.mark` as it is on disk.
+        let on_disk = read_mark(&v.files).map_err(|e| e.to_string())?;
+        v.mark = Mark::new(v.mark.identity(), on_disk, Box::new(v.files.clone()), LAZY)
+            .map_err(|e| e.to_string())?;
+        let check = MarkCheck::new(
+            Arc::clone(&v.mark),
+            Arc::new(v.writer()),
+            v.store.clone(),
+            vol,
+        );
+        let mut keeper =
+            Keeper::new(v.guarded(), vol, "node-a", 30_000).with_start_check(Box::new(check));
+        // Inside the take's read, once the start's check has passed:
+        // `refs.mark` on disk read, and d1's PUT committed where `landed`.
+        let seen: AtTheTake = Arc::default();
+        let store = v.store.inner.clone();
+        let key = Arc::clone(&v.key);
+        let files = v.files.clone();
+        let at = Arc::clone(&seen);
+        let (now_put, later_put) = if landed {
+            (Some(put), None)
+        } else {
+            (None, Some(put))
+        };
+        let inside: During = Box::pin(async move {
+            let mark = files.mark();
+            if let Some(put) = now_put {
+                land(&store, vol, put)
+                    .await
+                    .map_err(|e| format!("d1's PUT under its If-Match: {e}"))?;
+            }
+            let now = ObjectRefStore::sealed(store, key)
+                .version_view(vol)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("no refs object")?;
+            *at.lock().map_err(|_| "the take's read")? = Some((mark, now));
+            Ok(())
+        });
+        v.store.write_during(refs_key(vol), Read::Versioned, inside);
+        let state = keeper.keep().await.clone();
+        if !matches!(state, LeaseState::Held { .. }) {
+            return Err(format!("{what}: the lease's take: {state:?}"));
+        }
+        v.store.landed_during("inside the lease's read")?;
+        v.nothing_recorded(what)?;
+        let (at_take, then) = seen
+            .lock()
+            .map_err(|_| "the take's read")?
+            .take()
+            .ok_or("the take's read saw nothing")?;
+        let at_take = at_take.ok_or("no refs.mark on disk at the take's read")?;
+        if at_take.inflight != pending || (at_take.seq, at_take.body) != (before.seq, before.digest)
+        {
+            return Err(format!(
+                "{what}: refs.mark on disk at the take's read: seq {}, S′ {}, not d1's on seq {}",
+                at_take.seq,
+                if at_take.inflight.is_some() {
+                    "another"
+                } else {
+                    "none"
+                },
+                before.seq
+            ));
+        }
+        // A start on the mark as it was on disk then passes the bucket's
+        // version then (N+1 with d1 where `landed`, N otherwise).
+        let reopened = Mark::new(
+            v.mark.identity(),
+            Some(at_take),
+            Box::new(MemoryFiles::default()),
+            LAZY,
+        )
+        .map_err(|e| e.to_string())?;
+        match reopened.judge_start(&then) {
+            crate::mark::Judged::Walk { .. } => {}
+            other => {
+                return Err(format!(
+                    "{what}: a start on refs.mark at the take's read, of seq {}: {other:?}",
+                    then.seq
+                ))
+            }
+        }
+        if let Some(put) = later_put {
+            match land(&v.store.inner, vol, put).await {
+                Err(StoreError::PreconditionFailed(_)) => {}
+                other => {
+                    return Err(format!(
+                        "{what}: d1's PUT after the take: {other:?}, not refused by its If-Match"
+                    ))
+                }
+            }
+        }
+        let now = bucket(&v).await?;
+        let seq = before.seq + if landed { 2 } else { 1 };
+        if now.seq != seq || now.rows.refs.contains_key("snap/d1") != landed {
+            return Err(format!(
+                "{what}: the bucket at seq {} with snap/d1 {} after the take, not at seq {seq} \
+                 with it {landed}",
+                now.seq,
+                now.rows.refs.contains_key("snap/d1")
+            ));
+        }
+        for (on, file) in [("in memory", v.mark.file()), ("on disk", v.files.mark())] {
+            let file = file.ok_or_else(|| format!("{what}: no mark {on}"))?;
+            if file.inflight.is_some() || file.rows != rows_digest(&now.rows) {
+                return Err(format!(
+                    "{what}: S′ not settled {on} by the take (S′ {}, S the bucket's {})",
+                    if file.inflight.is_some() {
+                        "kept"
+                    } else {
+                        "none"
+                    },
+                    file.rows == rows_digest(&now.rows)
+                ));
+            }
+        }
+        let out = v
+            .guarded()
+            .transact(vol, ops2)
+            .await
+            .map_err(|e| format!("{what}: d2 made again: {e}"))?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("{what}: d2 made again: {out:?}"));
+        }
+        let now = bucket(&v).await?;
+        if !now.rows.refs.contains_key("snap/d2") || now.rows.refs.contains_key("snap/d1") != landed
+        {
+            return Err(format!(
+                "{what}: the bucket's version after d2 is not as made"
+            ));
+        }
+        reopened_passes(&v, what).await
+    })
+}
+
+/// S′ across a serving daemon's `accept-refs` (the audit after thread
+/// 4991587837): node A's publish d1 is admitted on seq N, S′ its rows, and
+/// its PUT's connection drops after the body was sent. `accept-refs --yes`
+/// then accepts N, the very version d1's PUT was admitted on: S′ is kept,
+/// in memory and on disk. d1's PUT committed now lands at N+1, whose rows
+/// are S′: the lease's renewal on it is admitted and lands, nothing is
+/// recorded, S′ is settled, and a start on the mark reopened passes the
+/// bucket's version. First built, the answer wrote the mark from N with no
+/// S′, and the renewal on N+1 was refused by rule 4.
+pub(crate) fn check_accept_refs_on_a_dropped_publish() -> Result<(), String> {
+    run(async {
+        let v = Vol::new(60).await?;
+        let vol = v.vol;
+        let what = "accept-refs on the version a dropped publish was admitted on";
+        let ops = v
+            .publish_ops("a1", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 601)))
+            .await?;
+        let before = bucket(&v).await?;
+        let dropped = Dropped::new(&v.store);
+        let a1 = ObjectRefStore::sealed(dropped.clone(), Arc::clone(&v.key))
+            .with_guard(Arc::clone(&v.mark) as Arc<dyn RefsGuard>);
+        match a1.transact(vol, ops).await {
+            Err(e) if e.to_string().contains("dispatch failure") => {}
+            other => return Err(format!("{what}: a1's connection did not drop: {other:?}")),
+        }
+        let put = dropped.take()?;
+        let pending = v.files.mark().and_then(|f| f.inflight);
+        if pending.is_none() {
+            return Err(format!("{what}: a1's S′ not on disk"));
+        }
+        let desk = AcceptOn {
+            mark: Arc::clone(&v.mark),
+            refs: Arc::new(v.writer()),
+            objects: v.store.clone(),
+            vol,
+            key: Arc::clone(&v.key),
+        };
+        let c = desk.begin().await.map_err(|e| format!("{what}: {e}"))?;
+        if (c.view.seq, c.view.digest) != (before.seq, before.digest) {
+            return Err(format!("{what}: the challenge is of seq {}", c.view.seq));
+        }
+        let answer = Answer {
+            challenge: c.challenge,
+            seq: c.view.seq,
+            digest: c.view.digest,
+            mac: v
+                .key
+                .accept_refs_mac(&vol.0.to_bytes(), &c.challenge, c.view.seq, &c.view.digest)
+                .map_err(|e| e.to_string())?,
+        };
+        desk.answer(answer)
+            .await
+            .map_err(|e| format!("{what}: the answer: {e}"))?;
+        for (on, inflight) in [
+            ("in memory", v.mark.file().and_then(|f| f.inflight)),
+            ("on disk", v.files.mark().and_then(|f| f.inflight)),
+        ] {
+            if inflight != pending {
+                return Err(format!(
+                    "{what}: S′ {on} is not a1's after the accept of seq {}",
+                    before.seq
+                ));
+            }
+        }
+        land(&v.store.inner, vol, put)
+            .await
+            .map_err(|e| format!("{what}: a1's PUT under its If-Match: {e}"))?;
+        v.renew(&v.guarded(), "test/renewed", 1)
+            .await
+            .map_err(|e| format!("{what}: the lease's renewal on a1's version: {e}"))?;
+        v.nothing_recorded(what)?;
+        let now = bucket(&v).await?;
+        let settled = v.files.mark().ok_or("no refs.mark on disk")?;
+        if settled.inflight.is_some() || settled.rows != rows_digest(&now.rows) {
+            return Err(format!("{what}: S′ not settled on disk by the renewal"));
+        }
+        reopened_passes(&v, what).await
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -1963,6 +2234,23 @@ fn a_dropped_publish_that_lands_late_then_another() {
 fn a_dropped_publish_that_never_lands_then_another() {
     check_a_dropped_publish_then_another(false)
         .expect("N1 through the renewal, the dropped PUT never landed");
+}
+
+#[test]
+fn a_restart_on_a_dropped_publish_that_lands_at_the_take() {
+    check_a_restart_on_a_dropped_publish(true)
+        .expect("S′ across a restart, the dropped PUT landed between the take's read and PUT");
+}
+
+#[test]
+fn a_restart_on_a_dropped_publish_that_never_lands() {
+    check_a_restart_on_a_dropped_publish(false)
+        .expect("S′ across a restart, the dropped PUT never landed");
+}
+
+#[test]
+fn accept_refs_on_a_dropped_publish_keeps_s_prime() {
+    check_accept_refs_on_a_dropped_publish().expect("S′ across a serving daemon's accept-refs");
 }
 
 #[test]
