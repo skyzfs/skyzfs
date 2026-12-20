@@ -37,8 +37,8 @@ use super::common::*;
 use crate::gc::{GcPlants, InProcess, Roots};
 use crate::lease::{Keeper, LeaseState, StartChecked};
 use crate::mark::{
-    read_mark, rows_digest, snaps_of, AcceptDesk, AcceptOn, Answer, Identity, Mark, MarkCheck,
-    MarkFigures, MarkFile, MemoryFiles, Rule, SweepCheck,
+    read_mark, rows_digest, snaps_of, walk, AcceptDesk, AcceptOn, Answer, Identity, Judged, Mark,
+    MarkCheck, MarkFigures, MarkFile, MemoryFiles, Rule, SweepCheck, Walked, WALK_LIMIT,
 };
 use crate::publish::{encode_pin_row, manifest_key, pin_row_key, snap_row_key, SnapRow};
 
@@ -2007,12 +2007,13 @@ pub(crate) fn check_a_restart_on_a_dropped_publish(landed: bool) -> Result<(), S
     })
 }
 
-/// A commit object made on `parent` by node A, PUT where the walk reads it
-/// (no segments: the walk reads only its parent).
-async fn put_commit(v: &Vol, parent: CommitHash, n: u64) -> Result<CommitHash, String> {
+/// A commit object made on `parent` (`None`: a root, which shares no
+/// history with H), PUT where the walk reads it (no segments: the walk
+/// reads only its parent).
+async fn put_commit_on(v: &Vol, parent: Option<CommitHash>, n: u64) -> Result<CommitHash, String> {
     let commit = Commit {
         vol_id: v.vol,
-        parent: Some(parent),
+        parent,
         shard_index: [0; 32],
         segments: Vec::new(),
         flush_seq: 1000 + n,
@@ -2029,6 +2030,11 @@ async fn put_commit(v: &Vol, parent: CommitHash, n: u64) -> Result<CommitHash, S
         .await
         .map_err(|e| e.to_string())?;
     Ok(hash)
+}
+
+/// A commit object made on `parent` by node A, PUT where the walk reads it.
+async fn put_commit(v: &Vol, parent: CommitHash, n: u64) -> Result<CommitHash, String> {
+    put_commit_on(v, Some(parent), n).await
 }
 
 /// `next` made the head through `refs`, on the head the bucket holds now.
@@ -2049,24 +2055,205 @@ async fn commit_on_head(
     .await
 }
 
+/// A write made inside the next read of the refs object with its etag
+/// (the lease's take's), once: another writer with the key (no mark) moves
+/// head from `from` to `to`, as node A's commit whose PUT was in flight at
+/// a kill lands, or as a forker's lands.
+fn head_moved_during(v: &Vol, from: CommitHash, to: CommitHash) {
+    let writer = ObjectRefStore::sealed(v.store.inner.clone(), Arc::clone(&v.key));
+    let vol = v.vol;
+    let write: During = Box::pin(async move {
+        let expected = writer
+            .get(vol, "head")
+            .await
+            .map_err(|e| format!("the head read inside the take's read: {e}"))?;
+        if expected.as_ref().map(|r| r.commit) != Some(from) {
+            return Err("the head inside the take's read is not the one expected".into());
+        }
+        let out = writer
+            .transact(
+                vol,
+                vec![RefOp::CasRef {
+                    name: "head".into(),
+                    expected,
+                    new_commit: Some(to),
+                }],
+            )
+            .await
+            .map_err(|e| format!("the head moved inside the take's read: {e}"))?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("the head moved inside the take's read: {out:?}"));
+        }
+        Ok(())
+    });
+    v.store.write_during(refs_key(vol), Read::Versioned, write);
+}
+
+/// A start on `file` (a mark reopened from it, kept in files of its own)
+/// judging `view` passes: rules 1, 2 and 4, and the walk from its head by
+/// parent hashes to H, with nothing recorded on that mark.
+async fn a_start_passes(
+    v: &Vol,
+    file: MarkFile,
+    view: &skynbd_refs::VersionView,
+    what: &str,
+) -> Result<(), String> {
+    let reopened = Mark::new(
+        v.mark.identity(),
+        Some(file),
+        Box::new(MemoryFiles::default()),
+        LAZY,
+    )
+    .map_err(|e| e.to_string())?;
+    let to = match reopened.judge_start(view) {
+        Judged::Walk { to } => to,
+        other => {
+            return Err(format!(
+                "{what}: a start on the mark reopened, at seq {}: {other:?}, not passed",
+                view.seq
+            ))
+        }
+    };
+    let head = view
+        .rows
+        .head()
+        .ok_or_else(|| format!("{what}: no head at seq {}", view.seq))?;
+    match walk(&v.store.inner, v.vol, head, to, WALK_LIMIT).await {
+        Walked::Met(_) => {}
+        other => {
+            return Err(format!(
+                "{what}: the walk of a start on the mark reopened, at seq {}: {other:?}",
+                view.seq
+            ))
+        }
+    }
+    if reopened.refused().is_some() {
+        return Err(format!(
+            "{what}: a start on the mark reopened recorded a refusal"
+        ));
+    }
+    Ok(())
+}
+
+/// A start on `refs.mark` as it is on disk now passes the bucket's version
+/// now (the walk included).
+async fn the_mark_on_disk_passes(v: &Vol, what: &str) -> Result<(), String> {
+    let now = bucket(v).await?;
+    let file = v
+        .files
+        .mark()
+        .ok_or_else(|| format!("{what}: no refs.mark on disk"))?;
+    a_start_passes(v, file, &now, what).await
+}
+
+/// In the start's window, after a version past the start's with a head the
+/// mark does not know was read: the lease's take `state` came to nothing
+/// (the uploader does no work without the lease), nothing is recorded and
+/// nothing counted, the guard is disarmed, `refs.mark` on disk is still
+/// `on_disk`, and no work is done while it is: a commit and a publish are
+/// refused with nothing sent, and a sweep is refused before any DELETE.
+async fn idle_in_the_window(
+    v: &Vol,
+    state: &LeaseState,
+    on_disk: &MarkFile,
+    what: &str,
+) -> Result<(), String> {
+    if !matches!(state, LeaseState::None(_)) {
+        return Err(format!(
+            "{what}: the lease's take: {state:?}, not left untaken"
+        ));
+    }
+    v.nothing_recorded(what)?;
+    let figures = v.figures();
+    if figures.auth_object != 0 || figures.walk_missing != 0 {
+        return Err(format!(
+            "{what}: counted: auth_object {}, walk_missing {}",
+            figures.auth_object, figures.walk_missing
+        ));
+    }
+    if v.mark.armed() {
+        return Err(format!("{what}: the guard still armed"));
+    }
+    if v.files.mark().as_ref() != Some(on_disk) {
+        return Err(format!("{what}: refs.mark on disk changed"));
+    }
+    let before = bucket(v).await?;
+    let head = before.rows.head().ok_or("no head")?;
+    let c = put_commit(v, head, 90).await?;
+    match commit_on_head(v, &v.guarded(), c).await {
+        Err(skynbd_refs::RefError::Refused(_)) => {}
+        other => return Err(format!("{what}: a commit: {other:?}, not refused")),
+    }
+    let ops = v
+        .publish_ops("w", SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 909)))
+        .await?;
+    match v.guarded().transact(v.vol, ops).await {
+        Err(skynbd_refs::RefError::Refused(_)) => {}
+        other => return Err(format!("{what}: a publish: {other:?}, not refused")),
+    }
+    let keys = v.keys().await?;
+    let report = v.sweep().await?;
+    match &report.ended {
+        Some(SweepEnd::Refused(_)) => {}
+        other => return Err(format!("{what}: a sweep: {other:?}, not refused")),
+    }
+    nothing_deleted(v, &report, &keys, what).await?;
+    let after = bucket(v).await?;
+    if (after.seq, after.digest) != (before.seq, before.digest) {
+        return Err(format!(
+            "{what}: the refs object written (seq {} to {})",
+            before.seq, after.seq
+        ));
+    }
+    v.nothing_recorded(what)?;
+    if v.files.mark().as_ref() != Some(on_disk) {
+        return Err(format!(
+            "{what}: refs.mark on disk changed by the work refused"
+        ));
+    }
+    Ok(())
+}
+
+/// Node A killed and restarted: its mark read again from `refs.mark` as it
+/// is on disk (nothing flushed), with no H′, and its keeper with the
+/// start's check ([`MarkCheck`]) through [`Keeper::keep`].
+fn restarted(v: &mut Vol) -> Result<Keeper<Refs>, String> {
+    let on_disk = read_mark(&v.files).map_err(|e| e.to_string())?;
+    v.mark = Mark::new(v.mark.identity(), on_disk, Box::new(v.files.clone()), LAZY)
+        .map_err(|e| e.to_string())?;
+    let check = MarkCheck::new(
+        Arc::clone(&v.mark),
+        Arc::new(v.writer()),
+        v.store.clone(),
+        v.vol,
+    );
+    Ok(Keeper::new(v.guarded(), v.vol, "node-a", 30_000).with_start_check(Box::new(check)))
+}
+
 /// H′ across a restart (the lead's question after thread 4991587837 of
-/// the review of #364): node A's commit c1 is made on H at seq N, entered
-/// in H′ before its PUT, and its PUT's connection drops after the body was
-/// sent: its outcome is not known when node A is killed. H′ is kept in
-/// memory only, so the keeper restarts from `refs.mark` with none; its
-/// start's check ([`MarkCheck`], through [`Keeper::keep`]) reads N, whose
-/// head is H, and the walk has nothing to restore. Where `landed`, c1's PUT
-/// is committed by the server between the lease's GET and its PUT (still
-/// under its If-Match on N): the take loses the etag race and is made again
-/// on N+1, whose head is c1, a commit of this daemon made on H. It must be
-/// admitted and land at N+2, nothing recorded, H moved to c1; a start on
-/// the mark as it was on disk when c1 landed passes N+1. Otherwise the
-/// take lands at N+1 and c1's PUT committed after it is refused by its
-/// If-Match. As built, the take's retry on N+1 is refused by rule 3, a
-/// sticky refusal of the daemon's own commit (the M4 notes, "M4.5g: as
-/// built", H′ across a kill), so the landed half is ignored. Either way the next commit made on the bucket's head lands,
-/// nothing is recorded, and a start on the mark reopened passes the
-/// bucket's version.
+/// the review of #364, and the lead's ruling: option 2): node A's commit
+/// c1 is made on H at seq N, entered in H′ before its PUT, and its PUT's
+/// connection drops after the body was sent: its outcome is not known when
+/// node A is killed. H′ is kept in memory only, so the keeper restarts
+/// from `refs.mark` with none; its start's check ([`MarkCheck`], through
+/// [`Keeper::keep`]) reads N, whose head is H, and the walk has nothing to
+/// restore. Where `landed`, c1's PUT is committed by the server between
+/// the lease's GET and its PUT (still under its If-Match on N): the take
+/// loses the etag race and reads N+1, whose head is c1, a commit of this
+/// daemon made on H and not in H′. That version is past the start's and
+/// read before the first guarded write after the start landed (the start's
+/// window): no verdict. Nothing is recorded or counted, the guard is
+/// disarmed and no work is done while it is; the keeper makes the start's
+/// check again, whose walk from c1 meets H, and the next take is made on
+/// N+1 and lands at N+2, H moved to c1. Otherwise the take lands at N+1
+/// and c1's PUT committed after it is refused by its If-Match. First
+/// built, the take's retry on N+1 was refused by rule 3, a sticky refusal
+/// of the daemon's own commit. Either way the next commit made on the
+/// bucket's head lands, nothing is recorded, and a start on `refs.mark`
+/// as it is on disk passes the bucket's version at each point: at the
+/// restart, at the take's read, at the window's no verdict, at the next
+/// take's read (the start made again), after the take landed and after the
+/// next commit.
 pub(crate) fn check_a_restart_on_a_dropped_commit(landed: bool) -> Result<(), String> {
     run(async move {
         let mut v = Vol::new(if landed { 61 } else { 62 }).await?;
@@ -2092,17 +2279,8 @@ pub(crate) fn check_a_restart_on_a_dropped_commit(landed: bool) -> Result<(), St
         }
         // `kill -9`: the keeper restarts from `refs.mark` as it is on disk,
         // with no H′.
-        let on_disk = read_mark(&v.files).map_err(|e| e.to_string())?;
-        v.mark = Mark::new(v.mark.identity(), on_disk, Box::new(v.files.clone()), LAZY)
-            .map_err(|e| e.to_string())?;
-        let check = MarkCheck::new(
-            Arc::clone(&v.mark),
-            Arc::new(v.writer()),
-            v.store.clone(),
-            vol,
-        );
-        let mut keeper =
-            Keeper::new(v.guarded(), vol, "node-a", 30_000).with_start_check(Box::new(check));
+        let mut keeper = restarted(&mut v)?;
+        the_mark_on_disk_passes(&v, &format!("{what}: at the restart")).await?;
         // Inside the take's read, once the start's check has passed:
         // `refs.mark` on disk read, and c1's PUT committed where `landed`.
         let seen: AtTheTake = Arc::default();
@@ -2131,21 +2309,8 @@ pub(crate) fn check_a_restart_on_a_dropped_commit(landed: bool) -> Result<(), St
             Ok(())
         });
         v.store.write_during(refs_key(vol), Read::Versioned, inside);
-        // A fix may answer the take's first read no verdict and make the
-        // start's check again at the next keep: a few keeps, as the
-        // uploader's loop makes them, with nothing recorded.
-        let mut state = keeper.keep().await.clone();
-        for _ in 0..2 {
-            if matches!(state, LeaseState::Held { .. }) {
-                break;
-            }
-            state = keeper.keep().await.clone();
-        }
-        if !matches!(state, LeaseState::Held { .. }) {
-            return Err(format!("{what}: the lease's take: {state:?}"));
-        }
+        let state = keeper.keep().await.clone();
         v.store.landed_during("inside the lease's read")?;
-        v.nothing_recorded(what)?;
         let (at_take, then) = seen
             .lock()
             .map_err(|_| "the take's read")?
@@ -2163,21 +2328,71 @@ pub(crate) fn check_a_restart_on_a_dropped_commit(landed: bool) -> Result<(), St
         }
         // A start on the mark as it was on disk then passes the bucket's
         // version then (N+1 with c1 where `landed`, N otherwise).
-        let reopened = Mark::new(
-            v.mark.identity(),
-            Some(at_take),
-            Box::new(MemoryFiles::default()),
-            LAZY,
+        a_start_passes(
+            &v,
+            at_take.clone(),
+            &then,
+            &format!("{what}: at the take's read"),
         )
-        .map_err(|e| e.to_string())?;
-        match reopened.judge_start(&then) {
-            crate::mark::Judged::Walk { .. } => {}
-            other => {
+        .await?;
+        if landed {
+            // The take's retry read N+1 in the start's window: no verdict.
+            let window = format!("{what}: at the window's no verdict");
+            idle_in_the_window(&v, &state, &at_take, &window).await?;
+            the_mark_on_disk_passes(&v, &window).await?;
+            // The start's check made again at the next keep, before its
+            // take: inside that take's read, `refs.mark` on disk is the
+            // start's acceptance of N+1, H moved to c1.
+            let seen: AtTheTake = Arc::default();
+            let store = v.store.inner.clone();
+            let key = Arc::clone(&v.key);
+            let files = v.files.clone();
+            let at = Arc::clone(&seen);
+            let inside: During = Box::pin(async move {
+                let mark = files.mark();
+                let now = ObjectRefStore::sealed(store, key)
+                    .version_view(vol)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or("no refs object")?;
+                *at.lock().map_err(|_| "the take's read")? = Some((mark, now));
+                Ok(())
+            });
+            v.store.write_during(refs_key(vol), Read::Versioned, inside);
+            let state = keeper.keep().await.clone();
+            if !matches!(state, LeaseState::Held { .. }) {
                 return Err(format!(
-                    "{what}: a start on refs.mark at the take's read, of seq {}: {other:?}",
-                    then.seq
-                ))
+                    "{what}: the lease's take after the start's check made again: {state:?}"
+                ));
             }
+            v.store.landed_during("inside the next take's read")?;
+            let (again, then) = seen
+                .lock()
+                .map_err(|_| "the take's read")?
+                .take()
+                .ok_or("the next take's read saw nothing")?;
+            let again = again.ok_or("no refs.mark on disk at the next take's read")?;
+            if (again.seq, again.head) != (before.seq + 1, c1) {
+                return Err(format!(
+                    "{what}: refs.mark on disk at the next take's read is of seq {}, not the \
+                     start's acceptance of seq {} with head c1",
+                    again.seq,
+                    before.seq + 1
+                ));
+            }
+            a_start_passes(
+                &v,
+                again,
+                &then,
+                &format!("{what}: at the next take's read"),
+            )
+            .await?;
+        } else if !matches!(state, LeaseState::Held { .. }) {
+            return Err(format!("{what}: the lease's take: {state:?}"));
+        }
+        v.nothing_recorded(what)?;
+        if !v.mark.armed() {
+            return Err(format!("{what}: the guard not armed once the take landed"));
         }
         if let Some(put) = later_put {
             match land(&v.store.inner, vol, put).await {
@@ -2207,6 +2422,7 @@ pub(crate) fn check_a_restart_on_a_dropped_commit(landed: bool) -> Result<(), St
                 "{what}: the mark in memory is not at the bucket's head"
             ));
         }
+        the_mark_on_disk_passes(&v, &format!("{what}: after the take landed")).await?;
         // The uploader's next commit, made on the bucket's head.
         let c2 = put_commit(&v, head, 2).await?;
         let out = commit_on_head(&v, &v.guarded(), c2)
@@ -2216,7 +2432,126 @@ pub(crate) fn check_a_restart_on_a_dropped_commit(landed: bool) -> Result<(), St
             return Err(format!("{what}: the next commit: {out:?}"));
         }
         v.mark.flush().map_err(|e| e.to_string())?;
+        the_mark_on_disk_passes(&v, &format!("{what}: after the next commit")).await?;
         reopened_passes(&v, what).await
+    })
+}
+
+/// A fork in the start's window (the lead's ruling on H′ across a kill):
+/// node A restarts from `refs.mark` at seq N, head H, and its start's
+/// check passes N. Inside the lease's take's read, another writer with the
+/// key makes head a commit F that shares no history with H (a root), at
+/// N+1. The take's retry reads N+1, past the start's version with a head
+/// the mark does not know, before the first guarded write after the start
+/// landed: no verdict, nothing recorded or counted, the guard disarmed and
+/// no work done. The keeper makes the start's check again, and its walk
+/// from F finds a commit with no parent and not H: rule 3, recorded in
+/// memory and on disk (sticky), the lease never taken, nothing written by
+/// node A, and every keep after it refused before any write.
+pub(crate) fn check_a_fork_in_the_start_window() -> Result<(), String> {
+    run(async {
+        let mut v = Vol::new(63).await?;
+        let what = "a fork in the start's window";
+        let before = bucket(&v).await?;
+        let h = before.rows.head().ok_or("no head")?;
+        let fork = put_commit_on(&v, None, 3).await?;
+        let mut keeper = restarted(&mut v)?;
+        head_moved_during(&v, h, fork);
+        let state = keeper.keep().await.clone();
+        v.store.landed_during("the fork inside the take's read")?;
+        let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+        if (on_disk.seq, on_disk.head) != (before.seq, h) {
+            return Err(format!(
+                "{what}: refs.mark on disk is of seq {}, not the start's {}",
+                on_disk.seq, before.seq
+            ));
+        }
+        idle_in_the_window(&v, &state, &on_disk, &format!("{what}: at its no verdict")).await?;
+        let state = keeper.keep().await.clone();
+        if !matches!(state, LeaseState::None(_)) {
+            return Err(format!(
+                "{what}: the lease's take after the start's check made again: {state:?}"
+            ));
+        }
+        v.recorded(Rule::Head, &format!("{what}: the start's check made again"))?;
+        for n in 0..2 {
+            let state = keeper.keep().await.clone();
+            if !matches!(state, LeaseState::None(_)) {
+                return Err(format!("{what}: keep {n} after the refusal: {state:?}"));
+            }
+        }
+        let now = bucket(&v).await?;
+        if (now.seq, now.rows.head()) != (before.seq + 1, Some(fork)) {
+            return Err(format!(
+                "{what}: the bucket at seq {} after the refusal, not the fork's {}",
+                now.seq,
+                before.seq + 1
+            ));
+        }
+        v.recorded(Rule::Head, what)
+    })
+}
+
+/// A replay in the start's window: node A restarts from `refs.mark` at seq
+/// N, and its start's check passes N; the refs object is then replaced by
+/// an older version, of seq N-1. Where `again` is false, the replay lands
+/// inside the lease's take's read, and the take's retry reads it: below
+/// the mark and below where the mark stood before the read, refused by
+/// rule 1 and recorded at once, as outside the window. Where `again`, a
+/// commit made on H lands inside that read first (no verdict in the window,
+/// the guard disarmed), and the replay lands before the start's check is
+/// made again, which refuses it by rule 1 and records it. Either way the
+/// lease is never taken and node A writes nothing.
+pub(crate) fn check_a_replay_in_the_start_window(again: bool) -> Result<(), String> {
+    run(async move {
+        let mut v = Vol::new(if again { 65 } else { 64 }).await?;
+        let vol = v.vol;
+        let what = if again {
+            "a replay in the start's window, before the start's check made again"
+        } else {
+            "a replay in the start's window, at the take's read"
+        };
+        let old = v.bytes().await?;
+        v.touch(1).await?;
+        v.mark.flush().map_err(|e| e.to_string())?;
+        let before = bucket(&v).await?;
+        let h = before.rows.head().ok_or("no head")?;
+        let mut keeper = restarted(&mut v)?;
+        if again {
+            let c1 = put_commit(&v, h, 1).await?;
+            head_moved_during(&v, h, c1);
+            let state = keeper.keep().await.clone();
+            v.store.landed_during("c1 inside the take's read")?;
+            let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+            idle_in_the_window(&v, &state, &on_disk, &format!("{what}: at the no verdict")).await?;
+            v.replay(old.clone()).await?;
+        } else {
+            let store = v.store.inner.clone();
+            let replayed = old.clone();
+            let write: During = Box::pin(async move {
+                store
+                    .put(&refs_key(vol), replayed)
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            v.store.write_during(refs_key(vol), Read::Versioned, write);
+        }
+        let state = keeper.keep().await.clone();
+        if !again {
+            v.store.landed_during("the replay inside the take's read")?;
+        }
+        if !matches!(state, LeaseState::None(_)) {
+            return Err(format!("{what}: the lease's take: {state:?}"));
+        }
+        v.recorded(Rule::Seq, what)?;
+        let state = keeper.keep().await.clone();
+        if !matches!(state, LeaseState::None(_)) {
+            return Err(format!("{what}: a keep after the refusal: {state:?}"));
+        }
+        if v.bytes().await? != old {
+            return Err(format!("{what}: the refs object written over the replay"));
+        }
+        v.recorded(Rule::Seq, what)
     })
 }
 
@@ -2462,7 +2797,6 @@ fn a_restart_on_a_dropped_publish_that_never_lands() {
 }
 
 #[test]
-#[ignore = "H′ across a kill (expected to fail by rule 3): the fix waits on the lead's choice"]
 fn a_restart_on_a_dropped_commit_that_lands_at_the_take() {
     check_a_restart_on_a_dropped_commit(true)
         .expect("H′ across a restart, the dropped PUT landed between the take's read and PUT");
@@ -2472,6 +2806,21 @@ fn a_restart_on_a_dropped_commit_that_lands_at_the_take() {
 fn a_restart_on_a_dropped_commit_that_never_lands() {
     check_a_restart_on_a_dropped_commit(false)
         .expect("H′ across a restart, the dropped PUT never landed");
+}
+
+#[test]
+fn a_fork_in_the_start_window_is_refused_by_the_walk() {
+    check_a_fork_in_the_start_window().expect("a fork in the start's window");
+}
+
+#[test]
+fn a_replay_at_the_take_in_the_start_window_is_refused() {
+    check_a_replay_in_the_start_window(false).expect("a replay at the take's read");
+}
+
+#[test]
+fn a_replay_before_the_start_made_again_is_refused() {
+    check_a_replay_in_the_start_window(true).expect("a replay before the start's check made again");
 }
 
 #[test]
