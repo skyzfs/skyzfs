@@ -62,6 +62,11 @@
 # The names this file uses that cut-record.sh sets are not visible to the
 # linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
 # The test hooks' create of a cache volume (N1 of the course's plan):
 # its options after --endpoint, --bucket and --volume. CUT_CACHE_CREATE
 # names others, separated by spaces.
@@ -182,8 +187,9 @@ cache_begin() {
     local snap
     mkdir -p "$RUN"
     echo "${CACHE_CREATE[*]}" > "$CDIR/create-cache-args.txt"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" \
         > "$CDIR/create-cache.log" 2>&1 \
         || rig_error "skyzfsd create of the cache volume failed: $(tail -n 2 "$CDIR/create-cache.log")"
     SERVE_ARGS=()

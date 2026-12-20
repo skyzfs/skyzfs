@@ -145,6 +145,12 @@
 # the linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
 
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
+
 # --- The courses' figures. ---
 # The offsets of node B's commits and of the rig's own block: in ZFS's
 # boot area (512 KiB to 4 MiB), which no pool reads or writes, past what
@@ -206,8 +212,9 @@ kp_agent() {
     local d=$WORK/ckeep-ag$1
     shift
     mkdir -p "$d"
+    skz_plain_agent "$CUT_AGENT" "$@"
     "$CUT_AGENT" rebase --volume "$VOL" --run "$RUN" --device "$DEV" --pool "$POOL" --dir "$d" \
-        --skyzfsd "$SKYZFSD" "$@"
+        --skyzfsd "$SKYZFSD" "$@" "${SKZ_PLAIN_AGENT[@]}"
 }
 # N SECONDS: a publish by the agent of record WORK/ckeep-agN, within
 # SECONDS (agN-publish.*), and the record after it (agN-record.txt).
@@ -409,8 +416,9 @@ kp_volume() {
     mkdir -p "$RUN"
     VOL=$KP_FS/vol-$label
     rm -rf "${VOL:?}" "$VOL.ready"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}" "$@"
     timeout 180 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "$@" \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" "$@" \
         > "$CDIR/create-$label.log" 2>&1 \
         || rig_error "skyzfsd create of $label failed: $(tail -n 2 "$CDIR/create-$label.log")"
     echo "$VOL" > "$CDIR/volume-$label.txt"
@@ -618,8 +626,9 @@ kp_blocks_at() {
 kp_bound() {
     local rc=0 least
     rm -rf "${WORK:?}/ckeep-probe"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 180 "$SKYZFSD" create --dir "$WORK/ckeep-probe" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "$UNDER_OPT" 4096 \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" "$UNDER_OPT" 4096 \
         > "$CDIR/probe.out" 2> "$CDIR/probe.err" || rc=$?
     echo "$rc" > "$CDIR/probe.rc"
     rm -rf "${WORK:?}/ckeep-probe"
@@ -1058,8 +1067,9 @@ kp_seed_other() {
     local d=$WORK/ckeep-seed-$1
     NAME=$KP_NAME-$1; VDEV_MB=$2; VOL=$d
     rm -rf "${VOL:?}" "$VOL.ready"
+    skz_plain_create "$SKYZFSD"
     timeout 180 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" > "$CDIR/create-seed-$1.log" 2>&1 \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${SKZ_PLAIN_CREATE[@]}" > "$CDIR/create-seed-$1.log" 2>&1 \
         || rig_error "skyzfsd create of the seed $1 failed: $(tail -n 2 "$CDIR/create-seed-$1.log")"
     SERVE_ARGS=()
     serve_start "seed-$1"

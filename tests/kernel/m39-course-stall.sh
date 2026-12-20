@@ -26,6 +26,12 @@
 # The names m39-pilot.sh sets are not visible to the linter here.
 # shellcheck disable=SC2034,SC2153
 
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
+
 HOLD_DEPTHS=${M39_HOLD_DEPTHS:-64 256}
 HOLD_DEPTHS=${HOLD_DEPTHS//,/ }
 HOLD_UP_S=${M39_HOLD_UP_S:-120}
@@ -63,8 +69,9 @@ course_stall() {
 # KIND BOUND: the cache volume WORK/m39-cv-KIND of the source's head now.
 stall_volume() {
     rm -rf -- "${WORK:?}/m39-cv-$1"
+    skz_plain_create "$SKYZFSD"
     lim 180 "$SKYZFSD" create --dir "$WORK/m39-cv-$1" --size $((SIZE_GB << 30)) --run-dir "$RUN" \
-        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume m39-src --cache-of-head --bound "$2" \
+        --endpoint "$ENDPOINT" --bucket "$M39_BUCKET" --volume m39-src --cache-of-head --bound "$2" "${SKZ_PLAIN_CREATE[@]}" \
         > "$OUT/stall/create-$1.out" 2>&1 \
         || { phase_fail "stall-$1" "create --cache-of-head --bound $2: $(tail -n 2 "$OUT/stall/create-$1.out")"; return 1; }
 }

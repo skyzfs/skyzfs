@@ -176,6 +176,12 @@
 # linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
 
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
+
 # --- The daemon's names (step 4c, #254). Fix them here and in
 # cache_hold_check.py together. ---
 CH_PLANT_OPT=--plant
@@ -327,8 +333,9 @@ ch_term() { local c=$(($1 / 256)); [ "$c" -ge 268435456 ] || c=268435456; echo "
 ch_create() {
     local extra=$1 rc=0 least bound
     rm -rf "${WORK:?}/chold-probe"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 180 "$SKYZFSD" create --dir "$WORK/chold-probe" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "$UNDER_OPT" 4096 \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" "$UNDER_OPT" 4096 \
         > "$CDIR/probe.out" 2> "$CDIR/probe.err" || rc=$?
     echo "$rc" > "$CDIR/probe.rc"
     rm -rf "${WORK:?}/chold-probe"
@@ -338,8 +345,9 @@ ch_create() {
     bound=$((least + extra))
     echo "$bound" > "$CDIR/bound.txt"
     rc=0
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 180 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "$UNDER_OPT" "$bound" \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" "$UNDER_OPT" "$bound" \
         > "$CDIR/create.out" 2> "$CDIR/create.err" || rc=$?
     echo "$rc" > "$CDIR/create.rc"
     [ "$rc" = 0 ] || rig_error "skyzfsd create $UNDER_OPT $bound ended $rc: $(tail -n 2 "$CDIR/create.err")"

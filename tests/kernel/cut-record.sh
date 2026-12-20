@@ -162,6 +162,10 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # cannot be killed (CLAUDE.md).
 # shellcheck source=tests/lib/lim.sh
 . "$HERE/../lib/lim.sh"
+# skz_plain_create: the choice of encryption (--no-encryption) of a
+# create with --endpoint, where the build offers it (M4.5f10).
+# shellcheck source=tests/lib/skz-plain.sh
+. "$HERE/../lib/skz-plain.sh"
 OUT=${1:?usage: cut-record.sh OUT [WORK] [RECORDING...]}
 WORK=${2:-/mnt/skz-cut}
 shift $(( $# >= 2 ? 2 : 1 ))
@@ -771,7 +775,7 @@ holder_ended() {
     [ "$rc" = 0 ] || rig_error "the holder ended with $rc $1: $(tail -n 2 "$RDIR/holder.log" 2>/dev/null)"
 }
 # Node B's COMMAND on the recording's volume in object storage.
-nodeb() { local c=$1; shift; timeout 300 "$NODEB" "$c" --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "$@"; }
+nodeb() { local c=$1; shift; timeout 300 "$NODEB" "$c" --plain --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "$@"; }
 # The watcher beside the daemon, node B's side of the uploads.
 watcher_start() {
     rm -f "${WORK:?}/watch.stop"
@@ -825,7 +829,8 @@ begin_daemon() {
     if [ "$UPLOAD" = 1 ]; then
         nodeb bucket > "$RDIR/bucket.log" 2>&1 || rig_error "node B could not make the bucket: $(tail -n 2 "$RDIR/bucket.log")"
         [ -z "${PRE_CREATE:-}" ] || "$PRE_CREATE"
-        place=(--endpoint "${DAEMON_ENDPOINT:-$S3_ENDPOINT}" --bucket "$S3_BUCKET" --volume "cut-$NAME")
+        skz_plain_create "$SKYZFSD" "${CREATE_ARGS[@]}"
+        place=(--endpoint "${DAEMON_ENDPOINT:-$S3_ENDPOINT}" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${SKZ_PLAIN_CREATE[@]}")
     fi
     echo "${CREATE_ARGS[*]}" > "$RDIR/create-args.txt"
     timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" "${CREATE_ARGS[@]}" "${place[@]}" > "$RDIR/create.log" 2>&1 \

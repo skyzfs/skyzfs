@@ -105,6 +105,12 @@
 # here.
 # shellcheck disable=SC2034,SC2153,SC2329
 
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
+
 # --- The daemon's names, as M3.8 step 1 built them (#241); the status
 # key is step 2's, as the design note names it. Fix them here and the
 # words in cache_under_check.py together. ---
@@ -189,8 +195,9 @@ under_run() {
     under_pins "pins-$label.before"
     case $cmd in
     create)
+        skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}" "${opt[@]}"
         timeout 180 "$SKYZFSD" create --dir "$dir" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-            --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "$vol" "${CACHE_CREATE[@]}" \
+            --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "$vol" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" \
             "${opt[@]}" > "$CDIR/run-$label.out" 2> "$CDIR/run-$label.err" || rc=$? ;;
     clone)
         timeout 180 "$SKYZFSD" clone --dir "$dir" --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" \

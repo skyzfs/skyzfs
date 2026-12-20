@@ -144,7 +144,7 @@ bound_with() { # least needed|ready
     ( src; CDIR=$T/b; VOL=$T/b/vol; VDEV_MB=512; RUN=$T/b/run; CACHE_CREATE=(--cache-of-head); UNDER_OPT=--bound
       UNDER_GIVE_SED='s/.*Give --bound \([0-9][0-9]*\) or more.*/\1/p'
       SKYZFSD=$T/b/skyzfsd
-      printf '#!/bin/sh\necho "$*" | sed "s/.*--bound/create --bound/" >> %s/calls\nprintf "refused. Give --bound\\n %s or more.\\n"\nexit 2\n' "$T/b" "$1" > "$SKYZFSD"
+      printf '#!/bin/sh\n[ "$1" != help ] || { echo "[--no-encryption]"; exit 0; }\necho "$*" | sed "s/.*--bound/create --bound/" >> %s/calls\nprintf "refused. Give --bound\\n %s or more.\\n"\nexit 2\n' "$T/b" "$1" > "$SKYZFSD"
       chmod +x "$SKYZFSD"
       LEAST=$1; NEED=$2
       hy_create() { echo "made $1 $2" >> "$T/b/calls"; }

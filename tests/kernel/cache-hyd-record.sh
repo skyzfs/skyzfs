@@ -88,6 +88,12 @@
 # are not visible to the linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
 
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
+
 # --- The daemon's words (M3.7, #271). Fix them here and in
 # cache_hyd_check.py together. ---
 HY_PLANTS="hydrate-evicts hydrate-overwrites promote-map-first"
@@ -221,8 +227,9 @@ hy_create() {
     local b=()
     [ -z "${2:-}" ] || b=("$UNDER_OPT" "$2")
     rm -rf "${VOL:?}" "$VOL.ready"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 180 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${b[@]}" \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" "${b[@]}" \
         > "$CDIR/$1-create.log" 2>&1 \
         || rig_error "skyzfsd create of the cache volume ($1) failed: $(tail -n 2 "$CDIR/$1-create.log")"
 }
@@ -372,8 +379,9 @@ hy_base() {
 hy_bounded() {
     local label=$1 rc=0 least needed bound
     rm -rf "${VOL:?}" "$VOL.ready"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 180 "$SKYZFSD" create --dir "$VOL" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "$UNDER_OPT" 4096 \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" "$UNDER_OPT" 4096 \
         > "$CDIR/$label-probe.log" 2>&1 || rc=$?
     least=$(tr -s ' \t\n' ' ' < "$CDIR/$label-probe.log" | sed -n "$UNDER_GIVE_SED" | head -n 1)
     [ -n "$least" ] || rig_error "the create's refusal of $UNDER_OPT 4096 ($rc) named no least bound: $(tail -n 2 "$CDIR/$label-probe.log")"

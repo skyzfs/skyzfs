@@ -99,6 +99,11 @@
 # The names this file uses that cut-record.sh and cache-record.sh set
 # are not visible to the linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
+# skz_plain_create (tests/lib/skz-plain.sh): the choice of encryption of
+# a create with --endpoint. Sourced here too, so that a test that sources
+# this file alone has it.
+# shellcheck source=tests/lib/skz-plain.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/skz-plain.sh"
 CLONE_T=ct
 CLONE_T2=ct2
 CLONE_T0=ct0
@@ -360,8 +365,9 @@ rec_clplain() {
     clone_begin || return 0
     clone_seed
     rm -rf "${ctl:?}" "${dir:?}" "$WORK/k-served"
+    skz_plain_create "$SKYZFSD" "${CACHE_CREATE[@]}"
     timeout 90 "$SKYZFSD" create --dir "$ctl" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "${CACHE_CREATE[@]}" "${SKZ_PLAIN_CREATE[@]}" \
         > "$CDIR/create-ctl.log" 2>&1 \
         || rig_error "skyzfsd create of the control's cache volume failed: $(tail -n 2 "$CDIR/create-ctl.log")"
     clone_run plain "clone-$NAME" "$dir" --manifest-out "$CDIR/man-plain.out"
@@ -459,8 +465,9 @@ rec_clrefuse() {
     good=$CDIR/manifest-ct.bucket
     clone_seed refuse
     rm -rf "$WORK"/k-r-*
+    skz_plain_create "$SKYZFSD"
     timeout 90 "$SKYZFSD" create --dir "$WORK/k-r-oth" --size $((VDEV_MB << 20)) --run-dir "$RUN" \
-        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "oth-$NAME" > "$CDIR/create-other.log" 2>&1 \
+        --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "oth-$NAME" "${SKZ_PLAIN_CREATE[@]}" > "$CDIR/create-other.log" 2>&1 \
         || rig_error "skyzfsd create of another volume failed: $(tail -n 2 "$CDIR/create-other.log")"
     rm -rf "$WORK/k-r-oth"
     clone_run other "oth-$NAME" "$WORK/k-r-other"

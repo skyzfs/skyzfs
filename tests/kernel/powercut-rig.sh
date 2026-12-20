@@ -97,6 +97,10 @@ dmsetup targets | grep -q '^snapshot ' || need "no dm-snapshot target in this ke
 # rig's own error before anything is served, not a pool that hangs.
 # shellcheck source=tests/lib/skz-room.sh
 . "$HERE/../lib/skz-room.sh"
+# skz_plain_create: the choice of encryption (--no-encryption) of a
+# create with --endpoint, where the build offers it (M4.5f10).
+# shellcheck source=tests/lib/skz-plain.sh
+. "$HERE/../lib/skz-plain.sh"
 LOWER_MB=$(skz_room_mb $((VOLUME_MB * 3)))
 ROOM_LINE=""
 
@@ -175,10 +179,11 @@ truncate -s "${LOWER_MB}M" "$WORK/lower.img"
 LOWER_LOOP=$(losetup --find --show --direct-io=on "$WORK/lower.img" 2>/dev/null || losetup --find --show "$WORK/lower.img")
 mkfs.xfs -q -f "$LOWER_LOOP"
 mount "$LOWER_LOOP" "$LOWER_MNT"; LOWER_MOUNTED=1
-timeout 300 "$SKZ_NODEB" bucket --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_BUCKET" --volume "$VOLNAME" > "$WORK/bucket.log" 2>&1 \
+timeout 300 "$SKZ_NODEB" bucket --plain --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_BUCKET" --volume "$VOLNAME" > "$WORK/bucket.log" 2>&1 \
     || rig_error "node B could not make the bucket: $(tail -n 2 "$WORK/bucket.log")"
+skz_plain_create "$SKYZFSD"
 timeout 90 "$SKYZFSD" create --dir "$VOL" --size $((VOLUME_MB << 20)) --run-dir "$REC_RUN" \
-    --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_BUCKET" --volume "$VOLNAME" > "$WORK/create.log" 2>&1 \
+    --endpoint "$SKZ_S3_ENDPOINT" --bucket "$SKZ_S3_BUCKET" --volume "$VOLNAME" "${SKZ_PLAIN_CREATE[@]}" > "$WORK/create.log" 2>&1 \
     || rig_error "skyzfsd create failed: $(tail -n 2 "$WORK/create.log")"
 rrc=0; skz_room_check "$LOWER_MNT" "$VOL/home.img" || rrc=$?
 ROOM_LINE="Lower disk of $LOWER_MB MiB; $SKZ_ROOM_LINE"

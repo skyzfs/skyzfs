@@ -307,7 +307,7 @@ class NodeB:
                 raise RigError(f'copying the log device failed: {out.strip()}')
 
     def tool_run(self, args, timeout=600):
-        rc, out, _ = run([self.tool] + args[:1] + ['--endpoint', self.endpoint, '--bucket', self.bucket]
+        rc, out, _ = run([self.tool] + args[:1] + ['--plain', '--endpoint', self.endpoint, '--bucket', self.bucket]
                          + args[1:], timeout)
         if rc in replay_check.RIG_RC:
             raise RigError(f'skyzfs-nodeb {args[0]}: {replay_check.stage(args[0], rc)}')

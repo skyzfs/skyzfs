@@ -92,6 +92,9 @@ is "the copies' term" "$( (src; ch_term $((512 << 20)); ch_term $((128 << 30))) 
 M=$((330 << 20))
 cat > "$T/skyzfsd" <<EOF
 #!/bin/bash
+# The help, which skz_plain_create asks before each create, offers the
+# plain choice as a build of M4.5f5 or later does; it is not a call.
+[ "\$1" != help ] || { echo "  [--generate-passphrase-file PATH | --no-encryption]"; exit 0; }
 cmd=\$1; shift; bound=none; dir=""
 while [ \$# -gt 0 ]; do case \$1 in --bound) bound=\$2; shift ;; --dir) dir=\$2; shift ;; esac; shift; done
 echo "\$cmd \$bound \$dir" >> "$T/calls"
