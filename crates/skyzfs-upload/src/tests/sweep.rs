@@ -391,6 +391,20 @@ impl Vol {
     /// A publish of `t` at head through `refs`, its row naming `snap` and
     /// its two manifests PUT as `manifests` (bytes the sweep never opens).
     async fn publish(&self, refs: &Refs, t: &str, snap: SnapId) -> Result<(), String> {
+        let ops = self.publish_ops(t, snap).await?;
+        let out = refs
+            .transact(self.vol, ops)
+            .await
+            .map_err(|e| format!("the publish of {t}: {e}"))?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("the publish of {t}: {out:?}"));
+        }
+        Ok(())
+    }
+
+    /// The ops of a publish of `t` at head, its row naming `snap`, once
+    /// its two manifests are PUT (bytes the sweep never opens).
+    async fn publish_ops(&self, t: &str, snap: SnapId) -> Result<Vec<RefOp>, String> {
         let head = self.engine.head_commit_hash();
         for key in [manifest_key(self.vol, snap), keys::snapshot(self.vol, snap)] {
             self.store
@@ -413,27 +427,17 @@ impl Vol {
             manifest_len: 1,
             manifest_hash: [0; 32],
         };
-        let out = refs
-            .transact(
-                self.vol,
-                vec![
-                    RefOp::CasRef {
-                        name: format!("snap/{t}"),
-                        expected: None,
-                        new_commit: Some(head),
-                    },
-                    RefOp::MetaPut {
-                        key: snap_row_key(t),
-                        value: row.encode(),
-                    },
-                ],
-            )
-            .await
-            .map_err(|e| format!("the publish of {t}: {e}"))?;
-        if out != TxnOutcome::Committed {
-            return Err(format!("the publish of {t}: {out:?}"));
-        }
-        Ok(())
+        Ok(vec![
+            RefOp::CasRef {
+                name: format!("snap/{t}"),
+                expected: None,
+                new_commit: Some(head),
+            },
+            RefOp::MetaPut {
+                key: snap_row_key(t),
+                value: row.encode(),
+            },
+        ])
     }
 
     /// The refs object's bytes as they are.
@@ -1228,6 +1232,162 @@ pub(crate) fn check_a_reply_already_read_keeps_s_prime() -> Result<(), String> {
     })
 }
 
+/// B1's S′ kept by a write made on the version the mark holds (the review
+/// of #364): node A's renewal reads seq N, and before that read returns
+/// node A's publish of `snap/v` reads N, writes S′ to the mark at N's seq
+/// and body, and lands at N+1, its reply held. The renewal, which leaves
+/// the snapshot rows as they are, is admitted on N, the version the mark
+/// holds: S′ is kept, since the publish's outcome is not seen. Its PUT
+/// loses the etag race, its retry reads N+1, whose rows are S′, and lands
+/// at N+2. Nothing is refused, the mark in memory and on disk is at N+2
+/// with the snapshot's rows settled, and a start that reopens the mark
+/// passes N+2; the publish's reply then comes and changes nothing.
+pub(crate) fn check_a_write_on_the_marks_version_keeps_s_prime() -> Result<(), String> {
+    run(async {
+        let v = Vol::new(53).await?;
+        let vol = v.vol;
+        let snap = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 53));
+        let ops = v.publish_ops("v", snap).await?;
+        let before = v
+            .writer()
+            .version_view(vol)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("no refs object")?;
+        // The publish's thread, and the word that lets its reply return.
+        type Publish = (
+            std::thread::JoinHandle<Result<(), String>>,
+            std::sync::mpsc::Sender<()>,
+        );
+        let publishing: Arc<Mutex<Option<Publish>>> = Arc::default();
+        let (store, publish_refs, kept) = (v.store.clone(), v.guarded(), Arc::clone(&publishing));
+        // Inside the renewal's read of N: node A's publish, on a thread of
+        // its own, until its PUT landed; its reply is held there until the
+        // test lets it go.
+        let during: During = Box::pin(async move {
+            let (landed_tx, landed_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let held: During = Box::pin(async move {
+                landed_tx
+                    .send(())
+                    .map_err(|_| "the publish's PUT landed: no one to tell".to_string())?;
+                go_rx
+                    .recv_timeout(STEP_LIMIT)
+                    .map_err(|_| "the publish's reply was never let go".to_string())
+            });
+            store.write_during(refs_key(vol), Read::Reply, held);
+            let thread = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .block_on(async move {
+                        match publish_refs.transact(vol, ops).await {
+                            Ok(TxnOutcome::Committed) => Ok(()),
+                            other => Err(format!("the publish of v: {other:?}")),
+                        }
+                    })
+            });
+            let landed = landed_rx.recv_timeout(STEP_LIMIT);
+            *kept.lock().map_err(|_| "the publish's thread")? = Some((thread, go_tx));
+            landed.map_err(|_| "the publish's PUT did not land in the renewal's read".to_string())
+        });
+        v.store.write_during(refs_key(vol), Read::Versioned, during);
+        let what = "a renewal made on the version a publish read";
+        let renewed = v.renew(&v.guarded(), "test/renewed", 1).await;
+        let publish = publishing
+            .lock()
+            .map_err(|_| "the publish's thread")?
+            .take();
+        // The mark in memory at `at`'s seq and body, and on disk (written
+        // lazily: at a seq from the publish's on), with the snapshot's
+        // rows settled as S and no S′.
+        let settled_at = |at: &skynbd_refs::VersionView, when: &str| -> Result<(), String> {
+            let rows = rows_digest(&at.rows);
+            let in_memory = v.mark.file().ok_or("no mark in memory")?;
+            let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+            for (on, f) in [("in memory", &in_memory), ("on disk", &on_disk)] {
+                let seq_ok = if on == "in memory" {
+                    (f.seq, f.body) == (at.seq, at.digest)
+                } else {
+                    f.seq > before.seq && f.seq <= at.seq
+                };
+                if !seq_ok || f.rows != rows || f.inflight.is_some() {
+                    return Err(format!(
+                        "{what}, {when}: the mark {on} at seq {} with S {} and S′ {}, not \
+                         at seq {} with the snapshot's rows settled",
+                        f.seq,
+                        if f.rows == rows {
+                            "the snapshot's"
+                        } else {
+                            "another"
+                        },
+                        if f.inflight.is_some() { "kept" } else { "none" },
+                        at.seq
+                    ));
+                }
+            }
+            Ok(())
+        };
+        // A start: the mark reopened from disk judges `at`.
+        let reopened_passes = |at: &skynbd_refs::VersionView, when: &str| -> Result<(), String> {
+            let on_disk = v.files.mark().ok_or("no refs.mark on disk")?;
+            let reopened = Mark::new(
+                v.mark.identity(),
+                Some(on_disk),
+                Box::new(MemoryFiles::default()),
+                LAZY,
+            )
+            .map_err(|e| e.to_string())?;
+            match reopened.judge_start(at) {
+                crate::mark::Judged::Walk { .. } => Ok(()),
+                other => Err(format!(
+                    "{what}, {when}: a start on the mark reopened: {other:?}, not passed"
+                )),
+            }
+        };
+        let checked = async {
+            renewed.map_err(|e| format!("{what}: node A's renewal: {e}"))?;
+            v.store
+                .landed_during("node A's publish inside the renewal's read")?;
+            let now = v
+                .writer()
+                .version_view(vol)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("no refs object")?;
+            if now.seq != before.seq + 2 {
+                return Err(format!(
+                    "{what}: the bucket at seq {}, not {}: the race was not made",
+                    now.seq,
+                    before.seq + 2
+                ));
+            }
+            if !now.rows.refs.contains_key("snap/v") {
+                return Err(format!("{what}: the bucket's version has no snap/v"));
+            }
+            settled_at(&now, "before the publish's reply")?;
+            reopened_passes(&now, "before the publish's reply")?;
+            v.nothing_recorded(what)?;
+            Ok(now)
+        }
+        .await;
+        // The publish's reply let go, and the publish ended, whatever the
+        // checks found.
+        let (thread, go) = publish.ok_or("the publish was never made")?;
+        let _ = go.send(());
+        let published = thread
+            .join()
+            .map_err(|_| "the publish's thread panicked".to_string())?;
+        let now = checked?;
+        published.map_err(|e| format!("{what}: {e}"))?;
+        v.store.landed_during("the publish's held reply")?;
+        settled_at(&now, "after the publish's reply")?;
+        reopened_passes(&now, "after the publish's reply")?;
+        v.nothing_recorded("after the publish's reply")
+    })
+}
+
 /// A gate that reads `refs.mark` on disk at the first DELETE.
 struct AtFirstDelete {
     files: MemoryFiles,
@@ -1346,6 +1506,12 @@ fn a_late_reply_keeps_the_newer_mark() {
 #[test]
 fn a_reply_already_read_keeps_s_prime() {
     check_a_reply_already_read_keeps_s_prime().expect("B1's late reply, its version already read");
+}
+
+#[test]
+fn a_write_on_the_marks_version_keeps_s_prime() {
+    check_a_write_on_the_marks_version_keeps_s_prime()
+        .expect("B1's S′, a write made on the version the mark holds");
 }
 
 #[test]
