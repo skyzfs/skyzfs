@@ -20,6 +20,13 @@ name: skyzfs-sweep-rig
 # deleted counts are the proxy's, and nothing a live ref reaches is
 # deleted (no DELETE of a ref's commit, fsck with nothing missing, node B
 # reads snap/t2 and head whole, imports them and checks every copy).
+# skillput (S1's segment phase): instance 1 serves without --sweep and its
+# test hook kills it once its fifth segment PUT has landed
+# (`--kill-at-upload put:5`, ukillput's act); instance 2 takes the device
+# over with --sweep, publishes t2 and, at rest, a forced sweep: every
+# segment instance 1 PUT after its last commit is DELETEd and gone, the
+# status's deleted counts are the proxy's with the segment phase not 0,
+# and node B reads snap/t2 and head whole.
 #
 # Exit 1 is a verdict against the daemon (or a control that differs from
 # EXPECTED), exit 2 the rig's own error, a premise not met included.
@@ -35,7 +42,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       courses:
-        description: "courses, separated by spaces (srestart splain); empty: all"
+        description: "courses, separated by spaces (srestart splain skillput); empty: all"
         default: ""
       daemon_ref:
         description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -163,7 +170,7 @@ jobs:
         env:
           COURSES: ${{ inputs.courses || '' }}
         run: |
-          read -r -a recs <<< "${COURSES:-srestart splain}"
+          read -r -a recs <<< "${COURSES:-srestart splain skillput}"
           for r in "${recs[@]}"; do [[ $r =~ ^s[a-z]+$ ]] || { echo "::error::not a sweep course: $r"; exit 64; }; done
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \
