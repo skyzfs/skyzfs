@@ -403,8 +403,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       not open the files left is refused with status 19, and they are
       left. A refs.mark of another volume in DIR is replaced, and said.
       --no-encryption is the plain create, its remote of version 2 with
-      encryption none. With neither choice the volume is plain and
-      create warns: a later version refuses a create with neither.
+      encryption none. A create with --endpoint and no choice of
+      encryption is refused (status 2), nothing read and nothing made.
       Every option of the key needs --endpoint (status 2 without), and
       create makes itself not dumpable (PR_SET_DUMPABLE 0) first.
 
@@ -1246,10 +1246,11 @@ pub struct Create {
 /// How `create --endpoint` makes its volume (M4.5f step f5,
 /// `docs/skyzfs-m4-encryption-daemon-plan.md` §1.6): encrypted under the
 /// operator's passphrase ([`CreatePassphrase`]), with a recovery key file
-/// or none; or plain with `--no-encryption`; or, with neither choice,
-/// plain and a warning until step f10 refuses it (the plan's §6.1).
-/// Every option here needs `--endpoint`: a local volume has nothing in
-/// object storage to encrypt.
+/// or none; or plain with `--no-encryption`. With `--endpoint`, one of
+/// the two is required: neither is a usage error (exit 2, step f10), so
+/// that a volume is never plain by default. Every option here needs
+/// `--endpoint`: a local volume has nothing in object storage to
+/// encrypt, and its key is the default, neither.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreateKey {
     /// `--passphrase-file`, `--passphrase-env`, `--passphrase-stdin` or
@@ -1286,8 +1287,8 @@ impl CreateKey {
         self.passphrase.is_some()
     }
 
-    /// Whether `--endpoint` was given with neither encryption choice: a
-    /// plain volume and a warning until step f10 (the plan's §6.1).
+    /// Whether neither choice of encryption is made: a local volume's
+    /// key. `create --endpoint` refuses it (exit 2, step f10).
     pub fn neither(&self) -> bool {
         self.passphrase.is_none() && !self.no_encryption
     }
@@ -2687,8 +2688,7 @@ fn key_options_or(
 }
 
 /// The words of `create --endpoint` given no choice of encryption (step
-/// f10 of `docs/skyzfs-m4-encryption-daemon-plan.md`): a usage error. Not
-/// built: neither makes a plain volume and warns until the refusal lands.
+/// f10 of `docs/skyzfs-m4-encryption-daemon-plan.md`): a usage error.
 pub const NEITHER: &str = "create --endpoint takes one choice of encryption: a passphrase \
                            source (--passphrase-file PATH, --passphrase-env NAME or \
                            --passphrase-stdin), --generate-passphrase-file PATH, or \
@@ -2700,7 +2700,8 @@ pub const NEITHER: &str = "create --endpoint takes one choice of encryption: a p
 /// `--no-recovery-key` (neither with `--cache-of-head`, which makes no
 /// key); `--slot` only with `--cache-of-head` and a source; the lock's
 /// options and the test hooks only with encryption. Neither choice is
-/// taken, plain (step f10 refuses it).
+/// refused ([`NEITHER`], step f10): a usage error, before anything is
+/// read.
 fn create_key(given: &Given, placed: bool, cache_of_head: bool) -> Result<CreateKey, UsageError> {
     use skyzfs_keys::Source;
     const OPTIONS: [&str; 12] = [
@@ -2778,6 +2779,9 @@ fn create_key(given: &Given, placed: bool, cache_of_head: bool) -> Result<Create
         };
         if let Some(name) = OPTIONS[5..].iter().find(|name| given_any(name)) {
             return Err(UsageError::Value((*name).into(), why));
+        }
+        if !no_encryption {
+            return Err(UsageError::Refused(NEITHER.into()));
         }
         return Ok(CreateKey {
             no_encryption,

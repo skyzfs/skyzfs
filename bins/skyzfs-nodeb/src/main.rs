@@ -32,12 +32,13 @@
 //! Each command also takes how it reads the volume (M4.5f8, `keyed.rs`):
 //! `--passphrase-file PATH [--slot N] [--kdf-lock-dir DIR]
 //! [--kdf-lock-wait-s S]` for an encrypted volume, `--plain` for a plain
-//! one, or neither, which reads plain until M4.5f10. `put` with a
-//! passphrase makes an encrypted volume and takes `--recovery-key-file
-//! PATH` or `--no-recovery-key` (and no `--slot`). `decode-refs` with a
-//! passphrase needs `--endpoint`, `--bucket` and `--volume` to read the
-//! key. A passphrase given for a plain volume, and `--plain` or neither
-//! on an encrypted one, are refused (exit 2).
+//! one. One of the two is required: a command with neither, `bucket` and
+//! `decode-refs --file` included, is refused (exit 2) before any request
+//! (M4.5f10). `put` with a passphrase makes an encrypted volume and takes
+//! `--recovery-key-file PATH` or `--no-recovery-key` (and no `--slot`).
+//! `decode-refs` with a passphrase needs `--endpoint`, `--bucket` and
+//! `--volume` to read the key. A passphrase given for a plain volume, and
+//! `--plain` on an encrypted one, are refused (exit 2).
 //!
 //! The keys are `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
 //! refs are the object store's own (`ObjectRefStore`, one object per
@@ -286,8 +287,8 @@ struct Args {
     exact: bool,
     /// `--prefix P` of `rows` (M4.4 test tooling); may be empty.
     prefix: Option<String>,
-    /// How the volume is read (M4.5f step f8): `--passphrase-file`,
-    /// `--plain` or neither, `--slot`, the KDF lock, `put`'s recovery key.
+    /// How the volume is read (M4.5f step f8): `--passphrase-file` or
+    /// `--plain`, `--slot`, the KDF lock, `put`'s recovery key.
     keys: KeyArgs,
 }
 
@@ -353,9 +354,14 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         }
         (true, None) => Choice::Plain,
         (false, Some(path)) => Choice::Passphrase(path),
-        (false, None) => Choice::Neither,
+        (false, None) => Choice::Plain,
     };
     key_options(&mut a, recovery_file, no_recovery)?;
+    // Neither --plain nor a passphrase: refused (step f10), after the
+    // key's options so that one given alone is named as it was.
+    if !plain && !a.keys.has_source() {
+        return Err(keyed::NEITHER.to_string());
+    }
     // A hash under an option the command does not read would be
     // ignored, and the command would act on another commit (`log
     // --commit H` reads head's log): refused (the review of #301).
@@ -2207,7 +2213,7 @@ async fn clone_of_lines<S: ObjectStore>(store: &S, vol: &Volume) -> Result<Vec<S
 }
 
 /// The words of an object that a plain read refused: an encrypted
-/// volume's, read with `--plain` (or neither), says so.
+/// volume's, read with `--plain`, says so.
 fn plain_refused(key: &str, e: &FormatError) -> String {
     match e {
         FormatError::SealedWherePlain { .. } => format!("{key}: {}", keyed::ENCRYPTED_WORDS),
@@ -2303,7 +2309,7 @@ fn decode_refs_lines(bytes: &[u8], vol: &Volume) -> Result<Vec<String>, FormatEr
 /// `decode-refs` -> the exit code: 0 decoded, 4 a body that does not
 /// decode (or, sealed, does not open under the volume's key); a file
 /// that cannot be read is the rig's own error, and so is a sealed body
-/// read with `--plain` (or neither). With `--passphrase-file` the key is
+/// read with `--plain`. With `--passphrase-file` the key is
 /// the bucket's `sb/0`'s (the plan's §1.9).
 async fn decode_refs(a: &Args) -> Result<u8, Failure> {
     let bytes = std::fs::read(&a.file).map_err(|e| format!("{}: {e}", a.file))?;
@@ -2336,7 +2342,7 @@ async fn main() -> ExitCode {
     let a = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest|decode-refs|map|objects|fsck|rows [--passphrase-file PATH [--slot N] | --plain] (see the source's header)");
+            eprintln!("skyzfs-nodeb: {e}\nusage: put|refs|get|row|bucket|lease|release|move-head|set-row|snap-row|move-snap|rollback|log|copy-ref|pins|clone-of|put-manifest|decode-refs|map|objects|fsck|rows (--passphrase-file PATH [--slot N] | --plain) (see the source's header)");
             return ExitCode::from(2);
         }
     };

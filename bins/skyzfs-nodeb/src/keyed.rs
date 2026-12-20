@@ -18,8 +18,8 @@
 //! - `--plain`: the volume is plain; nothing more is read. Its refs
 //!   store and its engines refuse an encrypted volume's objects by their
 //!   version.
-//! - Neither: until step f10, read as `--plain` (the plan's §6.1); f10
-//!   refuses it with exit 2 and no request.
+//! - Neither: refused (exit 2, step f10 of the plan), before anything is
+//!   read and with no request ([`NEITHER`]).
 //!
 //! `put` makes the volume: with a passphrase, an encrypted one as
 //! `skyzfsd create` makes one with no local files (the plan's §1.6 step
@@ -56,19 +56,17 @@ const RECOVERY_SLOT: u8 = 1;
 
 /// The words of a command given neither `--plain` nor
 /// `--passphrase-file` (step f10): a usage error, exit 2, no request.
-/// Not built: neither reads plain until the refusal lands.
-#[allow(dead_code)]
 pub(crate) const NEITHER: &str = "give --plain for a plain volume or --passphrase-file PATH \
                                   for an encrypted one: a command with neither is refused, \
                                   and nothing was read or asked";
 
-/// How the command reads the volume: the choice on its command line.
+/// How the command reads the volume: the choice on its command line,
+/// which is required ([`NEITHER`]). The default is only the parser's
+/// start: it sets the choice given, or refuses the command line.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum Choice {
-    /// Neither `--plain` nor a source: plain until f10.
-    #[default]
-    Neither,
     /// `--plain`.
+    #[default]
     Plain,
     /// `--passphrase-file PATH`.
     Passphrase(PathBuf),
@@ -509,10 +507,26 @@ pub(crate) async fn reserve_plain<S: ObjectStore>(
             if there[..] == superblock[..] {
                 return Ok(());
             }
-            Err(taken(name, &at))
+            let mut refused = taken(name, &at);
+            if same_plain_superblock(&there, id, size) {
+                refused.why.push_str(&format!(
+                    ". It is a plain superblock of this name and size, which a plain put cut off \
+                     after it reserved the name also leaves: node B cannot tell the two apart. If \
+                     it is that, delete {at} and put again"
+                ));
+            }
+            Err(refused)
         }
         Err(e) => Err(Failure::from(format!("{at}: {e}"))),
     }
+}
+
+/// Whether `there` is a plain superblock of the volume `id` and `size`
+/// bytes: what a plain `put` of the same name and image leaves where it
+/// was cut off after [`reserve_plain`] and before its refs (the review of
+/// #362; its `created_at_ms` is its own, so the bytes differ).
+fn same_plain_superblock(there: &[u8], id: VolumeId, size: u64) -> bool {
+    Superblock::decode(there).is_ok_and(|sb| sb.vol_id == id && sb.size == size)
 }
 
 /// S of `new` put where there is none (`IfNoneMatch`): on a 412, `sb/0`
