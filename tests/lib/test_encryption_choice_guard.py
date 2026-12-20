@@ -144,7 +144,7 @@ class Shell(unittest.TestCase):
                 ('      - run: skyzfs-nodeb bucket --endpoint e --bucket b --volume v', ' --plain'),
                 ("      - run: '\"$SKZ_NODEB\" bucket --endpoint e --bucket b --volume v'", ' --plain'),
                 ("      - run: 'skyzfs-nodeb refs --endpoint e --volume v'", ' --plain'),
-                ("      - run: 'echo it''s; skyzfs-nodeb refs --endpoint e'", ' --plain'),
+                ("      - run: 'echo \"it''s\"; skyzfs-nodeb refs --endpoint e'", ' --plain'),
                 ('      - run: skyzfsd create --dir d --endpoint e --bucket b --volume v', ' --no-encryption'),
                 ('      - run: timeout 90 "$SKYZFSD" create --dir d --endpoint e --volume v', ' --no-encryption'),
                 ('      - run: "\\"$SKYZFSD\\" create --dir d --endpoint e --volume v"', ' --no-encryption'),
@@ -161,6 +161,9 @@ class Shell(unittest.TestCase):
                         runs = self.runs_of(t)
                         if runs is not None:
                             self.assertEqual(len(runs), 1)
+                            # The command YAML reads is valid shell.
+                            sh = subprocess.run(['bash', '-n', '-c', runs[0]], capture_output=True, text=True)
+                            self.assertEqual(sh.returncode, 0, runs[0] + ': ' + sh.stderr)
                             self.assertEqual(bool(found('x.sh', runs[0] + '\n')), bool(found(ext, t)), runs[0])
         # A value that names no run, a message in quotes, and the key alone
         # are nothing.
