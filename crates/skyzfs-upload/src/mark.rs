@@ -1405,9 +1405,8 @@ impl RefsGuard for Mark {
         // A write that changes the rows writes the mark before its PUT
         // also where the mark in memory holds its S′ already, if the last
         // write of the file failed (B1, the review of #364): the same
-        // publish made again after its S′ could not be
-        // written computes the same S′, which is in memory and not on
-        // disk. A write that leaves the rows as they are makes a version
+        // publish made again after its S′ could not be written computes
+        // the same S′, which is in memory and not on disk. A write that leaves the rows as they are makes a version
         // whose rows the mark on disk accepts already (S and S′ in memory
         // are rows read from versions judged, or an S′ written before its
         // PUT, but for an S′ whose write failed, whose PUT was not sent),
