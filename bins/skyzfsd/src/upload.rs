@@ -1283,7 +1283,7 @@ impl Uploads {
                     remote.id,
                 )));
             }
-            keeper = keeper.with_start_check(Box::new(Chain(checks)));
+            keeper = keeper.with_start_check(Box::new(Chain::new(checks)));
             crypto = Some(key.crypto);
         }
         Ok(Self {

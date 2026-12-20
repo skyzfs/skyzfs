@@ -14,7 +14,7 @@ use crate::plant::{plant, Plant};
 
 use super::held::{check_a_refusal_holds_the_uploads, check_writes_held_at_the_bound};
 use super::sweep::{
-    check_a_failed_mark_write_then_the_same_publish,
+    check_a_failed_mark_write_then_the_same_publish, check_a_fork_in_the_start_window,
     check_a_late_publish_after_the_next_rows_write, check_a_late_reply_keeps_the_newer_mark,
     check_a_renewal_during_a_commits_read, check_a_renewal_during_the_sweeps_read,
     check_a_reply_already_read_keeps_s_prime, check_a_restart_on_a_dropped_publish,
@@ -363,5 +363,19 @@ fn p_g9_start_settles_unchanged_is_caught_at_accept_refs() {
         Plant::StartSettlesUnchanged,
         check_accept_refs_on_a_dropped_publish,
         "S′ in memory is not a1's after the accept of seq 1",
+    );
+}
+
+/// P-G10 `rewalk-any-head` (M4.5g, H′ across a kill; the lead's ruling,
+/// option 2), caught by the test of a fork in the start's window: the
+/// start's check made again after the window's no verdict takes the fork's
+/// head without the walk, and the lease is taken on it.
+#[test]
+fn p_g10_rewalk_any_head_is_caught() {
+    caught(
+        Plant::RewalkAnyHead,
+        check_a_fork_in_the_start_window,
+        "a fork in the start's window: the lease's take after the start's check made again: \
+         Held",
     );
 }

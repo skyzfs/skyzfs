@@ -66,6 +66,25 @@
 //! guarded write, before any uploader work ([`MarkFile::accepting`]; the
 //! review of #364, thread 4991587837). `accept-refs` does the same.
 //!
+//! **H′ across a kill: the start's window** (M4.5g; the lead's ruling,
+//! option 2, no change to the file). H′ is kept in memory only, so a start
+//! begins with none; a commit of H′ that landed before the start read the
+//! bucket is restored by the start's walk. One whose PUT was in flight at
+//! the kill may land later, under its If-Match on the start's version.
+//! From a start's acceptance until the first guarded write after it lands
+//! (the window), a version past the start's whose head is neither H nor of
+//! H′ is no verdict, whoever reads it (a write's `admit`, the sweep's
+//! check): nothing is recorded or counted, and the guard is disarmed, so
+//! every write and sweep is refused with nothing recorded and nothing sent
+//! (the uploader has no lease then, so it does no work). Rules 1 and 2
+//! are judged before it, so a replay is refused there as anywhere. The
+//! keeper makes the start's check again before its next take
+//! ([`MarkCheck::again`]): the version read is judged as at a start, rules
+//! 1, 2 and 4 and the walk from its head to H, which accepts only a head
+//! that descends from H and records rule 3 otherwise. The first write that
+//! lands closes the window: no PUT made on the start's version can land
+//! after it.
+//!
 //! **Only an authenticated verdict is recorded** (the lead's ruling on
 //! #318's vet, item 1): a store error or a timeout on the refs GET or on
 //! a commit GET of the walk, and a commit not found, reach no verdict and
@@ -820,6 +839,11 @@ struct Inner {
     armed: bool,
     /// H′: commits sent made on H whose outcome is not seen.
     inflight_heads: BTreeSet<CommitHash>,
+    /// The start's window: the `seq` a start's check accepted, until the
+    /// first guarded write after it lands (M4.5g, H′ across a kill). A
+    /// version past it whose head is neither H nor of H′ is no verdict
+    /// there ([`Mark::unknown_in_the_window`]).
+    window: Option<u64>,
     commits_since_write: u64,
     last_write: Instant,
     /// Whether the mark in memory holds what `refs.mark` may not: the
@@ -880,6 +904,7 @@ impl Mark {
                 file,
                 armed: false,
                 inflight_heads: BTreeSet::new(),
+                window: None,
                 commits_since_write: 0,
                 last_write: Instant::now(),
                 unsaved: false,
@@ -1008,6 +1033,43 @@ impl Mark {
         view.seq < file.seq && view.seq >= since && !planted(Plant::MovedMarkRefused)
     }
 
+    /// Whether `view` is a version past the start's, read in the start's
+    /// window (from a start's acceptance until the first guarded write
+    /// after it lands), whose head is neither H nor a commit of H′ (M4.5g,
+    /// H′ across a kill; the lead's ruling, option 2). H′ is kept in
+    /// memory only, so a commit of this daemon whose PUT was in flight at
+    /// a kill, made on H under an If-Match on the start's version, may land
+    /// after the start read that version and before the lease's take lands;
+    /// its head is then one the mark does not know. Such a version is no
+    /// verdict: nothing is recorded or counted, the guard is disarmed (every
+    /// write and sweep refused, with nothing recorded), and the keeper makes
+    /// the start's check again ([`MarkCheck::again`]), whose walk accepts
+    /// only a head that descends from H and records rule 3 otherwise. Once
+    /// a write after the start lands, no PUT made on the start's version can
+    /// land, and the window is closed.
+    fn unknown_in_the_window(inner: &Inner, file: &MarkFile, view: &VersionView) -> bool {
+        let Some(start) = inner.window else {
+            return false;
+        };
+        view.seq > start
+            && view
+                .rows
+                .head()
+                .is_none_or(|c| c != file.head && !inner.inflight_heads.contains(&c))
+    }
+
+    /// The guard disarmed by a version [`Self::unknown_in_the_window`]: the
+    /// words of the no verdict.
+    fn disarm_in_the_window(inner: &mut Inner, view: &VersionView, start: u64) -> String {
+        inner.armed = false;
+        format!(
+            "refs seq {} is past the start's seq {start}, with a head the mark does not know, \
+             before the first write after the start landed: no verdict, nothing recorded; the \
+             start's check is made again",
+            view.seq
+        )
+    }
+
     /// A start's judgement of `view` by rules 1, 2 and 4 ([`Judged`]); a
     /// failure is recorded.
     pub fn judge_start(&self, view: &VersionView) -> Judged {
@@ -1046,7 +1108,8 @@ impl Mark {
     /// no S′), the mark moved to it, written, and the guard armed with H
     /// its head. Where `view` is the very version the mark holds and S′
     /// was admitted on, S′ is kept, written, and settled by the lease's
-    /// take ([`MarkFile::accepting`]). `Err` where the file cannot be
+    /// take ([`MarkFile::accepting`]). The start's window opens at `view`
+    /// ([`Self::unknown_in_the_window`]). `Err` where the file cannot be
     /// written: nothing is armed, and the check is made again.
     pub fn accept_start(&self, view: &VersionView) -> io::Result<()> {
         let mut inner = self.inner();
@@ -1063,6 +1126,7 @@ impl Mark {
         }
         inner.armed = true;
         inner.inflight_heads.clear();
+        inner.window = Some(view.seq);
         inner.figures.seq_high = inner.figures.seq_high.max(view.seq);
         Ok(())
     }
@@ -1224,7 +1288,9 @@ impl Mark {
     /// the mark's `seq` taken before `view` was read: a version below the
     /// mark and not below `since` was moved past by this daemon's own
     /// write during the read, and is no verdict either (B1): the sweep
-    /// gives up and is made again at the next.
+    /// gives up and is made again at the next. So is a version past the
+    /// start's with a head the mark does not know, in the start's window
+    /// ([`Self::unknown_in_the_window`]), which disarms the guard.
     pub fn check(&self, view: &VersionView, since: u64) -> Result<(), Unread> {
         let mut inner = self.inner();
         if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
@@ -1248,7 +1314,20 @@ impl Mark {
                 auth: None,
             });
         }
-        if let Some(rule) = Self::rules(&file, view) {
+        let rule = Self::rules(&file, view);
+        if !matches!(rule, Some(Rule::Seq | Rule::Body))
+            && Self::unknown_in_the_window(&inner, &file, view)
+        {
+            let start = inner.window.unwrap_or_default();
+            return Err(Unread::NoVerdict {
+                why: format!(
+                    "the sweep's check: {}",
+                    Self::disarm_in_the_window(&mut inner, view, start)
+                ),
+                auth: None,
+            });
+        }
+        if let Some(rule) = rule {
             return Err(Unread::Refused(self.record(&mut inner, view, rule).said()));
         }
         // Rule 3, running: H, or a commit of H′ (a commit whose reply was
@@ -1416,7 +1495,18 @@ impl RefsGuard for Mark {
         if Self::moved_during(&file, read, since) {
             return Ok(Admitted::Moved);
         }
-        if let Some(rule) = Self::rules(&file, read) {
+        // Rules 1 and 2 are judged first: a replay is refused in the
+        // start's window as anywhere. A version past the start's with a
+        // head the mark does not know is then no verdict in the window,
+        // whatever its rows: the start's check made again judges it whole.
+        let rule = Self::rules(&file, read);
+        if !matches!(rule, Some(Rule::Seq | Rule::Body))
+            && Self::unknown_in_the_window(&inner, &file, read)
+        {
+            let start = inner.window.unwrap_or_default();
+            return Err(Refused(Self::disarm_in_the_window(&mut inner, read, start)));
+        }
+        if let Some(rule) = rule {
             return Err(Refused(self.record(&mut inner, read, rule).said()));
         }
         let rows_read = rows_digest(&read.rows);
@@ -1543,8 +1633,12 @@ impl RefsGuard for Mark {
     /// S′ the mark may now hold), so it has nothing to settle, and settling
     /// would clear the later write's S′ before that write's outcome is
     /// known.
+    ///
+    /// Any write that lands closes the start's window: a PUT made on the
+    /// start's version can no longer land.
     fn landed(&self, _: VolumeId, written: &VersionView) {
         let mut inner = self.inner();
+        inner.window = None;
         let Some(file) = inner.file.clone() else {
             return;
         };
@@ -1688,11 +1782,19 @@ pub async fn descent<S: ObjectStore>(
 /// by the walk, S′ settled, and the mark written and armed. It never
 /// refuses the keeper for good: a refusal is the mark's, which the
 /// uploader reads first, and an accepted `accept-refs` clears it.
+///
+/// Once passed, it is made again before the next take where the guard was
+/// disarmed in the start's window ([`Self::again`]; M4.5g, H′ across a
+/// kill): the version read is judged as at a start, rules 1, 2 and 4 and
+/// the walk from its head to H, so that a head is accepted only where it
+/// descends from H, and rule 3 is recorded otherwise.
 pub struct MarkCheck<S> {
     mark: Arc<Mark>,
     refs: Arc<ObjectRefStore<S>>,
     objects: S,
     vol: VolumeId,
+    /// Whether the check has passed once.
+    passed: bool,
 }
 
 impl<S: ObjectStore + Clone> MarkCheck<S> {
@@ -1704,7 +1806,14 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
             refs,
             objects,
             vol,
+            passed: false,
         }
+    }
+
+    /// Whether the check, passed, must be made again before the next take:
+    /// the guard was disarmed in the start's window.
+    pub fn again(&self) -> bool {
+        self.passed && !self.mark.armed()
     }
 
     /// The check, once.
@@ -1738,7 +1847,9 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
                     let refusal = self.mark.refuse_head(&view);
                     return StartChecked::Retry(refusal.said());
                 };
-                let walked = if planted(Plant::MarkSeqOnly) {
+                let walked = if planted(Plant::MarkSeqOnly)
+                    || (self.passed && planted(Plant::RewalkAnyHead))
+                {
                     Walked::Met(0)
                 } else {
                     walk(&self.objects, self.vol, head, to, WALK_LIMIT).await
@@ -1771,7 +1882,10 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
             }
         }
         match self.mark.accept_start(&view) {
-            Ok(()) => StartChecked::Passed,
+            Ok(()) => {
+                self.passed = true;
+                StartChecked::Passed
+            }
             Err(e) => StartChecked::Retry(format!("writing refs.mark: {e}")),
         }
     }
@@ -1780,6 +1894,10 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
 impl<S: ObjectStore + Clone + Send + Sync> StartCheck for MarkCheck<S> {
     fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>> {
         Box::pin(self.run())
+    }
+
+    fn again(&self) -> bool {
+        MarkCheck::again(self)
     }
 }
 

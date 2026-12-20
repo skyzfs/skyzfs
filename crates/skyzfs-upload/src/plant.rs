@@ -99,6 +99,13 @@ pub(crate) enum Plant {
     /// test of a restart on a dropped publish (the lease's take refused by
     /// rule 4 once the publish lands between its read and its PUT).
     StartSettlesUnchanged,
+    /// P-G10 `rewalk-any-head` (M4.5g, H′ across a kill; the lead's ruling,
+    /// option 2): the start's check made again after a no verdict in the
+    /// start's window accepts the version read without the walk, so any
+    /// head past the start's is taken (option 3, rejected). Caught by the
+    /// test of a fork in the start's window (the fork accepted and the
+    /// lease taken on it).
+    RewalkAnyHead,
 }
 
 #[cfg(test)]
