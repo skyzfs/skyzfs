@@ -33,7 +33,10 @@ or Python parser):
   (`x=(` ... `)`) is joined until it is. Lines whose first word is a
   comment are skipped; a `#` later on a line is not stripped. In a
   workflow, a step's `run:` or `- run:` key is taken off its line, so
-  that a one-line `run: CMD` is read as a line of a `run: |` block is.
+  that a one-line `run: CMD` is read as a line of a `run: |` block is,
+  and a value that is wholly in YAML's single or double quotes is read
+  as YAML reads it (its common escapes only; a quoted value followed by
+  a comment on its line is read with its quotes, as a limit).
 - Python files: the logical lines of the tokenizer (brackets and
   backslashes joined), comments dropped, and a statement that is only a
   string (a docstring) skipped.
@@ -136,6 +139,42 @@ YAML_RUN = re.compile(r'^\s*(?:-\s+)?run:\s*')
 
 SH_ASSIGN = re.compile(r'^\s*(?:(?:local|declare|export|readonly)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)\+?=(.*)$', re.S)
 PY_ASSIGN = re.compile(r'^\s*((?:self\.)?[A-Za-z_]\w*)\s*\+?=(?!=)(.*)$', re.S)
+
+
+def yaml_unquote(value):
+    """VALUE as YAML reads it where the whole of it is one single- or
+    double-quoted scalar (`'..''..'`, `"..\\"..\\\\.."`; in double quotes
+    the escapes of a quote, a backslash, n, t, / and a space); else VALUE
+    as it is: a command that begins with a shell quote (`"$NODEB" refs`)
+    is a plain scalar, not a quoted one."""
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        body = v[1:-1]
+        return body.replace("''", "'") if "'" not in body.replace("''", '') else value
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        out, i, body = [], 0, v[1:-1]
+        escapes = {'"': '"', '\\': '\\', 'n': '\n', 't': '\t', '/': '/', ' ': ' '}
+        while i < len(body):
+            c = body[i]
+            if c == '"':
+                return value  # the scalar ends before the line does
+            if c == '\\':
+                if i + 1 == len(body) or body[i + 1] not in escapes:
+                    return value
+                out.append(escapes[body[i + 1]])
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+        return ''.join(out)
+    return value
+
+
+def yaml_run(line):
+    """A workflow's logical LINE with a step's `run:` or `- run:` key and
+    its indentation taken off, and the value out of YAML's quotes."""
+    m = YAML_RUN.match(line)
+    return yaml_unquote(line[m.end():]) if m else line
 
 
 def in_command_position(prefix):
@@ -248,8 +287,9 @@ def check_text(path, text):
     lines = python_lines(text) if python else shell_lines(text)
     if path.endswith(('.yml', '.yaml')):
         # A step's one-line `run: CMD` or `- run: CMD`: CMD begins a
-        # command, as a line of a `run: |` block does.
-        lines = [(n, YAML_RUN.sub('', line, count=1)) for n, line in lines]
+        # command, as a line of a `run: |` block does; in YAML's quotes,
+        # the command is what YAML reads from them.
+        lines = [(n, yaml_run(line)) for n, line in lines]
     values = variables(lines, python)
     found = []
     for n, line in lines:

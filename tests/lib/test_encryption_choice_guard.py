@@ -122,25 +122,62 @@ class Shell(unittest.TestCase):
         self.assertEqual(found('w.yml', text), [5])
         self.assertEqual(found('w.yml', text.replace('--volume v', '--volume v --no-encryption')), [])
 
+    def runs_of(self, text):
+        """The `run:` values of a workflow fixture as YAML reads them; the
+        fixture must parse. None where PyYAML is not installed: the guard
+        itself does not need it."""
+        try:
+            import yaml
+        except ImportError:
+            return None
+        steps = yaml.safe_load(text)['jobs']['a']['steps']
+        return [step['run'] for step in steps if 'run' in step]
+
     def test_a_workflow_s_one_line_run_is_read_as_shell(self):
-        """`run: CMD` and `- run: CMD` on one line: the command after the
-        key is in command position, as in a `run: |` block, and keeps
-        its line number."""
+        """`run: CMD` and `- run: CMD` on one line, plain or in YAML's
+        single or double quotes: the command after the key is in command
+        position, as in a `run: |` block, and keeps its line number. Each
+        fixture is valid YAML, and the guard judges it as it judges the
+        command YAML reads from it."""
         head = 'jobs:\n  a:\n    steps:\n'
         for step, choice in (
                 ('      - run: skyzfs-nodeb bucket --endpoint e --bucket b --volume v', ' --plain'),
-                ('      - run: "$SKZ_NODEB" bucket --endpoint e --bucket b --volume v', ' --plain'),
+                ("      - run: '\"$SKZ_NODEB\" bucket --endpoint e --bucket b --volume v'", ' --plain'),
+                ("      - run: 'skyzfs-nodeb refs --endpoint e --volume v'", ' --plain'),
+                ("      - run: 'echo it''s; skyzfs-nodeb refs --endpoint e'", ' --plain'),
                 ('      - run: skyzfsd create --dir d --endpoint e --bucket b --volume v', ' --no-encryption'),
-                ('        run: timeout 90 "$SKYZFSD" create --dir d --endpoint e --volume v', ' --no-encryption'),
-                ('      - name: x\n        run: "$AGENT" restore --endpoint e --source s', ' --plain')):
+                ('      - run: timeout 90 "$SKYZFSD" create --dir d --endpoint e --volume v', ' --no-encryption'),
+                ('      - run: "\\"$SKYZFSD\\" create --dir d --endpoint e --volume v"', ' --no-encryption'),
+                ('      - run: "skyzfsd create --dir \\"d e\\" --endpoint e"', ' --no-encryption'),
+                ("      - name: x\n        run: '\"$AGENT\" restore --endpoint e --source s'", ' --plain')):
+            quoted = step[-1] in '\'"'
+            given = step[:-1] + choice + step[-1] if quoted else step + choice
             for ext in ('w.yml', 'w.yaml'):
                 with self.subTest(step=step, ext=ext):
                     text = head + step + '\n'
                     self.assertEqual(found(ext, text), [text.count('\n')])
-                    self.assertEqual(found(ext, head + step + choice + '\n'), [])
-        # The key alone, or a value that names no run, is nothing.
-        self.assertEqual(found('w.yml', head + '      - run: echo "skyzfsd create --endpoint e"\n'), [])
-        self.assertEqual(found('w.yml', head + '      - run: |\n          echo hi\n'), [])
+                    self.assertEqual(found(ext, head + given + '\n'), [])
+                    for t in (text, head + given + '\n'):
+                        runs = self.runs_of(t)
+                        if runs is not None:
+                            self.assertEqual(len(runs), 1)
+                            self.assertEqual(bool(found('x.sh', runs[0] + '\n')), bool(found(ext, t)), runs[0])
+        # A value that names no run, a message in quotes, and the key alone
+        # are nothing.
+        for step in ('      - run: echo "skyzfsd create --endpoint e"',
+                     "      - run: 'echo \"skyzfsd create --endpoint e\"'",
+                     '      - run: |\n          echo hi'):
+            with self.subTest(step=step):
+                self.assertEqual(found('w.yml', head + step + '\n'), [])
+                self.runs_of(head + step + '\n')  # parses
+
+    def test_yaml_quotes_are_taken_off_a_one_line_run_only(self):
+        self.assertEqual(g.yaml_unquote("'a ''b'' c'"), "a 'b' c")
+        self.assertEqual(g.yaml_unquote('"a \\"b\\" \\\\ c"'), 'a "b" \\ c')
+        # Shell quotes that begin the command are not YAML's.
+        for v in ('"$NODEB" refs --endpoint e', "'a' b", '"a" "b"', 'plain words', "'unclosed"):
+            with self.subTest(v=v):
+                self.assertEqual(g.yaml_unquote(v), v)
 
 
 class Agent(unittest.TestCase):
