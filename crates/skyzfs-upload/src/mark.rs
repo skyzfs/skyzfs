@@ -1109,7 +1109,7 @@ impl Mark {
     /// its head. Where `view` is the very version the mark holds and S′
     /// was admitted on, S′ is kept, written, and settled by the lease's
     /// take ([`MarkFile::accepting`]). The start's window opens at `view`
-    /// ([`Self::unknown_in_the_window`]). `Err` where the file cannot be
+    /// ([module docs](self), the start's window). `Err` where the file cannot be
     /// written: nothing is armed, and the check is made again.
     pub fn accept_start(&self, view: &VersionView) -> io::Result<()> {
         let mut inner = self.inner();
@@ -1290,7 +1290,7 @@ impl Mark {
     /// write during the read, and is no verdict either (B1): the sweep
     /// gives up and is made again at the next. So is a version past the
     /// start's with a head the mark does not know, in the start's window
-    /// ([`Self::unknown_in_the_window`]), which disarms the guard.
+    /// ([module docs](self), the start's window), which disarms the guard.
     pub fn check(&self, view: &VersionView, since: u64) -> Result<(), Unread> {
         let mut inner = self.inner();
         if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
