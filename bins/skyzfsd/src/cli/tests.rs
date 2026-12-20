@@ -585,7 +585,9 @@ fn serve_has_the_agreed_defaults_and_options() {
 /// provisioner takes. The id is the name's.
 #[test]
 fn create_takes_a_place_in_object_storage_whole_or_not_at_all() {
-    let line = "create --dir /v/a --size 1048576 --endpoint http://h:9000 --bucket b --volume pg-1";
+    let line =
+        "create --dir /v/a --size 1048576 --endpoint http://h:9000 --bucket b --volume pg-1 \
+                --no-encryption";
     match plain(line) {
         Ok(Command::Create(Create {
             remote: Some(remote),
@@ -627,7 +629,9 @@ fn create_takes_a_place_in_object_storage_whole_or_not_at_all() {
     ] {
         assert!(
             matches!(
-                plain(&format!("create --dir /v/a --size 1048576 {bad}")),
+                plain(&format!(
+                    "create --dir /v/a --size 1048576 {bad} --no-encryption"
+                )),
                 Err(UsageError::Refused(_) | UsageError::Value(..))
             ),
             "{bad}"
@@ -1793,7 +1797,8 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --hydrate --plant hydrate-evicts",
         "serve --dir /v/a --hydrate --plant hydrate-overwrites",
         "create --dir /v/a --size 1048576 --base-pattern 1",
-        "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
+        "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head \
+         --no-encryption",
         "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \
          --kill-at pin",
     ] {
@@ -2245,7 +2250,8 @@ fn clone_takes_a_place_a_source_and_a_snapshot() {
 /// base's.
 #[test]
 fn create_cache_of_head_needs_a_place_and_no_pattern() {
-    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
+    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v \
+                  --no-encryption";
     match hooked(&format!("{placed} --cache-of-head")) {
         Ok(Command::Create(create)) => {
             assert!(create.cache_of_head);
@@ -2305,7 +2311,8 @@ fn bound_is_taken_by_clone_and_by_a_cache_of_head_create() {
             );
         }
     }
-    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
+    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v \
+                  --no-encryption";
     match hooked(&format!("{placed} --cache-of-head --bound 4194304")) {
         Ok(Command::Create(create)) => {
             assert!(create.cache_of_head);
@@ -2937,17 +2944,48 @@ fn creating(line: &str) -> Create {
 /// encryption (a passphrase source, `--generate-passphrase-file PATH` or
 /// `--no-encryption`) and, with encryption, one of `--recovery-key-file
 /// PATH` and `--no-recovery-key`; every option of the key is refused
-/// without `--endpoint` (exit 2). Neither choice is still a plain create
-/// here: its refusal is step f10's. The usage and the help name each.
+/// without `--endpoint` (exit 2). Neither choice is refused (step f10,
+/// D-T11's "neither" row): a usage error whose words name every choice,
+/// in a build with the hooks or without, `--cache-of-head` too; a local
+/// create's key is still neither. The usage and the help name each.
 #[test]
 fn create_takes_one_choice_of_encryption() {
-    use crate::cli::{CreateKey, CreatePassphrase};
+    use crate::cli::{CreateKey, CreatePassphrase, NEITHER};
     use skyzfs_keys::Source;
     let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
-    // Neither choice: plain, as before f10.
-    let neither = creating(placed).key;
-    assert_eq!(*neither, CreateKey::default());
-    assert!(neither.neither() && !neither.encrypts());
+    // Neither choice: refused, in either build.
+    for line in [
+        placed.to_string(),
+        format!("{placed} --run-dir /r --zero-fill"),
+    ] {
+        assert_eq!(
+            plain(&line),
+            Err(UsageError::Refused(NEITHER.into())),
+            "{line}"
+        );
+        assert_eq!(
+            hooked(&line),
+            Err(UsageError::Refused(NEITHER.into())),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        hooked(&format!("{placed} --cache-of-head")),
+        Err(UsageError::Refused(NEITHER.into()))
+    );
+    for words in [
+        "--passphrase-file PATH",
+        "--passphrase-env NAME",
+        "--passphrase-stdin",
+        "--generate-passphrase-file PATH",
+        "--no-encryption",
+    ] {
+        assert!(NEITHER.contains(words), "{words}");
+    }
+    // A local volume has nothing in object storage: its key is neither.
+    let local = creating("create --dir /v/a --size 1048576").key;
+    assert_eq!(*local, CreateKey::default());
+    assert!(local.neither() && !local.encrypts());
     for (option, passphrase) in [
         (
             "--passphrase-file /k/p",
@@ -3111,10 +3149,15 @@ fn create_takes_one_choice_of_encryption() {
         "--no-encryption",
         "--recovery-key-file PATH",
         "--no-recovery-key",
-        "a later version refuses a create with neither",
+        "A create with --endpoint and no choice of encryption is refused (status 2), nothing \
+         read and nothing made",
     ] {
         assert!(help.contains(words), "help: {words}");
     }
+    assert!(
+        !help.contains("a later version refuses"),
+        "help: the warning of f5"
+    );
     assert!(HOOKS_USAGE.contains("--slot-params floor"));
     assert!(HOOKS_USAGE.contains("--kill-at-create recovery|sbcopy|put|reserved"));
 }

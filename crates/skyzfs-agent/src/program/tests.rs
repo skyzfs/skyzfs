@@ -4736,7 +4736,7 @@ mod forget {
 
 const RESTORE: &str = "--endpoint http://s3 --bucket b --source pg --snapshot t --clone pg-r \
                        --pool new --altroot /alt --work /w/r1 --launcher /usr/lib/l \
-                       --reguid /usr/lib/g";
+                       --reguid /usr/lib/g --plain";
 
 fn restore_of(line: &str, hooks: bool) -> crate::restore::command::Restore {
     match parse(&args(line), hooks) {
@@ -5314,7 +5314,7 @@ fn rebase_is_parsed_with_its_options() {
     let head = "ab".repeat(32);
     let parsed = parse(
         &args(&format!(
-            "rebase {COMMON} --discard-local --onto {head} --yes --skyzfsd /bin/skyzfsd"
+            "rebase {COMMON} --plain --discard-local --onto {head} --yes --skyzfsd /bin/skyzfsd"
         )),
         false,
     );
@@ -5331,11 +5331,17 @@ fn rebase_is_parsed_with_its_options() {
             onto: Some([0xab; 32]),
             yes: true,
             skyzfsd: "/bin/skyzfsd".into(),
-            keys: Default::default(),
+            keys: crate::keys::Keys {
+                plain: true,
+                ..Default::default()
+            },
         }))
     );
     assert_eq!(
-        parse(&args(&format!("rebase {COMMON} --discard-local")), false),
+        parse(
+            &args(&format!("rebase {COMMON} --plain --discard-local")),
+            false
+        ),
         Ok(Command::Rebase(rebase::Rebase {
             volume: "/v".into(),
             run: "/r".into(),
@@ -5347,36 +5353,40 @@ fn rebase_is_parsed_with_its_options() {
             onto: None,
             yes: false,
             skyzfsd: "skyzfsd".into(),
-            keys: Default::default(),
+            keys: crate::keys::Keys {
+                plain: true,
+                ..Default::default()
+            },
         }))
     );
     for (line, says) in [
         (
-            format!("rebase {COMMON}"),
+            format!("rebase {COMMON} --plain"),
             "--discard-local or --keep-local",
         ),
         (
-            format!("rebase {COMMON} --discard-local --yes"),
+            format!("rebase {COMMON} --plain --discard-local --yes"),
             "--yes needs --onto HEAD",
         ),
         (
-            format!("rebase {COMMON} --discard-local --onto abc"),
+            format!("rebase {COMMON} --plain --discard-local --onto abc"),
             "not 64 hexadecimal digits",
         ),
         (
-            format!("rebase {COMMON} --discard-local --pool-exported"),
+            format!("rebase {COMMON} --plain --discard-local --pool-exported"),
             "the agent checks that the pool is exported",
         ),
         (
-            format!("rebase {COMMON} --discard-local --pool-exported=agent"),
+            format!("rebase {COMMON} --plain --discard-local --pool-exported=agent"),
             "the agent checks that the pool is exported",
         ),
         (
-            format!("rebase {COMMON} --discard-local --limit-s 5"),
+            format!("rebase {COMMON} --plain --discard-local --limit-s 5"),
             "rebase takes no option --limit-s",
         ),
         (
-            "rebase --volume /v --run /r --device /dev/ublkb0 --dir /d --discard-local".to_string(),
+            "rebase --volume /v --run /r --device /dev/ublkb0 --dir /d --discard-local --plain"
+                .to_string(),
             "--pool is needed",
         ),
         (
@@ -5413,62 +5423,72 @@ fn rebase_keep_local_is_parsed_with_its_options() {
             onto,
             yes,
             skyzfsd: "skyzfsd".into(),
-            keys: Default::default(),
+            keys: crate::keys::Keys {
+                plain: true,
+                ..Default::default()
+            },
         }))
     };
     assert_eq!(
         parse(
-            &args(&format!("rebase {COMMON} --keep-local --onto {head} --yes")),
+            &args(&format!(
+                "rebase {COMMON} --plain --keep-local --onto {head} --yes"
+            )),
             false
         ),
         keep(Some([0xab; 32]), true, false)
     );
     assert_eq!(
-        parse(&args(&format!("rebase {COMMON} --keep-local")), false),
+        parse(
+            &args(&format!("rebase {COMMON} --plain --keep-local")),
+            false
+        ),
         keep(None, false, false)
     );
     assert_eq!(
         parse(
-            &args(&format!("rebase {COMMON} --keep-local --abort --yes")),
+            &args(&format!(
+                "rebase {COMMON} --plain --keep-local --abort --yes"
+            )),
             false
         ),
         keep(None, true, true)
     );
     for (line, says) in [
         (
-            format!("rebase {COMMON} --discard-local --keep-local"),
+            format!("rebase {COMMON} --plain --discard-local --keep-local"),
             "--discard-local or --keep-local, not both",
         ),
         (
-            format!("rebase {COMMON} --keep-local --discard-local --onto {head} --yes"),
+            format!("rebase {COMMON} --plain --keep-local --discard-local --onto {head} --yes"),
             "not both",
         ),
         (
-            format!("rebase {COMMON} --keep-local --yes"),
+            format!("rebase {COMMON} --plain --keep-local --yes"),
             "--yes needs --onto HEAD",
         ),
         (
-            format!("rebase {COMMON} --keep-local --abort"),
+            format!("rebase {COMMON} --plain --keep-local --abort"),
             "--abort needs --yes",
         ),
         (
-            format!("rebase {COMMON} --keep-local --abort --onto {head} --yes"),
+            format!("rebase {COMMON} --plain --keep-local --abort --onto {head} --yes"),
             "--onto is not with --abort",
         ),
         (
-            format!("rebase {COMMON} --discard-local --abort --yes"),
+            format!("rebase {COMMON} --plain --discard-local --abort --yes"),
             "--abort is only with --keep-local",
         ),
         (
-            format!("rebase {COMMON} --abort --yes"),
+            format!("rebase {COMMON} --plain --abort --yes"),
             "--discard-local or --keep-local",
         ),
         (
-            format!("rebase {COMMON} --keep-local --pool-exported=agent"),
+            format!("rebase {COMMON} --plain --keep-local --pool-exported=agent"),
             "the agent checks that the pool is exported",
         ),
         (
-            format!("rebase {COMMON} --keep-local --abort=1 --yes"),
+            format!("rebase {COMMON} --plain --keep-local --abort=1 --yes"),
             "--abort takes no value",
         ),
         (

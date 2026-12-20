@@ -2686,6 +2686,14 @@ fn key_options_or(
     Ok(KeyOptions { source, slot, lock })
 }
 
+/// The words of `create --endpoint` given no choice of encryption (step
+/// f10 of `docs/skyzfs-m4-encryption-daemon-plan.md`): a usage error. Not
+/// built: neither makes a plain volume and warns until the refusal lands.
+pub const NEITHER: &str = "create --endpoint takes one choice of encryption: a passphrase \
+                           source (--passphrase-file PATH, --passphrase-env NAME or \
+                           --passphrase-stdin), --generate-passphrase-file PATH, or \
+                           --no-encryption for a plain volume. Nothing was read or made";
+
 /// The encryption's options of `create` ([`CreateKey`], M4.5f step f5,
 /// the plan's §1.6): with `--endpoint` (`placed`) one choice of
 /// encryption, at most; with encryption, one of `--recovery-key-file` and

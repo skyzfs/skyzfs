@@ -69,6 +69,14 @@ pub const OPTIONS: [&str; 8] = [
     "kdf-lock-wait-s",
 ];
 
+/// The words of `restore`, `browse` or `rebase` given neither a
+/// passphrase source nor `--plain` (step f10): a usage error. Not built:
+/// neither reads plain until the refusal lands.
+pub const NEITHER: &str = "give a passphrase source (--passphrase-file PATH, --passphrase-env \
+                           NAME, --passphrase-stdin or --recovery-key-file PATH) for an \
+                           encrypted volume, or --plain for a plain one: a command with neither \
+                           is refused, and nothing was read or run";
+
 /// A passphrase source, as named on the command line: nothing is read
 /// when it is parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]

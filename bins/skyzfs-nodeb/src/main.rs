@@ -2529,8 +2529,18 @@ mod tests {
         assert_eq!(read, 3 * fillers.len());
     }
 
+    /// `s` as node B's command line, with `--plain` where it gives no
+    /// choice of its own: every command takes one since step f10, and
+    /// these tests are of the plain options.
     fn args(s: &str) -> Vec<String> {
-        s.split_whitespace().map(String::from).collect()
+        let mut words: Vec<String> = s.split_whitespace().map(String::from).collect();
+        if !words
+            .iter()
+            .any(|w| w == "--plain" || w == "--passphrase-file")
+        {
+            words.push("--plain".into());
+        }
+        words
     }
 
     #[test]
@@ -3526,10 +3536,19 @@ mod tests {
     #[test]
     fn log_and_copy_ref_take_their_options() {
         let base = |cmd: &str, more: &[&str]| {
-            let mut v: Vec<String> = [cmd, "--endpoint", "e", "--bucket", "b", "--volume", "v"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+            let mut v: Vec<String> = [
+                cmd,
+                "--endpoint",
+                "e",
+                "--bucket",
+                "b",
+                "--volume",
+                "v",
+                "--plain",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
             v.extend(more.iter().map(|s| s.to_string()));
             parse(&v)
         };
@@ -4158,7 +4177,15 @@ mod tests {
 
     #[test]
     fn the_clone_commands_take_their_options() {
-        let base = ["--endpoint", "e", "--bucket", "b", "--volume", "v"];
+        let base = [
+            "--endpoint",
+            "e",
+            "--bucket",
+            "b",
+            "--volume",
+            "v",
+            "--plain",
+        ];
         let with = |cmd: &str, rest: &[&str]| {
             let argv: Vec<String> = std::iter::once(cmd)
                 .chain(base.iter().copied())

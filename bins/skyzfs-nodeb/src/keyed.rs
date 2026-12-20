@@ -54,6 +54,14 @@ const OPERATOR_SLOT: u8 = 0;
 /// The recovery key's slot of a volume `put` makes, as `skyzfsd create`'s.
 const RECOVERY_SLOT: u8 = 1;
 
+/// The words of a command given neither `--plain` nor
+/// `--passphrase-file` (step f10): a usage error, exit 2, no request.
+/// Not built: neither reads plain until the refusal lands.
+#[allow(dead_code)]
+pub(crate) const NEITHER: &str = "give --plain for a plain volume or --passphrase-file PATH \
+                                  for an encrypted one: a command with neither is refused, \
+                                  and nothing was read or asked";
+
 /// How the command reads the volume: the choice on its command line.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum Choice {
