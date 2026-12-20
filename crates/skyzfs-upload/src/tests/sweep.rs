@@ -1065,39 +1065,7 @@ pub(crate) fn check_a_reply_already_read_keeps_s_prime() -> Result<(), String> {
         let v = Vol::new(52).await?;
         let vol = v.vol;
         let snap = SnapId(ulid::Ulid::from_parts(1_753_000_000_000, 52));
-        let head = v.engine.head_commit_hash();
-        for key in [manifest_key(vol, snap), keys::snapshot(vol, snap)] {
-            v.store
-                .inner
-                .put(
-                    &key,
-                    Bytes::from_static(b"a sealed manifest the sweep never opens"),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        let row = SnapRow {
-            cut: CommittedCut {
-                state: [7; 16],
-                number: 1,
-                group: 1,
-            },
-            commit: head,
-            snap,
-            manifest_len: 1,
-            manifest_hash: [0; 32],
-        };
-        let ops = vec![
-            RefOp::CasRef {
-                name: "snap/u".into(),
-                expected: None,
-                new_commit: Some(head),
-            },
-            RefOp::MetaPut {
-                key: snap_row_key("u"),
-                value: row.encode(),
-            },
-        ];
+        let ops = v.publish_ops("u", snap).await?;
         let before = v
             .writer()
             .version_view(vol)
@@ -1239,9 +1207,12 @@ pub(crate) fn check_a_reply_already_read_keeps_s_prime() -> Result<(), String> {
 /// the snapshot rows as they are, is admitted on N, the version the mark
 /// holds: S′ is kept, since the publish's outcome is not seen. Its PUT
 /// loses the etag race, its retry reads N+1, whose rows are S′, and lands
-/// at N+2. Nothing is refused, the mark in memory and on disk is at N+2
-/// with the snapshot's rows settled, and a start that reopens the mark
-/// passes N+2; the publish's reply then comes and changes nothing.
+/// at N+2. Nothing is refused; the mark in memory is at N+2 and the mark
+/// on disk at N+1 or N+2 (the retry's admission wrote N+1; the renewal's
+/// landing changes no rows and is written lazily), both with the
+/// snapshot's rows settled and no S′; and a start that reopens the mark
+/// from disk passes N+2. The publish's reply then comes and changes
+/// nothing.
 pub(crate) fn check_a_write_on_the_marks_version_keeps_s_prime() -> Result<(), String> {
     run(async {
         let v = Vol::new(53).await?;
