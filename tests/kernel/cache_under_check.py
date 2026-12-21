@@ -74,7 +74,11 @@ the design note's item 1, points 3, 4.2 and 8):
   at the least is there is ERROR too. ERROR where work.tsv does not say
   the store was down for the work (`store down`, or `back N` where the
   course brought it back N s in with the writer not ended, which the
-  line says).
+  line says). ERROR, the rig's and not premise_past, where work.tsv says
+  ended stalled: UNDER_DOWN_S after the store went down the writer had
+  not reached its bytes, or no status read from there on had shown the
+  count. The store stays down until then, so that the count judged is
+  the count when the writer reached its bytes with the store down.
 - pool_clean: `zpool status -p` after it: ONLINE, no read, write or
   checksum errors, no known data errors.
 - past_bound (INFO): the status's figures of the bound after the work.
@@ -600,6 +604,13 @@ STORE_BACK = re.compile(r'back (\d+)')
 
 def judge_work(work, bound):
     w = number(work['written'], 'work.tsv written')
+    if work['ended'] == 'stalled':
+        want, reached = work.get('want', '?'), work.get('want_s', '-')
+        how = (f'reached its {want} bytes {reached} s after the store went down and no status read from there on '
+               f'showed the count' if reached.isdigit() else f'did not reach its {want} bytes')
+        return 'workload', 'ERROR', (f'the writer stalled with the store down: it {how} in {work.get("seconds", "?")} '
+                                     f's (UNDER_DOWN_S), {w} bytes written; the rig\'s, not premise_past: the count '
+                                     f'is not judged')
     if work['ended'] != 'yes':
         return 'workload', 'FAILED', f'the writer had not ended at its limit, {w} bytes written: writes held'
     if work['rc'] != '0':
@@ -613,6 +624,8 @@ def judge_work(work, bound):
         return 'workload', 'ERROR', f'the writer wrote {w} bytes, not more than the bound {bound}'
     said = ('object storage down throughout' if not back else
             f'object storage brought back {back.group(1)} s in, the writer not ended')
+    if work.get('want_s', '').isdigit():
+        said += f', its bytes reached {work["want_s"]} s in'
     return 'workload', 'ok', (f'{w} bytes written, {w / bound:.1f} x the bound, in {work.get("seconds", "?")} s, '
                               f'{said}{said_past(work)}')
 
@@ -861,6 +874,9 @@ def judge_pins(rdir, rep):
         return
     work = read_work(work_t)
     rep.put(*judge_work(work, bound))
+    if work['ended'] == 'stalled':
+        # The course ended at the stall (the rig's error): nothing after the work was read.
+        return
     rep.put(*judge_pool(cc.text(cdir, 'pool-status.txt', must=False)))
     work_st = cc.read_status(cc.text(cdir, 'status-work.txt', must=False) or '')
     rep.put(*judge_past(work_st))

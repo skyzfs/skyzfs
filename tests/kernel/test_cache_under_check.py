@@ -1068,6 +1068,27 @@ class TheRigsOwn(Base):
             self.d.put('work.tsv', f'written\t{M // 2}\nrc\t-\nended\tlimit\nseconds\t900\n{store}')
             self.assertIn('writes held', self.caught('workload')['workload'][1])
 
+    def test_a_writer_stalled_with_the_store_down(self):
+        """work.tsv's ended stalled (the store kept down until the writer reached its bytes and a status read
+        showed the count, and UNDER_DOWN_S came first): the rig's ERROR on the workload's line, in its own
+        words, not writes held and not premise_past; nothing after the work is judged."""
+        for fn in ('status-work.txt', 'pool-status.txt', 'end-status.txt', 'sizes-a.txt', 'status-sizes.txt',
+                   'sizes-b.txt'):
+            self.d.rm(fn)
+        for want_s, words in (('-', f'it did not reach its {2 * M} bytes in 600 s (UNDER_DOWN_S), 4194304 bytes'),
+                              ('319', f'it reached its {2 * M} bytes 319 s after the store went down and no status '
+                                      f'read from there on showed the count in 600 s')):
+            self.d.put('work.tsv', f'written\t4194304\nrc\t0\nended\tstalled\nseconds\t600\nstore\tdown\npast\t-\n'
+                                   f'past_s\t-\nchecks\t0\nfiles\t1\nlive_files\t16\nwant\t{2 * M}\n'
+                                   f'want_s\t{want_s}\n')
+            v, rc, lines = self.verdicts()
+            self.assertEqual((v['workload'], rc), ('ERROR', 2), lines)
+            self.assertIn('the writer stalled with the store down: ' + words, lines['workload'][1])
+            self.assertIn('not premise_past', lines['workload'][1])
+            self.assertNotIn('writes held', lines['workload'][1])
+            for key in ('premise_past', 'count', 'pool_clean', 'rig_error'):
+                self.assertNotIn(key, v)
+
     def test_not_raised(self):
         self.d.put('dirty-raised.txt', f'{D_LOW}\n')
         lines = self.caught('raised', 'ERROR')
