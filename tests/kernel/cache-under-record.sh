@@ -446,7 +446,7 @@ under_put() {
 # (under_trail_read), in the background and one read at a time, so that
 # a read held with the pool does not hold the course's clock.
 under_work() {
-    local want=$1 t0 deadline past_until how=yes rc=0 store=down next_read tpid="" tfiles
+    local want=$1 t0 deadline past_until how=yes rc=0 store=down next_read tpid="" tfiles end_s="" want_s read_s
     [ "$UNDER_PAST_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_PAST_S $UNDER_PAST_S is not under UNDER_WORK_S $UNDER_WORK_S"
     [ "$UNDER_DOWN_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_DOWN_S $UNDER_DOWN_S is not under UNDER_WORK_S $UNDER_WORK_S"
     rm -f "$CDIR/work-written.txt" "$CDIR/work-files.txt" "$CDIR/work-past.txt" "$CDIR/work-status.txt" \
@@ -508,9 +508,16 @@ under_work() {
     # both have ended: at a stall or the limit the writer is told to stop
     # at its next step between reads and reaped, or, held with the pool,
     # killed and let go after UNDER_STOP_S (run 50776832766: work.tsv
-    # taken with the writer still reading said 13 reads of 14).
+    # taken with the writer still reading said 13 reads of 14). The
+    # second, and whether the bytes and a read that showed the count had
+    # come, are the stall's or the limit's, taken before the writer is
+    # told to stop: it can end a file and reach its bytes while it stops
+    # (#371's thread 5001535141).
     if [ "$how" = stalled ] || kill -0 "$WRITER" 2>/dev/null; then
         [ "$how" = stalled ] || how=limit
+        end_s=$((SECONDS - t0))
+        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
+        read_s=$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)
         : > "$CDIR/work-stop"
         under_reap "$WRITER" "$UNDER_STOP_S" || log "$NAME: the writer had not stopped $UNDER_STOP_S s after it was told to: killed and let go"
     else
@@ -519,18 +526,22 @@ under_work() {
     if [ -n "$tpid" ]; then
         under_reap "$tpid" "$UNDER_STOP_S" || log "$NAME: the course's read in the background had not ended in $UNDER_STOP_S s: killed and let go"
     fi
+    if [ -z "$end_s" ]; then
+        end_s=$((SECONDS - t0))
+        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
+        read_s=$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)
+    fi
     printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\nwant\t%s\nwant_s\t%s\nread_s\t%s\n' \
-        "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$store" \
+        "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$end_s" "$store" \
         "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo -)" "$(cat "$CDIR/work-past-s.txt" 2>/dev/null || echo -)" \
         "$(cat "$CDIR/work-checks.txt" 2>/dev/null || echo 0)" "$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)" \
-        "$UNDER_FILES" "$want" "$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)" \
-        "$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)" > "$CDIR/work.tsv"
+        "$UNDER_FILES" "$want" "$want_s" "$read_s" > "$CDIR/work.tsv"
     if [ "$how" = stalled ]; then
-        if [ -e "$CDIR/work-read-s.txt" ]; then
-            rig_error "the writer reached its $want bytes $(cat "$CDIR/work-want-s.txt") s after the store went down, and no status read said the volume past its bound in $UNDER_DOWN_S s (the first that showed the count $(cat "$CDIR/work-read-s.txt") s in): the store not brought back, the writer stalled, not premise_past"
+        if [ "$read_s" != - ]; then
+            rig_error "the writer reached its $want bytes $want_s s after the store went down, and no status read said the volume past its bound in $UNDER_DOWN_S s (the first that showed the count $read_s s in): the store not brought back, the writer stalled, not premise_past"
         fi
-        if [ -e "$CDIR/work-want-s.txt" ]; then
-            rig_error "the writer reached its $want bytes $(cat "$CDIR/work-want-s.txt") s after the store went down, and no status read from there on showed the count in $UNDER_DOWN_S s: the store not brought back, the writer stalled, not premise_past"
+        if [ "$want_s" != - ]; then
+            rig_error "the writer reached its $want bytes $want_s s after the store went down, and no status read from there on showed the count in $UNDER_DOWN_S s: the store not brought back, the writer stalled, not premise_past"
         fi
         rig_error "the writer did not reach its $want bytes in $UNDER_DOWN_S s with the store down, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written: the writer stalled, not premise_past"
     fi

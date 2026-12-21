@@ -245,7 +245,9 @@ is "at rest: the second read as the first, and the status between" \
 # read not past. WSCRIPT, where set, is the course's file to source (a
 # mutant); WANT, the writer's bytes (8 MiB, two files, by default);
 # SLOW="N S": each file after the Nth takes S seconds; HOLD=N: the Nth
-# file never ends (a writer held with the pool); GATE="N R": the Nth
+# file never ends (a writer held with the pool); LATE=N: the Nth file
+# ends 2 s after the course has told the writer to stop, and writes the
+# second it ended to $T/wk/late; GATE="N R": the Nth
 # file waits until the course has made R status reads, or has told the
 # writer to stop, and each file after it until the course has polled
 # twice with work-read-s.txt there (it has seen the first read not
@@ -325,6 +327,11 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         dd() {
             export SKZ_WRITER=1
             if [ -n "${HOLD:-}" ] && [ "$k" -ge "$HOLD" ]; then while :; do command sleep 0.1; done; fi
+            if [ -n "${LATE:-}" ] && [ "$k" = "$LATE" ]; then
+                while [ ! -e "$CDIR/work-stop" ]; do command sleep 0.05; done
+                command sleep 2
+                echo $((SECONDS - t0)) > "$T/wk/late"
+            fi
             if [ "$k" -eq "$gate_n" ]; then
                 while [ "$(grep -c '^status' "$T/wk/reads")" -lt "$gate_r" ] && [ ! -e "$CDIR/work-stop" ]; do
                     command sleep 0.05
@@ -386,6 +393,25 @@ is "a writer that has not reached its bytes by UNDER_DOWN_S: the rig's error, th
     "$(stalled)" "down rig_error the writer did not reach its 8388608 bytes in 2 s with the store down, 0 bytes written: the writer stalled, not premise_past |down|stalled"
 is "... no status read and no store back before the stall" "$(reads_to_up)" "down "
 is "... and work.tsv says its bytes, not reached" "$(work_key want) $(work_key want_s) $(work_key past)" "8388608 - -"
+# The writer in its second file at the stall, which ends (and so reaches
+# the bytes) only after it was told to stop: the diagnosis is the
+# stall's (bytes not reached at UNDER_DOWN_S, work.tsv's seconds, want_s
+# and read_s as then), the bytes, files and reads as the writer left
+# them (#371's thread 5001535141: reported reached 4 s in, in 2 s).
+late_stall() { # [WSCRIPT]
+    LATE=2 WSCRIPT=$1 work_with 0 2 60 > /dev/null
+    printf '%s|%s %s %s %s %s|%s' "$(sed 's/^rig_error //' "$T/wk/calls" | grep -v '^down')" \
+        "$(work_key want_s)" "$(work_key read_s)" "$(work_key written)" "$(work_key files)" "$(work_key checks)" \
+        "$(( $(work_key seconds) < $(cat "$T/wk/late") ))"
+}
+is "a file that ends after the stall: the stall's diagnosis, the writer's final counts" "$(late_stall)" \
+    "the writer did not reach its 8388608 bytes in 2 s with the store down, 8388608 bytes written: the writer stalled, not premise_past|- - 8388608 2 0|1"
+# The planted fault: the stall's second and marks taken after the reap
+# (as 72b67e16).
+sed '0,/^        end_s=\$((SECONDS - t0))$/ s/^        end_s=\$((SECONDS - t0))$/        :/' "$SCRIPT" > "$T/reaptime.sh"
+is "planted: the stall's diagnosis taken after the writer stopped is caught" \
+    "$(grep -c '^        end_s=' "$T/reaptime.sh") $(case $(late_stall "$T/reaptime.sh") in *'|- - 8388608 2 0|1') echo missed ;; *) echo caught ;; esac)" \
+    "1 caught"
 # Its bytes reached at once, its reads showing the count and never past:
 # stalled at UNDER_DOWN_S with the store down all the while.
 notpast() { # [WSCRIPT]
