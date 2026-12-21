@@ -49,9 +49,8 @@
 #    blocks it freed, so 2 x M written is not M of the image (run
 #    48887204490: 292 MB of the image on 26.04-arm under a bound of 320
 #    MB). All within UNDER_WORK_S; then the status and `zpool
-#    status -p` (with the store still down, or, where the work brought
-#    it back, after it came back), the store brought back where it is
-#    still down (CUT_S3_UP), the export and the uploader's rest. end()
+#    status -p` with the store still down, the store brought back
+#    (CUT_S3_UP), the export and the uploader's rest. end()
 #    stops serve 2. The store is down for the work because a pass evicts what a
 #    committed cut holds (M3.8 step 4, the design note's item 1, point
 #    3): while the uploads commit, the passes keep the volume within its
@@ -60,16 +59,13 @@
 #    cut, none of it may be evicted, and once those regions pass the
 #    image's share the writes go past the bound by the fallback (point
 #    8, check 4.2): what the count's pin needs. The store stays down
-#    until the writer has reached its bytes and one status read from
-#    there on has shown the count; then, should the writer not have
-#    ended, the store is brought back and work.tsv says so (store back
-#    N), and the status that follows is read with the store back (reads
-#    of absent blocks wait for the store, design §5.1). A writer that
-#    has not got there UNDER_DOWN_S after the store went down is the
-#    rig's error, the writer stalled (work.tsv: ended stalled); writes
-#    held are still the verdict at UNDER_WORK_S, a deadline in seconds
-#    from the store's going down that the time the store takes to come
-#    back does not move.
+#    until the writer has ended, and so for every count the course
+#    judges: the pool is hydrated first, so no read of an absent block
+#    waits for it (design §5.1). A writer whose status has not said past
+#    the bound UNDER_DOWN_S after the store went down is the rig's error,
+#    the writer stalled (work.tsv: ended stalled), and not premise_past;
+#    writes held are still the verdict at UNDER_WORK_S, a deadline in
+#    seconds from the store's going down.
 #
 # Its files are in DIR/u:
 # - size.txt: the volume's size; dirty-0.txt, dirty-low.txt and
@@ -86,15 +82,17 @@
 # - start-K.txt (ready, `ended STATUS` or none), status-K.txt and
 #   serve-K.log: serve K;
 # - work.tsv (written, rc, ended yes|limit|stalled, seconds, and store:
-#   `down` where the writer ended with the store down, `back N` where it
-#   was brought back N s into the work; past: yes where the status said the
+#   `down`, the store down throughout the work (`back N`, brought back
+#   N s in, in courses before #371's review); past: yes where the status said the
 #   volume went past its bound, no where UNDER_PAST_S came first, - where
 #   the writer did not get to ask; past_s: the second, from the store's
 #   going down, at which the status said past, - where it did not;
 #   checks: the statuses the writer read from BYTES on; files: the files
 #   written, of live_files rewritten in turn; want: BYTES; want_s: the
 #   second, from the store's going down, at which the writer reached
-#   them, - where it did not), work-status.txt (the figures of the
+#   them, - where it did not; read_s: the second of the first read from
+#   BYTES on that showed the count, not past, - where none did),
+#   work-status.txt (the figures of the
 #   last status the writer read), work-trail.tsv (its first line
 #   UNDER_TRAIL_COLUMNS, then one line a status read: every
 #   UNDER_TRAIL_S by the course until the writer has written BYTES, and
@@ -162,10 +160,11 @@ UNDER_WORK_S=${CUT_UNDER_WORK_S:-900}
 # so that a writer that only went on for the status ends before the
 # limit of writes held.
 UNDER_PAST_S=${CUT_UNDER_PAST_S:-720}
-# How long the writer has, from the store's going down, to reach its
-# bytes and take one status read from there on that shows the count; the
-# store stays down until then, and a writer that has not is the rig's
-# error (the writer stalled), not the trigger to bring the store back.
+# How long the writer has, from the store's going down, for a status
+# read that says the volume past its bound; the store stays down until
+# the writer has ended, and a writer whose status has not said past by
+# then is the rig's error (the writer stalled), not the trigger to bring
+# the store back.
 # Under UNDER_WORK_S; the value at which the store was brought back
 # before. With the pool hydrated first (under_hydrate) the writer is not
 # held by a read of an absent block; should it be held all the same, the
@@ -345,17 +344,24 @@ under_store() {
 # not read. Why a run stays under its bound (run 50130180188: 26 GB
 # written, the image at 188 MB under a bound of 320 MB) is read here:
 # the pool's blocks used again, or the daemon's eviction or count.
-# `zpool list` has no limit, as the writer's `zpool sync` just before it
-# has none: lim's polling would add a tenth of a second to each of some
-# thousands of reads and change the work it records.
+# The writer's `zpool list` has no limit, as its `zpool sync` just before
+# it has none: lim's polling would add a tenth of a second to each of
+# some thousands of reads and change the work it records. LIMIT, where
+# given (the course's reads in the background), is lim's on `zpool
+# list`, its output in trail-zpool.txt.
 under_trail() {
-    local k v line=$1$'\t'$2 a f
+    local k v line=$1$'\t'$2 a="" f=""
     for k in $UNDER_TRAIL_KEYS; do
         v=$(sed -n "s/^$k //p" <<< "$3" | head -n 1)
         v=${v%% *}
         line+=$'\t'${v:--}
     done
-    read -r a f < <(zpool list -Hp -o alloc,frag "$POOL" 2>/dev/null | head -n 1) || true
+    if [ -n "${4:-}" ]; then
+        lim "$4" zpool list -Hp -o alloc,frag "$POOL" > "$CDIR/trail-zpool.txt" 2>/dev/null || true
+        read -r a f < "$CDIR/trail-zpool.txt" || true
+    else
+        read -r a f < <(zpool list -Hp -o alloc,frag "$POOL" 2>/dev/null | head -n 1) || true
+    fi
     printf '%s\t%s\t%s\n' "$line" "${a:--}" "${f:--}" >> "$CDIR/work-trail.tsv"
 }
 # SECONDS FILES: a status read into a line of work-trail.tsv and nothing
@@ -371,7 +377,7 @@ under_trail() {
 under_trail_read() {
     local st=""
     st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
-    under_trail "$1" "$2" "$st"
+    under_trail "$1" "$2" "$st" 30
 }
 # SECONDS FILES: whether the status says the volume went past its bound
 # by the count: cache_overshoot_max above 0, the condition of the
@@ -399,22 +405,19 @@ under_past() {
 # line of work-trail.tsv), until
 # the status says the volume went past its bound or UNDER_PAST_S has
 # passed since the store went down; work.tsv says how it ended. The
-# store stays down until the writer has reached BYTES and a status read
-# from there on has shown the count not past the bound: then, with the
-# writer not ended, it is brought back; a writer that ends first (past
-# yes) leaves it down (the course brings it back). So the count the
-# course judges is the count when the writer reached BYTES, with the
-# store down. Brought back on a clock (UNDER_DOWN_S, as it was until run
-# 50698295500), the store could come back before BYTES, the uploader
-# drain the touched set, and premise_past read ERROR for the rig's
-# timing. A writer that has neither reached BYTES with such a read nor
-# ended UNDER_DOWN_S after the store went down is the rig's error
-# (work.tsv says ended stalled), not premise_past: the writer stalled
-# with the store down, and the course ends there. A writer that has not
-# ended UNDER_WORK_S after the store went down is the course's verdict,
-# and the course ends there (the pool cannot be exported under it). The limits are deadlines on the clock
-# and not counts of passes: CUT_S3_UP may take a minute, and a count
-# would move the limit by that much. Until the writer has written BYTES,
+# store stays down throughout (the course brings it back after the
+# status that follows), so the count the course judges is a count taken
+# with the store down. Brought back before (on a clock, UNDER_DOWN_S, as
+# it was until run 50698295500, or at the first read from BYTES on not
+# past, in the first runs of #371), the store let the uploader commit
+# and its passes drain the touched set, and premise_past read ERROR for
+# the rig's timing. A writer whose status has not said past the bound
+# UNDER_DOWN_S after the store went down is the rig's error (work.tsv
+# says ended stalled), not premise_past, and the course ends there. A
+# writer that has not ended UNDER_WORK_S after the store went down is
+# the course's verdict, and the course ends there (the pool cannot be
+# exported under it). The limits are deadlines on the clock and not
+# counts of passes. Until the writer has written BYTES,
 # the course reads the status every UNDER_TRAIL_S into work-trail.tsv
 # (under_trail_read), in the background and one read at a time, so that
 # a read held with the pool does not hold the course's clock.
@@ -445,8 +448,8 @@ under_work() {
           checks=$((checks + 1)); echo "$checks" > "$CDIR/work-checks.txt"
           p=0; under_past $((SECONDS - t0)) "$k" || p=$?
           if [ "$p" = 0 ]; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
-          # The first read from BYTES on that showed the count, not past:
-          # the course may bring the store back from here on.
+          # The first read from BYTES on that showed the count, not past
+          # (work.tsv's read_s).
           [ "$p" != 1 ] || [ -e "$CDIR/work-read-s.txt" ] || echo $((SECONDS - t0)) > "$CDIR/work-read-s.txt"
           if [ "$SECONDS" -ge "$past_until" ]; then echo no > "$CDIR/work-past.txt"; break; fi
       done
@@ -461,11 +464,7 @@ under_work() {
             tpid=$!
             next_read=$((SECONDS + UNDER_TRAIL_S))
         fi
-        if [ "$store" = down ] && [ -e "$CDIR/work-read-s.txt" ]; then
-            under_store up
-            store="back $((SECONDS - t0))"
-            log "$NAME: the writer reached its bytes and a status read showed the count, $(cat "$CDIR/work-read-s.txt") s after the store went down: the store brought back"
-        elif [ "$store" = down ] && [ ! -e "$CDIR/work-past.txt" ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
+        if [ ! -e "$CDIR/work-past.txt" ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
             how=stalled
             break
         fi
@@ -476,13 +475,20 @@ under_work() {
     fi
     # A read in flight ends with the pool's writer; not so where it is held.
     [ "$how" != yes ] || [ -z "$tpid" ] || wait "$tpid" 2>/dev/null || true
-    printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\nwant\t%s\nwant_s\t%s\n' \
+    # The course's read in the background, where one is still going, is
+    # let go: its zpool list has a limit, and its line comes after.
+    [ "$how" = yes ] || [ -z "$tpid" ] || kill "$tpid" 2>/dev/null || true
+    printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\nwant\t%s\nwant_s\t%s\nread_s\t%s\n' \
         "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$store" \
         "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo -)" "$(cat "$CDIR/work-past-s.txt" 2>/dev/null || echo -)" \
         "$(cat "$CDIR/work-checks.txt" 2>/dev/null || echo 0)" "$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)" \
-        "$UNDER_FILES" "$want" "$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)" > "$CDIR/work.tsv"
+        "$UNDER_FILES" "$want" "$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)" \
+        "$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)" > "$CDIR/work.tsv"
     if [ "$how" = stalled ]; then
         kill -9 "$WRITER" 2>/dev/null
+        if [ -e "$CDIR/work-read-s.txt" ]; then
+            rig_error "the writer reached its $want bytes $(cat "$CDIR/work-want-s.txt") s after the store went down, and no status read said the volume past its bound in $UNDER_DOWN_S s (the first that showed the count $(cat "$CDIR/work-read-s.txt") s in): the store not brought back, the writer stalled, not premise_past"
+        fi
         if [ -e "$CDIR/work-want-s.txt" ]; then
             rig_error "the writer reached its $want bytes $(cat "$CDIR/work-want-s.txt") s after the store went down, and no status read from there on showed the count in $UNDER_DOWN_S s: the store not brought back, the writer stalled, not premise_past"
         fi

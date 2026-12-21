@@ -936,14 +936,24 @@ class Trail(unittest.TestCase):
 
     def test_reads_before_the_bytes(self):
         """The course's reads every UNDER_TRAIL_S before the writer's bytes are lines of the same columns, read
-        as the others, in the order written; the last line is still the one said."""
+        as the others, in the order written; the writer's latest read is the one said."""
         trail = (TRAIL_HEAD + '16\t8\t30000000\t0\t0\t1\t40000000\t1\n31\t16\t62000000\t0\t0\t2\t72000000\t2\n'
                  '35\t18\t70000000\t0\t0\t2\t80000000\t2\n')
         rows = uc.read_trail(trail)
         self.assertEqual([(r['seconds'], r['files'], r['used_image']) for r in rows],
                          [('16', '8', '30000000'), ('31', '16', '62000000'), ('35', '18', '70000000')])
         self.assertTrue(uc.trail_said(trail).startswith(
-            "the trail's last line (3 status reads): seconds 35, files 18,"))
+            "the trail's latest read (3 status reads): seconds 35, files 18,"))
+
+    def test_said_is_the_writers_latest_read(self):
+        """A read of the course's in the background, begun before the writer's bytes and written after the
+        writer's first line, is not the one said: the writer's latest read (the most files) is."""
+        trail = (TRAIL_HEAD + '10\t8\t30000000\t0\t0\t1\t40000000\t1\n'
+                 '300\t153\t70000000\t0\t601\t27\t80000000\t2\n'
+                 '301\t150\t69000000\t0\t600\t26\t80000000\t2\n')
+        self.assertEqual(uc.latest_read(uc.read_trail(trail))['files'], '153')
+        self.assertTrue(uc.trail_said(trail).startswith(
+            "the trail's latest read (3 status reads): seconds 300, files 153,"), uc.trail_said(trail))
 
     def test_another_first_line_is_the_rigs(self):
         with self.assertRaisesRegex(uc.RigError, 'not the columns'):
@@ -955,7 +965,7 @@ class Trail(unittest.TestCase):
 
     def test_said(self):
         self.assertEqual(uc.trail_said(TRAIL), (
-            "the trail's last line (2 status reads): seconds 531, files 6192, used_image 188000000, used_copies "
+            "the trail's latest read (2 status reads): seconds 531, files 6192, used_image 188000000, used_copies "
             "80003072, evicted 0, passes 40, alloc 410000000, frag 31"))
         self.assertEqual(uc.trail_said(None), 'no work-trail.tsv')
         self.assertEqual(uc.trail_said(TRAIL_HEAD), 'work-trail.tsv has no status read')
@@ -977,7 +987,7 @@ class Premise(Base):
         lines = self.caught('premise_past', 'ERROR')
         self.assertEqual(lines['premise_past'][1], (
             "the touched set stayed under the bound after 25970000000 bytes written (6192 files, 6040 status reads, "
-            "720 s): the status not past the bound at UNDER_PAST_S, the count's premise; the trail's last line "
+            "720 s): the status not past the bound at UNDER_PAST_S, the count's premise; the trail's latest read "
             "(2 status reads): seconds 531, files 6192, used_image 188000000, used_copies 80003072, evicted 0, "
             "passes 40, alloc 410000000, frag 31"))
         self.assertEqual(lines['count'][0], 'ERROR')
@@ -1075,12 +1085,15 @@ class TheRigsOwn(Base):
         for fn in ('status-work.txt', 'pool-status.txt', 'end-status.txt', 'sizes-a.txt', 'status-sizes.txt',
                    'sizes-b.txt'):
             self.d.rm(fn)
-        for want_s, words in (('-', f'it did not reach its {2 * M} bytes in 600 s (UNDER_DOWN_S), 4194304 bytes'),
-                              ('319', f'it reached its {2 * M} bytes 319 s after the store went down and no status '
-                                      f'read from there on showed the count in 600 s')):
+        for want_s, read_s, words in (
+                ('-', '-', f'it did not reach its {2 * M} bytes in 600 s (UNDER_DOWN_S), 4194304 bytes'),
+                ('319', '-', f'it reached its {2 * M} bytes 319 s after the store went down and no status read from '
+                             f'there on showed the count in 600 s'),
+                ('19', '20', f'it reached its {2 * M} bytes 19 s after the store went down, a status read showed the '
+                             f'count 20 s in, and none said the volume past its bound in 600 s')):
             self.d.put('work.tsv', f'written\t4194304\nrc\t0\nended\tstalled\nseconds\t600\nstore\tdown\npast\t-\n'
                                    f'past_s\t-\nchecks\t0\nfiles\t1\nlive_files\t16\nwant\t{2 * M}\n'
-                                   f'want_s\t{want_s}\n')
+                                   f'want_s\t{want_s}\nread_s\t{read_s}\n')
             v, rc, lines = self.verdicts()
             self.assertEqual((v['workload'], rc), ('ERROR', 2), lines)
             self.assertIn('the writer stalled with the store down: ' + words, lines['workload'][1])
