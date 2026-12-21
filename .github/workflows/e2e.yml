@@ -55,14 +55,17 @@ jobs:
           save-if: "false"
       - run: sudo apt-get update && sudo apt-get install -y qemu-utils libnbd-bin
       - run: pip install blake3
-      # minio/minio was removed from Docker Hub (Sept 2026) and the
-      # project is archived; pgsty/minio is the community fork with the
-      # same entrypoint and API. Pinned so a fork release can't move CI.
+      # The MinIO image by its pinned digest: our copy on ghcr.io, else
+      # Docker Hub, by the same digest (tests/lib/minio-image.sh; the
+      # pin is in tests/lib/minio-image.env). Neither: exit 2, with the
+      # registries' errors in the job's summary.
+      - name: MinIO image
+        run: bash tests/lib/minio-image.sh
       - name: Start MinIO
         run: |
           docker run -d --name minio -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+            skyzfs-minio:pinned server /data
           for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:9000/minio/health/live && break || sleep 1
           done

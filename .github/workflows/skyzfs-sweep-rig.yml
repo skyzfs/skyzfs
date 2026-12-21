@@ -125,12 +125,24 @@ jobs:
             exit 2
           fi
           uname -r; sudo zfs version; curl --version | head -n 1
-      # pgsty/minio, pinned as in the cut rig's upload stage.
+      # The MinIO image by its pinned digest: our copy on ghcr.io, else
+      # Docker Hub (tests/lib/minio-image.sh; the pin is in
+      # tests/lib/minio-image.env). Neither: the rig's own error.
+      - name: MinIO image
+        run: |
+          rc=0; bash tests/lib/minio-image.sh > sweep-out/minio-image.txt 2>&1 || rc=$?
+          cat sweep-out/minio-image.txt
+          if [ "$rc" != 0 ]; then
+            { echo "## Sweep rig: the rig's own error, not a verdict"; echo
+              echo "The MinIO image could not be got (exit $rc): $(grep -v '^::' sweep-out/minio-image.txt | tail -n 1)"; } > sweep-out/summary.md
+            exit 2
+          fi
+      # MinIO from the pinned image (the step above).
       - name: Start MinIO
         run: |
           docker run -d --name minio -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+            skyzfs-minio:pinned server /data
           for _ in $(seq 1 60); do
             curl -sf http://127.0.0.1:9000/minio/health/live && exit 0 || sleep 1
           done
