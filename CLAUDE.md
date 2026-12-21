@@ -413,20 +413,26 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
 - **The MinIO image is pinned by digest** (M4.T0, #367, #370). Every
   job and rig that runs MinIO calls `tests/lib/minio-image.sh`, which
   reads the pin `tests/lib/minio-image.env`, pulls
-  `ghcr.io/skyzfs/minio@DIGEST`, else Docker Hub by the same digest,
-  checks the digest and tags it `skyzfs-minio:pinned`; both failing is
-  exit 2, a registry outage and not the change under test. A job that
-  runs MinIO uses only `skyzfs-minio:pinned`
+  `ghcr.io/skyzfs/minio@DIGEST`, else the upstream registry by the same
+  digest, checks the digest and tags the image `skyzfs-minio:pinned`. A
+  job that runs MinIO uses only that tag
   (`tests/lib/minio_image_guard.py`, with its test
-  `test_minio_image_guard.py`, fails on any other MinIO `docker run`
-  or upstream name in the tree). The dispatch-only
+  `test_minio_image_guard.py`, fails on any other MinIO `docker run` or
+  upstream name in a tracked file outside the pin file, `NOTICE` and
+  `docs/`: do not spell the upstream name in this file). Exit 64 is a
+  malformed pin file; exit 2 is MinIO not obtained, which is a registry
+  outage, or a pin found in neither registry (the error of a pull
+  request that moved it before the copy), or a registry serving another
+  image: read the job's summary before a rerun. The dispatch-only
   `skyzfs-minio-mirror.yml` copies the pinned image to ghcr by digest
   (`skopeo copy --all --preserve-digests`, `tests/lib/minio-mirror.sh`)
   and checks the copy; the package is public only once an organisation
   owner has set it so, and until then the anonymous pull ends
-  `VISIBILITY PENDING` and CI uses Docker Hub. `NOTICE` records what the
-  image is (the pgsty/minio fork under the AGPL, on Red Hat UBI 9). To
-  change the pin, change the file and dispatch the mirror workflow.
+  `VISIBILITY PENDING` and CI takes the upstream registry. `NOTICE`
+  records what the image is (a community fork of MinIO under the AGPL,
+  on Red Hat UBI 9). To move the pin, dispatch the mirror workflow with
+  the new digest and tag first, then change the pin file in a pull
+  request.
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the
