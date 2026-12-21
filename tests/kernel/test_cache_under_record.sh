@@ -228,14 +228,13 @@ is "at rest: the second read as the first, and the status between" \
     "$(cmp -s "$T/rest/sizes-a.txt" "$T/rest/sizes-b.txt" && echo same) $(cat "$T/rest/status-sizes.txt")" \
     "same cache_used_copies 8192"
 
-# The work with the store down: a writer that ends at once leaves the
-# store down for the course to bring back; the store comes back only once
-# the writer has reached its bytes and a status read from there on has
-# shown the count, not past; a writer that has not by UNDER_DOWN_S is the
-# rig's error, the writer stalled (not premise_past), and the store is not
-# brought back on that clock; a writer not ended at UNDER_WORK_S is the
-# verdict whatever the store, and however long the store takes to come
-# back.
+# The work with the store down: under_work never brings the store back.
+# It stays down until the writer has ended and the course (rec_cunder)
+# has read the status it judges; a read from the bytes on that says not
+# past leaves it down (bringing it back there is a planted fault below).
+# A writer with no status read that says past (past yes) by UNDER_DOWN_S
+# is the rig's error, the writer stalled (not premise_past), with the
+# store still down; a writer not ended at UNDER_WORK_S is the verdict.
 # FAST: the fake dd's seconds a file; UP_S: the seconds CUT_S3_UP takes
 # (0 by default); PAST: the statuses that read not past the bound before
 # one that reads past it (never: none does; bound: each reads
@@ -591,7 +590,7 @@ is "the course: the seed, the value lowered and read back, the runs at it, then 
 is "the raise between serve 1's stop and serve 2's start, read back, then the runs again, before serve 2" \
     "$(order_of rec_cunder '^    (if .*under_serve 1|    cache_stop 1|zfs_untune|under_dirty dirty-raised|under_runs raised|under_serve 2)')" \
     "if cache_stop zfs_untune under_dirty under_runs under_serve "
-is "after serve 2: the pool, the work, the status and zpool status (the store down, or back where the work brought it back), the store back, export, drain, the files at rest" \
+is "after serve 2: the pool, the work, the status and zpool status (the store still down), the store back, export, drain, the files at rest" \
     "$(order_of rec_cunder '^    (import_pool|under_work|timeout 30|lim 60 zpool status|under_store|export_pool|drain|under_at_rest)')" \
     "import_pool under_work timeout lim under_store export_pool drain under_at_rest "
 is "after serve 2: the metaslabs kept loaded before the import, the pool hydrated after it, then the work (the store down)" \

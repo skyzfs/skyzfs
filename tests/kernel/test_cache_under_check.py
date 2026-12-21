@@ -857,7 +857,8 @@ class PlantedStarts(Base):
         self.assertIn('writes held', self.caught('workload')['workload'][1])
 
     def test_the_store_brought_back_during_the_work(self):
-        """The writer ended after the course brought the store back: ok, and the line says when."""
+        """A work.tsv from a course before #371's review, whose writer ended after the course brought the store
+        back (store back N; the course now keeps it down): read, ok, and the line says when."""
         self.d.put('work.tsv', f'written\t{2 * M + (4 << 20)}\nrc\t0\nended\tyes\nseconds\t340\nstore\tback 300\n')
         v, rc, lines = self.verdicts()
         self.assertEqual((v['workload'], rc), ('ok', 0), lines)
