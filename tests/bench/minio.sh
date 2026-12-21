@@ -39,17 +39,23 @@
 # before its commit leaves what it had PUT: the workflow records each
 # upload row's usage and starts MinIO anew after it, or the rows fill
 # the disk (run 44325181328: rows 7 to 9 refused for want of space).
-# The keys are MinIO's local defaults, not secrets. pgsty/minio is the
-# community fork, pinned as in the rigs (minio/minio left Docker Hub in
-# Sept 2026). The bucket is made with curl's SigV4, so nothing else is
-# built. Exit 2 when MinIO does not come up or the bucket is refused.
+# The keys are MinIO's local defaults, not secrets. The image is the one
+# pinned by digest in tests/lib/minio-image.env, as in the rigs: `up`
+# first runs tests/lib/minio-image.sh, which pulls it (our copy on
+# ghcr.io, else Docker Hub) and tags it skyzfs-minio:pinned, or finds it
+# present and says so in one line. The bucket is made with curl's SigV4,
+# so nothing else is built. Exit 2 when the image cannot be got, MinIO
+# does not come up or the bucket is refused.
 set -euo pipefail
 
-IMAGE=pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+IMAGE=skyzfs-minio:pinned
 ENDPOINT=http://127.0.0.1:9000
 
 up() { # dir bucket
-    local dir=$1 bucket=$2 code
+    local dir=$1 bucket=$2 code rc=0
+    bash "$HERE/../lib/minio-image.sh" || rc=$?
+    [ "$rc" = 0 ] || { echo "the MinIO image could not be got (minio-image.sh: exit $rc)" >&2; exit 2; }
     sudo mkdir -p "$dir"
     docker run -d --name minio -p 9000:9000 -v "$dir:/data" \
         -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \

@@ -261,6 +261,19 @@ jobs:
             echo "SKYZFSD=$RUNNER_TEMP/daemon-src/target/release/skyzfsd" >> "$GITHUB_ENV"
             echo "DAEMON_DESC=$DAEMON_REF (input daemon_ref)" >> "$GITHUB_ENV"
           fi
+      # The MinIO image by its pinned digest: our copy on ghcr.io, else
+      # Docker Hub (tests/lib/minio-image.sh; the pin is in
+      # tests/lib/minio-image.env), in a step of its own so that its words
+      # reach the log and the summary; `minio.sh up` then finds it present.
+      - name: MinIO image
+        run: |
+          rc=0; bash tests/lib/minio-image.sh > eff-out/minio-image.txt 2>&1 || rc=$?
+          cat eff-out/minio-image.txt
+          if [ "$rc" != 0 ]; then
+            { echo "## Efficiency rig: the rig's own error, not a verdict"; echo
+              echo "The MinIO image could not be got (exit $rc): $(grep -v '^::' eff-out/minio-image.txt | tail -n 1)"; } > eff-out/summary.md
+            exit 2
+          fi
       - name: Record and judge
         env:
           K: ${{ inputs.k || '20' }}
