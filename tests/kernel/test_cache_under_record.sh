@@ -238,7 +238,10 @@ is "at rest: the second read as the first, and the status between" \
 # one that reads past it (never: none does; bound: each reads
 # cache_past_bound 1 and no overshoot; 0 by default); PAST_S:
 # UNDER_PAST_S (WORK_S - 1 by default). WSCRIPT, where set, is the
-# course's file to source (a mutant). Prints the calls of the store and
+# course's file to source (a mutant); WANT, the writer's bytes (8 MiB, two
+# files, by default); SLOW="N S": each file after the Nth takes S
+# seconds; TRAIL_S: UNDER_TRAIL_S (1000 by default: no read before the
+# bytes). Prints the calls of the store and
 # the course's verdicts and rig errors, then work.tsv's store and ended.
 work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
     rm -rf "${T:?}/wk"; mkdir -p "$T/wk/u" "$T/wk/mnt"
@@ -261,13 +264,14 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         . "${WSCRIPT:-$SCRIPT}"
         CDIR=$T/wk/u; MNT=$T/wk/mnt; POOL=p; NAME=cunder; S3_IS_DOWN=""; SKYZFSD=$T/wk/skz; VOL=v; RUN=r
         S3_DOWN="echo down >> $T/wk/calls"; S3_UP="sleep ${4:-0}; echo up >> $T/wk/calls"
-        UNDER_DOWN_S=$2; UNDER_WORK_S=$3; UNDER_PAST_S=${6:-$(($3 - 1))}
+        UNDER_DOWN_S=$2; UNDER_WORK_S=$3; UNDER_PAST_S=${6:-$(($3 - 1))}; UNDER_TRAIL_S=${TRAIL_S:-1000}
         log() { :; }
         rig_error() { echo "rig_error $*" >> "$T/wk/calls"; exit 2; }
         cache_verdict() { echo "verdict $1" >> "$T/wk/calls"; }
-        eval "dd() { sleep $1; }"
+        read -r slow_n slow_s <<< "${SLOW:-1000000 0}"
+        eval "dd() { if [ \"\$k\" -gt $slow_n ]; then sleep $slow_s; else sleep $1; fi; }"
         zpool() { [ "$*" != "list -Hp -o alloc,frag p" ] || printf '1234\t7\n'; }
-        under_work $((8 << 20))
+        under_work "${WANT:-$((8 << 20))}"
         echo "down:${S3_IS_DOWN:-no}" >> "$T/wk/calls"
     ) > "$T/wk/out" 2>&1
     printf '%s|%s|%s\n' "$(tr '\n' ' ' < "$T/wk/calls")" "$(sed -n 's/^store\t//p' "$T/wk/u/work.tsv")" \
@@ -378,7 +382,7 @@ is "the course never past: premise_past is the rig's ERROR, with the bytes and t
 # The planted faults of the trail: no line written, the figures in
 # another order, the second not from the store's going down. Each
 # caught by the test of the trail above.
-sed 's/^    under_trail "\$1" "\$2" "\$st"$/    :/' "$SCRIPT" > "$T/notrail.sh"
+sed '/^under_past() {$/,/^}$/ s/^    under_trail "\$1" "\$2" "\$st"$/    :/' "$SCRIPT" > "$T/notrail.sh"
 is "planted: a status read with no line in the trail is caught" \
     "$(grep -c '^    :$' "$T/notrail.sh") $([ "$(trail_of "$T/notrail.sh" | cut -d'|' -f2)" = 0 ] && echo caught || echo missed)" \
     "1 caught"
@@ -390,6 +394,33 @@ sed 's/under_past \$((SECONDS - t0)) "\$k"/under_past "$SECONDS" "$k"/' "$SCRIPT
 is "planted: the trail's second not from the store's going down is caught" \
     "$(grep -c 'under_past "\$SECONDS"' "$T/clock.sh") $([ "$(trail_of "$T/clock.sh" | cut -d'|' -f4)" = 0 ] && echo missed || echo caught)" \
     "1 caught"
+# The trail before the bytes: the course reads the status every
+# UNDER_TRAIL_S (1 s) until the writer has written its bytes (18 files of
+# 0.2 s), each a line with the files written by then; the writer's own
+# reads from the bytes on follow, and work.tsv's checks count only those.
+# Prints the lines before the bytes (at least two, files under 18 and not
+# falling, seconds from 1 to 4), and the lines less the checks less them.
+pre_trail() { # [WSCRIPT]
+    TRAIL_S=1 WANT=$((72 << 20)) WSCRIPT=$1 work_with 0.2 30 6 0 never 5 > /dev/null
+    awk -F'\t' -v checks="$(work_key checks)" 'NR > 1 { n++ } NR > 1 && $2 < 18 {
+            pre++; if ($2 < last || $1 !~ /^[0-9]+$/ || $1 < 1 || $1 > 4 || $3 !~ /^[0-9]+$/) bad++; last = $2 }
+        END { printf "%s|%d|%d", (pre >= 2 ? "two or more" : pre + 0), bad, n - checks - pre }' "$T/wk/u/work-trail.tsv"
+}
+is "work-trail.tsv before the bytes: a status read every UNDER_TRAIL_S, then the writer's" \
+    "$(pre_trail)" "two or more|0|0"
+# A writer held at its second file (as a pool held by a read of an
+# absent block holds it): the course's reads go on, each with one file
+# written, until the limit.
+held_trail() { # [WSCRIPT]
+    SLOW="1 30" TRAIL_S=1 WSCRIPT=$1 work_with 0 30 4 0 never 3 > /dev/null
+    awk -F'\t' 'NR > 1 { n++; if ($2 != 1) bad++ } END { printf "%s|%d", (n >= 2 ? "two or more" : n + 0), bad }' \
+        "$T/wk/u/work-trail.tsv"
+}
+is "work-trail.tsv with the writer held before its bytes: the course's reads go on" "$(held_trail)" "two or more|0"
+sed '/^            under_trail_read \$((SECONDS - t0)) /d' "$SCRIPT" > "$T/nopre.sh"
+is "planted: no status read before the bytes is caught" \
+    "$(grep -c 'under_trail_read \$((SECONDS' "$T/nopre.sh") $([ "$(held_trail "$T/nopre.sh")" = "two or more|0" ] && echo missed || echo caught) $([ "$(pre_trail "$T/nopre.sh")" = "two or more|0|0" ] && echo missed || echo caught)" \
+    "0 caught caught"
 is "UNDER_PAST_S under UNDER_WORK_S, or the course's own error" \
     "$(work_with 0 30 6 0 0 6 2> /dev/null | cut -d'|' -f1)" "rig_error UNDER_PAST_S 6 is not under UNDER_WORK_S 6 "
 # The planted faults: a writer that stops at its bytes without asking

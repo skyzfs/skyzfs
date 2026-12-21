@@ -37,10 +37,11 @@
 #    (cache_under_floor 1). The pool is imported, object storage is
 #    taken down (CUT_S3_DOWN), and a writer writes UNDER_WRITE_FACTOR x M
 #    in 4 MiB files rewritten in turn (UNDER_FILES of them, so the pool
-#    does not fill), and goes on, a `zpool sync` and a status after each
-#    file, until the status says the volume went past its bound by the
-#    count (cache_overshoot_max above 0: what the count's pin needs; a
-#    cache_past_bound with no overshoot is not that), or
+#    does not fill), with a status read into work-trail.tsv every
+#    UNDER_TRAIL_S until then, and goes on, a `zpool sync` and a status
+#    after each file, until the status says the volume went past
+#    its bound by the count (cache_overshoot_max above 0: what the count's
+#    pin needs; a cache_past_bound with no overshoot is not that), or
 #    UNDER_PAST_S after the store went down (then work.tsv says `past
 #    no` and the count's pin is the rig's ERROR): ZFS uses again the
 #    blocks it freed, so 2 x M written is not M of the image (run
@@ -88,7 +89,9 @@
 #   checks: the statuses the writer read from BYTES on; files: the files
 #   written, of live_files rewritten in turn), work-status.txt (the figures of the
 #   last status the writer read), work-trail.tsv (its first line
-#   UNDER_TRAIL_COLUMNS, then one line a status the writer read: the
+#   UNDER_TRAIL_COLUMNS, then one line a status read: every
+#   UNDER_TRAIL_S by the course until the writer has written BYTES, and
+#   by the writer after each file from BYTES on: the
 #   second from the store's going down, the files written by then, the
 #   status's cache_used_image, cache_used_copies, cache_evicted and
 #   cache_passes, and `zpool list -Hp`'s alloc and frag; - for a figure
@@ -140,6 +143,9 @@ UNDER_FILES=16
 # cache_under_check.py together.
 UNDER_TRAIL_COLUMNS="seconds files used_image used_copies evicted passes alloc frag"
 UNDER_TRAIL_KEYS="cache_used_image cache_used_copies cache_evicted cache_passes"
+# How often the course reads the status into work-trail.tsv until the
+# writer has written its bytes.
+UNDER_TRAIL_S=${CUT_UNDER_TRAIL_S:-10}
 UNDER_WORK_S=${CUT_UNDER_WORK_S:-900}
 # The writer asks for more past UNDER_WRITE_FACTOR x M until this many
 # seconds after the store went down, and no longer: under UNDER_WORK_S,
@@ -328,6 +334,21 @@ under_trail() {
     read -r a f < <(zpool list -Hp -o alloc,frag "$POOL" 2>/dev/null | head -n 1) || true
     printf '%s\t%s\t%s\n' "$line" "${a:--}" "${f:--}" >> "$CDIR/work-trail.tsv"
 }
+# SECONDS FILES: a status read into a line of work-trail.tsv and nothing
+# else: the course's read every UNDER_TRAIL_S until the writer has
+# written its bytes, so that the trail covers the time the store is down
+# before the writer asks whether the volume went past its bound (run
+# 50698295500: the first read from the bytes on, 319 s in, found the
+# touched set drained). Not the writer's own read at its `zpool sync`:
+# a pool held by a read of an absent block holds the sync (run
+# 50130180188, both images: one read, received half a second into serve
+# 2, waited the whole 300 s the store was down, and nothing else came to
+# the daemon), and the trail would say nothing of that time.
+under_trail_read() {
+    local st=""
+    st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>/dev/null) || st=""
+    under_trail "$1" "$2" "$st"
+}
 # SECONDS FILES: whether the status says the volume went past its bound
 # by the count: cache_overshoot_max above 0, the condition of the
 # count's pin (cache_under_check.py's judge_count). cache_past_bound
@@ -349,8 +370,8 @@ under_past() {
 }
 # BYTES: object storage taken down, then a writer on the pool that writes
 # at least BYTES, in 4 MiB files rewritten in turn and a sync every
-# eighth, and from BYTES on a sync and a status after each file (each
-# a line of work-trail.tsv), until
+# eighth, and from BYTES on a sync and a status after each file (each a
+# line of work-trail.tsv), until
 # the status says the volume went past its bound or UNDER_PAST_S has
 # passed since the store went down; work.tsv says how it ended. The
 # store is brought back UNDER_DOWN_S after it went down if the writer
@@ -359,9 +380,12 @@ under_past() {
 # down is the course's verdict, and the course ends there (the pool
 # cannot be exported under it). The limits are deadlines on the clock
 # and not counts of passes: CUT_S3_UP may take a minute, and a count
-# would move the limit by that much.
+# would move the limit by that much. Until the writer has written BYTES,
+# the course reads the status every UNDER_TRAIL_S into work-trail.tsv
+# (under_trail_read), in the background and one read at a time, so that
+# a read held with the pool does not hold the course's clock.
 under_work() {
-    local want=$1 t0 deadline past_until how=yes rc=0 store=down
+    local want=$1 t0 deadline past_until how=yes rc=0 store=down next_read tpid=""
     [ "$UNDER_PAST_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_PAST_S $UNDER_PAST_S is not under UNDER_WORK_S $UNDER_WORK_S"
     rm -f "$CDIR/work-written.txt" "$CDIR/work-files.txt" "$CDIR/work-past.txt" "$CDIR/work-status.txt" \
         "$CDIR/work-past-s.txt" "$CDIR/work-checks.txt"
@@ -388,8 +412,15 @@ under_work() {
       done
       zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
     WRITER=$!
+    next_read=$((t0 + UNDER_TRAIL_S))
     while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$WRITER" 2>/dev/null || break
+        if [ "$SECONDS" -ge "$next_read" ] && [ "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" -lt "$want" ] \
+            && { [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; }; then
+            under_trail_read $((SECONDS - t0)) "$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)" &
+            tpid=$!
+            next_read=$((SECONDS + UNDER_TRAIL_S))
+        fi
         if [ "$store" = down ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
             under_store up
             store="back $((SECONDS - t0))"
@@ -398,6 +429,8 @@ under_work() {
         sleep 0.25
     done
     if kill -0 "$WRITER" 2>/dev/null; then how=limit; else wait "$WRITER" || rc=$?; fi
+    # A read in flight ends with the pool's writer; not so where it is held.
+    [ "$how" = limit ] || [ -z "$tpid" ] || wait "$tpid" 2>/dev/null || true
     printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\n' \
         "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$store" \
         "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo -)" "$(cat "$CDIR/work-past-s.txt" 2>/dev/null || echo -)" \

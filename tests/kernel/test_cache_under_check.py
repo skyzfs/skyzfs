@@ -934,6 +934,17 @@ class Trail(unittest.TestCase):
         self.assertEqual(uc.read_trail(TRAIL_HEAD), [])
         self.assertEqual(uc.read_trail(''), [])
 
+    def test_reads_before_the_bytes(self):
+        """The course's reads every UNDER_TRAIL_S before the writer's bytes are lines of the same columns, read
+        as the others, in the order written; the last line is still the one said."""
+        trail = (TRAIL_HEAD + '16\t8\t30000000\t0\t0\t1\t40000000\t1\n31\t16\t62000000\t0\t0\t2\t72000000\t2\n'
+                 '35\t18\t70000000\t0\t0\t2\t80000000\t2\n')
+        rows = uc.read_trail(trail)
+        self.assertEqual([(r['seconds'], r['files'], r['used_image']) for r in rows],
+                         [('16', '8', '30000000'), ('31', '16', '62000000'), ('35', '18', '70000000')])
+        self.assertTrue(uc.trail_said(trail).startswith(
+            "the trail's last line (3 status reads): seconds 35, files 18,"))
+
     def test_another_first_line_is_the_rigs(self):
         with self.assertRaisesRegex(uc.RigError, 'not the columns'):
             uc.read_trail(TRAIL.replace('evicted\tpasses', 'passes\tevicted'))
