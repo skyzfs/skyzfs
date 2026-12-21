@@ -96,10 +96,12 @@ encryption, and the choice comes from the operator, never from the bucket
 | Command | Encrypted | Plain |
 |---|---|---|
 | `skyzfsd create --endpoint ...` | a passphrase source, or `--generate-passphrase-file PATH`; and one of `--recovery-key-file PATH` and `--no-recovery-key` | `--no-encryption` |
-| `skyzfsd serve`, `demote`, `rebase`, `delete --clone`, `accept-refs`, `key ...` | a passphrase source, or `--recovery-key-file PATH` | nothing: the volume's `remote` says plain, and a source given is refused (status 2) |
+| `skyzfsd serve`, `demote`, `rebase`, `delete --clone` | a passphrase source, or `--recovery-key-file PATH` | nothing: the volume's `remote` says plain, and a source given is refused (status 2) |
+| `skyzfsd accept-refs`, `key ...` | a passphrase source, or `--recovery-key-file PATH` | not supported: a plain volume has no key and no refs mark, and the command exits 2 ("the volume is not encrypted") |
 | `skyzfsd clone` | a source that opens the snapshot's volume | nothing: a clone is encrypted exactly when its source is (no `--plain`) |
 | `skyzfs-agent restore`, `browse`, `rebase` | a source | `--plain` |
-| `skyzfs-nodeb` (every command) | `--passphrase-file PATH` | `--plain` |
+| `skyzfs-nodeb put` | `--passphrase-file PATH`, and exactly one of `--recovery-key-file PATH` (where to save the volume's recovery key) and `--no-recovery-key` (decline it); without one of the two, or with both, exit 2 | `--plain` |
+| `skyzfs-nodeb`, every other command | `--passphrase-file PATH` | `--plain` |
 
 **Give one choice every time.** Since M4.5f10 (#369) a `create --endpoint`
 with neither, and a node B or agent command with neither, is refused with
@@ -272,9 +274,10 @@ skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] [SOURC
 "M4.5f6: as built"):
 
 - They run on **node A**, with the volume's directory (`--dir`): its
-  `remote` must be version 2 and encrypted (else status 2), and its
-  `sb.copy` must be there (else status 1: serve the volume once, which
-  writes it). They may run while the volume is served: the daemon already
+  `remote` must be version 2 and encrypted (else status 2). `add`,
+  `change` and `remove` also need its `sb.copy` (else status 1: serve the
+  volume once, which writes it); `restore-header` does not (below). They
+  may run while the volume is served: the daemon already
   holds the volume key, and the command writes `sb.copy` itself.
 - `SOURCE` opens `sb.copy` under the node's KDF lock: status 19 before
   anything is asked of object storage.
@@ -316,8 +319,15 @@ yourself once `sb/0` is known not to hold its slot).
 **Put `sb/0` back** (missing, or damaged so that every open is refused):
 `skyzfsd key restore-header --dir DIR --from RECOVERY-FILE [SOURCE]`.
 
+- `--from` is read first, and must be a valid recovery file of this
+  volume (its name and ID are those of the directory's `remote`), whether
+  or not an `sb.copy` is there; any other is refused (status 2), nothing
+  done. `DIR` must hold the encrypted `remote`. With both header copies
+  missing (no `sb/0` in the bucket and no `sb.copy`), serving once cannot
+  help, since there is no `sb/0` to write it from: this command with the
+  matching recovery file is the way back.
 - Where `DIR` has an `sb.copy`, that is what is put back (the newest header
-  node A verified), whatever `--from` names, and the command says so. An
+  node A verified), whatever header `--from` holds, and the command says so. An
   `sb/0` equal to it is "nothing to restore" (status 0); an authentic
   `sb/0` of a higher generation (a later change from another node) is
   refused (status 1).
