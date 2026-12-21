@@ -1,0 +1,89 @@
+name: skyzfs-minio-mirror
+
+# The copy of the MinIO image that CI runs (docs/skyzfs-ci-minio-mirror-plan.md,
+# sections 2 and 4). By dispatch only. The image is named in
+# tests/lib/minio-image.env: the copy on ghcr.io, Docker Hub's name, the
+# release tag and the index digest (the pin). tests/lib/minio-mirror.sh
+# does the work and says in its header what each exit means.
+#
+# copy (amd64): skopeo alone (installed with apt after apt-fallback.sh
+#   when the image has none, else nothing is copied) copies the image
+#   from Docker Hub by the pin, never by the tag, with
+#   `skopeo copy --all --preserve-digests`, to the copy under the release
+#   tag; then checks that the copy's index hashes to the pin and every
+#   manifest it names to its digest; then shows the image's labels and
+#   the config's history, and what the release tag names at Docker Hub
+#   now (a notice when it moved). It is the only job here with
+#   `packages: write`, and its GITHUB_TOKEN is read by skopeo's login
+#   from standard input. (images.yml has `packages: write` too, for its
+#   own two packages.)
+# pull (amd64 and arm64): with no login and no credentials, reads the
+#   copy's index by the pin and pulls the runner's image, each hashed.
+#   When the registry refuses an anonymous read the package is not
+#   public yet, which only an owner of the organization can change: the
+#   job says VISIBILITY PENDING in its summary and a warning, and is
+#   green, since the copy was pushed and checked by the job copy. Any
+#   other failure is red. Dispatch again once the package is public.
+#
+# Moving the pin: dispatch with the new digest and its release tag
+# (both), then a pull request changes tests/lib/minio-image.env.
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "the index digest to copy, sha256:... (empty: the pin in tests/lib/minio-image.env)"
+        default: ''
+      tag:
+        description: "the release tag of that digest (required with digest; empty: the pin file's)"
+        default: ''
+      drift_tag:
+        description: "the tag asked about at Docker Hub, for the report only (empty: the release tag)"
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skyzfs-minio-mirror
+  cancel-in-progress: false
+
+jobs:
+  copy:
+    name: copy and check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Copy the pinned image and check it
+        env:
+          MINIO_IMAGE_DIGEST: ${{ inputs.digest }}
+          MINIO_IMAGE_TAG: ${{ inputs.tag }}
+          MINIO_MIRROR_DRIFT_TAG: ${{ inputs.drift_tag }}
+          MINIO_MIRROR_USER: ${{ github.actor }}
+          MINIO_MIRROR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash tests/lib/minio-mirror.sh copy
+
+  pull:
+    name: anonymous pull (${{ matrix.image }})
+    needs: copy
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-26.04, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Pull the copy by the pin with no login
+        env:
+          MINIO_IMAGE_DIGEST: ${{ inputs.digest }}
+          MINIO_IMAGE_TAG: ${{ inputs.tag }}
+        run: bash tests/lib/minio-mirror.sh pull
