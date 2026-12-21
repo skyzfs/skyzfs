@@ -217,6 +217,22 @@ is "the copy's tag names another digest: exit 1" "$RC" 1
 is "the copy's tag names another digest: nothing copied" "$(copies | wc -l)" 0
 has "the copy's tag names another digest: never moved" "$SUMMARY" "A release tag is never moved"
 
+# A read of the copy's tag that fails for another reason than an absent
+# tag stops the copy: a release tag is never moved on a passing error.
+for text in "Error: reading manifest $TAG in $COPY: received unexpected HTTP status: 502 Bad Gateway" \
+    "Error: pinging container registry ghcr.example: net/http: TLS handshake timeout"; do
+    upstream; printf '%s\n' "$text" > "$T/reg/$(key "$COPY:$TAG").err"; run copy GITHUB_ACTIONS=true
+    is "the copy's tag not read ('$text'): exit 1" "$RC" 1
+    is "the copy's tag not read: nothing copied" "$(copies | wc -l)" 0
+    has "the copy's tag not read: says so" "$SUMMARY" "not copied.** What $COPY:$TAG names could not be read"
+    has "the copy's tag not read: an error annotation" "$OUT" "::error title=MinIO mirror::"
+done
+for text in "Error: reading manifest $TAG in $COPY: manifest unknown" \
+    "Error: initializing source docker://$COPY:$TAG: reading manifest $TAG in $COPY: name unknown: repository name not known to registry"; do
+    upstream; printf '%s\n' "$text" > "$T/reg/$(key "$COPY:$TAG").err"; run copy
+    is "the copy's tag absent ('$text'): copied" "$(copies | wc -l)" 1
+done
+
 upstream; run copy > /dev/null; run copy
 is "the copy is there already: exit 0" "$RC" 0
 is "the copy is there already: not copied again" "$(copies | wc -l)" 0
@@ -264,8 +280,10 @@ is "no skopeo, the install fails: skopeo never ran" "$CALLS" ""
 has "no skopeo, the install fails: stopped before copying" "$SUMMARY" "stopped before copying anything.** skopeo is not on this machine"
 upstream; run copy PATH="$T/bare" MINIO_MIRROR_INSTALL='true'
 is "no skopeo, the install does not give it: exit 2" "$RC" 2
-upstream; run copy PATH="$T/bare" MINIO_MIRROR_INSTALL="ln -s '$T/bin/skopeo' '$T/bare/skopeo'"
+upstream; run copy PATH="$T/bare" MINIO_MIRROR_INSTALL="env > '$T/install.env'; ln -s '$T/bin/skopeo' '$T/bare/skopeo'"
 is "no skopeo, installed: exit 0" "$RC" 0
+# (FAKE_TOKEN is the stand-in's own copy, to check the login.)
+is "no skopeo, installed: the installer is not given the token" "$(grep -v '^FAKE_TOKEN=' "$T/install.env" | grep -c -- "$TOKEN")" 0
 has "no skopeo, installed: says so" "$OUT" "(installed)"
 is "no skopeo, installed: copied" "$(copies | wc -l)" 1
 rm -f "$T/bare/skopeo"
@@ -318,9 +336,18 @@ for text in "time=x level=fatal msg=\"Error parsing image name: reading manifest
     is "a private package: no image pull after it" "$(grep -c '^--override-os linux --override-arch arm64 copy ' "$T/calls")" 0
     pull_rules "a private package"
 done
-made; run pull MINIO_MIRROR_ARCH=amd64 FAKE_ANON_PULL="Error: copying system image: denied"
-is "the image pull alone denied: exit 0" "$RC" 0
-has "the image pull alone denied: VISIBILITY PENDING" "$SUMMARY" "VISIBILITY PENDING"
+# Once the index has been read with no login the package is public, so a
+# refusal while the image is pulled (a blob refused, a local "permission
+# denied") is a failure, not a visibility still pending.
+for text in "Error: copying system image: reading blob sha256:00: denied" \
+    "Error: writing blob: open /tmp/x/image/00: permission denied" \
+    "Error: reading blob sha256:00: StatusCode: 403, forbidden"; do
+    made; run pull MINIO_MIRROR_ARCH=amd64 FAKE_ANON_PULL="$text" GITHUB_ACTIONS=true
+    is "the image pull alone refused ('$text'): exit 1" "$RC" 1
+    hasnt "the image pull alone refused: not VISIBILITY PENDING" "$SUMMARY" "VISIBILITY"
+    has "the image pull alone refused: failed at the image" "$SUMMARY" "failed** at the image"
+    has "the image pull alone refused: an error annotation" "$OUT" "::error title=MinIO mirror::"
+done
 
 for text in "Error: reading manifest: received unexpected HTTP status: 500 Internal Server Error" \
     "Error: pinging container registry ghcr.example: dial tcp: lookup ghcr.example: no such host" \

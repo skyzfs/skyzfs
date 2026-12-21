@@ -21,14 +21,16 @@
 #     copying anything (exit 2).
 #   - Logs in to the copy's registry with GITHUB_TOKEN (given as
 #     MINIO_MIRROR_TOKEN, read from standard input, never on a command
-#     line) into an auth file of its own, used for the push and for the
+#     line, and out of the environment before skopeo is installed)
+#     into an auth file of its own, used for the push and for the
 #     checks (c) and (d) (the package may not be public yet), then
 #     deleted. Docker Hub is read with no credentials.
 #   - (b) The copy is tagged with the release tag, so that no cleanup
 #     of untagged versions removes it. A release tag is never moved:
-#     when the copy's tag already names another digest it stops
-#     (exit 1); when it names the pin nothing is copied again and the
-#     checks run.
+#     when the copy's tag already names another digest, or cannot be
+#     read for another reason than its absence (manifest unknown, name
+#     unknown, not found), it stops (exit 1); when it names the pin
+#     nothing is copied again and the checks run.
 #   - (a) `skopeo copy --all --preserve-digests` from
 #     docker.io/...@PIN, never from the tag: every instance,
 #     attestations included, and skopeo fails rather than re-encode.
@@ -48,11 +50,13 @@
 # by the pin and hashes it, then pulls this machine's instance
 # (`skopeo copy ... dir:`) and hashes its manifest against the digest
 # the index gives for linux/ARCH. Exit 0 when both hold. When the
-# registry refuses an anonymous read (denied, unauthorized, 401, 403)
-# the package is not public yet: making it public is a step of the
+# registry refuses the anonymous read of the index (denied,
+# unauthorized, 401, 403) the package is not public yet: making it public is a step of the
 # organization's owner that no workflow can take, so the job says
 # VISIBILITY PENDING in its summary and a warning, and exits 0: the
-# copy was pushed and checked by the job copy. Any other failure (a
+# copy was pushed and checked by the job copy. Visibility is the
+# whole package's, so a refusal after the index was read (a blob, a
+# local "permission denied") is a failure. Any other failure (a
 # digest that does not hold, an architecture the index lacks, a
 # registry error, a name that does not resolve) is exit 1; no skopeo,
 # exit 2; a bad setting, 64.
@@ -229,20 +233,23 @@ PY
 }
 
 cmd_copy() {
-    local rc
+    local rc token=${MINIO_MIRROR_TOKEN:-}
+    # The token leaves the environment before anything else runs (the
+    # install of skopeo included); only the login reads it.
+    unset MINIO_MIRROR_TOKEN
     load || return
     need_skopeo copying || return
-    if [ -z "${MINIO_MIRROR_TOKEN:-}" ] || [ -z "${MINIO_MIRROR_USER:-}" ]; then
+    if [ -z "$token" ] || [ -z "${MINIO_MIRROR_USER:-}" ]; then
         say "**MinIO mirror: stopped before copying anything.** No token or user to log in to $REGISTRY with (MINIO_MIRROR_TOKEN, MINIO_MIRROR_USER). Nothing was copied (exit 2)."
         return 2
     fi
     local auth=$W/auth.json src="$HUB@$PIN" dst="$COPY:$TAG" copied=no d
-    if ! printf '%s' "$MINIO_MIRROR_TOKEN" | skopeo login --authfile "$auth" --username "$MINIO_MIRROR_USER" --password-stdin "$REGISTRY" > "$W/login" 2>&1; then
+    if ! printf '%s' "$token" | skopeo login --authfile "$auth" --username "$MINIO_MIRROR_USER" --password-stdin "$REGISTRY" > "$W/login" 2>&1; then
         say "**MinIO mirror: stopped before copying anything.** The login to $REGISTRY was refused ($(first_error "$W/login")). Nothing was copied (exit 2)."
         annotate error "MinIO mirror" "the login to $REGISTRY was refused"
         return 2
     fi
-    unset MINIO_MIRROR_TOKEN
+    token=""
     summary "### MinIO mirror: $COPY:$TAG"
     summary ""
     summary "Pin \`$PIN\` (tests/lib/minio-image.env unless the dispatch gave another)."
@@ -258,8 +265,12 @@ cmd_copy() {
         fi
         echo "minio-mirror: $dst already names the pin; not copied again, checked"
         copied="already there"
+    elif absent "$W/err"; then
+        echo "minio-mirror: $dst is not there yet ($WHY)"
     else
-        echo "minio-mirror: $dst could not be read ($WHY); taken as not there yet"
+        say "**MinIO mirror: not copied.** What $dst names could not be read ($WHY), and a release tag is never moved, so nothing is copied on an error that does not say the tag is absent (exit 1)."
+        annotate error "MinIO mirror" "what $dst names could not be read; not copied"
+        return 1
     fi
     # (a) the copy, from the digest, every instance, byte for byte.
     if [ "$copied" = no ]; then
@@ -358,13 +369,22 @@ cmd_copy() {
     return 0
 }
 
+# absent FILE: whether an error says the reference is not in the registry.
+absent() {
+    grep -qiE 'manifest unknown|name unknown|not found' "$1"
+}
+
 # denied FILE: whether an error says the anonymous read was refused.
 denied() {
     grep -qiE 'denied|unauthori[sz]ed|authentication required|forbidden|(^|[^0-9])40[13]([^0-9]|$)' "$1"
 }
 
 pull_failed() { # CHECK WHY: the verdict of a failed anonymous read
-    if denied "$W/err"; then
+    # Visibility is the whole package's: only a refusal of the first read,
+    # the index, says it is not public. After the index was read with no
+    # login, a refusal (a blob refused, a local "permission denied") is a
+    # failure like any other.
+    if [ "$1" = "the index" ] && denied "$W/err"; then
         say "**VISIBILITY PENDING: the package is not public yet: the org owner must make $COPY public.** An anonymous read on linux/$ARCH was refused at $1 ($2). The copy itself was pushed and checked by the job copy; dispatch this workflow again once the package is public (exit 0)."
         annotate warning "VISIBILITY PENDING" "the package is not public yet: the org owner must make $COPY public"
         return 0

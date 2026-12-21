@@ -19,11 +19,12 @@ name: skyzfs-minio-mirror
 #   own two packages.)
 # pull (amd64 and arm64): with no login and no credentials, reads the
 #   copy's index by the pin and pulls the runner's image, each hashed.
-#   When the registry refuses an anonymous read the package is not
-#   public yet, which only an owner of the organization can change: the
-#   job says VISIBILITY PENDING in its summary and a warning, and is
-#   green, since the copy was pushed and checked by the job copy. Any
-#   other failure is red. Dispatch again once the package is public.
+#   When the registry refuses the anonymous read of the index the
+#   package is not public yet, which only an owner of the organization
+#   can change: the job says VISIBILITY PENDING in its summary and a
+#   warning, and is green, since the copy was pushed and checked by the
+#   job copy. Any other failure is red, a refusal after the index was
+#   read included. Dispatch again once the package is public.
 #
 # Moving the pin: dispatch with the new digest and its release tag
 # (both), then a pull request changes tests/lib/minio-image.env.
