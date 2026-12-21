@@ -632,10 +632,11 @@ class TheRightSplain(Splain):
         got, _ = self.judge()
         self.assertIn('manifest 2/2', got['splain_deleted'][1])
         self.assertIn('node 1/1', got['splain_deleted'][1])
-        # The plan's S1 has a segment phase too, skillput's; until that
-        # course is built, the line says so (the review of #343).
+        # The plan's S1 has a segment phase too, which splain's garbage
+        # lacks: the line names skillput's pins of it (the review of #343).
         self.assertIn('seg 0/0', got['splain_deleted'][1])
-        self.assertIn('the segment phase stays open until skillput is built', got['splain_deleted'][1])
+        self.assertIn('the segment phase is pinned by skillput (pin_seg_collected, and pin_counts',
+                      got['splain_deleted'][1])
         self.assertIn('1 extra', got['splain_exact'][1])
 
     def test_a_delete_retried_after_a_refusal_or_answered_twice_counts_once(self):
@@ -902,6 +903,407 @@ class TheSplainRules(unittest.TestCase):
         self.assertEqual(sc.snap_id_of(snap_row(C[2], ID1)), (C[2], ID1))
         self.assertEqual(sc.snap_id_of('ref\tnone\nsnaprow\tnone\n'), (None, None))
         self.assertEqual(sc.snap_id_of(snap_row(C[2], 'not-a-ulid')), (C[2], None))
+
+
+# ---------------------------------------------------------------- skillput
+# A right skillput run: instance 1 (no --sweep) commits C1 from three
+# segments, then PUTs O1 and O2 (the fifth segment, which the hook names)
+# and begins O3, which the kill aborts; instance 2 takes over, commits C2,
+# publishes t2 on C2 and commits C3 (head); one forced sweep DELETEs O1
+# and O2 and nothing else.
+O = {i: f'{P}seg/O{i}' for i in (1, 2, 3)}
+KP = {i: f'{i}' * 64 for i in range(1, 4)}
+
+
+def skillput_e1():
+    ls, n, t = [], 0, 100 * S
+
+    def put(key, outcome='ok', status='200', at=None):
+        nonlocal n, t
+        n += 1
+        t = t + S if at is None else at
+        ls.append(req(n, t, t + 1000, 'PUT', key, outcome=outcome, status=status))
+    put(f'{P}sb/0')
+    put(REFS)
+    for i in (1, 2, 3):
+        put(f'{P}seg/S{i}')
+    put(f'{P}node/n1')
+    put(f'{P}commit/{KP[1]}')
+    put(REFS)
+    put(O[1])
+    put(O[2])
+    put(O[3], outcome='aborted', status='-')
+    t = SERVE2
+    for c, seg in ((2, 'S4'), (3, 'S5')):
+        put(f'{P}seg/{seg}')
+        put(f'{P}node/n{c}')
+        put(f'{P}commit/{KP[c]}')
+        put(REFS)
+        if c == 2:
+            for k in T2_KEYS:
+                put(k)
+            put(REFS)
+    for t2 in range(t + 10 * S, ASK, 10 * S):
+        n += 1
+        ls.append(req(n, t2, t2 + 1, 'PUT', REFS))
+    for i in (1, 2):
+        n += 1
+        ls.append(req(n, ASK + (2 + i) * S, ASK + (2 + i) * S + 5, 'DELETE', O[i], status='204'))
+    return ls
+
+
+SKILLPUT_AFTER = [REFS, f'{P}sb/0'] + [f'{P}seg/S{i}' for i in range(1, 6)] \
+    + [f'{P}node/n{c}' for c in (1, 2, 3)] + [f'{P}commit/{KP[c]}' for c in (1, 2, 3)] + T2_KEYS
+SKILLPUT_BEFORE = SKILLPUT_AFTER + [O[1], O[2]]
+HOOK_LINE = f'skyzfsd: test hook --kill-at-upload: killed after segment PUT 5 landed ({O[2]})\n'
+
+
+def skillput_status(**kw):
+    kw = {'sweep_last_deleted_manifest': '0', 'sweep_last_deleted_commit': '0', 'sweep_last_deleted_node': '0',
+          'sweep_last_deleted_seg': '2', 'sweep_last_given_up': '0', **kw}
+    return status(**kw)
+
+
+def right_skillput(d):
+    files = {
+        'prefix.txt': P + '\n',
+        'proxy/put-log.tsv': '\n'.join(skillput_e1()) + '\ntotal\t1\t2\t3\t4\n',
+        'serve2-begin-ns.txt': f'{SERVE2}\n',
+        'kill.tsv': 'killed_rc\t137\n',
+        'serve.log': 'skyzfsd: serving device 0 (added)\n' + HOOK_LINE,
+        'instances.tsv': '111\tadded\n222\ttaken-over\n',
+        'ends.tsv': f't2\tdone commit={KP[2]}\n',
+        'published.tsv': f"t2\t40\t{'a' * 32}\t{'e' * 32}\t3\t{os.path.join(d, 'manifest-t2')}\t30\n",
+        'manifest-t2': SUMS['t2'],
+        'sweep-tries.tsv': f'1\t{ASK}\taccepted\tyes\n',
+        'sweep-1-before.txt': status(sweeps='0', sweeps_done='0', sweep_last_why='none', sweep_last_ended='none'),
+        'sweep-1-status.txt': skillput_status(),
+        'sweep-1-readers.txt': '',
+        'sweep-1-objects-before.tsv': objects(SKILLPUT_BEFORE),
+        'sweep-1-objects.tsv': objects(SKILLPUT_AFTER),
+        'refs-after-sweep.txt': f'head\t{KP[3]}\t9\nsnap/t2\t{KP[2]}\t5\n',
+        'refs-rest.txt': f'head\t{KP[3]}\t9\nsnap/t2\t{KP[2]}\t5\n',
+        'objects-rest.tsv': objects(SKILLPUT_AFTER),
+        'fsck.txt': 'fsck\tclean\n', 'fsck.rc': '0\n',
+        'fsck-exact.txt': 'fsck\tclean\n', 'fsck-exact.rc': '0\n',
+        'stop-2.txt': '0\n',
+    }
+    for fn, text in files.items():
+        p = os.path.join(d, fn)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'w') as f:
+            f.write(text)
+
+
+SKILLPUT_PINS = ('pin_stops', 'pin_sweep_accepted', 'pin_sweep_done', 'pin_seg_collected', 'pin_counts',
+                 'pin_closure', 'pin_not_put_again', 'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head')
+SKILLPUT_PREMISES = ('premise_restart', 'premise_orphans', 'premise_published', 'premise_sweep_on',
+                     'premise_one_sweep', 'premise_listed_before', 'premise_orphans_old')
+
+
+class Skillput(Splain):
+    def setUp(self):
+        super().setUp()
+        shutil.rmtree(self.d)
+        self.d = tempfile.mkdtemp()
+        right_skillput(self.d)
+
+    def judge(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            lines, rc = sc.judge('skillput', self.d)
+        return {ln.split('\t')[0]: ln.split('\t', 2)[1:] for ln in lines}, rc
+
+    def assert_failed(self, pin):
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got[pin][0], 'FAILED', got[pin])
+        for c in sc.SKILLPUT_CONTROLS:
+            self.assertEqual(got[c][0], 'ok', (c, got[c]))
+        return got
+
+    def assert_premise(self, key):
+        got, rc = self.judge()
+        self.assertEqual(rc, 2, got)
+        self.assertEqual(got[key][0], 'ERROR', got[key])
+        for pin in SKILLPUT_PINS[:8]:
+            self.assertEqual(got[pin][0], 'NOT JUDGED', (pin, got[pin]))
+        return got
+
+
+class TheRightSkillput(Skillput):
+    def test_a_right_run_ends_0_every_line_holding(self):
+        got, rc = self.judge()
+        self.assertEqual(rc, 0, got)
+        for k, (v, _) in got.items():
+            self.assertIn(v, ('ok', 'INFO'), (k, v))
+        for c in sc.SKILLPUT_CONTROLS:
+            self.assertIn('caught', got[c][1])
+        for k in SKILLPUT_PINS + SKILLPUT_PREMISES:
+            self.assertEqual(got[k][0], 'ok', k)
+        # The segment phase's line, which splain's INFO only shows, is a pin
+        # here.
+        self.assertIn('seg 2/2', got['pin_counts'][1])
+        self.assertIn('the segment phase\'s not 0', got['pin_counts'][1])
+
+    def test_node_b_reads_snap_t2_and_head_at_t2_against_t2s_manifest(self):
+        self.judge()
+        self.assertEqual([(v, r, s, d) for v, r, s, _, d in FakeNodeB.calls],
+                         [('cut-skillput', 'snap/t2', 't2', False), ('cut-skillput', 'head', 't2', False)])
+        for call in FakeNodeB.calls:
+            self.assertEqual(call[3], {'./f1': 'b' * 64, './f2': 'c' * 64})
+
+    def test_the_info_lines(self):
+        got, _ = self.judge()
+        self.assertIn('2 orphan segment(s): seg/O1, seg/O2', got['skillput_orphans'][1])
+        self.assertIn('the hook named seg/O2 (one of them)', got['skillput_orphans'][1])
+        self.assertIn('0 extra', got['skillput_exact'][1])
+
+    def test_main_judges_skillput(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = sc.main(['skillput', self.d, '-', '-', '1024'])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(self.d, 'results.tsv')) as f:
+            self.assertIn('pin_seg_collected\tok\t', f.read())
+
+    def test_an_orphan_the_store_had_when_its_put_was_aborted_may_be_deleted_too(self):
+        # O3's PUT was cut by the kill; had it landed, the sweep deletes it
+        # and both counts say so: not one of the pin's keys, and no fault.
+        self.append('proxy/put-log.tsv', req(900, ASK + 9 * S, ASK + 9 * S + 5, 'DELETE', O[3], status='204') + '\n')
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_deleted_seg='3'))
+        got, rc = self.judge()
+        self.assertEqual(rc, 0, got)
+
+
+class TheSkillputPins(Skillput):
+    def test_an_orphan_still_listed_after_the_sweep(self):
+        self.write('sweep-1-objects.tsv', objects(SKILLPUT_AFTER + [O[1]]))
+        got = self.assert_failed('pin_seg_collected')
+        self.assertIn(f'{O[1]} listed after the sweep', got['pin_seg_collected'][1])
+
+    def test_an_orphan_listed_at_rest(self):
+        self.write('objects-rest.tsv', objects(SKILLPUT_AFTER + [O[2]]))
+        self.assert_failed('pin_seg_collected')
+
+    def test_an_orphan_gone_with_no_delete_in_e1(self):
+        self.e1([ln for ln in skillput_e1() if not (ln.split('\t')[3] == 'DELETE' and ln.split('\t')[4] == O[1])])
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_deleted_seg='1'))
+        got = self.assert_failed('pin_seg_collected')
+        self.assertIn('no DELETE answered 2xx', got['pin_seg_collected'][1])
+
+    def test_an_orphans_delete_refused_only(self):
+        self.e1([ln.replace('\t204\tok\t', '\t503\trefused\t') if O[2] in ln and '\tDELETE\t' in ln else ln
+                 for ln in skillput_e1()])
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_deleted_seg='1'))
+        self.assert_failed('pin_seg_collected')
+
+    def test_e5s_segment_count_not_e1s(self):
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_deleted_seg='5'))
+        got = self.assert_failed('pin_counts')
+        self.assertIn('seg: E5 5, E1 2', got['pin_counts'][1])
+
+    def test_e5_counts_a_phase_e1_has_none_of(self):
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_deleted_commit='1'))
+        self.assert_failed('pin_counts')
+
+    def test_a_segment_phase_that_deleted_nothing(self):
+        # E5 and E1 agree on 0: the line splain only shows is a pin here.
+        self.e1([ln for ln in skillput_e1() if ln.split('\t')[3] != 'DELETE'])
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_deleted_seg='0'))
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got['pin_counts'][0], 'FAILED')
+        self.assertIn('the segment phase deleted nothing', got['pin_counts'][1])
+
+    def test_heads_commit_deleted(self):
+        self.append('proxy/put-log.tsv', req(900, ASK + 9 * S, ASK + 9 * S + 1, 'DELETE', f'{P}commit/{KP[3]}',
+                                             outcome='refused', status='503') + '\n')
+        got = self.assert_failed('pin_closure')
+        self.assertIn("head's commit", got['pin_closure'][1])
+
+    def test_snap_t2s_commit_not_listed_at_rest(self):
+        self.write('objects-rest.tsv', objects([k for k in SKILLPUT_AFTER if k != f'{P}commit/{KP[2]}']))
+        self.assert_failed('pin_closure')
+
+    def test_an_orphan_put_again_after_its_delete(self):
+        self.append('proxy/put-log.tsv', req(900, ASK + 30 * S, ASK + 30 * S + 9, 'PUT', O[1]) + '\n')
+        got = self.assert_failed('pin_not_put_again')
+        self.assertIn(O[1], got['pin_not_put_again'][1])
+
+    def test_fsck_exact_missing(self):
+        self.write('fsck-exact.txt', f'missing\t{P}seg/S5\nfsck\tmissing\t1\textra\t0\n')
+        self.write('fsck-exact.rc', '1\n')
+        self.assert_failed('pin_fsck')
+
+    def test_plain_fsck_missing(self):
+        self.write('fsck.txt', f'missing\t{P}seg/S4\nfsck\tmissing\t1\tbad\t0\n')
+        self.write('fsck.rc', '1\n')
+        self.assert_failed('pin_fsck')
+
+    def test_node_b_cannot_read_snap_t2(self):
+        FakeNodeB.FAIL = {'snap/t2': 'content'}
+        self.assert_failed('pin_nodeb_snap_t2')
+
+    def test_node_b_finds_a_copy_of_head_bad(self):
+        FakeNodeB.FAIL = {'head': 'copies'}
+        self.assert_failed('pin_nodeb_head')
+
+    def test_instance_2_did_not_end_0(self):
+        self.write('stop-2.txt', 'did not end 60 s after SIGTERM\n')
+        got = self.assert_failed('pin_stops')
+        self.assertIn('instance 2', got['pin_stops'][1])
+
+    def test_a_refused_ask(self):
+        self.write('sweep-tries.tsv', f'1\t{ASK}\trefused no-upload\t-\n')
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got['pin_sweep_accepted'][0], 'FAILED')
+        self.assertEqual(got['pin_sweep_done'][0], 'FAILED')
+        self.assertEqual(got['pin_counts'][0], 'FAILED')
+
+    def test_a_sweep_given_up(self):
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_ended='given-up', sweep_last_given_up='1'))
+        self.assert_failed('pin_sweep_done')
+
+    def test_a_sweep_not_forced(self):
+        self.write('sweep-1-status.txt', skillput_status(sweep_last_why='first'))
+        self.assert_failed('pin_sweep_done')
+
+
+class TheSkillputPremises(Skillput):
+    def test_instance_1_not_killed_by_its_hook(self):
+        self.write('kill.tsv', 'killed_rc\t0\n')
+        got = self.assert_premise('premise_restart')
+        self.assertIn('killed_rc 137', got['premise_restart'][1])
+
+    def test_the_hooks_words_missing(self):
+        self.write('serve.log', 'skyzfsd: serving device 0 (added)\n')
+        self.assert_premise('premise_restart')
+
+    def test_one_instance(self):
+        self.write('instances.tsv', '111\tadded\n')
+        self.assert_premise('premise_restart')
+
+    def test_the_same_process_twice(self):
+        self.write('instances.tsv', '111\tadded\n111\ttaken-over\n')
+        self.assert_premise('premise_restart')
+
+    def test_instance_2_added_a_device(self):
+        self.write('instances.tsv', '111\tadded\n222\tadded\n')
+        self.assert_premise('premise_restart')
+
+    def test_no_segment_after_instance_1s_last_commit(self):
+        lines = skillput_e1()
+        lines.append(req(900, 200 * S, 200 * S + 9, 'PUT', f'{P}commit/{"9" * 64}', outcome='aborted', status='-'))
+        self.e1(lines)
+        got = self.assert_premise('premise_orphans')
+        self.assertIn('the segment phase has no garbage', got['premise_orphans'][1])
+
+    def test_t2_not_published(self):
+        self.write('ends.tsv', 't2\trefused store\n')
+        got = self.assert_premise('premise_published')
+        self.assertEqual(got['pin_nodeb_snap_t2'][0], 'NOT JUDGED')
+        self.assertEqual(FakeNodeB.calls, [])
+
+    def test_instance_2_does_not_sweep(self):
+        self.write('sweep-1-before.txt', status(sweep_sweeping='0', sweeps_done='0'))
+        self.assert_premise('premise_sweep_on')
+
+    def test_a_delete_before_the_ask(self):
+        self.append('proxy/put-log.tsv', req(900, ASK - 5 * S, ASK - 5 * S + 1, 'DELETE', O[1], status='204') + '\n')
+        self.assert_premise('premise_one_sweep')
+
+    def test_a_sweep_ended_before_the_ask(self):
+        self.write('sweep-1-before.txt', status(sweeps_done='1'))
+        self.assert_premise('premise_one_sweep')
+
+    def test_an_orphan_not_listed_before(self):
+        self.write('sweep-1-objects-before.tsv', objects([k for k in SKILLPUT_BEFORE if k != O[1]]))
+        got = self.assert_premise('premise_listed_before')
+        self.assertIn(O[1], got['premise_listed_before'][1])
+
+    def test_an_orphan_young_at_the_reference(self):
+        young = objects([k for k in SKILLPUT_BEFORE if k != O[2]]) + f'obj\t{O[2]}\t10\t{REF_MS - 16_000}\n'
+        self.write('sweep-1-objects-before.tsv', young)
+        got = self.assert_premise('premise_orphans_old')
+        self.assertIn(O[2], got['premise_orphans_old'][1])
+
+    def test_a_sweep_asked_before_instance_2_is_the_rigs_error(self):
+        self.write('serve2-begin-ns.txt', f'{ASK + 1}\n')
+        got, rc = self.judge()
+        self.assertEqual(rc, 2)
+        self.assertIn('before instance 2 began', got['rig_error'][1])
+
+    def test_a_file_missing_is_the_rigs_error(self):
+        os.remove(os.path.join(self.d, 'kill.tsv'))
+        got, rc = self.judge()
+        self.assertEqual(rc, 2)
+        self.assertIn('no kill.tsv', got['rig_error'][1])
+
+
+class TheSkillputControls(Skillput):
+    """Each control catches a judge whose rule is broken."""
+
+    def assert_missed(self, control):
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got[control][0], 'FAILED', got[control])
+        self.assertIn('same', got[control][1])
+
+    def test_a_collected_rule_that_reads_e1_alone(self):
+        real = sc.collected
+        with mock.patch.object(sc, 'collected', lambda keys, listings, e1, ask: real(keys, [], e1, ask)):
+            self.assert_missed('ctl_seg_kept')
+
+    def test_a_closure_rule_that_reads_the_snapshots_alone(self):
+        real = sc.closure_touched
+        with mock.patch.object(sc, 'closure_touched', lambda prefix, maps, rest, e1: real(
+                prefix, [(lb, {n: c for n, c in m.items() if n.startswith('snap/')}) for lb, m in maps], rest, e1)):
+            self.assert_missed('ctl_missing')
+
+    def test_ctl_seg_kept_is_expected_caught(self):
+        self.assertEqual(sc.EXPECTED['ctl_seg_kept'], {'skillput': 'caught'})
+        self.assertEqual(sc.EXPECTED['ctl_missing']['skillput'], 'caught')
+
+    def test_a_control_that_differs_from_expected_fails_even_when_caught(self):
+        with mock.patch.dict(sc.EXPECTED, {'ctl_seg_kept': {'skillput': 'same'}}):
+            got, rc = self.judge()
+        self.assertEqual(rc, 1)
+        self.assertEqual(got['ctl_seg_kept'][0], 'FAILED')
+        self.assertIn('caught; EXPECTED same', got['ctl_seg_kept'][1])
+
+
+class TheSkillputRules(unittest.TestCase):
+    def test_orphan_segments(self):
+        e1 = sc.read_put_log('\n'.join(skillput_e1()))
+        keys, last = sc.orphan_segments(e1, SERVE2)
+        # O3's PUT was aborted; instance 2's S4 and S5 are not instance 1's;
+        # S1 to S3 came before the commit.
+        self.assertEqual(keys, [O[1], O[2]])
+        self.assertEqual(last, next(r['begin'] for r in e1 if r['key'] == f'{P}commit/{KP[1]}'))
+        # No commit begun by instance 1: every segment it PUT is garbage.
+        none = [ln for ln in skillput_e1() if f'commit/{KP[1]}' not in ln]
+        keys, last = sc.orphan_segments(sc.read_put_log('\n'.join(none)), SERVE2)
+        self.assertEqual((keys, last), (sorted([f'{P}seg/S{i}' for i in (1, 2, 3)] + [O[1], O[2]]), None))
+        # A commit begun after a segment, even refused, takes it out.
+        # (O1 begun at 109 s, O2 at 110 s.)
+        later = skillput_e1() + [req(900, 109 * S + 1, 109 * S + 9, 'PUT', f'{P}commit/{"9" * 64}', outcome='refused',
+                                     status='503')]
+        self.assertEqual(sc.orphan_segments(sc.read_put_log('\n'.join(later)), SERVE2)[0], [O[2]])
+        # A segment POSTed or GOT is not a PUT of it.
+        odd = [ln.replace('\tPUT\t', '\tGET\t') if O[1] in ln else ln for ln in skillput_e1()]
+        self.assertEqual(sc.orphan_segments(sc.read_put_log('\n'.join(odd)), SERVE2)[0], [O[2]])
+
+    def test_killed_by_the_hook(self):
+        good = ('killed_rc\t137\n', HOOK_LINE, '1\tadded\n2\ttaken-over\n')
+        self.assertEqual(sc.killed_by_the_hook(*good), [])
+        self.assertEqual(len(sc.killed_by_the_hook('killed_rc\t9\n', *good[1:])), 1)
+        self.assertEqual(len(sc.killed_by_the_hook(good[0], HOOK_LINE.replace('PUT 5', 'PUT 4'), good[2])), 1)
+        self.assertEqual(len(sc.killed_by_the_hook(*good[:2], '1\tadded\n2\ttaken-over\n3\tadded\n')), 1)
+        self.assertEqual(len(sc.killed_by_the_hook(*good[:2], '1\tadded\n2\n')), 1)
+
+    def test_hook_key(self):
+        self.assertEqual(sc.hook_key(HOOK_LINE), O[2])
+        self.assertIsNone(sc.hook_key('skyzfsd: serving device 0 (added)\n'))
 
 
 class TheCourseCommands(unittest.TestCase):

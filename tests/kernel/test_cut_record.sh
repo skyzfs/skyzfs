@@ -1366,8 +1366,8 @@ is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "
 # --sweep (docs/skyzfs-sweep-courses-plan.md §1: every existing course's
 # table was fixed on a daemon that never deletes).
 SWEEP=$KDIR/sweep-record.sh
-is "srestart and splain are the sweep courses by name, known where the daemon uploads" \
-    "$(grep -c '^SWEEP_NAMED="srestart splain"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
+is "srestart, splain and skillput are the sweep courses by name, known where the daemon uploads" \
+    "$(grep -c '^SWEEP_NAMED="srestart splain skillput"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
 is "cut-record.sh sources sweep-record.sh" "$(grep -c '^\. "\$HERE/sweep-record.sh"$' "$SCRIPT")" 1
 # Every line of the rig's scripts that names --sweep, by file and the
 # function it is in.
@@ -1380,7 +1380,7 @@ sweep_users() {
     done | sort -u | tr '\n' ' '
 }
 is "only the s* courses of sweep-record.sh put --sweep on a serve" "$(sweep_users)" \
-    "sweep-record.sh:rec_srestart() sweep-record.sh:sw_pre_splain() "
+    "sweep-record.sh:rec_skillput() sweep-record.sh:rec_srestart() sweep-record.sh:sw_pre_splain() "
 is "record() gives no course --sweep" \
     "$(sed -n '/^record() {$/,/^}$/p' "$SCRIPT" | grep -c -e '--sweep')" 0
 is "srestart: the proxy before the create, and nothing else from record()" \
@@ -1390,6 +1390,17 @@ is "splain: its PRE_CREATE, and nothing else from record()" \
 is "splain's PRE_CREATE: the proxy, then its one serve with --sweep and no sweep but the one asked" \
     "$(sed -n '/^sw_pre_splain() {$/,/^}$/p' "$SWEEP" | sed '1d; $d; s/^ *//' | tr '\n' '|')" \
     'sweep_proxy_start|SERVE_ARGS=(--sweep --sweep-first-s 86400)|'
+is "skillput: its PRE_CREATE, and nothing else from record()" \
+    "$(grep -cx '        skillput) PRE_CREATE=sw_pre_skillput ;;' "$SCRIPT")" 1
+is "skillput's PRE_CREATE: the proxy, then instance 1 without --sweep, killed after its fifth segment PUT (ukillput's)" \
+    "$(sed -n '/^sw_pre_skillput() {$/,/^}$/p' "$SWEEP" | sed '1d; $d; s/^ *//' | tr '\n' '|')" \
+    'sweep_proxy_start|SERVE_ARGS=(--kill-at-upload put:5)|'
+is "ukillput's kill point is skillput's" \
+    "$(grep -cx '        ukillput) SERVE_ARGS=(--kill-at-upload put:5) ;;' "$SCRIPT")" 1
+is "skillput: writer, the hook's kill, instance 2 with --sweep taking over, writer stopped, t2 published, export, rest, the quiet wait, one forced sweep, the refs, instance 2 stopped, detached, the proxy stopped, the store at rest" \
+    "$(sed -n '/^rec_skillput() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (create_pool|WRITER=\$!|serve_end 5|printf .killed_rc|sw_now > "\$RDIR/serve2-begin-ns.txt"|SERVE_ARGS=\(--sweep --sweep-first-s 86400\)|serve_start 2|touch "\$WORK/writer.stop"|wait "\$WRITER"|drain [a-z-]+\.txt|pflow t2 t2 --sync --limit-s 300|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs [a-z-]+\.txt|sw_stop 2|timeout 60 "\$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_fsck fsck( --exact)?|sw_fsck fsck-exact --exact)' \
+        | sed 's/^ *//' | tr '\n' '|')" \
+    'create_pool|WRITER=$!|serve_end 5|printf '"'"'killed_rc|sw_now > "$RDIR/serve2-begin-ns.txt"|SERVE_ARGS=(--sweep --sweep-first-s 86400)|serve_start 2|touch "$WORK/writer.stop"|wait "$WRITER"|drain takeover-drain.txt|pflow t2 t2 --sync --limit-s 300|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs refs-after-sweep.txt|sw_stop 2|timeout 60 "$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_refs refs-rest.txt|sw_fsck fsck|sw_fsck fsck-exact --exact|'
 is "splain: load, t1 and t2 published, their rows, t1 retired, export, rest, the quiet wait, one forced sweep, the refs, the serve stopped, detached, the proxy stopped, the store at rest" \
     "$(sed -n '/^rec_splain() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (create_pool|load 1|pflow t[12] t[12] --sync --limit-s 300|sw_snap_row t[12]|pask t1-retire retire t1 "\$\(pcommit t1\)"|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs [a-z-]+\.txt|sw_stop 1|timeout 60 "\$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_fsck fsck( --exact)?|sw_fsck fsck-exact --exact)' \
         | sed 's/^ *//' | tr '\n' '|')" \
