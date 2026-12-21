@@ -399,6 +399,13 @@ under_past() {
     [[ $over =~ ^[0-9]+$ ]] || return 2
     [ "$over" -gt 0 ] || return 1
 }
+# FILE VALUE: VALUE into DIR/u/FILE whole, written aside and renamed: the
+# course's loop and its reads in the background read the writer's
+# progress while it writes it, and `>` truncates before it writes, so a
+# read between the two found it empty (run 50762490457).
+under_put() {
+    printf '%s\n' "$2" > "$CDIR/$1.new" && mv -f "$CDIR/$1.new" "$CDIR/$1"
+}
 # BYTES: object storage taken down, then a writer on the pool that writes
 # at least BYTES, in 4 MiB files rewritten in turn and a sync every
 # eighth, and from BYTES on a sync and a status after each file (each a
@@ -437,8 +444,8 @@ under_work() {
           k=$((k + 1))
           dd if=/dev/urandom of="$MNT/u$((k % UNDER_FILES))" bs=64K count=64 status=none || exit 3
           w=$((w + (4 << 20)))
-          echo "$w" > "$CDIR/work-written.txt"
-          echo "$k" > "$CDIR/work-files.txt"
+          under_put work-written.txt "$w"
+          under_put work-files.txt "$k"
           if [ "$w" -lt "$want" ]; then
               [ $((k % 8)) != 0 ] || zpool sync "$POOL" || exit 4
               continue

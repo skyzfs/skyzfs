@@ -349,6 +349,35 @@ plant "$T/clockup.sh" '        if [ "$store" = down ] && [ $((SECONDS - t0)) -ge
 is "planted: the store brought back on the clock, before the writer's bytes, is caught" \
     "$?|$(case $(stalled "$T/clockup.sh") in *'|down|stalled') echo missed ;; *) echo caught ;; esac) $([ "$(reads_to_up)" = "down " ] && echo missed || echo caught)" \
     "0|caught caught"
+# The writer's progress files (its bytes and its files) are read while
+# it writes them: by the course's loop and its reads in the background
+# (#371's run 50762490457 saw a read of work-files.txt come back empty:
+# `>` truncates before it writes). A writer that never reaches its bytes
+# rewrites them as fast as it can until UNDER_DOWN_S (2 s); a reader
+# beside it must never find one empty. Prints the empty reads and
+# whether there were reads at all.
+torn_reads() { # [WSCRIPT]
+    local w e=0 n=0 v f
+    rm -rf "${T:?}/wk"
+    ( WANT=$((1 << 40)) WSCRIPT=$1 work_with 0 2 4 > /dev/null ) &
+    w=$!
+    while kill -0 "$w" 2>/dev/null && [ ! -e "$T/wk/u/work-trail.tsv" ]; do :; done
+    while kill -0 "$w" 2>/dev/null; do
+        for f in work-files.txt work-written.txt; do
+            [ -e "$T/wk/u/$f" ] || continue
+            v=$(cat "$T/wk/u/$f" 2>/dev/null)
+            n=$((n + 1)); [ -n "$v" ] || e=$((e + 1))
+        done
+    done
+    wait "$w"
+    echo "$e $((n > 100))"
+}
+is "the writer's bytes and files never read empty while it writes them" "$(torn_reads)" "0 1"
+sed -e 's/^          under_put work-written.txt "\$w"$/          echo "$w" > "$CDIR\/work-written.txt"/' \
+    -e 's/^          under_put work-files.txt "\$k"$/          echo "$k" > "$CDIR\/work-files.txt"/' "$SCRIPT" > "$T/torn.sh"
+is "planted: the progress written in place with > is caught" \
+    "$(grep -c '^          echo "\$[wk]" > "\$CDIR/work-' "$T/torn.sh") $(case $(torn_reads "$T/torn.sh") in '0 '*) echo missed ;; *) echo caught ;; esac)" \
+    "2 caught"
 # Its bytes reached at once, and no status read shows the count (no
 # cache_overshoot_max): stalled at UNDER_DOWN_S, the store not brought
 # back, and the words say the bytes were reached.
