@@ -1,6 +1,7 @@
-//! Step f5's tests of `create` (the plan's §1.6): D-T11 but its
-//! "neither" row, which is step f10's (`an_encrypted_create`,
-//! `a_generated_passphrase`, `no_encryption_is_today_s_create`); D-T12
+//! Step f5's tests of `create` (the plan's §1.6): D-T11
+//! (`an_encrypted_create`, `a_generated_passphrase`,
+//! `no_encryption_is_today_s_create`, whose "neither" row is step f10's
+//! and is also held through the binary, `tests/neither_choice.rs`); D-T12
 //! (`two_creates_race`, `a_retry_before_the_put`,
 //! `a_retry_after_the_put`, `a_retry_after_another_won`,
 //! `damaged_files_are_refused_and_left`,
@@ -745,9 +746,10 @@ fn a_generated_passphrase() {
 /// D-T11, `--no-encryption`: today's create, through the same `place`
 /// and the same objects as a create from before f5, with `remote` of
 /// version 2 and `encryption none`; no KDF, no `sb.copy`, no
-/// `refs.mark`, nothing of the encrypted create asked. With neither
-/// choice, the same, and the warning that a later version refuses it
-/// (the plan's §6.1; the refusal is step f10's).
+/// `refs.mark`, nothing of the encrypted create asked, and no warning.
+/// With neither choice (step f10, D-T11's "neither" row; the parser
+/// refuses it first): exit 2 with the words that name every choice,
+/// nothing asked, read or made.
 pub(super) fn check_no_encryption_is_today_s_create() -> Result<(), String> {
     let today = Bucket::default();
     let node = Node::new();
@@ -769,7 +771,7 @@ pub(super) fn check_no_encryption_is_today_s_create() -> Result<(), String> {
             .map(|k| k.rsplit_once('/').map_or(k.clone(), |(a, _)| a.to_owned()))
             .collect()
     };
-    for (what, key, warned) in [
+    for (what, key, refused) in [
         (
             "--no-encryption",
             CreateKey {
@@ -804,12 +806,31 @@ pub(super) fn check_no_encryption_is_today_s_create() -> Result<(), String> {
                 ))
             })
         };
+        ensure(mem.calls.is_empty() && kdf.runs() == 0, || {
+            format!("{what}: {:?} and {} KDF runs", mem.calls, kdf.runs())
+        })?;
+        if refused {
+            ensure(
+                output.exit == Exit::Usage
+                    && output.err == format!("skyzfsd: {}\n", crate::cli::NEITHER)
+                    && output.out.is_empty(),
+                || format!("{what}: {output:?}"),
+            )?;
+            ensure(asked.get() == 0 && bucket.keys().is_empty(), || {
+                format!(
+                    "{what}: the place asked {} times, the bucket holds {:?}",
+                    asked.get(),
+                    bucket.keys()
+                )
+            })?;
+            ensure(!node.dir().exists(), || {
+                format!("{what}: {} was made", node.dir().display())
+            })?;
+            continue;
+        }
         ensure(output.exit == Exit::Done, || format!("{what}: {output:?}"))?;
         ensure(asked.get() == 1, || {
             format!("{what}: today's place asked {} times", asked.get())
-        })?;
-        ensure(mem.calls.is_empty() && kdf.runs() == 0, || {
-            format!("{what}: {:?} and {} KDF runs", mem.calls, kdf.runs())
         })?;
         ensure(shape(bucket.keys()) == shape(today.keys()), || {
             format!(
@@ -830,12 +851,8 @@ pub(super) fn check_no_encryption_is_today_s_create() -> Result<(), String> {
         ensure(node.sb_copy().is_none() && node.mark().is_none(), || {
             format!("{what}: sb.copy or refs.mark written")
         })?;
-        let warning = output.err.contains("a later version refuses");
-        ensure(warning == warned, || {
-            format!(
-                "{what}: the warning of §6.1 said: {warning} ({:?})",
-                output.err
-            )
+        ensure(!output.err.contains("warning"), || {
+            format!("{what}: a warning: {:?}", output.err)
         })?;
     }
     Ok(())

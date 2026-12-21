@@ -12,9 +12,9 @@
 //! ```text
 //! skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR
 //!                     (--discard-local | --keep-local) [--onto HEAD --yes]
-//!                     [--skyzfsd PATH] [KEY]
+//!                     [--skyzfsd PATH] KEY
 //! skyzfs-agent rebase --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-//!                     --keep-local --abort --yes [--skyzfsd PATH] [KEY]
+//!                     --keep-local --abort --yes [--skyzfsd PATH] KEY
 //! ```
 //!
 //! `KEY` (M4.5f9) is an encrypted volume's passphrase source, `--slot`

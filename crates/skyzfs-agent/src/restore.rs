@@ -15,7 +15,7 @@
 //! skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
 //!                      --pool POOL --altroot ALT --work WORK --log LOG
 //!                      --launcher PATH --reguid PATH [--skyzfsd PATH] [--run-dir RUN]
-//!                      [KEY]
+//!                      KEY
 //! skyzfs-agent browse  (the same, without --log)
 //! ```
 //!
