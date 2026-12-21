@@ -10,8 +10,10 @@ tests/lib/minio-image.env and is taken from either of:
 
   - ghcr.io/skyzfs/minio: a copy kept by this project of the image
     below, unchanged: the same index digest, so the same index and every
-    manifest, config and layer under it (until the copy is made, every
-    job takes the image below);
+    manifest, config and layer under it. The copy is made by
+    .github/workflows/skyzfs-minio-mirror.yml, which copies by digest
+    and checks that the copy's index and every manifest it names hash
+    to their digests;
   - docker.io/pgsty/minio: the image as published upstream, a community
     fork of MinIO.
 
@@ -19,18 +21,20 @@ tests/lib/minio-image.env and is taken from either of:
   Index digest:
     sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
 
-The digest is the one Docker Hub's API gave for that tag on 2026-12-16
-(docs/skyzfs-ci-minio-mirror-plan.md); it has not yet been confirmed by
-a pull from this project.
-
 MinIO is licensed under the GNU Affero General Public License, version 3
 (AGPL-3.0). The source of MinIO is at its upstream repository,
-https://github.com/minio/minio; the source of the fork's release named
-above is to be had from the fork's maintainers. This project does not
-modify the image, and no crate or Dockerfile of this repository takes
-MinIO code: MinIO only runs beside the tests, as a separate program
-reached over HTTP.
+https://github.com/minio/minio. The source of the fork's release named
+above is at https://github.com/pgsty/minio, revision d88f46cc. This
+project does not modify the image, and no crate or Dockerfile of this
+repository takes MinIO code: MinIO only runs beside the tests, as a
+separate program reached over HTTP.
 
-The image's own labels (source, revision, licence) were not read when
-this notice was written. Where they and this notice differ, the labels
-and the fork's published source are authoritative.
+The image is built on Red Hat Universal Base Image 9 Micro (UBI 9
+Micro), whose layer Red Hat distributes under its Universal Base Image
+End User License Agreement. Its version and release are to be confirmed
+by the mirror workflow's label output.
+
+The mirror workflow prints the image's own labels (source, revision,
+licence) and the config's history in its job summary. Where they and
+this notice differ, the labels and the fork's published source are
+authoritative.
