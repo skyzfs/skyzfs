@@ -749,6 +749,31 @@ Step f10 of the plan (§6 row f10, §6.1; D-T7's and D-T11's "neither" rows), on
 
 **What only a rig shows.** Every rig's first create and node B run after this merge: the guard says the scripts give their choice, a run says the builds agree. A `daemon_ref` or `TB_SKYZFSD_REF` from before M4.5f5 is given no choice by `skz-plain.sh` and runs plain as it always did; one from f5 to f9 gets `--no-encryption`.
 
+## M4.5h: as built (the operator's documentation of the encryption)
+
+Step M4.5h of the encryption note's §10 ("Documentation: threat model, what stays visible, passphrase sources and their limits, lost keys, replay; the operator's runbook for `key` commands"), on top of f9 and testing's #365. Documentation only: no code, help text, test or rig changes. One new document and two pointers:
+
+- **`docs/skyzfs-encryption.md`**, the operator's guide: what is promised and what is not (the note §2: availability, freshness for a reader with no mark, the local files, plain volumes trusting the bucket); what a reader of the bucket still sees (the name and the advice to name volumes that say nothing, commits and nodes, record sizes and `compression=off` against a compression oracle, the superblock's fields, old versions and the unversioned bucket or lifecycle rule); the choice of encryption per command; the passphrase sources and their limits (the file's rules, `--generate-passphrase-file` recommended for unattended volumes, `--passphrase-env` weak, the recovery key file, `--slot`, exit 19); the node's KDF lock, memory and not dumpable; the volume's files and the recovery key file (move it off the node); a runbook of the four `key` commands; lost and leaked keys (the note §8); replay, `refs.mark`, the sticky refusal and a runbook for `accept-refs`, and a refused `sb/0`; SkyNBD's tools on a SkyZFS bucket; the exit statuses 1, 2, 5, 19 and 20 of `skyzfsd`, `skyzfs-nodeb` and `skyzfs-agent`.
+- **`README.md`**: a paragraph under "What you need to run it" that points at the guide, and three rows in its table of documents: the guide, the encryption design note and these notes (the README named no M4 document before).
+
+**Each item carried here, and where the guide takes it:**
+
+| Carried from | Item | Guide |
+|---|---|---|
+| f2 (above) | `--kdf-lock-dir` and a user that is not root: a root-owned `/run/skyzfs` refuses its start (exit 2), a missing one that cannot be made runs the KDF unlocked with the warning; such a user gives a directory of its own, e.g. under `$XDG_RUNTIME_DIR` | §5.1 |
+| f5 (above) | `--kdf-lock-dir` must be owned by the user that runs the command and writable by no one else (for root, `/run/skyzfs`, root's, mode 0700); otherwise exit 2; for `create` as for `serve` | §5.1 |
+| The plan §1.5 | `ls -l /proc/PID/fd` or `cat /proc/PID/io` of a daemon as its own user is refused | §5.3 |
+| The plan §1.14, Q11 | The `recover_head` gap for SkyNBD's plain volumes | §10 |
+| The plan Q20 | The plaintext ZFS manifest on node B's disk (`--manifest-out`) | §1 |
+| The formats plan §3.3 (the one stray writer) | Do not run SkyNBD's tools (`rebuild_refs`, the provisioner) on an encrypted volume | §10 |
+| The note §2, §4.1, §5 B2, §8, Q5, Q11, Q13; D8 | Plain volumes trust the bucket; names that say nothing; `compression=off`; an unversioned bucket; `--passphrase-env` weak; the unattended daemon's file only as safe as that file; the recovery file off the node; a slot change revokes nothing; the replay limits stated plainly; a unit's memory limit leaves room for the KDF | §1, §2, §4, §5.2, §6, §7, §8, §9 |
+| f7, f9 | Exit 20 (`Exit::RefusedByMark`, the agent's `REFS_REFUSED`) and exit 19 for all three programs | §4, §9, §11 |
+| f10 (#369, in review) | Neither choice refused (exit 2): the guide gives one choice in every command and says that neither is refused from M4.5f10, and taken as plain by builds from f5 to f9 | §3 |
+
+**Choices.** (1) A guide of its own (`docs/skyzfs-encryption.md`) rather than sections of the design note: the note is a vetted design record and cites code lines; the guide is for an operator and cites the note. (2) The systemd advice names `/etc/tmpfiles.d` for `/run/skyzfs` and warns that `RuntimeDirectory=` is removed when its unit stops unless `RuntimeDirectoryPreserve=yes` (the note Q5 named `RuntimeDirectory=` alone; several units sharing one runtime directory would remove it under each other). (3) Where the note says "the product says so" at a command (`create` on lost keys, a slot change revoking nothing), the guide says it; whether each command's own output says it was not checked here.
+
+**Left out, as outside a documentation step or not assigned:** the help text. `skyzfsd help` has no paragraph on `accept-refs` (only its usage line), and the usage line of `key restore-header` does not show its `--yes`; both are help strings, which no carried item assigns to M4.5h. `CLAUDE.md`'s line on `skyzfsd create --endpoint E --bucket B --volume NAME` (M2.4c) names no choice of encryption (f10's notes leave it to the lead). The design document's D8 row is the lead's. Nothing here was run against a kernel or a bucket: every behaviour the guide states is as the notes above record it built and tested, and what only a rig shows (the `/proc` entries from another user, systemd credentials as a passphrase file, Argon2id's times on the runners) is stated as the note or plan states it.
+
 ## Progress and rulings (2026-12-16)
 
 What has merged: M4.T1a the snapshot rate (#297), M4.T0a the node B subcommands (#301), M4.1 the metrics (#302), M4.T0b the harness (#303), the M4.2 plan (#304). What is in review is in the pull requests named below; this section records the rulings that the reviews of those pull requests produced, so that they are not found only in comment threads.
