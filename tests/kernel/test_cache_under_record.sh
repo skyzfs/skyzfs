@@ -240,19 +240,32 @@ is "at rest: the second read as the first, and the status between" \
 # one that reads past it (never: none does; bound: each reads
 # cache_past_bound 1 and no overshoot; nocount: none has
 # cache_overshoot_max; 0 by default); PAST_S: UNDER_PAST_S (WORK_S - 1
-# by default). WSCRIPT, where set, is the course's file to source (a
+# by default). A numeric PAST counts the writer's reads only (the fake
+# dd marks the writer's process); the course's reads in the background
+# read not past. WSCRIPT, where set, is the course's file to source (a
 # mutant); WANT, the writer's bytes (8 MiB, two files, by default);
-# SLOW="N S": each file after the Nth takes S seconds; ZSYNC_HANG: the
-# seconds a sync after the status said past takes; TRAIL_S:
-# UNDER_TRAIL_S (1000 by default: no read before the bytes). Prints the
-# calls of the store and the course's verdicts and rig errors, then
-# work.tsv's store and ended. $T/wk/reads has the store's steps and each
-# status read with the files written by then, in order.
+# SLOW="N S": each file after the Nth takes S seconds; HOLD=N: the Nth
+# file never ends (a writer held with the pool); GATE="N R": the Nth
+# file waits until the course has made R status reads, or has told the
+# writer to stop, and each file after it until the course has polled
+# twice with work-read-s.txt there (it has seen the first read not
+# past); FIG=1: a numeric PAST's statuses carry the trail's figures, as
+# never's; PROBE=1: the second file opens work-written.txt and
+# work-files.txt and keeps them open, and the third writes to
+# $T/wk/probe what those descriptors read, then what the names read;
+# STOP_S: UNDER_STOP_S (60 by default); CAT_WAIT=1: the course's read of
+# work-checks.txt returns only once the writer has made one more status
+# read or has ended; ZSYNC_HANG: the seconds a sync after the status
+# said past takes; TRAIL_S: UNDER_TRAIL_S (1000 by default: no read
+# before the bytes). The course's clock starts at 1000 s (SECONDS).
+# Prints the calls of the store and the course's verdicts and rig
+# errors, then work.tsv's store and ended. $T/wk/reads has the store's
+# steps and each status read with the files written by then, in order.
 work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
     rm -rf "${T:?}/wk"; mkdir -p "$T/wk/u" "$T/wk/mnt"
     : > "$T/wk/n"
     printf '#!/bin/bash\n[ "$1" = status ] || exit 9\necho x >> %s/wk/n\nn=$(wc -l < %s/wk/n)\n' "$T" "$T" > "$T/wk/skz"
-    printf 'echo "status $(cat %s/wk/u/work-files.txt)" >> %s/wk/reads\n' "$T" "$T" >> "$T/wk/skz"
+    printf 'echo "status $(cat %s/wk/u/work-files.txt 2>/dev/null || echo 0)" >> %s/wk/reads\n' "$T" "$T" >> "$T/wk/skz"
     if [ "${5:-0}" = bound ]; then
         printf 'printf "cache_bound 9\\ncache_overshoot 0\\ncache_overshoot_max 0\\ncache_past_bound 1\\n"\n' >> "$T/wk/skz"
     elif [ "${5:-0}" = nocount ]; then
@@ -263,7 +276,9 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         # evicted, a pass a read, and no cache_used_copies (-).
         printf 'printf "cache_used_image $((n * 10))\\ncache_evicted 0\\ncache_passes $n\\n"\n' >> "$T/wk/skz"
     else
-        printf 'if [ "$n" -gt %s ]; then o=4096; else o=0; fi\nprintf "cache_bound 9\\ncache_overshoot $o\\ncache_overshoot_max $o\\ncache_past_bound 0\\n"\n' "${5:-0}" >> "$T/wk/skz"
+        printf 'o=0\nif [ -n "${SKZ_WRITER:-}" ]; then echo x >> %s/wk/nw; [ "$(wc -l < %s/wk/nw)" -le %s ] || o=4096; fi\n' "$T" "$T" "${5:-0}" >> "$T/wk/skz"
+        printf 'printf "cache_bound 9\\ncache_overshoot $o\\ncache_overshoot_max $o\\ncache_past_bound 0\\n"\n' >> "$T/wk/skz"
+        [ -z "${FIG:-}" ] || printf 'printf "cache_used_image $((n * 10))\\ncache_evicted 0\\ncache_passes $n\\n"\n' >> "$T/wk/skz"
     fi
     chmod +x "$T/wk/skz"
     (
@@ -279,13 +294,57 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         log() { :; }
         rig_error() { echo "rig_error $*" >> "$T/wk/calls"; exit 2; }
         cache_verdict() { echo "verdict $1" >> "$T/wk/calls"; }
+        UNDER_STOP_S=${STOP_S:-60}
+        COURSE=$BASHPID
+        # CAT_WAIT: the course's read of the writer's count of status
+        # reads returns, with what it read, once the writer has made one
+        # more read or has ended.
+        cat() {
+            local rc=0 out
+            out=$(command cat "$@") || rc=$?
+            if [ -n "${CAT_WAIT:-}" ] && [ "$*" = "$CDIR/work-checks.txt" ] && [ "$rc" = 0 ]; then
+                while kill -0 "$WRITER" 2>/dev/null && [ "$(grep -c '^status' "$T/wk/reads")" -le "$out" ]; do
+                    command sleep 0.05
+                done
+            fi
+            [ "$rc" != 0 ] || printf '%s\n' "$out"
+            return "$rc"
+        }
+        # The course's polls (its sleep) with work-read-s.txt there: seen
+        # at the first, polled at the second, so the course has checked
+        # at least once with the first read not past written (GATE).
+        sleep() {
+            if [ "$BASHPID" = "$COURSE" ] && [ -e "$CDIR/work-read-s.txt" ]; then
+                if [ -e "$T/wk/seen" ]; then : > "$T/wk/polled"; else : > "$T/wk/seen"; fi
+            fi
+            command sleep "$@"
+        }
+        fast=$1
         read -r slow_n slow_s <<< "${SLOW:-1000000 0}"
-        eval "dd() { if [ \"\$k\" -gt $slow_n ]; then sleep $slow_s; else sleep $1; fi; }"
+        read -r gate_n gate_r <<< "${GATE:-1000000 0}"
+        dd() {
+            export SKZ_WRITER=1
+            if [ -n "${HOLD:-}" ] && [ "$k" -ge "$HOLD" ]; then while :; do command sleep 0.1; done; fi
+            if [ "$k" -eq "$gate_n" ]; then
+                while [ "$(grep -c '^status' "$T/wk/reads")" -lt "$gate_r" ] && [ ! -e "$CDIR/work-stop" ]; do
+                    command sleep 0.05
+                done
+            elif [ "$k" -gt "$gate_n" ]; then
+                while [ ! -e "$T/wk/polled" ] && [ ! -e "$CDIR/work-stop" ]; do command sleep 0.05; done
+            fi
+            if [ -n "${PROBE:-}" ] && [ "$k" = 2 ]; then exec 7< "$CDIR/work-written.txt" 8< "$CDIR/work-files.txt"; fi
+            if [ -n "${PROBE:-}" ] && [ "$k" = 3 ]; then
+                printf '%s %s %s %s\n' "$(command cat <&7)" "$(command cat <&8)" "$(command cat "$CDIR/work-written.txt")" \
+                    "$(command cat "$CDIR/work-files.txt")" > "$T/wk/probe"
+            fi
+            if [ "$k" -gt "$slow_n" ]; then command sleep "$slow_s"; else command sleep "$fast"; fi
+        }
         zpool() {
             [ "$*" != "list -Hp -o alloc,frag p" ] || printf '1234\t7\n'
             # ZSYNC_HANG: a sync after the status said past takes so many seconds.
             if [ "$1" = sync ] && [ -e "$CDIR/work-past.txt" ]; then sleep "${ZSYNC_HANG:-0}"; fi
         }
+        SECONDS=1000
         under_work "${WANT:-$((8 << 20))}"
         echo "down:${S3_IS_DOWN:-no}" >> "$T/wk/calls"
     ) > "$T/wk/out" 2>&1
@@ -299,13 +358,15 @@ work_key() { sed -n "s/^$1\t//p" "$T/wk/u/work.tsv" 2> /dev/null; }
 reads_to_up() { sed '/^up$/q' "$T/wk/reads" | tr '\n' ' '; }
 is "a writer that ends with the store down: the store left down, work.tsv says down" \
     "$(work_with 0 30 60)" "down down:1 |down|yes"
-# The writer's bytes are 18 files (72 MiB) of 0.15 s; the course reads
-# the status every second until then, and the writer at each file from
-# the 18th on: not past (read_s) up to the fourth status read in all,
-# then past. The store stays down while the latest read says not past,
-# and until the writer has ended (no `up` in the work at all).
+# The writer's bytes are 18 files (72 MiB); the course reads the status
+# every second until then (the 18th file waits for its first read), and
+# the writer at each file from the 18th on: not past (read_s) at its
+# first four reads, then past; the files after the 18th wait until the
+# course has checked with the first read not past written. The store
+# stays down while the latest read says not past, and until the writer
+# has ended (no `up` in the work at all).
 ordered() { # [WSCRIPT]
-    SLOW="18 1" TRAIL_S=1 WANT=$((72 << 20)) WSCRIPT=$1 work_with 0.15 30 60 0 4 > /dev/null
+    GATE="18 1" TRAIL_S=1 WANT=$((72 << 20)) WSCRIPT=$1 work_with 0 30 60 0 4 > /dev/null
     printf '%s|%s|%s %s' "$(reads_to_up | sed -E 's/status ([0-9]|1[0-7]) /status <18 /g; s/(status <18 )+/status <18 ... /; s/(status (1[89]|[2-9][0-9]) )+/status >=18 ... /')" \
         "$(work_key store)" "$(work_key ended)" "$(work_key past)"
 }
@@ -313,11 +374,13 @@ is "the store kept down while the latest read says not past, until the writer en
     "$(ordered)" "down status <18 ... status >=18 ... |down|yes yes"
 is "... and work.tsv says its bytes, the second it reached them and the first read that showed the count" \
     "$(work_key want) $(work_key want_s | grep -cE '^[0-9]+$') $(work_key read_s | grep -cE '^[0-9]+$')" "$((72 << 20)) 1 1"
-# The writer reaches its bytes (two files of 3 s) after UNDER_DOWN_S (2):
-# the rig's error, the writer stalled, with the store left down for the
-# course's end; on the old clock the store came back before the bytes.
+# The writer held in its first file never reaches its bytes: at
+# UNDER_DOWN_S (2) the rig's error, the writer stalled, with the store
+# left down for the course's end; it is killed UNDER_STOP_S (2) after it
+# was told to stop. On the old clock the store came back before the
+# bytes.
 stalled() { # [WSCRIPT]
-    WSCRIPT=$1 work_with 3 2 60
+    HOLD=1 STOP_S=2 WSCRIPT=$1 work_with 0 2 4
 }
 is "a writer that has not reached its bytes by UNDER_DOWN_S: the rig's error, the writer stalled, the store not brought back" \
     "$(stalled)" "down rig_error the writer did not reach its 8388608 bytes in 2 s with the store down, 0 bytes written: the writer stalled, not premise_past |down|stalled"
@@ -333,6 +396,27 @@ is "the bytes reached, the reads never past by UNDER_DOWN_S: stalled, the store 
     "$(cut -d'|' -f1 <<< "$got" | sed -E 's/ [0-9]+ s (after|in)/ N s \1/g')|${got#*|}" \
     "down rig_error the writer reached its 8388608 bytes N s after the store went down, and no status read said the volume past its bound in 2 s (the first that showed the count N s in): the store not brought back, the writer stalled, not premise_past |down|stalled"
 is "... no store back while the reads said not past" "$(grep -c '^up$' "$T/wk/reads") $(grep -c '^status' "$T/wk/reads")" "0 $(work_key checks)"
+# The stall's work.tsv is taken once the writer has stopped: its count of
+# status reads (checks), its files and its bytes are the final ones even
+# where the course's read of checks returns only after the writer's next
+# read (CAT_WAIT), as #371's run 50776832766 saw a read land after checks
+# was taken (14 reads, checks 13).
+final_counts() { # [WSCRIPT]
+    CAT_WAIT=1 notpast "$1" > /dev/null
+    printf '%s %s %s' "$(( $(grep -c '^status' "$T/wk/reads") == $(work_key checks) ))" \
+        "$(( $(cat "$T/wk/u/work-files.txt") == $(work_key files) ))" \
+        "$(( $(cat "$T/wk/u/work-written.txt") == $(work_key written) ))"
+}
+is "a stall's work.tsv: the reads, files and bytes as the writer left them, the writer stopped first" \
+    "$(final_counts)" "1 1 1"
+# The planted fault: the writer neither told to stop nor reaped before
+# work.tsv is taken, but killed after it, as before.
+sed -e '/^        : > "\$CDIR\/work-stop"$/d' \
+    -e 's/^        under_reap "\$WRITER" "\$UNDER_STOP_S" || log .*$/        :/' \
+    -e '/ > "\$CDIR\/work.tsv"$/a\    kill -9 "$WRITER" 2>/dev/null || true' "$SCRIPT" > "$T/late.sh"
+is "planted: work.tsv taken with the writer still reading is caught" \
+    "$(grep -c '^    kill -9 "\$WRITER"' "$T/late.sh")$(grep -c 'work-stop"$' "$T/late.sh") $([ "$(final_counts "$T/late.sh")" = "1 1 1" ] && echo missed || echo caught)" \
+    "11 caught"
 # The planted faults: the store brought back at the first read from the
 # bytes on that is not past (the rule of 6d4a0a6b), and on the clock
 # (the rule before it). STALL is the course's line that ends the work
@@ -352,31 +436,20 @@ is "planted: the store brought back on the clock, before the writer's bytes, is 
 # The writer's progress files (its bytes and its files) are read while
 # it writes them: by the course's loop and its reads in the background
 # (#371's run 50762490457 saw a read of work-files.txt come back empty:
-# `>` truncates before it writes). A writer that never reaches its bytes
-# rewrites them as fast as it can until UNDER_DOWN_S (2 s); a reader
-# beside it must never find one empty. Prints the empty reads and
-# whether there were reads at all.
-torn_reads() { # [WSCRIPT]
-    local w e=0 n=0 v f
-    rm -rf "${T:?}/wk"
-    ( WANT=$((1 << 40)) WSCRIPT=$1 work_with 0 2 4 > /dev/null ) &
-    w=$!
-    while kill -0 "$w" 2>/dev/null && [ ! -e "$T/wk/u/work-trail.tsv" ]; do :; done
-    while kill -0 "$w" 2>/dev/null; do
-        for f in work-files.txt work-written.txt; do
-            [ -e "$T/wk/u/$f" ] || continue
-            v=$(cat "$T/wk/u/$f" 2>/dev/null)
-            n=$((n + 1)); [ -n "$v" ] || e=$((e + 1))
-        done
-    done
-    wait "$w"
-    echo "$e $((n > 100))"
+# `>` truncates before it writes). Written aside and renamed, a reader
+# that opened them before keeps what it opened, whole, while the names
+# give the new values; written in place, both give the new. The fake dd
+# opens both at the second file and reads them at the third (PROBE).
+# Prints the bytes and files the descriptors held, then the names'.
+held_view() { # [WSCRIPT]
+    PROBE=1 WANT=$((12 << 20)) WSCRIPT=$1 work_with 0 30 60 > /dev/null
+    cat "$T/wk/probe"
 }
-is "the writer's bytes and files never read empty while it writes them" "$(torn_reads)" "0 1"
+is "the writer's bytes and files replaced whole, never rewritten in place" "$(held_view)" "$((4 << 20)) 1 $((8 << 20)) 2"
 sed -e 's/^          under_put work-written.txt "\$w"$/          echo "$w" > "$CDIR\/work-written.txt"/' \
     -e 's/^          under_put work-files.txt "\$k"$/          echo "$k" > "$CDIR\/work-files.txt"/' "$SCRIPT" > "$T/torn.sh"
 is "planted: the progress written in place with > is caught" \
-    "$(grep -c '^          echo "\$[wk]" > "\$CDIR/work-' "$T/torn.sh") $(case $(torn_reads "$T/torn.sh") in '0 '*) echo missed ;; *) echo caught ;; esac)" \
+    "$(grep -c '^          echo "\$[wk]" > "\$CDIR/work-' "$T/torn.sh") $([ "$(held_view "$T/torn.sh")" = "$((4 << 20)) 1 $((8 << 20)) 2" ] && echo missed || echo caught)" \
     "2 caught"
 # Its bytes reached at once, and no status read shows the count (no
 # cache_overshoot_max): stalled at UNDER_DOWN_S, the store not brought
@@ -388,7 +461,7 @@ is "the bytes reached but no read showed the count: stalled, the store not broug
 # Past at the first read, then a sync of 10 s: not ended at UNDER_WORK_S
 # (3 s), the verdict, with the store down and no stall.
 is "a writer not ended at UNDER_WORK_S: the verdict, the store still down" \
-    "$(ZSYNC_HANG=10 work_with 0 2 3 | cut -d'|' -f1)" \
+    "$(ZSYNC_HANG=10 STOP_S=2 work_with 0 2 3 | cut -d'|' -f1)" \
     "down verdict workload rig_error the writer did not end in 3 s: writes held "
 is "... and work.tsv says it was the limit, the status past" "$(work_key ended) $(work_key past)" "limit yes"
 
@@ -428,10 +501,11 @@ is "... and the status read that said past (the fourth from the bytes on), and i
 # A status with cache_past_bound 1 and no overshoot is not past: the
 # count's pin needs cache_overshoot_max above 0, and a writer stopped
 # there leaves it an ERROR. The writer goes on to UNDER_PAST_S (2 s,
-# files of 0.2 s) and says past no.
+# files of 0.2 s) and says past no: it ends no sooner (work.tsv's
+# seconds), however many reads that took.
 bound_course() { # [WSCRIPT]
     WSCRIPT=$1 work_with 0.2 5 6 0 bound 2 > /dev/null
-    printf '%s %s %s' "$(work_key past)" "$(work_key past_s)" "$(( $(work_key checks) > 1 ))"
+    printf '%s %s %s' "$(work_key past)" "$(work_key past_s)" "$(( $(work_key seconds) >= 2 ))"
 }
 is "a status with cache_past_bound 1 and no overshoot is not past: the writer asks on to UNDER_PAST_S" \
     "$(bound_course)" "no - 1"
@@ -445,26 +519,28 @@ never_course() { # [WSCRIPT]
 }
 is "a status never past: the writer stops at UNDER_PAST_S, ends, and says past no" "$(never_course)" "no yes 0"
 is "... before UNDER_WORK_S" "$(( $(work_key seconds) < 6 ))" 1
-# work-trail.tsv of the course never past: its columns, then one line a
-# status read (work.tsv's checks), each the second from the store's going
-# down (0 or 1 at the first, files of 0.2 s), the files written by then
-# (from the second file on: BYTES is two), the status's figures in the
-# trail's order (- for cache_used_copies, which it lacks) and the pool's
-# alloc and frag. Prints the columns, the lines, the checks and the lines
+# work-trail.tsv of the course past at its fourth read from the bytes
+# on (as past_course, with the trail's figures): its columns, then one
+# line a status read (work.tsv's checks, four), each the second from the
+# store's going down (not falling, and within work.tsv's seconds; the
+# course's clock starts at 1000), the files written by then (from the
+# second file on: BYTES is two), the status's figures in the trail's
+# order (- for cache_used_copies, which it lacks) and the pool's alloc
+# and frag. Prints the columns, the lines, the checks and the lines
 # that are not so.
 trail_of() { # [WSCRIPT]
-    never_course "$1" > /dev/null
+    FIG=1 WSCRIPT=$1 work_with 0 30 60 0 3 > /dev/null
     printf '%s|%s|%s|%s' "$(head -n 1 "$T/wk/u/work-trail.tsv")" "$(($(wc -l < "$T/wk/u/work-trail.tsv") - 1))" \
         "$(work_key checks)" \
-        "$(awk -F'\t' 'NR > 1 { i = NR - 1
-            if (NF != 8 || $1 !~ /^[0-9]+$/ || (i == 1 && $1 > 1) || $1 > 3 || $2 != i + 1 || $3 != i * 10 \
-                || $4 != "-" || $5 != 0 || $6 != i || $7 != 1234 || $8 != 7) bad++ } END { print bad + 0 }' \
+        "$(awk -F'\t' -v end="$(work_key seconds)" 'NR > 1 { i = NR - 1
+            if (NF != 8 || $1 !~ /^[0-9]+$/ || $1 < last || $1 > end || $2 != i + 1 || $3 != i * 10 \
+                || $4 != "-" || $5 != 0 || $6 != i || $7 != 1234 || $8 != 7) bad++; last = $1 } END { print bad + 0 }' \
             "$T/wk/u/work-trail.tsv")"
 }
 got=$(trail_of)
 cols=$(printf 'seconds\tfiles\tused_image\tused_copies\tevicted\tpasses\talloc\tfrag')
 is "work-trail.tsv: its columns, a line a status read, each as the status and the pool said" \
-    "$(cut -d'|' -f1,4 <<< "$got") $(( $(cut -d'|' -f2 <<< "$got") == $(cut -d'|' -f3 <<< "$got") && $(cut -d'|' -f3 <<< "$got") > 1 ))" \
+    "$(cut -d'|' -f1,4 <<< "$got") $(( $(cut -d'|' -f2 <<< "$got") == $(cut -d'|' -f3 <<< "$got") && $(cut -d'|' -f3 <<< "$got") == 4 ))" \
     "$cols|0 1"
 # shellcheck source=tests/kernel/cache-under-record.sh
 trail_cols=$( (RECS=""; UPLOAD=1; . "$SCRIPT"; echo "$UNDER_TRAIL_COLUMNS") )
@@ -472,6 +548,7 @@ is "the trail's columns are the check's" "$trail_cols" \
     "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_under_check as u; print(" ".join(u.TRAIL_COLUMNS))' "$HERE")"
 # The course never past, judged: the premise is the rig's ERROR, with the
 # bytes written and the trail's last line, read as the check reads it.
+never_course > /dev/null
 premise=$(python3 -I -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -500,30 +577,32 @@ is "planted: the trail's second not from the store's going down is caught" \
     "$(grep -c 'under_past "\$SECONDS"' "$T/clock.sh") $([ "$(trail_of "$T/clock.sh" | cut -d'|' -f4)" = 0 ] && echo missed || echo caught)" \
     "1 caught"
 # The trail before the bytes: the course reads the status every
-# UNDER_TRAIL_S (1 s) until the writer has written its bytes (18 files of
-# 0.2 s), each a line with the files written by then; the writer's own
+# UNDER_TRAIL_S (1 s) until the writer has written its bytes (18 files),
+# each a line with the files written by then; the writer's own
 # reads from the bytes on follow, and work.tsv's checks count only those.
-# Prints the lines before the bytes (at least two, files under 18 and not
-# falling, seconds from 1 to 4, the pool's alloc read under lim), and the
-# lines less the checks less them.
+# The 18th file waits for the course's second read. Prints the lines
+# before the bytes (at least two, files under 18 and not falling,
+# seconds from UNDER_TRAIL_S to the second the writer reached its bytes,
+# the pool's alloc read under lim), and the lines less the checks less
+# them.
 pre_trail() { # [WSCRIPT]
-    TRAIL_S=1 WANT=$((72 << 20)) WSCRIPT=$1 work_with 0.2 5 6 0 never 4 > /dev/null
-    awk -F'\t' -v checks="$(work_key checks)" 'NR > 1 { n++ } NR > 1 && $2 < 18 {
-            pre++; if ($2 < last || $1 !~ /^[0-9]+$/ || $1 < 1 || $1 > 4 || $3 !~ /^[0-9]+$/ || $7 != 1234) bad++; last = $2 }
+    GATE="18 2" TRAIL_S=1 WANT=$((72 << 20)) WSCRIPT=$1 work_with 0 5 6 0 never 4 > /dev/null
+    awk -F'\t' -v checks="$(work_key checks)" -v want_s="$(work_key want_s)" 'NR > 1 { n++ } NR > 1 && $2 < 18 {
+            pre++; if ($2 < last || $1 !~ /^[0-9]+$/ || $1 < 1 || $1 > want_s || $3 !~ /^[0-9]+$/ || $7 != 1234) bad++; last = $2 }
         END { printf "%s|%d|%d", (pre >= 2 ? "two or more" : pre + 0), bad, n - checks - pre }' "$T/wk/u/work-trail.tsv"
 }
 is "work-trail.tsv before the bytes: a status read every UNDER_TRAIL_S, then the writer's" \
     "$(pre_trail)" "two or more|0|0"
 # A writer held at its second file (as a pool held by a read of an
 # absent block holds it): the course's reads go on, each with one file
-# written, until UNDER_DOWN_S (the writer stalled).
+# written, until UNDER_DOWN_S (5 s; the writer stalled, then killed).
 held_trail() { # [WSCRIPT]
-    SLOW="1 30" TRAIL_S=1 WSCRIPT=$1 work_with 0 3 4 0 never 2 > /dev/null
+    HOLD=2 STOP_S=2 TRAIL_S=1 WSCRIPT=$1 work_with 0 5 6 0 never 2 > /dev/null
     awk -F'\t' 'NR > 1 { n++; if ($2 != 1) bad++ } END { printf "%s|%d", (n >= 2 ? "two or more" : n + 0), bad }' \
         "$T/wk/u/work-trail.tsv"
 }
 is "work-trail.tsv with the writer held before its bytes: the course's reads go on" "$(held_trail)" "two or more|0"
-sed '/^            under_trail_read \$((SECONDS - t0)) /d' "$SCRIPT" > "$T/nopre.sh"
+sed '/^ *under_trail_read \$((SECONDS - t0)) /d' "$SCRIPT" > "$T/nopre.sh"
 is "planted: no status read before the bytes is caught" \
     "$(grep -c 'under_trail_read \$((SECONDS' "$T/nopre.sh") $([ "$(held_trail "$T/nopre.sh")" = "two or more|0" ] && echo missed || echo caught) $([ "$(pre_trail "$T/nopre.sh")" = "two or more|0|0" ] && echo missed || echo caught)" \
     "0 caught caught"

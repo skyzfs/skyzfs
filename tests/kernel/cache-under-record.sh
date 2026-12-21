@@ -174,6 +174,12 @@ UNDER_DOWN_S=${CUT_UNDER_DOWN_S:-300}
 # on, set to 1 before serve 2's import where the module has them (as
 # chold and cfloor): no space map is read while the store is down.
 UNDER_LOADED="metaslab_debug_load metaslab_debug_unload"
+# How long the end of the work waits for the writer to stop at its next
+# step (work-stop) and for the course's read in the background to end,
+# before it kills them and lets them go (a writer or a read held with the
+# pool); one status read has 30 s, and the background read's zpool list
+# 30 more.
+UNDER_STOP_S=${CUT_UNDER_STOP_S:-70}
 # The limit of the scrub that hydrates the pool before the store goes
 # down.
 UNDER_SCRUB_S=900
@@ -399,6 +405,17 @@ under_past() {
     [[ $over =~ ^[0-9]+$ ]] || return 2
     [ "$over" -gt 0 ] || return 1
 }
+# PID SECS: PID, a child of this shell, waited for SECS at most, then
+# killed and let go; 1 where it had to be killed.
+under_reap() {
+    local _i
+    for _i in $(seq 1 $(($2 * 4))); do
+        if ! kill -0 "$1" 2>/dev/null; then wait "$1" 2>/dev/null || true; return 0; fi
+        sleep 0.25
+    done
+    kill -9 "$1" 2>/dev/null || true
+    return 1
+}
 # FILE VALUE: VALUE into DIR/u/FILE whole, written aside and renamed: the
 # course's loop and its reads in the background read the writer's
 # progress while it writes it, and `>` truncates before it writes, so a
@@ -429,11 +446,12 @@ under_put() {
 # (under_trail_read), in the background and one read at a time, so that
 # a read held with the pool does not hold the course's clock.
 under_work() {
-    local want=$1 t0 deadline past_until how=yes rc=0 store=down next_read tpid=""
+    local want=$1 t0 deadline past_until how=yes rc=0 store=down next_read tpid="" tfiles
     [ "$UNDER_PAST_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_PAST_S $UNDER_PAST_S is not under UNDER_WORK_S $UNDER_WORK_S"
     [ "$UNDER_DOWN_S" -lt "$UNDER_WORK_S" ] || rig_error "UNDER_DOWN_S $UNDER_DOWN_S is not under UNDER_WORK_S $UNDER_WORK_S"
     rm -f "$CDIR/work-written.txt" "$CDIR/work-files.txt" "$CDIR/work-past.txt" "$CDIR/work-status.txt" \
-        "$CDIR/work-past-s.txt" "$CDIR/work-checks.txt" "$CDIR/work-want-s.txt" "$CDIR/work-read-s.txt"
+        "$CDIR/work-past-s.txt" "$CDIR/work-checks.txt" "$CDIR/work-want-s.txt" "$CDIR/work-read-s.txt" \
+        "$CDIR/work-stop"
     tr ' ' '\t' <<< "$UNDER_TRAIL_COLUMNS" > "$CDIR/work-trail.tsv"
     under_store down
     t0=$SECONDS
@@ -441,6 +459,8 @@ under_work() {
     past_until=$((t0 + UNDER_PAST_S))
     ( w=0; k=0; checks=0
       while :; do
+          # Told to stop (the stall, the limit): at a step between reads.
+          [ ! -e "$CDIR/work-stop" ] || exit 0
           k=$((k + 1))
           dd if=/dev/urandom of="$MNT/u$((k % UNDER_FILES))" bs=64K count=64 status=none || exit 3
           w=$((w + (4 << 20)))
@@ -452,6 +472,7 @@ under_work() {
           fi
           [ -e "$CDIR/work-want-s.txt" ] || echo $((SECONDS - t0)) > "$CDIR/work-want-s.txt"
           zpool sync "$POOL" || exit 4
+          [ ! -e "$CDIR/work-stop" ] || exit 0
           checks=$((checks + 1)); echo "$checks" > "$CDIR/work-checks.txt"
           p=0; under_past $((SECONDS - t0)) "$k" || p=$?
           if [ "$p" = 0 ]; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
@@ -465,11 +486,16 @@ under_work() {
     next_read=$((t0 + UNDER_TRAIL_S))
     while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$WRITER" 2>/dev/null || break
-        if [ "$SECONDS" -ge "$next_read" ] && [ "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" -lt "$want" ] \
-            && { [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; }; then
-            under_trail_read $((SECONDS - t0)) "$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)" &
-            tpid=$!
-            next_read=$((SECONDS + UNDER_TRAIL_S))
+        if [ "$SECONDS" -ge "$next_read" ] && { [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; }; then
+            # The files read before the bytes, which the writer writes
+            # after them (under_put): a read found before the bytes then
+            # has files from before them too.
+            tfiles=$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)
+            if [ "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" -lt "$want" ]; then
+                under_trail_read $((SECONDS - t0)) "$tfiles" &
+                tpid=$!
+                next_read=$((SECONDS + UNDER_TRAIL_S))
+            fi
         fi
         if [ ! -e "$CDIR/work-past.txt" ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
             how=stalled
@@ -477,14 +503,22 @@ under_work() {
         fi
         sleep 0.25
     done
-    if [ "$how" != stalled ]; then
-        if kill -0 "$WRITER" 2>/dev/null; then how=limit; else wait "$WRITER" || rc=$?; fi
+    # Nothing is taken from what the writer and the course's read in the
+    # background write (its count of reads, files, bytes, the trail) until
+    # both have ended: at a stall or the limit the writer is told to stop
+    # at its next step between reads and reaped, or, held with the pool,
+    # killed and let go after UNDER_STOP_S (run 50776832766: work.tsv
+    # taken with the writer still reading said 13 reads of 14).
+    if [ "$how" = stalled ] || kill -0 "$WRITER" 2>/dev/null; then
+        [ "$how" = stalled ] || how=limit
+        : > "$CDIR/work-stop"
+        under_reap "$WRITER" "$UNDER_STOP_S" || log "$NAME: the writer had not stopped $UNDER_STOP_S s after it was told to: killed and let go"
+    else
+        wait "$WRITER" || rc=$?
     fi
-    # A read in flight ends with the pool's writer; not so where it is held.
-    [ "$how" != yes ] || [ -z "$tpid" ] || wait "$tpid" 2>/dev/null || true
-    # The course's read in the background, where one is still going, is
-    # let go: its zpool list has a limit, and its line comes after.
-    [ "$how" = yes ] || [ -z "$tpid" ] || kill "$tpid" 2>/dev/null || true
+    if [ -n "$tpid" ]; then
+        under_reap "$tpid" "$UNDER_STOP_S" || log "$NAME: the course's read in the background had not ended in $UNDER_STOP_S s: killed and let go"
+    fi
     printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\nwant\t%s\nwant_s\t%s\nread_s\t%s\n' \
         "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$((SECONDS - t0))" "$store" \
         "$(cat "$CDIR/work-past.txt" 2>/dev/null || echo -)" "$(cat "$CDIR/work-past-s.txt" 2>/dev/null || echo -)" \
@@ -492,7 +526,6 @@ under_work() {
         "$UNDER_FILES" "$want" "$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)" \
         "$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)" > "$CDIR/work.tsv"
     if [ "$how" = stalled ]; then
-        kill -9 "$WRITER" 2>/dev/null
         if [ -e "$CDIR/work-read-s.txt" ]; then
             rig_error "the writer reached its $want bytes $(cat "$CDIR/work-want-s.txt") s after the store went down, and no status read said the volume past its bound in $UNDER_DOWN_S s (the first that showed the count $(cat "$CDIR/work-read-s.txt") s in): the store not brought back, the writer stalled, not premise_past"
         fi
@@ -502,7 +535,6 @@ under_work() {
         rig_error "the writer did not reach its $want bytes in $UNDER_DOWN_S s with the store down, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written: the writer stalled, not premise_past"
     fi
     if [ "$how" = limit ]; then
-        kill -9 "$WRITER" 2>/dev/null
         cache_verdict workload "the writer had not ended $UNDER_WORK_S s on, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written"
         rig_error "the writer did not end in $UNDER_WORK_S s: writes held"
     fi
