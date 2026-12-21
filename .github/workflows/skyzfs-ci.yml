@@ -80,10 +80,13 @@ jobs:
       - name: Package mirrors
         run: bash tests/lib/apt-fallback.sh
       - run: bash tests/lib/test_apt_fallback.sh
-      # The MinIO image: the script that gets it by its pin, and the
-      # guard that no file under .github/ or tests/ but the pin names an
-      # upstream MinIO image (tests/lib/minio-image.env).
+      # The MinIO image: the script that gets it by its pin, the script
+      # of the mirror workflow (skyzfs-minio-mirror.yml), and the guard
+      # that MinIO runs only as skyzfs-minio:pinned and that no tracked
+      # file but the pin (tests/lib/minio-image.env), NOTICE and docs/
+      # names an upstream MinIO image.
       - run: bash tests/lib/test_minio_image.sh
+      - run: bash tests/lib/test_minio_mirror.sh
       - run: python3 tests/lib/minio_image_guard.py
       - run: python3 tests/lib/test_minio_image_guard.py
       - run: bash tests/lib/test_lim.sh
