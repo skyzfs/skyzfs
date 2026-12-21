@@ -6,10 +6,10 @@
 //! passphrase source (`--passphrase-file`, `--passphrase-env`,
 //! `--passphrase-stdin`), `--generate-passphrase-file PATH`, or
 //! `--no-encryption`; with encryption, exactly one of
-//! `--recovery-key-file PATH` and `--no-recovery-key`. With neither
-//! choice the volume is plain and the create says on standard error that
-//! a later version refuses it (the plan's §6.1: the refusal is step
-//! f10's). `--no-encryption` is today's create, request for request,
+//! `--recovery-key-file PATH` and `--no-recovery-key`. Neither choice is
+//! refused (exit 2, step f10), by the parser and again here, before
+//! anything is read or made: a volume in object storage is never plain
+//! by default. `--no-encryption` is today's create, request for request,
 //! with the file `remote` of version 2 and `encryption none`.
 //!
 //! # The order of an encrypted create
@@ -271,8 +271,9 @@ pub struct Run<'a> {
 /// the module's documentation says; a plain one, by
 /// [`crate::commands::create_placed`] with `place`, its file `remote` of
 /// version 2 with `encryption none`, a `refs.mark` of another volume in
-/// the directory removed first; with neither choice, plain with the
-/// plan's §6.1 warning.
+/// the directory removed first. With `--endpoint` and neither choice
+/// (which the parser refuses already), exit 2 with nothing read, asked or
+/// made.
 pub fn create(
     create: &Create,
     id: [u8; 16],
@@ -284,6 +285,7 @@ pub fn create(
         return commands::create_placed(create, id, boot, place);
     };
     match &create.key.passphrase {
+        None if !create.key.no_encryption => said(Exit::Usage, crate::cli::NEITHER),
         None => plain(create, id, boot, place),
         Some(CreatePassphrase::Source(source)) if create.cache_of_head => {
             cache_of_head(create, remote, source, id, boot, run)
@@ -310,13 +312,6 @@ fn plain(
 ) -> Output {
     let shown = create.dir.display();
     let mut said = String::new();
-    if create.key.neither() {
-        said.push_str(&format!(
-            "skyzfsd: warning: {shown}: neither a passphrase nor --no-encryption was given: the \
-             volume in object storage is plain, and a later version refuses a create with \
-             neither: give --no-encryption for a plain volume\n"
-        ));
-    }
     if holds_no_volume(&create.dir) && !planted(Plant::MarkForeignKept) {
         match keep_or_replace(&DirFiles(create.dir.clone()), None) {
             Ok(Kept::Replaced(why)) => said.push_str(&format!(

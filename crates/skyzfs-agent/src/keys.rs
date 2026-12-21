@@ -13,8 +13,9 @@
 //!
 //! At most one source, or `--plain`; `--slot` (0 to 7), `--kdf-lock-dir`
 //! and `--kdf-lock-wait-s` (1 to 3600) only with a source; each a usage
-//! error (exit 2) otherwise. With neither a source nor `--plain` the
-//! agent reads plain, as before (the plan's §6.1: step f10 refuses it).
+//! error (exit 2) otherwise. One of a source and `--plain` is required:
+//! with neither, the command is a usage error (exit 2, [`NEITHER`], step
+//! f10 of the plan), before anything is read or any child is run.
 //!
 //! # What each child gets
 //!
@@ -28,7 +29,7 @@
 //! | `--recovery-key-file PATH` | `--recovery-key-file PATH`, the same |
 //! | `--passphrase-stdin`, `--passphrase-env NAME` | `--passphrase-stdin`, and the passphrase on a pipe to its standard input, closed after it |
 //! | `--slot N`, `--kdf-lock-dir DIR`, `--kdf-lock-wait-s N` | the same |
-//! | `--plain`, or none | nothing: no `skyzfsd` command takes `--plain` (`clone`'s encryption follows its source's, `serve` and `rebase` read `remote`, `delete --clone` its clone's) |
+//! | `--plain` | nothing: no `skyzfsd` command takes `--plain` (`clone`'s encryption follows its source's, `serve` and `rebase` read `remote`, `delete --clone` its clone's) |
 //!
 //! A standard input or environment source is read once, by the daemon's
 //! own reader ([`skyzfs_keys::read`]: its limit of 4096 bytes, one
@@ -68,6 +69,13 @@ pub const OPTIONS: [&str; 8] = [
     "kdf-lock-dir",
     "kdf-lock-wait-s",
 ];
+
+/// The words of `restore`, `browse` or `rebase` given neither a
+/// passphrase source nor `--plain` (step f10): a usage error.
+pub const NEITHER: &str = "give a passphrase source (--passphrase-file PATH, --passphrase-env \
+                           NAME, --passphrase-stdin or --recovery-key-file PATH) for an \
+                           encrypted volume, or --plain for a plain one: a command with neither \
+                           is refused, and nothing was read or run";
 
 /// A passphrase source, as named on the command line: nothing is read
 /// when it is parsed.
@@ -149,6 +157,9 @@ impl Keys {
                          --passphrase-env, --passphrase-stdin or --recovery-key-file)"
                     ));
                 }
+            }
+            if !plain {
+                return Err(NEITHER.into());
             }
         }
         let slot = match value("slot")? {

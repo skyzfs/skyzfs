@@ -24,15 +24,16 @@
 //! skyzfs-agent browse  ...
 //! skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
 //!                      (--discard-local | --keep-local) [--onto HEAD --yes]
-//!                      [--skyzfsd PATH] [KEY]
+//!                      [--skyzfsd PATH] KEY
 //! skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-//!                      --keep-local --abort --yes [--skyzfsd PATH] [KEY]
+//!                      --keep-local --abort --yes [--skyzfsd PATH] KEY
 //! ```
 //!
 //! `KEY`, on `restore`, `browse` and `rebase` (M4.5f9), is an encrypted
 //! volume's passphrase source, `--slot` and the KDF lock's options, or
 //! `--plain`: handed to each `skyzfsd` the command runs, never in an
-//! argument or an environment ([`crate::keys`]).
+//! argument or an environment ([`crate::keys`]). It is required: with
+//! neither a source nor `--plain` the command is a usage error (M4.5f10).
 //!
 //! `restore` and `browse` (M3.5) are [`crate::restore`]'s: their options,
 //! output, exit codes and test hooks are documented there. `rebase`
@@ -766,13 +767,13 @@ usage:
   skyzfs-agent restore --endpoint URL --bucket B --source SRC --snapshot T --clone NAME
                        --pool POOL --altroot ALT --work WORK --log LOG
                        --launcher PATH --reguid PATH [--reguid-ids UID:GID]
-                       [--skyzfsd PATH] [--run-dir RUN] [--hydrate[=MIB]] [KEY]
+                       [--skyzfsd PATH] [--run-dir RUN] [--hydrate[=MIB]] KEY
   skyzfs-agent browse  as restore, without --log and --hydrate
   skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
                        (--discard-local | --keep-local) [--onto HEAD --yes]
-                       [--skyzfsd PATH] [KEY]
+                       [--skyzfsd PATH] KEY
   skyzfs-agent rebase  --volume VOL --run RUN --device DEV --pool POOL --dir DIR
-                       --keep-local --abort --yes [--skyzfsd PATH] [KEY]
+                       --keep-local --abort --yes [--skyzfsd PATH] KEY
   KEY: (--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
         | --recovery-key-file PATH) [--slot N] [--kdf-lock-dir DIR]
        [--kdf-lock-wait-s N], or --plain
@@ -837,8 +838,10 @@ where:
        argument, and NAME is removed from its environment. --slot N (0 to
        7) tries one slot; --kdf-lock-dir DIR and --kdf-lock-wait-s N (1 to
        3600) are the node's KDF lock; each passed as given, and only with
-       a source. --plain, or none of these, gives skyzfsd no key: a plain
-       volume (a clone's encryption is its source's)
+       a source. --plain gives skyzfsd no key: a plain volume (a clone's
+       encryption is its source's). One of a source and --plain is
+       required: with neither, restore, browse and rebase are refused
+       (status 2), nothing read and nothing run
   rebase: the way out of a cache volume's stop for want of a descent
        (status no_descent), offline: stop run (it holds DIR) and give up
        each publish under way first, while the volume still serves and

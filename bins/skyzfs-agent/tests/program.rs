@@ -427,6 +427,7 @@ fn rebase_through_the_binary() {
         "--discard-local",
         "--skyzfsd",
         &skyzfsd,
+        "--plain",
     ];
 
     let held = skyzfs_agent::record::Store::open(&dir).expect("the first agent's store");
@@ -509,6 +510,7 @@ fn rebase_keep_local_through_the_binary() {
         "--keep-local",
         "--skyzfsd",
         &skyzfsd,
+        "--plain",
     ];
     script(
         "zpool",
@@ -901,4 +903,149 @@ fn a_browse_whose_clone_does_not_open_exits_19_through_the_binary() {
         !zpool_env.contains("SKYZFS_BIN_BROWSE_PW=") && !zpool_env.contains(secret),
         "zpool: {zpool_env}"
     );
+}
+
+/// `restore`, `browse` and `rebase` with neither a passphrase source nor
+/// `--plain` (M4.5f step f10, D-T7's "neither" row for the agent): exit 2
+/// with the words that name the choice, and nothing done: no `skyzfsd`,
+/// `zpool`, `zfs` or `mount` run (each a stand-in that writes down that it
+/// ran), the work directory, the altroot's parent and the agent's record
+/// directory not made, standard input not read.
+#[test]
+fn neither_a_source_nor_plain_is_refused_with_nothing_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let top = tempfile::tempdir().expect("tmp");
+    let (volume, run, dir) = dirs(top.path());
+    let bin = top.path().join("bin");
+    fs::create_dir(&bin).expect("bin");
+    for name in ["skyzfsd", "zpool", "zfs", "mount", "umount"] {
+        let path = bin.join(name);
+        fs::write(&path, "#!/bin/sh\necho \"$*\" >> \"$0.ran\"\nexit 0\n").expect("script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let skyzfsd = bin.join("skyzfsd").display().to_string();
+    let work = top.path().join("work").display().to_string();
+    let alt = top.path().join("private").join("alt").display().to_string();
+    let restore = |verb: &str| -> Vec<String> {
+        let mut words: Vec<String> = [
+            verb,
+            "--endpoint",
+            "http://127.0.0.1:9",
+            "--bucket",
+            "b",
+            "--source",
+            "pg",
+            "--snapshot",
+            "t",
+            "--clone",
+            "c",
+            "--pool",
+            "back",
+            "--altroot",
+            &alt,
+            "--work",
+            &work,
+            "--launcher",
+            "/nonexistent/launch",
+            "--reguid",
+            "/nonexistent/reguid",
+            "--skyzfsd",
+            &skyzfsd,
+        ]
+        .iter()
+        .map(|w| w.to_string())
+        .collect();
+        if verb == "restore" {
+            words.extend(["--log".to_string(), "/dev/null".to_string()]);
+        }
+        words
+    };
+    let rebase = |kind: &str| -> Vec<String> {
+        [
+            "rebase",
+            "--volume",
+            &volume,
+            "--run",
+            &run,
+            "--device",
+            "/dev/ublkb7",
+            "--pool",
+            "tank",
+            "--dir",
+            &dir,
+            kind,
+            "--skyzfsd",
+            &skyzfsd,
+        ]
+        .iter()
+        .map(|w| w.to_string())
+        .collect()
+    };
+    let mut lines = vec![restore("restore"), restore("browse")];
+    lines.push(rebase("--discard-local"));
+    lines.push(rebase("--keep-local"));
+    let mut abort = rebase("--keep-local");
+    abort.extend(["--abort".to_string(), "--yes".to_string()]);
+    lines.push(abort);
+    for words in lines {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let mut child = Command::new(AGENT)
+            .args(&words)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the agent runs");
+        // Standard input stays open while it runs: an agent that read it
+        // would wait, and the limit below would end it.
+        let stdin = child.stdin.take();
+        let begun = std::time::Instant::now();
+        while child.try_wait().expect("wait").is_none() {
+            if begun.elapsed() > std::time::Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{words:?}: still running after 30 s: it went on");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(stdin);
+        let out = child.wait_with_output().expect("its output");
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{words:?}: {stderr}");
+        for want in [
+            "--passphrase-file PATH",
+            "--passphrase-env NAME",
+            "--passphrase-stdin",
+            "--recovery-key-file PATH",
+            "--plain",
+            "nothing was read or run",
+        ] {
+            assert!(stderr.contains(want), "{words:?}: {want:?} not in {stderr}");
+        }
+        assert_eq!(text(&out.stdout), "", "{words:?}");
+        for name in ["skyzfsd", "zpool", "zfs", "mount", "umount"] {
+            assert!(
+                !bin.join(format!("{name}.ran")).exists(),
+                "{words:?}: {name} was run"
+            );
+        }
+        for made in [
+            &work,
+            &dir,
+            &top.path().join("private").display().to_string(),
+        ] {
+            assert!(!Path::new(made).exists(), "{words:?}: {made} was made");
+        }
+    }
+    // The control: the same rebase with --plain is taken, and runs zpool
+    // (then skyzfsd, which the stand-in answers).
+    let mut words = rebase("--discard-local");
+    words.push("--plain".to_string());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let out = agent(&words, Some(&bin));
+    assert_ne!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(bin.join("zpool.ran").exists(), "--plain: zpool not run");
 }
