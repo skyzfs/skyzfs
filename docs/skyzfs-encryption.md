@@ -36,7 +36,7 @@ a leaked credential, an insider at the provider, an operator's mistake.
 
 **The promise.** That reader learns nothing of the volume's contents, nor
 of the snapshots' names, rows and manifests, the pins or the lease holder,
-which are sealed. Nothing that reader writes is taken by any SkyZFS reader
+which are sealed. Nothing that reader forges is taken by any SkyZFS reader
 as the volume's data or metadata: every object a reader takes is opened
 under the volume key, MACed under it, or reached by hash from one that is.
 
@@ -108,6 +108,13 @@ volume by forgetting an option. A build from M4.5f5 to M4.5f9 takes
 neither as plain (`create` says on standard error that a later version
 refuses it). A source given for a plain volume, or `--plain` for an
 encrypted one, is refused (status 2), never guessed around.
+
+**A plain node B `put` that was cut off** after it reserved `sb/0` and
+before its refs leaves a plain `sb/0` of the volume's size. A retry is
+refused "exists already" (status 2), nothing written, because node B
+cannot tell that superblock from another volume's of the same name and
+size. If it is the cut-off put's, delete `sb/0` from the bucket and put
+again.
 
 Volumes made before M4.5f5 stay plain. There is no conversion: a plain
 volume becomes encrypted only as a new volume made from the local pool (a
@@ -196,8 +203,8 @@ as built", carried to this guide):
 The KDF runs before the daemon locks its memory, and its buffer is freed
 before the lock, so it never stays locked (the note §5 step 4). A slot
 made today costs m = 256 MiB, t = 3, p = 4 (about half a second to a
-second per slot on a server core); a generated passphrase's or recovery
-key's slot 64 MiB. A unit's memory limit (`MemoryMax=`) must leave room
+second per slot on a server core), however the passphrase came, a
+generated one included; only a recovery key's slot is 64 MiB. A unit's memory limit (`MemoryMax=`) must leave room
 for that beside the daemon. On node B, a bucket writer can set slots at
 the ceiling (1 GiB, t = 10, p = 16; about 7 s each) and so make a restore
 hold the node's lock for up to eight such KDFs, about a minute, which
@@ -271,8 +278,8 @@ skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] [SOURC
   holds the volume key, and the command writes `sb.copy` itself.
 - `SOURCE` opens `sb.copy` under the node's KDF lock: status 19 before
   anything is asked of object storage.
-- A new slot gets a fresh salt and today's default parameters, never the
-  old slot's. Every other position is kept byte for byte. The generation
+- A new slot gets a fresh salt and today's default parameters (a new
+  recovery key's slot 64 MiB, as at a create), never the old slot's. Every other position is kept byte for byte. The generation
   goes up by one. The new slot is opened again and checked against the
   volume's key before anything is written.
 - `sb/0` is written only if it has not changed since it was read: status 1
