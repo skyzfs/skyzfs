@@ -314,6 +314,13 @@ jobs:
           fi
           sudo modprobe ublk_drv
 
+      # The MinIO image by its pinned digest: our copy on ghcr.io, else
+      # Docker Hub (tests/lib/minio-image.sh; the pin is in
+      # tests/lib/minio-image.env), in a step of its own so that its words
+      # reach the log and the summary; `minio.sh up` then finds it present.
+      - name: MinIO image
+        if: contains(inputs.sequence, 'TB_SKZ_UPLOAD=1')
+        run: bash tests/lib/minio-image.sh
       - name: Object storage (MinIO) for the daemon's uploads
         # Only for a sequence that names TB_SKZ_UPLOAD=1 (M2.4c): MinIO on
         # this runner (tests/bench/minio.sh), its data in TB_MINIO_DIR, a

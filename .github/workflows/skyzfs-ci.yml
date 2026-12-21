@@ -80,6 +80,12 @@ jobs:
       - name: Package mirrors
         run: bash tests/lib/apt-fallback.sh
       - run: bash tests/lib/test_apt_fallback.sh
+      # The MinIO image: the script that gets it by its pin, and the
+      # guard that no file under .github/ or tests/ but the pin names an
+      # upstream MinIO image (tests/lib/minio-image.env).
+      - run: bash tests/lib/test_minio_image.sh
+      - run: python3 tests/lib/minio_image_guard.py
+      - run: python3 tests/lib/test_minio_image_guard.py
       - run: bash tests/lib/test_lim.sh
       # As root: the rigs refuse to start without it before they reach
       # the check it tests. Their tools are made up; nothing is set up.
