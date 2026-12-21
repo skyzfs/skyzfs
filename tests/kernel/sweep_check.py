@@ -2,7 +2,8 @@
 """The sweep rig's judge (M4.T0's sweep courses, docs/skyzfs-sweep-courses-plan.md
 §2): course S0, `srestart`, a forced sweep at a restart, judged EXACT;
 courses S1 and S2, `splain`, a retired snapshot collected and nothing a
-root reaches deleted (below, after S0's).
+root reaches deleted, and `skillput`, S1's segment phase: the segments a
+killed upload left are collected (below, after S0's).
 
     sweep_check.py NAME DIR LOG BASE DEV_BYTES     (cut-record.sh's CUT_CHECK)
     sweep_check.py last-write PUT_LOG REFS_KEY     (the course's quiet wait)
@@ -141,11 +142,45 @@ and `fsck --exact`. A snapshot's two keys are `snap/<SnapId>` and
 - INFO: `splain_deleted` (E1 by phase / E5), `splain_exact`,
   `splain_sweep`. splain's garbage is in the phases manifest (t1's
   keys) and, where the uploader left any, node; its seg count is
-  expected 0/0. The plan's S1 also pins the segment phase with the
-  course skillput (`--kill-at-upload put:5`, then a forced sweep in the
-  second instance: every seg/ key instance 1 PUT after its last commit
-  is DELETEd), which is not built: the segment phase stays open until
-  skillput is built, and `splain_deleted` says so.
+  expected 0/0. The plan's S1 pins the segment phase with the course
+  skillput (below), and `splain_deleted` names its pins.
+
+**skillput** (S1's segment phase; sweep-record.sh's rec_skillput).
+Instance 1 serves without `--sweep`, with a writer on the pool, and is
+killed by its test hook after its fifth segment PUT has landed
+(`--kill-at-upload put:5`, ukillput's act): the segments it PUT after
+its last commit are named by no commit. Segment keys are ULIDs made anew
+for each PUT (the engine's `new_segment_id`), so instance 2 never PUTs
+them again. Instance 2 takes the device over, serving with `--sweep
+--sweep-first-s 86400` (no sweep but the one asked), the writer stops,
+t2 is published (publish_agent.py's flow), the pool is exported and the
+uploader comes to rest; after the quiet premise's wait one forced sweep,
+judged as splain's (E1's DELETEs after the ask are that sweep's alone),
+and at rest node B's listing, refs, `fsck` and `fsck --exact`.
+
+- Premises: `premise_restart` (instance 1 was killed by its hook,
+  `killed_rc 137` and the hook's words in serve.log, and instance 2 is
+  another process that took the device over: a new process's known
+  window starts empty, `publish.rs:592`), `premise_orphans` (at least
+  one `seg/` PUT of instance 1, answered 2xx, begun after the last
+  `commit/` PUT it began (E1): the segment phase has garbage),
+  `premise_published` (t2 answered `done`), `premise_sweep_on`,
+  `premise_one_sweep`, `premise_listed_before` (every orphan listed
+  before the sweep), `premise_orphans_old` (every orphan older than
+  `sweep_last_reference_ms` less 16 s).
+- Pins: `pin_stops` (instance 2 ends 0 on SIGTERM),
+  `pin_sweep_accepted`, `pin_sweep_done`; S1: `pin_seg_collected` (every
+  orphan DELETEd, answered 2xx, after the ask (E1), and listed neither
+  after the sweep nor at rest (E2)), `pin_counts` (E5's
+  `sweep_last_deleted_<phase>` is E1's count in each phase, the segment
+  phase's not 0: the line that splain's `splain_deleted` only shows);
+  S2: `pin_closure`, `pin_not_put_again`, `pin_fsck`,
+  `pin_nodeb_snap_t2` and `pin_nodeb_head`, as splain's.
+- Controls: `ctl_seg_kept` (the listing from before the sweep given as
+  the one after and at rest), `ctl_missing` (as splain's). Each must be
+  `caught`.
+- INFO: `skillput_orphans` (the orphans, the last commit, the key the
+  hook named), `skillput_exact`, `skillput_sweep`.
 
 results.tsv gets the lines (KEY, VERDICT, DETAIL), which cut_summary.py
 prints. Each detail says what it rests on: `server`, `rig` (a premise),
@@ -161,7 +196,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import nodeb_check  # noqa: E402
 
-COURSES = ('srestart', 'splain')
+COURSES = ('srestart', 'splain', 'skillput')
 QUIET_BEFORE_NS = 35 * 10**9
 QUIET_AFTER_MS = 16_000
 WINDOW_MAX = 2
@@ -171,7 +206,8 @@ PLANTED = 'rig/ctl-extra'
 CONTROLS = ('ctl_extra', 'ctl_missing', 'ctl_young', 'ctl_busy', 'ctl_window', 'ctl_cut_after', 'ctl_reader',
             'ctl_pending', 'ctl_store_extra')
 SPLAIN_CONTROLS = ('ctl_keep_all', 'ctl_manifest_by_name', 'ctl_missing')
-COURSE_CONTROLS = {'srestart': CONTROLS, 'splain': SPLAIN_CONTROLS}
+SKILLPUT_CONTROLS = ('ctl_seg_kept', 'ctl_missing')
+COURSE_CONTROLS = {'srestart': CONTROLS, 'splain': SPLAIN_CONTROLS, 'skillput': SKILLPUT_CONTROLS}
 # control -> course -> what it must give: 'caught', or a tuple of the
 # answers allowed while runs have not shown which (none here).
 EXPECTED = {}
@@ -182,6 +218,10 @@ WRITES = ('PUT', 'POST')
 PHASES = ('manifest', 'commit', 'node', 'seg')
 # splain's snapshots: t1 published and retired, t2 published and kept.
 SPLAIN_GONE, SPLAIN_KEPT = 't1', 't2'
+# skillput: the snapshot instance 2 publishes, which node B reads (E4), and
+# the words of the hook that killed instance 1 (kill.rs, `killed`).
+SKILLPUT_SNAP = 't2'
+SKILLPUT_KILLED_BY = 'test hook --kill-at-upload: killed after segment PUT 5 landed'
 ULID = re.compile(r'[0-9A-HJKMNP-TV-Z]{26}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
 
@@ -526,6 +566,44 @@ def fsck_missing(fsck_text, fsck_rc, exact_text):
     return bad
 
 
+# ------------------------------------------------------------------ skillput's rules
+def orphan_segments(e1, serve2):
+    """skillput's garbage of the segment phase -> (the `seg/` keys instance 1 PUT and the store answered 2xx, begun
+    after the last `commit/` PUT instance 1 began, answered or not; that commit's begin, or None where instance 1
+    began none). Instance 1's requests are those begun before SERVE2. A commit PUT is begun once the segments it
+    names have landed, so no commit of instance 1 names a segment begun after its last commit was; instance 2 names
+    its segments anew (a ULID for each, the engine's `new_segment_id`)."""
+    one = [r for r in e1 if r['begin'] < serve2]
+    last = max((r['begin'] for r in one if r['method'] == 'PUT' and phase_of(r['key']) == 'commit'), default=None)
+    keys = sorted({r['key'] for r in one if r['method'] == 'PUT' and r['outcome'] == 'ok'
+                   and phase_of(r['key']) == 'seg' and (last is None or r['begin'] > last)})
+    return keys, last
+
+
+def killed_by_the_hook(kill_text, serve_log, instances_text):
+    """skillput's restart: -> what shows that instance 1 was not killed by its hook, or that instance 2 is not
+    another process that took the device over (kill.tsv, serve.log, instances.tsv)."""
+    bad = []
+    if kill_text.strip() != 'killed_rc\t137':
+        bad.append(f'kill.tsv reads {flat(kill_text)!r}, not killed_rc 137 (the hook\'s SIGKILL)')
+    if SKILLPUT_KILLED_BY not in serve_log:
+        bad.append(f"instance 1's serve.log lacks '{SKILLPUT_KILLED_BY}'")
+    rows = [ln.split('\t') for ln in instances_text.splitlines() if ln.strip()]
+    if len(rows) != 2:
+        bad.append(f'instances.tsv has {len(rows)} instances, not 2')
+    elif rows[0][0] == rows[1][0]:
+        bad.append(f'both instances are pid {rows[0][0]}')
+    elif rows[1][1:2] != ['taken-over']:
+        bad.append(f"instance 2 {'/'.join(rows[1][1:]) or 'says nothing'}, not taken-over")
+    return bad
+
+
+def hook_key(serve_log):
+    """The key the hook named in instance 1's serve.log (`... landed (KEY)`), or None."""
+    m = re.search(re.escape(SKILLPUT_KILLED_BY) + r' \(([^)\s]+)\)', serve_log)
+    return m.group(1) if m else None
+
+
 def control(name, course, got):
     """-> (verdict, detail) of a control that gave GOT ('caught' or 'same')."""
     want = EXPECTED[name][course]
@@ -765,6 +843,31 @@ def nodeb_reads(rdir, vol, snap, sums):
     return [(ref, nb.verify(vol, ref, snap, sums, damaged=False)) for ref in (f'snap/{snap}', 'head')]
 
 
+def e4_pins(out, files, course, snap, holds, published):
+    """E4 as pins through HOLDS: node B's whole reads of snap/SNAP and head (nodeb_reads), against SNAP's manifest
+    as published.tsv names it; NOT JUDGED where SNAP was not PUBLISHED."""
+    if not published:
+        for ref_ in (f'snap/{snap}', 'head'):
+            out.put(f"pin_nodeb_{ref_.replace('/', '_')}", 'NOT JUDGED', 'kernel and server',
+                    f'not read: {snap} was not published')
+        return
+    req = None
+    for line in files.text('published.tsv').splitlines():
+        f = line.split('\t')
+        if len(f) == 7 and f[0] == snap:
+            req = f
+    if req is None:
+        raise RigError(f'no request of {snap} in published.tsv')
+    with open(req[5], errors='replace') as fh:
+        sums = nodeb_check.read_sums(fh.read())
+    if not sums:
+        raise RigError(f'the manifest of {snap} lists no file')
+    for ref_, seen in nodeb_reads(files.rdir, f'cut-{course}', snap, sums):
+        failed = seen.failed()
+        holds(f"pin_nodeb_{ref_.replace('/', '_')}", [f'node B failed at {failed}: {seen.text()}'] if failed
+              else [], 'kernel and server', f'S2 (E4), {ref_} at {snap}: {seen.text()}')
+
+
 def judge_splain(out, files):
     """S1 and S2: splain's lines into OUT."""
     name = 'splain'
@@ -871,33 +974,15 @@ def judge_splain(out, files):
           'S2: no key the sweep DELETEd is PUT again after its DELETE (E1)')
     holds('pin_fsck', fsck_missing(fsck_text, fsck_rc, exact_text), 'server',
           'S2: fsck at rest clean, fsck --exact names nothing missing (E3, the same mark as the sweep\'s)')
-    if not any(ln.startswith('premise_published\tERROR') for ln in out.lines):
-        req = None
-        for line in text_of('published.tsv').splitlines():
-            f = line.split('\t')
-            if len(f) == 7 and f[0] == SPLAIN_KEPT:
-                req = f
-        if req is None:
-            raise RigError(f'no request of {SPLAIN_KEPT} in published.tsv')
-        with open(req[5], errors='replace') as fh:
-            sums = nodeb_check.read_sums(fh.read())
-        if not sums:
-            raise RigError(f'the manifest of {SPLAIN_KEPT} lists no file')
-        for ref_, seen in nodeb_reads(files.rdir, f'cut-{name}', SPLAIN_KEPT, sums):
-            failed = seen.failed()
-            holds(f"pin_nodeb_{ref_.replace('/', '_')}", [f'node B failed at {failed}: {seen.text()}'] if failed
-                  else [], 'kernel and server', f'S2 (E4), {ref_} at {SPLAIN_KEPT}: {seen.text()}')
-    else:
-        for ref_ in (f'snap/{SPLAIN_KEPT}', 'head'):
-            out.put(f"pin_nodeb_{ref_.replace('/', '_')}", 'NOT JUDGED', 'kernel and server',
-                    f'not read: {SPLAIN_KEPT} was not published')
+    e4_pins(out, files, name, SPLAIN_KEPT, holds,
+            not any(ln.startswith('premise_published\tERROR') for ln in out.lines))
 
     per, odd = deleted_by_phase(e1, ask)
     out.put('splain_deleted', 'INFO', 'server', 'E1 DELETEs of the sweep / E5: ' + ', '.join(
         f"{p} {per[p]}/{status.get(f'sweep_last_deleted_{p}', '-')}" for p in PHASES)
         + (f'; outside the phases: {odd[:4]}' if odd else '')
-        + '; the segment phase stays open until skillput is built (the plan\'s S1: splain\'s garbage has no '
-        'segment; skillput, --kill-at-upload put:5 then a forced sweep, is not built yet)')
+        + '; splain\'s garbage has no segment: the segment phase is pinned by skillput (pin_seg_collected, and '
+        'pin_counts with the segment phase not 0)')
     extra = [ln for ln in exact_text.splitlines() if ln.startswith('extra\t')]
     out.put('splain_exact', 'INFO', 'server', f'fsck --exact at rest: {len(extra)} extra (a commit the known window '
             f"kept is one): {', '.join(ln.split(chr(9), 1)[1][len(prefix):] for ln in extra[:4])}")
@@ -929,7 +1014,148 @@ def judge_splain(out, files):
         out.put(c, verdict, 'check', f"{detail}: {'; '.join(got[c])[:200] if got[c] else 'nothing found'}")
 
 
-JUDGES = {'srestart': judge_srestart, 'splain': judge_splain}
+def judge_skillput(out, files):
+    """S1's segment phase (and S2): skillput's lines into OUT."""
+    name = 'skillput'
+    text_of, int_of = files.text, files.int
+    prefix = text_of('prefix.txt').strip()
+    e1 = read_put_log(text_of('proxy/put-log.tsv'))
+    serve2 = int_of('serve2-begin-ns.txt')
+    ends = {}
+    for line in text_of('ends.tsv').splitlines():
+        label, _, answer = line.partition('\t')
+        if label:
+            ends[label] = answer
+    serve_log = text_of('serve.log')
+    tries = read_tries(text_of('sweep-tries.tsv'))
+    if len(tries) != 1:
+        raise RigError(f'skillput asks one sweep; sweep-tries.tsv has {len(tries)} lines')
+    k, ask, answer, _ = tries[0]
+    if ask < serve2:
+        raise RigError('the sweep was asked before instance 2 began (sweep-tries.tsv, serve2-begin-ns.txt)')
+    accepted = answer == 'accepted'
+    status = read_status(text_of(f'sweep-{k}-status.txt')) if accepted else {}
+    before = read_status(text_of(f'sweep-{k}-before.txt'))
+    listed_before = read_objects(text_of(f'sweep-{k}-objects-before.tsv'))
+    after = read_objects(text_of(f'sweep-{k}-objects.tsv')) if accepted else {}
+    rest = read_objects(text_of('objects-rest.tsv'))
+    refs_sweep, refs_rest = read_refs(text_of('refs-after-sweep.txt')), read_refs(text_of('refs-rest.txt'))
+    fsck_text, fsck_rc, exact_text = text_of('fsck.txt'), int_of('fsck.rc'), text_of('fsck-exact.txt')
+    ref = status.get('sweep_last_reference_ms', '')
+    ref_ms = int(ref) if ref.isdigit() else ref
+    orphans, last_commit = orphan_segments(e1, serve2)
+
+    def premise(key, bad, good):
+        if bad:
+            out.put(key, 'ERROR', 'rig', '; '.join(bad))
+            out.rc = 2
+        else:
+            out.put(key, 'ok', 'rig', good)
+
+    premise('premise_restart', killed_by_the_hook(text_of('kill.tsv'), serve_log, text_of('instances.tsv')),
+            "instance 1 killed by its hook after its fifth segment PUT landed (killed_rc 137), instance 2 another "
+            "process that took the device over: its known window began empty")
+    since = 'its last commit PUT began' if last_commit is not None else 'the start (it began no commit PUT)'
+    premise('premise_orphans', [] if orphans else
+            [f'instance 1 PUT no segment, answered 2xx, after {since} (E1): the segment phase has no garbage, '
+             'the question is not asked'],
+            f'instance 1 PUT {len(orphans)} segment(s), answered 2xx, after {since} (E1)')
+    done = ends.get(SKILLPUT_SNAP, '')
+    premise('premise_published', [] if done.startswith('done commit=') else
+            [f"{SKILLPUT_SNAP} answered {ends.get(SKILLPUT_SNAP)!r}, not done"],
+            f'{SKILLPUT_SNAP} published by instance 2 ({flat(done)})')
+    premise('premise_sweep_on', [] if before.get('sweep_sweeping') == '1' else
+            [f"sweep_sweeping {before.get('sweep_sweeping', 'absent')}: instance 2 does not sweep"],
+            'instance 2 sweeps (sweep_sweeping 1)')
+    early = [f"DELETE {r['key']} seq {r['seq']}, {(ask - r['begin']) / 1e9:.1f} s before the ask"
+             for r in e1 if r['method'] == 'DELETE' and r['begin'] < ask]
+    ended = sum(int(before.get(f'sweeps_{x}', '0') or 0) for x in ('done', 'given_up', 'refused', 'failed'))
+    premise('premise_one_sweep', early[:4] + ([f'{ended} sweep(s) ended before the ask'] if ended else []),
+            'no DELETE before the ask and no sweep ended before it: E1\'s DELETEs are the judged sweep\'s')
+    premise('premise_listed_before', [f'{x} not listed before the sweep' for x in orphans if x not in listed_before],
+            f'the {len(orphans)} orphan segment(s) listed before the sweep (E2)')
+    if accepted:
+        if not isinstance(ref_ms, int):
+            young = [f'sweep_last_reference_ms is {ref_ms!r}, not a time']
+        else:
+            young = [f'{x} put {(ref_ms - listed_before[x][1]) / 1000:.1f} s before the reference'
+                     for x in orphans if x in listed_before and (listed_before[x][1] is None
+                                                                 or listed_before[x][1] >= ref_ms - QUIET_AFTER_MS)]
+        premise('premise_orphans_old', young, f'the orphan segments older than the reference {ref_ms} less 16 s: '
+                'the sweep\'s age margin keeps none')
+    judged = out.rc == 0
+
+    def holds(key, bad, rests, good):
+        if not judged:
+            out.put(key, 'NOT JUDGED', rests, f"a premise failed; it saw: {'; '.join(bad) if bad else good}")
+        elif bad:
+            out.rc = max(out.rc, 1)
+            out.put(key, 'FAILED', rests, '; '.join(bad))
+        else:
+            out.put(key, 'ok', rests, good)
+
+    stop = text_of('stop-2.txt').strip()
+    holds('pin_stops', [] if stop == '0' else [f'instance 2: {stop}'], 'server', 'instance 2 ended 0 on SIGTERM')
+    holds('pin_sweep_accepted', [] if accepted else [f'answered {answer!r}'], 'server',
+          'skyzfsd sweep --force answered accepted')
+    sweep_done = [] if (status.get('sweep_last_ended') == 'done' and status.get('sweep_last_why') == 'forced'
+                        and status.get('sweep_last_given_up') == '0') else \
+        [f"sweep_last_why {status.get('sweep_last_why', 'absent')}, sweep_last_ended "
+         f"{status.get('sweep_last_ended', 'absent')}, sweep_last_given_up {status.get('sweep_last_given_up', 'absent')}"]
+    holds('pin_sweep_done', sweep_done, 'server', 'the sweep was forced and ended done, no DELETE given up (E5)')
+    listings = [('after the sweep', after), ('at rest', rest)]
+    holds('pin_seg_collected', collected(orphans, listings, e1, ask), 'server',
+          f'S1: the {len(orphans)} segment(s) instance 1 PUT after its last commit DELETEd by the sweep (E1) and '
+          'gone (E2)')
+    per, _ = deleted_by_phase(e1, ask)
+    counts = counts_differ(e1, ask, status) if accepted else ['no status of the sweep']
+    if accepted and status.get('sweep_last_deleted_seg') == '0':
+        counts.append('seg: E5 0, the segment phase deleted nothing')
+    holds('pin_counts', counts, 'server', "S1: E5's deleted counts by phase are E1's, the segment phase's not 0: "
+          + ', '.join(f"{p} {per[p]}/{status.get(f'sweep_last_deleted_{p}', '-')}" for p in PHASES))
+    ref_maps = [('after the sweep', refs_sweep), ('at rest', refs_rest)]
+    holds('pin_closure', closure_touched(prefix, ref_maps, rest, e1), 'server',
+          f"S2: no DELETE of a live ref's commit (E1), each listed at rest (E2): "
+          f"{', '.join(sorted(set(refs_sweep) | set(refs_rest)))}")
+    holds('pin_not_put_again', put_again(e1, ask), 'server',
+          'S2: no key the sweep DELETEd is PUT again after its DELETE (E1)')
+    holds('pin_fsck', fsck_missing(fsck_text, fsck_rc, exact_text), 'server',
+          'S2: fsck at rest clean, fsck --exact names nothing missing (E3, the same mark as the sweep\'s)')
+    e4_pins(out, files, name, SKILLPUT_SNAP, holds,
+            not any(ln.startswith('premise_published\tERROR') for ln in out.lines))
+
+    hk = hook_key(serve_log)
+    out.put('skillput_orphans', 'INFO', 'server',
+            f"{len(orphans)} orphan segment(s): {', '.join(x[len(prefix):] for x in orphans[:4])}"
+            f"{' ...' if len(orphans) > 4 else ''}; instance 1's last commit PUT began "
+            f"{'never' if last_commit is None else f'{(serve2 - last_commit) / 1e9:.1f} s before instance 2'}; "
+            f"the hook named {hk[len(prefix):] if hk and hk.startswith(prefix) else hk} "
+            f"({'one of them' if hk in orphans else 'not one of them'})")
+    extra = [ln for ln in exact_text.splitlines() if ln.startswith('extra\t')]
+    out.put('skillput_exact', 'INFO', 'server', f'fsck --exact at rest: {len(extra)} extra (a commit the known '
+            f"window kept is one): {', '.join(ln.split(chr(9), 1)[1][len(prefix):] for ln in extra[:4])}")
+    out.put('skillput_sweep', 'INFO', 'server', ', '.join(f"{x} {status.get(f'sweep_last_{x}', '-')}" for x in (
+        'reference_ms', 'roots', 'young', 'took_ms', 'live_slice_bytes', 'dead_slice_bytes', 'segment_bytes',
+        'stray', 'given_up')))
+
+    # The controls: each rule on the run's evidence with one thing falsified.
+    head_key = f"{prefix}commit/{refs_rest.get('head') or refs_sweep.get('head') or '0' * 64}"
+    got = {
+        # The listing from before the sweep given as the one after and at rest.
+        'ctl_seg_kept': collected(orphans, [('after the sweep', listed_before), ('at rest', listed_before)], e1, ask),
+        # Head's commit gone from E2, and its DELETE in E1.
+        'ctl_missing': closure_touched(prefix, ref_maps, {k_: v for k_, v in rest.items() if k_ != head_key},
+                                       e1 + [{'seq': 0, 'begin': ask + 1, 'end': ask + 2, 'method': 'DELETE',
+                                              'key': head_key, 'status': '204', 'outcome': 'ok'}]),
+    }
+    for c in SKILLPUT_CONTROLS:
+        verdict, detail = control(c, name, 'caught' if got[c] else 'same')
+        if verdict != 'ok':
+            out.rc = max(out.rc, 1)
+        out.put(c, verdict, 'check', f"{detail}: {'; '.join(got[c])[:200] if got[c] else 'nothing found'}")
+
+
+JUDGES = {'srestart': judge_srestart, 'splain': judge_splain, 'skillput': judge_skillput}
 
 
 def main(argv=None):
