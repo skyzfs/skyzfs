@@ -14,6 +14,9 @@ Read these before changing anything:
   details, so "design §4.2, The states of a device" is found under
   "The ublk transport (design §4.2)".
 - `docs/skynbd-postgres-study.md` §10: the measurements behind the design.
+- `docs/fip-0001-verus.md` and `docs/fip-0001-phase<N>-notes.md`: the Verus
+  trial (FIP-0001), its rules, and the state of each stage's tasks. Keep
+  in the notes whatever must survive a sandbox restart.
 - `CONTRIBUTING.md`: the test-first workflow and the ground rules
   (`cargo fmt`, `cargo clippy -D warnings`, no `unwrap()` outside tests,
   versioned formats). They apply to all new code.
