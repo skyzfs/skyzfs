@@ -57,6 +57,14 @@ cargo build --release -p skyzfsd -p skyzfs-agent-cli
 How each part behaves, what the rigs and the benchmark showed, and the
 exit codes of every command are in the notes (below), by milestone.
 
+A volume in object storage is encrypted on the node before it is
+uploaded when `create` is given a passphrase source, and plain only with
+`--no-encryption`; every command that opens one takes the passphrase, or
+says plain. Read
+[`docs/skyzfs-encryption.md`](docs/skyzfs-encryption.md) before you create
+one: it says what stays visible in the bucket, where a passphrase may come
+from, and what to do when one is lost.
+
 ## Documentation
 
 | Doc | What it is |
@@ -64,6 +72,9 @@ exit codes of every command are in the notes (below), by milestone.
 | [`docs/skyzfs-design.md`](docs/skyzfs-design.md) | **Architecture, roadmap and decisions.** The current milestone and its exit criteria are in §9. |
 | [`docs/skyzfs-impl-notes.md`](docs/skyzfs-impl-notes.md) | For each milestone and work package: the design as built, what the rigs and the benchmark measured, and the review record. |
 | [`docs/skyzfs-m3-notes.md`](docs/skyzfs-m3-notes.md) | M3 (restore on another machine, the cache, hydration, `rebase --keep-local`): design notes, as-built and exit runs. |
+| [`docs/skyzfs-m4-notes.md`](docs/skyzfs-m4-notes.md) | M4 (efficiency and hardening: metrics, discard tracking, garbage collection, encryption): the plan, and each package as built. |
+| [`docs/skyzfs-encryption.md`](docs/skyzfs-encryption.md) | **The operator's guide to encryption**: what it promises and what a reader of the bucket still sees, passphrase sources and their limits, the node's KDF lock, the `key` commands, lost keys, replay and `accept-refs`, the exit statuses. |
+| [`docs/skyzfs-m4-encryption-design.md`](docs/skyzfs-m4-encryption-design.md) | The encryption's design note (vetted): threat model, keys, formats, the refs mark, lost keys and replay. |
 | [`docs/skynbd-postgres-study.md`](docs/skynbd-postgres-study.md) | The I/O study behind the design (§10). |
 | [`docs/skynbd-README.md`](docs/skynbd-README.md) | The SkyNBD engine this repository began as. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | The test-first workflow and the ground rules. |

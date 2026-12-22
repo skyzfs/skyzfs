@@ -1576,6 +1576,10 @@ fn check_a_plain_put_never_takes_a_name() -> Result<(), String> {
         let mut more: Vec<&str> = choice.into_iter().collect();
         more.extend(["--image", &image, "--snapshot", "t"]);
         let a = command("put", &more);
+        // The superblock holds its creation time in milliseconds: a retry
+        // made in the same millisecond writes the same bytes and is taken
+        // for the put's own reply lost (a flake on a fast runner).
+        std::thread::sleep(std::time::Duration::from_millis(5));
         match block(put_made(store.clone(), &a, &crate::Making::Plain)) {
             Err(f)
                 if f.code == 2
