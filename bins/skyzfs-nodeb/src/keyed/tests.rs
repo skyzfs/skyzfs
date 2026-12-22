@@ -531,7 +531,7 @@ fn whole<'a>(words: &[&'a str], out: &'a str) -> Vec<&'a str> {
 }
 
 /// D-T7, node B's half: a passphrase given for a plain volume is refused
-/// before any KDF, `--plain` reads, and neither reads plain until f10.
+/// before any KDF, `--plain` reads, and neither is refused (step f10).
 fn check_downgrades_are_refused() -> Result<(), String> {
     let dir = Dir::new();
     let store = MemoryStore::new();
@@ -554,20 +554,14 @@ fn check_downgrades_are_refused() -> Result<(), String> {
         return Err("a passphrase on a plain volume: the KDF lock was taken".into());
     }
     let out = dir.text("out.img");
-    for (what, choice) in [("--plain", Some("--plain")), ("neither (until f10)", None)] {
-        let more: Vec<&str> = choice
-            .into_iter()
-            .chain(["--ref", "snap/t", "--out", &out])
-            .collect();
-        let o = opened(store.clone(), &command("get", &more), &Stub::default())
-            .map_err(|f| format!("{what}: refused: {}", f.why))?;
-        let read = block(get_ref(o.store, o.refs, &o.vol, "snap/t", &out))?;
-        if !matches!(read, Got::Read(..))
-            || std::fs::read(&out).map_err(|e| e.to_string())? != bytes
-        {
-            return Err(format!("{what}: {read:?}"));
-        }
+    let more = ["--plain", "--ref", "snap/t", "--out", &out];
+    let o = opened(store.clone(), &command("get", &more), &Stub::default())
+        .map_err(|f| format!("--plain: refused: {}", f.why))?;
+    let read = block(get_ref(o.store, o.refs, &o.vol, "snap/t", &out))?;
+    if !matches!(read, Got::Read(..)) || std::fs::read(&out).map_err(|e| e.to_string())? != bytes {
+        return Err(format!("--plain: {read:?}"));
     }
+    check_neither_is_refused(&dir)?;
     // The choice on the command line.
     let lock = dir.lock();
     for (refused, words) in [
@@ -626,7 +620,6 @@ fn check_downgrades_are_refused() -> Result<(), String> {
     let recovery = dir.text("recovery");
     for words in [
         vec!["get", "--plain"],
-        vec!["get"],
         vec![
             "get",
             "--passphrase-file",
@@ -639,7 +632,6 @@ fn check_downgrades_are_refused() -> Result<(), String> {
             "5",
         ],
         vec!["put", "--plain"],
-        vec!["put"],
         vec!["put", "--passphrase-file", &pass, "--no-recovery-key"],
         vec![
             "put",
@@ -661,6 +653,88 @@ fn check_downgrades_are_refused() -> Result<(), String> {
     }
     if args(&["decode-refs", "--file", &out, "--passphrase-file", &pass]).is_ok() {
         return Err("decode-refs with a passphrase and no bucket: taken".into());
+    }
+    Ok(())
+}
+
+/// D-T7's "neither" row (step f10): every command with neither `--plain`
+/// nor `--passphrase-file` is a usage error whose words name both, before
+/// anything is read (the binary's exit 2 and the absence of any request
+/// are `tests/neither_choice.rs`'s); the key's options alone are refused
+/// too, under their own words.
+fn check_neither_is_refused(dir: &Dir) -> Result<(), String> {
+    let image = dir.text("in.img");
+    let out = dir.text("neither.img");
+    let hash = "01".repeat(32);
+    let lines: Vec<Vec<&str>> = vec![
+        vec!["put", "--image", &image, "--snapshot", "t"],
+        vec!["refs"],
+        vec!["get", "--ref", "snap/t", "--out", &out],
+        vec!["get", "--commit", &hash, "--out", &out],
+        vec!["row"],
+        vec!["bucket"],
+        vec!["lease", "--holder", "h", "--ttl-s", "5"],
+        vec!["release", "--holder", "h"],
+        vec!["move-head", "--at", "0", "--group", "none"],
+        vec!["set-row", "--row", "none"],
+        vec!["snap-row", "--snapshot", "t", "--out", &out],
+        vec!["move-snap", "--snapshot", "t", "--to", "u"],
+        vec!["rollback", "--snapshot", "t"],
+        vec!["log"],
+        vec!["copy-ref", "--ref", "snap/t", "--to", "other"],
+        vec!["pins", "--ref", "snap/t"],
+        vec!["clone-of"],
+        vec!["put-manifest", "--snapshot", "t", "--file", &out],
+        vec!["map", "--commit", &hash],
+        vec!["objects"],
+        vec!["fsck", "--exact"],
+        vec!["rows", "--prefix", "p"],
+    ];
+    for words in lines {
+        let mut all = words.clone();
+        all.extend(PLACE);
+        match args(&all) {
+            Err(why) if why == NEITHER => {}
+            got => return Err(format!("{words:?} with neither: {:?}", got.map(|a| a.cmd))),
+        }
+        // The control: the same line with --plain is taken.
+        all.push("--plain");
+        if let Err(why) = args(&all) {
+            return Err(format!("{words:?} --plain: refused: {why}"));
+        }
+    }
+    // decode-refs reads a file and no bucket: it takes the choice too.
+    match args(&["decode-refs", "--file", &out]) {
+        Err(why) if why == NEITHER => {}
+        got => {
+            return Err(format!(
+                "decode-refs with neither: {:?}",
+                got.map(|a| a.cmd)
+            ))
+        }
+    }
+    let lock = dir.lock();
+    for (words, says) in [
+        (
+            vec!["get", "--slot", "1"],
+            "--slot is given only with --passphrase-file",
+        ),
+        (
+            vec!["get", "--kdf-lock-dir", &lock],
+            "--kdf-lock-dir is given only with --passphrase-file",
+        ),
+        (
+            vec!["put", "--no-recovery-key"],
+            "--no-recovery-key are given only with --passphrase-file",
+        ),
+    ] {
+        match args(&whole(&words, &out)) {
+            Err(why) if why.contains(says) => {}
+            got => return Err(format!("{words:?}: {:?}", got.map(|a| a.cmd))),
+        }
+    }
+    if dir.path("neither.img").exists() || dir.path("lock").exists() {
+        return Err("neither: a file was written".into());
     }
     Ok(())
 }
@@ -792,7 +866,6 @@ fn check_every_store_agrees() -> Result<(), String> {
     for (what, a) in [
         ("--passphrase-file", keyed(&dir, "refs", &dir.ours(), &[])),
         ("--plain", command("refs", &["--plain"])),
-        ("neither", command("refs", &[])),
     ] {
         let o = opened(store.clone(), &a, &Stub::default())
             .map_err(|f| format!("{what}: refused: {}", f.why))?;
@@ -1122,9 +1195,11 @@ fn check_node_b_reads_an_encrypted_volume() -> Result<(), String> {
     if lines.get(2) != Some(&format!("clone_base\t{}\t{}", id(), hex(&head))) {
         return Err(format!("clone-of a clone: {lines:?}"));
     }
-    // --plain, and neither, on it: refused.
-    for (what, choice) in [("--plain", Some("--plain")), ("neither", None)] {
-        let a = command("refs", &choice.into_iter().collect::<Vec<_>>());
+    // --plain on it: refused (neither is refused on any volume, before
+    // anything is read: `check_neither_is_refused`).
+    {
+        let what = "--plain";
+        let a = command("refs", &[what]);
         let p = opened(store.clone(), &a, &Stub::default())
             .map_err(|f| format!("{what}: open refused: {}", f.why))?;
         let refused: Vec<(&str, Result<(), String>)> = vec![
@@ -1439,13 +1514,17 @@ fn a_failed_put_says_what_it_left() {
     check_a_failed_put_says_what_it_left().expect("put's failures");
 }
 
-/// The review of #362, thread 1: a plain `put` (`--plain`, or neither)
-/// onto a name that holds a volume, encrypted or plain, is refused as
-/// "exists already" and writes nothing: `sb/0` is left byte for byte,
-/// and the encrypted volume still reads.
+/// The review of #362, thread 1: a plain `put` (`--plain`; neither is
+/// refused since step f10) onto a name that holds a volume, encrypted or
+/// plain, is refused as "exists already" and writes nothing: `sb/0` is
+/// left byte for byte, and the encrypted volume still reads. Over a
+/// plain volume of the same size the words say that a plain put cut off
+/// after its reservation leaves such a superblock, and how a retry goes
+/// on; over an encrypted one they do not.
 fn check_a_plain_put_never_takes_a_name() -> Result<(), String> {
     let at = skynbd_engine::keys::superblock(id(), 0);
-    for (what, choice) in [("--plain", Some("--plain")), ("neither", None)] {
+    {
+        let (what, choice) = ("--plain", Some("--plain"));
         // Over an encrypted volume.
         let dir = Dir::new();
         let store = MemoryStore::new();
@@ -1458,7 +1537,10 @@ fn check_a_plain_put_never_takes_a_name() -> Result<(), String> {
         let a = command("put", &more);
         let made = making(&a, &Stub::default(), &mut |_| {}).map_err(|f| f.why)?;
         match block(put_made(store.clone(), &a, &made)) {
-            Err(f) if f.code == 2 && f.why.contains("exists already") => {}
+            Err(f)
+                if f.code == 2
+                    && f.why.contains("exists already")
+                    && !f.why.contains(CUT_OFF_PUT) => {}
             got => {
                 return Err(format!(
                     "{what} over an encrypted volume: {:?}",
@@ -1494,8 +1576,16 @@ fn check_a_plain_put_never_takes_a_name() -> Result<(), String> {
         let mut more: Vec<&str> = choice.into_iter().collect();
         more.extend(["--image", &image, "--snapshot", "t"]);
         let a = command("put", &more);
+        // The superblock holds its creation time in milliseconds: a retry
+        // made in the same millisecond writes the same bytes and is taken
+        // for the put's own reply lost (a flake on a fast runner).
+        std::thread::sleep(std::time::Duration::from_millis(5));
         match block(put_made(store.clone(), &a, &crate::Making::Plain)) {
-            Err(f) if f.code == 2 && f.why.contains("exists already") => {}
+            Err(f)
+                if f.code == 2
+                    && f.why.contains("exists already")
+                    && f.why.contains(CUT_OFF_PUT)
+                    && f.why.contains(&format!("delete {at} and put again")) => {}
             got => return Err(format!("{what} over a plain volume: {:?}", got.map(|_| ()))),
         }
         if block(store.get(&at, None)).map_err(|e| e.to_string())? != sb0 {
@@ -1508,6 +1598,63 @@ fn check_a_plain_put_never_takes_a_name() -> Result<(), String> {
 #[test]
 fn a_plain_put_never_takes_a_name() {
     check_a_plain_put_never_takes_a_name().expect("a plain put over a volume");
+}
+
+/// What the refusal of a plain put says where the name's `sb/0` is a
+/// plain superblock of the same volume and size (M4.5f10, the carry-over
+/// of the review of #362).
+const CUT_OFF_PUT: &str = "a plain put cut off after it reserved the name also leaves";
+
+/// The carry-over of the review of #362 (M4.5f10): a plain `put` cut off
+/// after its reservation of `sb/0` and before its refs leaves a plain
+/// `sb/0` of the volume's size under the name. A retry is refused "exists
+/// already" (exit 2), nothing written, with words that say what the
+/// superblock may be and that the retry goes on once it is deleted; with
+/// `sb/0` deleted, the same put makes the volume, which reads.
+fn check_a_plain_put_cut_off_after_its_reservation() -> Result<(), String> {
+    let dir = Dir::new();
+    let store = MemoryStore::new();
+    let at = skynbd_engine::keys::superblock(id(), 0);
+    let (image, bytes) = dir.image();
+    let size = u64::try_from(bytes.len()).map_err(|e| e.to_string())?;
+    block(reserve_plain(&store, "pg-data", id(), size)).map_err(|f| f.why)?;
+    let left = block(store.list("")).map_err(|e| e.to_string())?;
+    if left != [at.clone()] {
+        return Err(format!("the reservation left {left:?}"));
+    }
+    // The superblock's creation time differs from the retry's, so the
+    // bytes are not the retry's own.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let a = command("put", &["--plain", "--image", &image, "--snapshot", "t"]);
+    let made = making(&a, &Stub::default(), &mut |_| {}).map_err(|f| f.why)?;
+    match block(put_made(store.clone(), &a, &made)) {
+        Err(f)
+            if f.code == 2 && f.why.contains("exists already") && f.why.contains(CUT_OFF_PUT) => {}
+        got => return Err(format!("the retry: {:?}", got.map(|_| ()))),
+    }
+    if block(store.list("")).map_err(|e| e.to_string())? != left {
+        return Err("the refused retry wrote objects".into());
+    }
+    block(store.delete(&at)).map_err(|e| e.to_string())?;
+    block(put_made(store.clone(), &a, &made))
+        .map_err(|f| format!("after the delete: {}", f.why))?;
+    let o = opened(
+        store.clone(),
+        &command("refs", &["--plain"]),
+        &Stub::default(),
+    )
+    .map_err(|f| format!("the volume made: {}", f.why))?;
+    let out = dir.text("out.img");
+    block(get_ref(o.store, o.refs, &o.vol, "snap/t", &out))?;
+    if std::fs::read(&out).map_err(|e| e.to_string())? != bytes {
+        return Err("the volume made reads other bytes".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plain_put_cut_off_after_its_reservation() {
+    check_a_plain_put_cut_off_after_its_reservation().expect("the retry of a plain put");
 }
 
 /// The review of #362, thread 2: an image whose length is not a volume's

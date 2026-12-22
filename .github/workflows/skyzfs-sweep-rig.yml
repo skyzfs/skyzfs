@@ -20,6 +20,13 @@ name: skyzfs-sweep-rig
 # deleted counts are the proxy's, and nothing a live ref reaches is
 # deleted (no DELETE of a ref's commit, fsck with nothing missing, node B
 # reads snap/t2 and head whole, imports them and checks every copy).
+# skillput (S1's segment phase): instance 1 serves without --sweep and its
+# test hook kills it once its fifth segment PUT has landed
+# (`--kill-at-upload put:5`, ukillput's act); instance 2 takes the device
+# over with --sweep, publishes t2 and, at rest, a forced sweep: every
+# segment instance 1 PUT after its last commit is DELETEd and gone, the
+# status's deleted counts are the proxy's with the segment phase not 0,
+# and node B reads snap/t2 and head whole.
 #
 # Exit 1 is a verdict against the daemon (or a control that differs from
 # EXPECTED), exit 2 the rig's own error, a premise not met included.
@@ -35,7 +42,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       courses:
-        description: "courses, separated by spaces (srestart splain); empty: all"
+        description: "courses, separated by spaces (srestart splain skillput); empty: all"
         default: ""
       daemon_ref:
         description: "build skyzfsd from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -125,12 +132,24 @@ jobs:
             exit 2
           fi
           uname -r; sudo zfs version; curl --version | head -n 1
-      # pgsty/minio, pinned as in the cut rig's upload stage.
+      # The MinIO image by its pinned digest: our copy on ghcr.io, else
+      # Docker Hub (tests/lib/minio-image.sh; the pin is in
+      # tests/lib/minio-image.env). Neither: the rig's own error.
+      - name: MinIO image
+        run: |
+          rc=0; bash tests/lib/minio-image.sh > sweep-out/minio-image.txt 2>&1 || rc=$?
+          cat sweep-out/minio-image.txt
+          if [ "$rc" != 0 ]; then
+            { echo "## Sweep rig: the rig's own error, not a verdict"; echo
+              echo "The MinIO image could not be got (exit $rc): $(grep -v '^::' sweep-out/minio-image.txt | tail -n 1)"; } > sweep-out/summary.md
+            exit 2
+          fi
+      # MinIO from the pinned image (the step above).
       - name: Start MinIO
         run: |
           docker run -d --name minio -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+            skyzfs-minio:pinned server /data
           for _ in $(seq 1 60); do
             curl -sf http://127.0.0.1:9000/minio/health/live && exit 0 || sleep 1
           done
@@ -163,7 +182,7 @@ jobs:
         env:
           COURSES: ${{ inputs.courses || '' }}
         run: |
-          read -r -a recs <<< "${COURSES:-srestart splain}"
+          read -r -a recs <<< "${COURSES:-srestart splain skillput}"
           for r in "${recs[@]}"; do [[ $r =~ ^s[a-z]+$ ]] || { echo "::error::not a sweep course: $r"; exit 64; }; done
           sudo env CUT_SERVER=daemon CUT_SKYZFSD="$SKYZFSD" CUT_HOLD=0 CUT_UPLOAD=1 \
             CUT_NODEB="$PWD/target/debug/skyzfs-nodeb" SKZ_NODEB="$PWD/target/debug/skyzfs-nodeb" \

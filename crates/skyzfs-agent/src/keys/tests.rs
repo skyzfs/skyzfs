@@ -321,8 +321,9 @@ fn check_file_sources() -> Result<(), String> {
     Ok(())
 }
 
-/// D-T10: `--plain`, and no option at all, give no child a key option
-/// (no `skyzfsd` command takes `--plain`) and nothing on standard input.
+/// D-T10: `--plain`, and `Keys`' default (which no command line gives
+/// since step f10: neither is refused), give no child a key option (no
+/// `skyzfsd` command takes `--plain`) and nothing on standard input.
 fn check_plain() -> Result<(), String> {
     for keys in [
         Keys {
@@ -616,7 +617,8 @@ fn a_source_refused_runs_no_child() {
 }
 
 /// The agent's options under the daemon's names, on `restore`, `browse`
-/// and `rebase` only: at most one source, or `--plain`; `--slot` (0 to
+/// and `rebase` only: exactly one source, or `--plain` (neither is a
+/// usage error since step f10); `--slot` (0 to
 /// 7) and the lock's options only with a source; the words each child
 /// is given and those a printed command names.
 #[test]
@@ -647,7 +649,6 @@ fn the_agent_takes_the_sources_as_the_daemon_does() {
     };
     for verb in ["restore", "browse", "rebase"] {
         let taken = [
-            ("", Keys::default()),
             (
                 "--plain",
                 Keys {
@@ -693,6 +694,9 @@ fn the_agent_takes_the_sources_as_the_daemon_does() {
             assert_eq!(keys_of(verb, extra), Ok(want), "{verb} {extra}");
         }
         let refused = [
+            // Neither a source nor --plain (step f10): refused, the
+            // words naming both.
+            ("", crate::keys::NEITHER),
             (
                 "--passphrase-file /a --passphrase-stdin",
                 "give one passphrase source",

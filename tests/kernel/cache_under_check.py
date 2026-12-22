@@ -72,9 +72,14 @@ the design note's item 1, points 3, 4.2 and 8):
   many files (ERROR where it wrote less, or where serve 2 came ready and there
   is no work.tsv: the rig's). A start-K.txt missing while the volume made
   at the least is there is ERROR too. ERROR where work.tsv does not say
-  the store was down for the work (`store down`, or `back N` where the
-  course brought it back N s in with the writer not ended, which the
-  line says).
+  the store was down for the work: `store down`, the store down until
+  the writer ended, so that every count judged is taken with the store
+  down (`back N`, from a course before #371's review that brought it
+  back N s in with the writer not ended, is read and said). ERROR, the
+  rig's and not premise_past, where work.tsv says ended stalled: no
+  status read had said the volume past its bound UNDER_DOWN_S after the
+  store went down; the line says whether the writer had reached its
+  bytes (want_s) and whether a read had shown the count (read_s).
 - pool_clean: `zpool status -p` after it: ONLINE, no read, write or
   checksum errors, no known data errors.
 - past_bound (INFO): the status's figures of the bound after the work.
@@ -89,8 +94,8 @@ the design note's item 1, points 3, 4.2 and 8):
 - premise_past (rig): the count's pin rests on the writer taking the
   volume past its bound. Where work.tsv says past no and the most is 0
   after the work, the touched set stayed under the bound: ERROR, the
-  rig's, with the bytes written and the last line of work-trail.tsv
-  (one line a status the writer read: TRAIL_COLUMNS), and the count
+  rig's, with the bytes written and the writer's latest read in
+  work-trail.tsv (one line a status read: TRAIL_COLUMNS), and the count
   reads ERROR, not judged. Nothing is said where the premise held: the
   count is judged as it is. Run 50130180188 wrote 25.97 GB with the
   volume's image at 188 MB under a bound of 320 MB.
@@ -600,6 +605,19 @@ STORE_BACK = re.compile(r'back (\d+)')
 
 def judge_work(work, bound):
     w = number(work['written'], 'work.tsv written')
+    if work['ended'] == 'stalled':
+        want, reached, read = work.get('want', '?'), work.get('want_s', '-'), work.get('read_s', '-')
+        if not reached.isdigit():
+            how = f'did not reach its {want} bytes'
+        elif read.isdigit():
+            how = (f'reached its {want} bytes {reached} s after the store went down, a status read showed the count '
+                   f'{read} s in, and none said the volume past its bound')
+        else:
+            how = (f'reached its {want} bytes {reached} s after the store went down and no status read from there on '
+                   f'showed the count')
+        return 'workload', 'ERROR', (f'the writer stalled with the store down: it {how} in {work.get("seconds", "?")} '
+                                     f's (UNDER_DOWN_S), {w} bytes written; the rig\'s, not premise_past: the count '
+                                     f'is not judged')
     if work['ended'] != 'yes':
         return 'workload', 'FAILED', f'the writer had not ended at its limit, {w} bytes written: writes held'
     if work['rc'] != '0':
@@ -613,6 +631,8 @@ def judge_work(work, bound):
         return 'workload', 'ERROR', f'the writer wrote {w} bytes, not more than the bound {bound}'
     said = ('object storage down throughout' if not back else
             f'object storage brought back {back.group(1)} s in, the writer not ended')
+    if work.get('want_s', '').isdigit():
+        said += f', its bytes reached {work["want_s"]} s in'
     return 'workload', 'ok', (f'{w} bytes written, {w / bound:.1f} x the bound, in {work.get("seconds", "?")} s, '
                               f'{said}{said_past(work)}')
 
@@ -731,9 +751,19 @@ def read_trail(text):
     return rows
 
 
+def latest_read(rows):
+    """The writer's latest read among work-trail.tsv's ROWS: the last of the lines with the most files. The
+    course's reads in the background come before the writer's bytes, so they hold fewer files than any of the
+    writer's, but one begun just before the bytes can be written after the writer's first line."""
+    def files(row):
+        return int(row['files']) if row['files'].isdigit() else -1
+    most = max(files(r) for r in rows)
+    return [r for r in rows if files(r) == most][-1]
+
+
 def trail_said(text):
-    """The last line of work-trail.tsv (TEXT, None where there is none) in words, or what is wrong with it:
-    the premise's line says it rather than end the check."""
+    """The writer's latest read in work-trail.tsv (TEXT, None where there is none; latest_read) in words, or
+    what is wrong with it: the premise's line says it rather than end the check."""
     if text is None:
         return 'no work-trail.tsv'
     try:
@@ -742,13 +772,13 @@ def trail_said(text):
         return str(e)
     if not rows:
         return 'work-trail.tsv has no status read'
-    return (f'the trail\'s last line ({len(rows)} status reads): '
-            + ', '.join(f'{k} {v}' for k, v in rows[-1].items()))
+    return (f'the trail\'s latest read ({len(rows)} status reads): '
+            + ', '.join(f'{k} {v}' for k, v in latest_read(rows).items()))
 
 
 def judge_premise_past(work, st, trail):
     """premise_past: None where it held (work.tsv's past not no, or the status after the work ST with a most
-    above 0), else the rig's ERROR, with the bytes written and the trail's last line (TRAIL: work-trail.tsv,
+    above 0), else the rig's ERROR, with the bytes written and the trail's latest read (TRAIL: work-trail.tsv,
     or None)."""
     if work.get('past') != 'no':
         return None
@@ -861,6 +891,9 @@ def judge_pins(rdir, rep):
         return
     work = read_work(work_t)
     rep.put(*judge_work(work, bound))
+    if work['ended'] == 'stalled':
+        # The course ended at the stall (the rig's error): nothing after the work was read.
+        return
     rep.put(*judge_pool(cc.text(cdir, 'pool-status.txt', must=False)))
     work_st = cc.read_status(cc.text(cdir, 'status-work.txt', must=False) or '')
     rep.put(*judge_past(work_st))

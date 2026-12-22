@@ -585,7 +585,9 @@ fn serve_has_the_agreed_defaults_and_options() {
 /// provisioner takes. The id is the name's.
 #[test]
 fn create_takes_a_place_in_object_storage_whole_or_not_at_all() {
-    let line = "create --dir /v/a --size 1048576 --endpoint http://h:9000 --bucket b --volume pg-1";
+    let line =
+        "create --dir /v/a --size 1048576 --endpoint http://h:9000 --bucket b --volume pg-1 \
+                --no-encryption";
     match plain(line) {
         Ok(Command::Create(Create {
             remote: Some(remote),
@@ -627,7 +629,9 @@ fn create_takes_a_place_in_object_storage_whole_or_not_at_all() {
     ] {
         assert!(
             matches!(
-                plain(&format!("create --dir /v/a --size 1048576 {bad}")),
+                plain(&format!(
+                    "create --dir /v/a --size 1048576 {bad} --no-encryption"
+                )),
                 Err(UsageError::Refused(_) | UsageError::Value(..))
             ),
             "{bad}"
@@ -1793,7 +1797,8 @@ fn the_test_hooks_are_refused_in_a_default_build() {
         "serve --dir /v/a --hydrate --plant hydrate-evicts",
         "serve --dir /v/a --hydrate --plant hydrate-overwrites",
         "create --dir /v/a --size 1048576 --base-pattern 1",
-        "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head",
+        "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v --cache-of-head \
+         --no-encryption",
         "clone --dir /v/b --endpoint http://h --bucket b --volume v --from s --snapshot t \
          --kill-at pin",
     ] {
@@ -2245,7 +2250,8 @@ fn clone_takes_a_place_a_source_and_a_snapshot() {
 /// base's.
 #[test]
 fn create_cache_of_head_needs_a_place_and_no_pattern() {
-    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
+    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v \
+                  --no-encryption";
     match hooked(&format!("{placed} --cache-of-head")) {
         Ok(Command::Create(create)) => {
             assert!(create.cache_of_head);
@@ -2305,7 +2311,8 @@ fn bound_is_taken_by_clone_and_by_a_cache_of_head_create() {
             );
         }
     }
-    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
+    let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v \
+                  --no-encryption";
     match hooked(&format!("{placed} --cache-of-head --bound 4194304")) {
         Ok(Command::Create(create)) => {
             assert!(create.cache_of_head);
@@ -2937,17 +2944,48 @@ fn creating(line: &str) -> Create {
 /// encryption (a passphrase source, `--generate-passphrase-file PATH` or
 /// `--no-encryption`) and, with encryption, one of `--recovery-key-file
 /// PATH` and `--no-recovery-key`; every option of the key is refused
-/// without `--endpoint` (exit 2). Neither choice is still a plain create
-/// here: its refusal is step f10's. The usage and the help name each.
+/// without `--endpoint` (exit 2). Neither choice is refused (step f10,
+/// D-T11's "neither" row): a usage error whose words name every choice,
+/// in a build with the hooks or without, `--cache-of-head` too; a local
+/// create's key is still neither. The usage and the help name each.
 #[test]
 fn create_takes_one_choice_of_encryption() {
-    use crate::cli::{CreateKey, CreatePassphrase};
+    use crate::cli::{CreateKey, CreatePassphrase, NEITHER};
     use skyzfs_keys::Source;
     let placed = "create --dir /v/a --size 1048576 --endpoint http://h --bucket b --volume v";
-    // Neither choice: plain, as before f10.
-    let neither = creating(placed).key;
-    assert_eq!(*neither, CreateKey::default());
-    assert!(neither.neither() && !neither.encrypts());
+    // Neither choice: refused, in either build.
+    for line in [
+        placed.to_string(),
+        format!("{placed} --run-dir /r --zero-fill"),
+    ] {
+        assert_eq!(
+            plain(&line),
+            Err(UsageError::Refused(NEITHER.into())),
+            "{line}"
+        );
+        assert_eq!(
+            hooked(&line),
+            Err(UsageError::Refused(NEITHER.into())),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        hooked(&format!("{placed} --cache-of-head")),
+        Err(UsageError::Refused(NEITHER.into()))
+    );
+    for words in [
+        "--passphrase-file PATH",
+        "--passphrase-env NAME",
+        "--passphrase-stdin",
+        "--generate-passphrase-file PATH",
+        "--no-encryption",
+    ] {
+        assert!(NEITHER.contains(words), "{words}");
+    }
+    // A local volume has nothing in object storage: its key is neither.
+    let local = creating("create --dir /v/a --size 1048576").key;
+    assert_eq!(*local, CreateKey::default());
+    assert!(local.neither() && !local.encrypts());
     for (option, passphrase) in [
         (
             "--passphrase-file /k/p",
@@ -3111,10 +3149,15 @@ fn create_takes_one_choice_of_encryption() {
         "--no-encryption",
         "--recovery-key-file PATH",
         "--no-recovery-key",
-        "a later version refuses a create with neither",
+        "A create with --endpoint and no choice of encryption is refused (status 2), nothing \
+         read and nothing made",
     ] {
         assert!(help.contains(words), "help: {words}");
     }
+    assert!(
+        !help.contains("a later version refuses"),
+        "help: the warning of f5"
+    );
     assert!(HOOKS_USAGE.contains("--slot-params floor"));
     assert!(HOOKS_USAGE.contains("--kill-at-create recovery|sbcopy|put|reserved"));
 }
@@ -3219,7 +3262,8 @@ fn key_commands_take_their_options() {
         "(--new-passphrase-file PATH | --new-recovery-key-file PATH)",
         "skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]",
         "skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH",
-        "skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]",
+        "skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] \
+         [SOURCE [--slot N]]",
     ] {
         assert!(USAGE.contains(words), "{words}");
         assert!(HELP.contains(words), "{words}");
@@ -3230,8 +3274,69 @@ fn key_commands_take_their_options() {
         "the slots revert to those it holds",
         "sb.copy only after it",
         "the last slot is never removed",
+        // restore-header's --yes (M4.5h): what it overrides.
+        "Where sb/0 verifies under the key, a restore from the file is refused (exit 2, \
+         nothing written) unless --yes is given",
     ] {
         assert!(help.contains(words), "{words}");
+    }
+    let restore = key("key restore-header --dir /v --from /r --yes");
+    assert_eq!(
+        restore.action,
+        KeyAction::RestoreHeader {
+            from: "/r".into(),
+            generation: None,
+            yes: true
+        }
+    );
+}
+
+/// `accept-refs` (M4.5f step f4) in the help (M4.5h): its usage, the
+/// same lines as the usage's, and a paragraph under it that says what
+/// it does, when to give `--yes`, and its exit statuses.
+#[test]
+fn help_says_what_accept_refs_does() {
+    let usage = USAGE
+        .lines()
+        .skip_while(|line| !line.starts_with("  skyzfsd accept-refs "))
+        .take_while(|line| !line.starts_with("  skyzfsd key "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        usage.starts_with("  skyzfsd accept-refs --dir DIR [--run-dir DIR] [--yes]"),
+        "usage: {usage}"
+    );
+    assert!(
+        usage.contains("[--kdf-lock-dir DIR] [--kdf-lock-wait-s N]"),
+        "usage: {usage}"
+    );
+    let (_, after) = HELP
+        .split_once(&format!("{usage}\n"))
+        .expect("the help gives accept-refs' usage as the usage does");
+    let paragraph = after
+        .split("\n\n")
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for words in [
+        "Accept the bucket's refs of an encrypted volume",
+        "refs.mark",
+        "refs_refused",
+        "unlocked in this process",
+        "exit 19 before anything else",
+        "Without --yes nothing is written",
+        "find who wrote the bucket",
+        "on its channel",
+        "the daemon runs no KDF",
+        "Exit 0 said (and with --yes, written)",
+        "1 the challenge was used or past its 60 s",
+        "2 the command line, a plain volume, or a mark of another volume",
+        "5 a daemon holds the volume and does not answer its channel",
+        "19 the passphrase does not open the volume, or the daemon refused its proof",
+    ] {
+        assert!(paragraph.contains(words), "accept-refs' help: {words}");
     }
 }
 

@@ -808,8 +808,18 @@ mod tests {
         assert!(rows_lines(b"x", &Volume::plain(crate::volume_id("any")), "").is_err());
     }
 
+    /// `s` as node B's command line, with `--plain` where it gives no
+    /// choice of its own: every command takes one since step f10, and
+    /// these tests are of the plain options.
     fn args(s: &str) -> Vec<String> {
-        s.split_whitespace().map(String::from).collect()
+        let mut words: Vec<String> = s.split_whitespace().map(String::from).collect();
+        if !words
+            .iter()
+            .any(|w| w == "--plain" || w == "--passphrase-file")
+        {
+            words.push("--plain".into());
+        }
+        words
     }
 
     /// The options: `objects` and `fsck` need only the volume, `fsck`
@@ -844,6 +854,7 @@ mod tests {
             "v".into(),
             "--prefix".into(),
             String::new(),
+            "--plain".into(),
         ])
         .expect("an empty prefix: every row");
         assert_eq!(a.prefix.as_deref(), Some(""));

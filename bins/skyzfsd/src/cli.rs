@@ -31,7 +31,7 @@
 //!                (--new-passphrase-file PATH | --new-recovery-key-file PATH)
 //! skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]
 //! skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH
-//! skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]
+//! skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] [SOURCE [--slot N]]
 //!                (each key command also [--kdf-lock-dir DIR] [--kdf-lock-wait-s N];
 //!                 SOURCE: --passphrase-file PATH | --passphrase-env NAME
 //!                 | --passphrase-stdin | --recovery-key-file PATH)
@@ -234,7 +234,7 @@ pub const USAGE: &str = "usage:
                  (--new-passphrase-file PATH | --new-recovery-key-file PATH)
   skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]
   skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH
-  skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]
+  skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] [SOURCE [--slot N]]
                  (each key command also [--kdf-lock-dir DIR] [--kdf-lock-wait-s N];
                   SOURCE: --passphrase-file PATH | --passphrase-env NAME
                   | --passphrase-stdin | --recovery-key-file PATH)
@@ -403,8 +403,8 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       not open the files left is refused with status 19, and they are
       left. A refs.mark of another volume in DIR is replaced, and said.
       --no-encryption is the plain create, its remote of version 2 with
-      encryption none. With neither choice the volume is plain and
-      create warns: a later version refuses a create with neither.
+      encryption none. A create with --endpoint and no choice of
+      encryption is refused (status 2), nothing read and nothing made.
       Every option of the key needs --endpoint (status 2 without), and
       create makes itself not dumpable (PR_SET_DUMPABLE 0) first.
 
@@ -970,11 +970,39 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       upload, answers volume and read, and refuses each other request
       no-upload.
 
+  skyzfsd accept-refs --dir DIR [--run-dir DIR] [--yes]
+                 (--passphrase-file PATH | --passphrase-env NAME | --passphrase-stdin
+                  | --recovery-key-file PATH) [--slot N]
+                 [--kdf-lock-dir DIR] [--kdf-lock-wait-s N]
+      Accept the bucket's refs of an encrypted volume as those of its
+      mark (refs.mark in DIR), which clears a refusal the mark recorded
+      (status says refs_refused 1; rebase and demote exit 20). The
+      passphrase is always asked: the volume is unlocked in this
+      process, under the node's KDF lock as serve's start does, and a
+      passphrase that does not open sb.copy is exit 19 before anything
+      else. It prints the mark's seq and head beside the bucket's,
+      whether the bucket's head descends from the mark's and by how many
+      commits, and the snapshot rows added, removed and changed, by
+      name. Without --yes nothing is written. With --yes the mark is
+      written from the bucket's refs: give it only for a state you made
+      (a rollback, a move of a ref, the volume served from another
+      machine and back) or know; otherwise find who wrote the bucket
+      first. Where no daemon holds the volume, accept-refs takes its
+      lock and writes the mark itself; where a daemon serves it, it asks
+      that daemon on its channel and proves the key with a MAC of the
+      daemon's challenge (the daemon runs no KDF), and the daemon writes
+      its mark and its uploads resume. Exit 0 said (and with --yes,
+      written); 1 the challenge was used or past its 60 s, or the
+      bucket's refs moved meanwhile (run again); 2 the command line, a
+      plain volume, or a mark of another volume; 5 a daemon holds the
+      volume and does not answer its channel; 19 the passphrase does not
+      open the volume, or the daemon refused its proof.
+
   skyzfsd key add --dir DIR SOURCE [--slot N]
                  (--new-passphrase-file PATH | --new-recovery-key-file PATH)
   skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]
   skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH
-  skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]
+  skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] [SOURCE [--slot N]]
       Change the slots of an encrypted volume's superblock in object
       storage (sb/0), or put it back, each in a process of its own: the
       volume may be served meanwhile. DIR is node A's directory of the
@@ -1007,7 +1035,10 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       A's status key sb_generation, when restoring from another
       directory). From the file, the slots revert to those it holds: a
       slot added since is gone, and one removed since is back; run key
-      remove again for a passphrase removed because it leaked. A slot
+      remove again for a passphrase removed because it leaked. Where
+      sb/0 verifies under the key, a restore from the file is refused
+      (exit 2, nothing written) unless --yes is given, since sb/0 is
+      not damaged and its slots would revert. A slot
       change revokes nothing: whoever read an older sb/0 and knows a
       passphrase that opened it keeps the volume key.
 
@@ -1246,10 +1277,11 @@ pub struct Create {
 /// How `create --endpoint` makes its volume (M4.5f step f5,
 /// `docs/skyzfs-m4-encryption-daemon-plan.md` §1.6): encrypted under the
 /// operator's passphrase ([`CreatePassphrase`]), with a recovery key file
-/// or none; or plain with `--no-encryption`; or, with neither choice,
-/// plain and a warning until step f10 refuses it (the plan's §6.1).
-/// Every option here needs `--endpoint`: a local volume has nothing in
-/// object storage to encrypt.
+/// or none; or plain with `--no-encryption`. With `--endpoint`, one of
+/// the two is required: neither is a usage error (exit 2, step f10), so
+/// that a volume is never plain by default. Every option here needs
+/// `--endpoint`: a local volume has nothing in object storage to
+/// encrypt, and its key is the default, neither.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreateKey {
     /// `--passphrase-file`, `--passphrase-env`, `--passphrase-stdin` or
@@ -1286,8 +1318,8 @@ impl CreateKey {
         self.passphrase.is_some()
     }
 
-    /// Whether `--endpoint` was given with neither encryption choice: a
-    /// plain volume and a warning until step f10 (the plan's §6.1).
+    /// Whether neither choice of encryption is made: a local volume's
+    /// key. `create --endpoint` refuses it (exit 2, step f10).
     pub fn neither(&self) -> bool {
         self.passphrase.is_none() && !self.no_encryption
     }
@@ -2686,13 +2718,21 @@ fn key_options_or(
     Ok(KeyOptions { source, slot, lock })
 }
 
+/// The words of `create --endpoint` given no choice of encryption (step
+/// f10 of `docs/skyzfs-m4-encryption-daemon-plan.md`): a usage error.
+pub const NEITHER: &str = "create --endpoint takes one choice of encryption: a passphrase \
+                           source (--passphrase-file PATH, --passphrase-env NAME or \
+                           --passphrase-stdin), --generate-passphrase-file PATH, or \
+                           --no-encryption for a plain volume. Nothing was read or made";
+
 /// The encryption's options of `create` ([`CreateKey`], M4.5f step f5,
 /// the plan's §1.6): with `--endpoint` (`placed`) one choice of
 /// encryption, at most; with encryption, one of `--recovery-key-file` and
 /// `--no-recovery-key` (neither with `--cache-of-head`, which makes no
 /// key); `--slot` only with `--cache-of-head` and a source; the lock's
 /// options and the test hooks only with encryption. Neither choice is
-/// taken, plain (step f10 refuses it).
+/// refused ([`NEITHER`], step f10): a usage error, before anything is
+/// read.
 fn create_key(given: &Given, placed: bool, cache_of_head: bool) -> Result<CreateKey, UsageError> {
     use skyzfs_keys::Source;
     const OPTIONS: [&str; 12] = [
@@ -2770,6 +2810,9 @@ fn create_key(given: &Given, placed: bool, cache_of_head: bool) -> Result<Create
         };
         if let Some(name) = OPTIONS[5..].iter().find(|name| given_any(name)) {
             return Err(UsageError::Value((*name).into(), why));
+        }
+        if !no_encryption {
+            return Err(UsageError::Refused(NEITHER.into()));
         }
         return Ok(CreateKey {
             no_encryption,

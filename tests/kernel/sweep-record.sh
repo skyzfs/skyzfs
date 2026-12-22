@@ -46,6 +46,17 @@
 #             Node B's whole reads of snap/t2 and head (E4) are the
 #             judge's (sweep_check.py), as the publish rig's check makes
 #             them.
+#   skillput  S1's segment phase: the segments a killed upload left are
+#             collected. Instance 1 (sw_pre_skillput, the course's
+#             PRE_CREATE) serves without --sweep, with ukillput's writer
+#             on the pool, and its hook kills it once its fifth segment
+#             PUT has landed (--kill-at-upload put:5): what it PUT after
+#             its last commit no commit names. Instance 2 takes the
+#             device over with --sweep and --sweep-first-s 86400 (as
+#             splain's serve), the writer stops, t2 is published, the pool
+#             is exported and the uploader comes to rest; then the quiet
+#             premise's wait, one forced sweep and the store at rest, as
+#             splain's.
 #
 # The daemon talks to MinIO through the counting proxy put_count.py, E1
 # (DIR/proxy/put-log.tsv: every request it sends, DELETEs included, on
@@ -286,6 +297,67 @@ rec_splain() {
     sw_sweep 1 || log "$NAME: the forced sweep was not accepted: $(cut -f3 "$RDIR/sweep-tries.tsv")"
     sw_refs refs-after-sweep.txt
     sw_stop 1
+    timeout 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN" > "$RDIR/detach.log" 2>&1 \
+        || rig_error "skyzfsd detach failed: $(tail -n 2 "$RDIR/detach.log")"
+    rm -rf "${VOL:?}" "$VOL.ready"
+    DAEMON_GONE=1
+    sweep_proxy_stop
+    nodeb objects > "$RDIR/objects-rest.tsv" 2> "$RDIR/objects-rest.err" \
+        || rig_error "node B objects failed: $(tail -n 2 "$RDIR/objects-rest.err")"
+    sw_refs refs-rest.txt
+    sw_fsck fsck
+    sw_fsck fsck-exact --exact
+}
+
+# skillput's PRE_CREATE (record()): the proxy before the create, and
+# instance 1's serve, without --sweep, killed by its hook once its fifth
+# segment PUT has landed (ukillput's act).
+sw_pre_skillput() {
+    sweep_proxy_start
+    SERVE_ARGS=(--kill-at-upload put:5)
+}
+
+rec_skillput() {
+    local k
+    create_pool
+    # ukillput's writer (rec_ukill): the uploads it makes carry instance 1
+    # to its fifth segment PUT, and it writes on across the take-over.
+    rm -f "$WORK/writer.stop"
+    ( k=0
+      while [ ! -e "$WORK/writer.stop" ] && [ "$k" -lt 2000 ]; do
+          k=$((k + 1))
+          dd if=/dev/urandom of="$MNT/k$((k % 40))" bs=64K count=16 status=none
+          zpool sync "$POOL"
+      done
+      echo "$k files" ) > "$RDIR/kill-writer.log" 2>&1 &
+    WRITER=$!
+    for k in $(seq 1 1200); do kill -0 "$SERVE_PID" 2>/dev/null || break; sleep 0.25; done
+    kill -0 "$SERVE_PID" 2>/dev/null && rig_error "the daemon had not killed itself 300 s on: $(tail -n 2 "$RDIR/serve.log")"
+    serve_end 5 || rig_error "the daemon's pid went away and serve_end did not see it end"
+    printf 'killed_rc\t%s\n' "$SERVE_RC" > "$RDIR/kill.tsv"
+    # Every request of E1 begun from here on is instance 2's.
+    sw_now > "$RDIR/serve2-begin-ns.txt"
+    SERVE_ARGS=(--sweep --sweep-first-s 86400)
+    serve_start 2
+    sleep 3
+    touch "$WORK/writer.stop"
+    for k in $(seq 1 300); do kill -0 "$WRITER" 2>/dev/null || break; sleep 1; done
+    if kill -0 "$WRITER" 2>/dev/null; then
+        kill -9 "$WRITER" 2>/dev/null
+        rig_error "the writer did not end 300 s after the take-over"
+    fi
+    wait "$WRITER" || rig_error "the writer failed across the kill: $(tail -n 2 "$RDIR/kill-writer.log")"
+    WRITER=""
+    drain takeover-drain.txt
+    pflow t2 t2 --sync --limit-s 300
+    export_pool
+    end_row
+    watcher_stop
+    : > "$RDIR/sweep-tries.tsv"
+    sw_quiet_wait
+    sw_sweep 1 || log "$NAME: the forced sweep was not accepted: $(cut -f3 "$RDIR/sweep-tries.tsv")"
+    sw_refs refs-after-sweep.txt
+    sw_stop 2
     timeout 60 "$SKYZFSD" detach --dir "$VOL" --run-dir "$RUN" > "$RDIR/detach.log" 2>&1 \
         || rig_error "skyzfsd detach failed: $(tail -n 2 "$RDIR/detach.log")"
     rm -rf "${VOL:?}" "$VOL.ready"

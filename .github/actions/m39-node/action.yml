@@ -88,6 +88,13 @@ runs:
           echo "AGENT_BIN=$PWD/target/release/skyzfs-agent"
           echo "LAUNCHER=$PWD/target/release/skyzfs-reguid-launch"; } >> "$GITHUB_ENV"
         git rev-parse HEAD > "$OUT/commit.txt"
+    # The MinIO image by its pinned digest: our copy on ghcr.io, else
+    # Docker Hub (tests/lib/minio-image.sh; the pin is in
+    # tests/lib/minio-image.env), in a step of its own so that its words
+    # reach the log and the summary; `minio.sh up` then finds it present.
+    - name: MinIO image
+      shell: bash
+      run: bash tests/lib/minio-image.sh
     - name: MinIO
       shell: bash
       env:

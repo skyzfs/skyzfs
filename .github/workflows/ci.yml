@@ -71,6 +71,15 @@ jobs:
       - name: Package mirrors
         run: bash tests/lib/apt-fallback.sh
       - run: bash tests/lib/test_apt_fallback.sh
+      # The MinIO image: the script that gets it by its pin, the script
+      # of the mirror workflow (skyzfs-minio-mirror.yml), and the guard
+      # that MinIO runs only as skyzfs-minio:pinned and that no tracked
+      # file but the pin (tests/lib/minio-image.env), NOTICE and docs/
+      # names an upstream MinIO image.
+      - run: bash tests/lib/test_minio_image.sh
+      - run: bash tests/lib/test_minio_mirror.sh
+      - run: python3 tests/lib/minio_image_guard.py
+      - run: python3 tests/lib/test_minio_image_guard.py
       - run: bash tests/lib/test_lim.sh
       # As root: the rigs refuse to start without it before they reach
       # the check it tests. Their tools are made up; nothing is set up.
@@ -306,14 +315,17 @@ jobs:
         with:
           shared-key: dev
           save-if: "false"
-      # minio/minio was removed from Docker Hub (Sept 2026) and the
-      # project is archived; pgsty/minio is the community fork with the
-      # same entrypoint and API. Pinned so a fork release can't move CI.
+      # The MinIO image by its pinned digest: our copy on ghcr.io, else
+      # Docker Hub, by the same digest (tests/lib/minio-image.sh; the
+      # pin is in tests/lib/minio-image.env). Neither: exit 2, with the
+      # registries' errors in the job's summary.
+      - name: MinIO image
+        run: bash tests/lib/minio-image.sh
       - name: Start MinIO
         run: |
           docker run -d --name minio -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data
+            skyzfs-minio:pinned server /data
           for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:9000/minio/health/live && break || sleep 1
           done

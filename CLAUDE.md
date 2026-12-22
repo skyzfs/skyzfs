@@ -14,6 +14,9 @@ Read these before changing anything:
   details, so "design §4.2, The states of a device" is found under
   "The ublk transport (design §4.2)".
 - `docs/skynbd-postgres-study.md` §10: the measurements behind the design.
+- `docs/fip-0001-verus.md` and `docs/fip-0001-phase<N>-notes.md`: the Verus
+  trial (FIP-0001), its rules, and the state of each stage's tasks. Keep
+  in the notes whatever must survive a sandbox restart.
 - `CONTRIBUTING.md`: the test-first workflow and the ground rules
   (`cargo fmt`, `cargo clippy -D warnings`, no `unwrap()` outside tests,
   versioned formats). They apply to all new code.
@@ -409,7 +412,30 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   `start` on a 4096-byte boundary, with one writer thread. Ubuntu 26.04 and
   26.04-arm on a pull request. Exit codes and `recordings.tsv` as the
   cut rig's.
-- **The sweep rig.** `skyzfs-sweep-rig.yml` (M4.T0, `docs/skyzfs-sweep-courses-plan.md`) serves with `--sweep` (the uploader's garbage collection, M4.4) on MinIO through the cut rig's upload stage (`tests/kernel/cut-record.sh` with `CUT_UPLOAD=1`, `tests/kernel/sweep-record.sh`), behind the counting proxy (`put_count.py`, whose log holds every request, DELETEs included); node B lists and checks the store (`objects`, `fsck`, `fsck --exact`, `rows`). The judge is `tests/kernel/sweep_check.py` with its table `EXPECTED` of controls. Courses: `srestart` (S0: a restart's first forced sweep with no write leaves the store exact at rest; the answer is recorded either way, line `s0_answer`) and `splain` (S1 and S2: t1 and t2 published, t1 retired, a forced sweep; t1's `snap/` and `skyzfs/manifest/` keys are DELETEd and gone, t2's kept, the status's deleted counts are the proxy's, nothing a live ref reaches is deleted, and no DELETEd key is PUT again). Both use `--sweep-first-s 86400` so that only the forced sweep runs. The segment phase (a segment collected, `skillput`) is not built: `splain` pins `seg 0/0` and says so. Ubuntu 26.04 and 26.04-arm on a pull request that touches the rig, the sweep, the uploader, the daemon or node B, and by dispatch (`images`, `courses`, `daemon_ref`). Exit 1 is a verdict (or a control that differs from `EXPECTED`), exit 2 the rig's own error, a premise not met included.
+- **The sweep rig.** `skyzfs-sweep-rig.yml` (M4.T0, `docs/skyzfs-sweep-courses-plan.md`) serves with `--sweep` (the uploader's garbage collection, M4.4) on MinIO through the cut rig's upload stage (`tests/kernel/cut-record.sh` with `CUT_UPLOAD=1`, `tests/kernel/sweep-record.sh`), behind the counting proxy (`put_count.py`, whose log holds every request, DELETEs included); node B lists and checks the store (`objects`, `fsck`, `fsck --exact`, `rows`). The judge is `tests/kernel/sweep_check.py` with its table `EXPECTED` of controls. Courses: `srestart` (S0: a restart's first forced sweep with no write leaves the store exact at rest; the answer is recorded either way, line `s0_answer`) and `splain` (S1 and S2: t1 and t2 published, t1 retired, a forced sweep; t1's `snap/` and `skyzfs/manifest/` keys are DELETEd and gone, t2's kept, the status's deleted counts are the proxy's, nothing a live ref reaches is deleted, and no DELETEd key is PUT again). Both use `--sweep-first-s 86400` so that only the forced sweep runs. The segment phase is the course `skillput` (M4.T0, #368; the daemon killed with `--kill-at-upload put:5`, then a second instance with `--sweep`): every segment key PUT after the last commit is DELETEd and gone, nothing a live ref reaches is deleted, and no DELETEd key is PUT again; `splain` still pins `seg 0/0`. Ubuntu 26.04 and 26.04-arm on a pull request that touches the rig, the sweep, the uploader, the daemon or node B, and by dispatch (`images`, `courses`, `daemon_ref`). Exit 1 is a verdict (or a control that differs from `EXPECTED`), exit 2 the rig's own error, a premise not met included.
+- **The MinIO image is pinned by digest** (M4.T0, #367, #370). Every
+  job and rig that runs MinIO calls `tests/lib/minio-image.sh`, which
+  reads the pin `tests/lib/minio-image.env`, pulls
+  `ghcr.io/skyzfs/minio@DIGEST`, else the upstream registry by the same
+  digest, checks the digest and tags the image `skyzfs-minio:pinned`. A
+  job that runs MinIO uses only that tag
+  (`tests/lib/minio_image_guard.py`, with its test
+  `test_minio_image_guard.py`, fails on any other MinIO `docker run` or
+  upstream name in a tracked file outside the pin file, `NOTICE` and
+  `docs/`: do not spell the upstream name in this file). Exit 64 is a
+  malformed pin file; exit 2 is MinIO not obtained, which is a registry
+  outage, or a pin found in neither registry (the error of a pull
+  request that moved it before the copy), or a registry serving another
+  image: read the job's summary before a rerun. The dispatch-only
+  `skyzfs-minio-mirror.yml` copies the pinned image to ghcr by digest
+  (`skopeo copy --all --preserve-digests`, `tests/lib/minio-mirror.sh`)
+  and checks the copy; the package is public only once an organisation
+  owner has set it so, and until then the anonymous pull ends
+  `VISIBILITY PENDING` and CI takes the upstream registry. `NOTICE`
+  records what the image is (a community fork of MinIO under the AGPL,
+  on Red Hat UBI 9). To move the pin, dispatch the mirror workflow with
+  the new digest and tag first, then change the pin file in a pull
+  request.
 - **The node B rig.** `skyzfs-nodeb-rig.yml` (M2.T2) runs MinIO on the
   runner and, for the `life` and `slog` recordings, puts a reference
   cut into object storage through the engine (`bins/skyzfs-nodeb`, the
@@ -425,7 +451,14 @@ to `docs/skyzfs-design.md`, `docs/skyzfs-impl-notes.md` or
   files.
 - **The publish rig.** `skyzfs-publish-rig.yml` (M2.T7, `tests/kernel/publish_agent.py` is the stand-in agent) drives the daemon's channel (control protocol version 2, M2.6a) through six courses on Ubuntu 26.04: `pplain` (asks, refusals, a cut below G is never what `snap/t` names), `prewind` (a `-T` rewind with a publish waiting), `pkill`, `pkillman`, `pkillpub` (the daemon killed at each step of a publish), `pchannel` (refusals at the socket); node B imports what was published. Later courses: `ptrim`, `ptrimnw`, `ptrimkd` (M4.T0: a trim, then `zpool import -T` back to a group before it; the last two are its controls, `serve --plant rewind-not-whole`), `pretire` and `pkillret` (M2.7b); the full list is the dispatch input `courses` in the workflow. It runs on a pull request that touches `tests/kernel/`, the daemon's crates or the workflow. Three controls must be caught; the table `EXPECTED` pins each course's words. A request asked with a count from before a take-over or a rewind is refused `rewound` and asked anew.
 - **The daemon uploads** (M2.4c; kept in the order the features came):
-  - `skyzfsd create --endpoint E --bucket B --volume NAME` makes the
+  - `skyzfsd create --endpoint E --bucket B --volume NAME` needs an
+    encryption choice since M4.5f10: a passphrase source (or
+    `--generate-passphrase-file PATH`), or `--no-encryption` (`--plain`
+    on node B and the agent); with neither it exits 2 before any request,
+    and so do node B's commands and the agent's `restore`, `browse` and
+    `rebase`. Every rig script and workflow passes its choice
+    explicitly; `tests/lib/encryption_choice_guard.py` (run by the
+    tests) fails when a create site has none. It makes the
     volume in object storage (within 30 s, or finds it exactly so and
     takes it) and writes the file `remote` in the volume's directory;
     `serve` takes no store option, and a volume with no `remote` uploads
