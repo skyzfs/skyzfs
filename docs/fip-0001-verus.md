@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | FIP | 0001 (SkyZFS Improvement Proposal) |
-| Status | **Draft, for external review.** An independent project, not part of the current milestones. Nothing here is built |
+| Status | **Externally reviewed; the start of the trial is not yet decided.** An independent project, not part of the current milestones. Nothing here is built |
 | Asks for | Approval of the trial in §6, stage 1, and of the rules in §4 and §5 |
 | Touches | `skyzfs-local` first. `CONTRIBUTING.md`, one CI job, one new crate |
 | Figures | Taken at `main` 875a30c. Rust counts are lines of code, without comments and blank lines |
@@ -417,7 +417,7 @@ That theorem speaks of the content of the image and the copies, so stage 2 first
 | Who approves a specification? | A reviewer and the project owner, with a list of defects that the author did not write (§4.6) |
 | When may tests go? | Not before gate 1 has passed (§5.1) |
 
-**Still open:** what the external reviews find, and then whether and when to start the trial.
+**Still open:** whether and when to start the trial.
 
 If this is accepted, the decision is recorded in `docs/skyzfs-design.md` §10.1.
 
