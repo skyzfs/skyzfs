@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | FIP | 0001 (SkyZFS Improvement Proposal) |
-| Status | **Draft, revised after its first review.** Nothing here is built |
+| Status | **Reviewed; the start of the trial is not yet decided.** Nothing here is built |
 | Asks for | Approval of the trial in §6, stage 1, and of the rules in §4 and §5 |
 | Touches | `skyzfs-local` first. `CONTRIBUTING.md`, one CI job, one new crate |
 | Figures | Taken at `main` 875a30c. Rust counts are lines of code, without comments and blank lines |
@@ -154,7 +154,12 @@ fn store(&mut self, at: usize, value: u64, perm: Ghost<Perm>)
         final(self).view() == old(self).view().update(at as int, value);
 ```
 
-A caller cannot make a store that would leave a state outside `ok`. The proof is therefore worth as much as `ok` is exact. For the maps, `ok` says that every word is the old one or the final one. "Nothing was lost" is not enough, as §2.3 shows. The permission is erased when the code is compiled.
+A caller cannot make a store that would leave a state outside `ok`. The proof is therefore worth as much as `ok` is exact. "Nothing was lost" is not enough, as §2.3 shows. For the maps, `ok` has to say that every word is the old one or the final one:
+
+- **`insert`:** the pilot asks for this.
+- **`move_into`:** the pilot asks only that the two maps together name the blocks they named before, and that the target loses none. A source word could then gain the target's blocks between two stores. The shipped code does not do that, and its caller reads the two maps as one while it runs. The trial asks for the exact rule: a target word is the old one or the old one with the source's bits, and a source word is the old one, or zero once the target has its bits.
+
+The permission is erased when the code is compiled.
 
 **A power cut.** The intent map is a file. A ghost sequence holds every page image that the disk may be left with: the newest one known to be synced, and each one written since. The theorem has two sides:
 
@@ -170,6 +175,8 @@ ok ==> self.durable == old(self).durable | covered
 Without the second side, a map that never counts a bit as durable would pass. The store would then fail the volume, because a write waits for a bit that no sync gives it. The same holds for `covers`, `set` and `clear`: each states exactly what it returns or changes.
 
 `sync_begin` merges a second sync into one that is running. That is wrong, since the end of the first would make the second's bits durable. No caller does it today. The trial replaces the merge with a refusal.
+
+The refusal has to be noticed. A caller that ignores it and then calls `synced(true)` for its own sync brings the same defect back. So the result of `sync_begin` is `#[must_use]`, and what `synced` reports is a rule of its own in §4.4.
 
 **What the model leaves out.** The tests of these stay:
 
@@ -196,6 +203,7 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 |---|---|---|
 | `Region` keeps its contract: a 64-bit store is whole, changes no other word, and the stores of one thread are seen in order by the next process. Implemented outside the crate by `StoreRegion` (over `skyzfs-mapped`), `Plane` and `MemRegion` | Release stores to locked tmpfs pages. The other two are plain memory | `a_death_leaves_every_store_made_before_it` in `skyzfs-mapped`, and the daemon rig's kills |
 | A page's write has ended when a sync of the intent map begins | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`. It fails when the pages are written after the sync |
+| `synced` reports the end of the sync that `sync_begin` accepted, and of no other | The store begins a sync only while none runs. `#[must_use]` on the result of `sync_begin` makes the compiler warn where it is ignored, and CI refuses warnings | **No test named yet.** The trial names one, or adds it |
 | Two writes of one page of the intent map are never in flight together | The same blocking calls: one returns before the next is made | **No test.** It holds by construction, and a change to asynchronous writes would break it |
 | The file is synced before a start relies on what `read` found in it | `keep_intent` writes and syncs before it serves | **In part:** `a_start_that_cannot_keep_the_map_is_refused` fails without that sync, because it makes the sync fail. No power-cut test notices. The trial adds one |
 | `clear` is called only for a committed cut, with the changes since its instant | The order of calls at a release | `the_store_level_test_notices_each_defect_of_the_intent_map` |
@@ -205,7 +213,7 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 | `usize` is 64 bits | We ship amd64 and arm64 only | A compile-time assertion |
 | Verus, Z3 and `rustc` are right | Widely used, but not themselves proved | Planted defects (§4.6), and the tests we keep |
 
-We tried the second and the fourth row in a scratch copy, by breaking the rule and running the store's cut tests.
+We tried the second and the fifth row in a scratch copy, by breaking the rule and running the store's cut tests.
 
 Whether `--no-cheating` can be used for the shipped crate depends on whether `crc32c` needs an assumed specification. If it does, the list and its check take its place.
 
@@ -329,7 +337,7 @@ flowchart LR
 
 - **Throughput.** The daemon keeps these maps only when it holds cuts, so both builds run with `--hold-cuts` and a releaser (`TB_SKZ_RELEASE=2`, builds named `<ref>+hooks` in `TB_SKYZFSD_REF`). One job runs before, after, after, before, between model rows. Five jobs. The figure is the median over jobs of after to before. The two "before" rows of a job show the noise: if their difference is above 3% in the median, there is no verdict and more jobs run.
 - **Upkeep.** We do not wait for a chance. If no change to the two modules has come up by 2027-01-15, the lead picks one. The upgrade is to the Verus release that is newest then. The author of the change is not the author of the proof, and not the reviewer, who changes no product code.
-- **Dates.** They assume that the trial starts by 2027-01-04. If it starts later, the lead moves both dates in this document at the start. A date that passes with a criterion open is a fail.
+- **Dates.** They assume that the trial starts by 2027-01-04. If it starts later, the lead moves all three (the day on which a change is picked, upkeep, and the gate) by the same number of days, in this document, at the start. A date that passes with a criterion open is a fail.
 
 **After gate 1,** one pull request deletes tests by the rule in §5.1. We expect seven tests, about 190 lines:
 
@@ -387,7 +395,7 @@ That theorem speaks of the content of the image and the copies, so stage 2 first
 | Who approves a specification? | The reviewer and the lead, with a list of defects that the author did not write (§4.6) |
 | When may tests go? | Not before gate 1 has passed (§5.1) |
 
-**Still open:** whether to start the trial, and the two dates of gate 1.
+**Still open:** whether to start the trial. The lead accepted the dates of gate 1 on 2026-12-22.
 
 If this is accepted, the decision is recorded in `docs/skyzfs-design.md` §10.1.
 
