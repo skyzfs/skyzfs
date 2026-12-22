@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | FIP | 0001 (SkyZFS Improvement Proposal) |
-| Status | **Draft, for review.** Nothing here is decided or built |
+| Status | **Draft, revised after its first review.** Nothing here is built |
 | Asks for | Approval of the trial in §6, stage 1, and of the rules in §4 and §5 |
 | Touches | `skyzfs-local` first. `CONTRIBUTING.md`, one CI job, one new crate |
 | Figures | Taken at `main` 875a30c. Rust counts are lines of code, without comments and blank lines |
@@ -14,9 +14,9 @@ A small part of SkyZFS decides whether a pool survives a crash: which blocks cha
 
 - **What we gain.** A proof covers every input and every crash point. A test covers the ones it tries.
 - **What it costs.** A verifier to pin and upgrade, a CI job, and proof text to maintain.
-- **What it does not do.** It does not shrink the repository. We estimate that it can retire 8 to 13% of the Rust test code over time, and that it adds at least as many lines of proof (§5.3).
+- **What it does not do.** It does not shrink the repository. We estimate that it can retire 8 to 13% of the Rust test code over time, and it adds several lines of proof for each line of test that goes (§5.3). The case for it is stronger evidence, not less text.
 
-We ask for a trial on two modules, with conditions under which we stop.
+We ask for a trial on two modules, with conditions under which we stop. No test is deleted until the trial has passed its gate (§6).
 
 ## 2. Motivation
 
@@ -42,7 +42,7 @@ sequenceDiagram
 
 The write into the region then goes ahead on the strength of a bit that the disk may not hold. After a power cut, the next cut silently lacks a block. No daemon used the map yet, so no volume was at risk.
 
-The tests did not find this. The review recorded that the test named for the rule did not test it, and that the model test could not reach the case. Both were then extended, and they catch it now. The next hole of this kind has to be found the same way. A proof of the rule fails on that first draft, whatever schedule anyone thinks of. We checked this (§2.3).
+The tests did not find this. The review recorded that the test named for the rule did not test it, and that the model test could not reach the case. It also recorded that the store's own order of calls never reached the case: the map's rules allowed it, and a later change to the store could have. Both tests were then extended, and they catch it now. The next hole of this kind has to be found the same way. A proof of the rule fails on that first draft, whatever schedule anyone thinks of. We checked this (§2.3).
 
 ### 2.2 What the tests do today
 
@@ -58,17 +58,33 @@ The planted defects also live in product code: 330 flag constants and 362 checks
 
 ### 2.3 What the pilots showed
 
-Three pieces were transcribed from the shipped code and proved. Every planted defect was rejected, each with one failed obligation.
+Three pieces were transcribed from the shipped code and proved. Every planted defect was rejected.
 
-| Pilot | What is proved | Lines in total | Time | Defects rejected |
-|---|---|---|---|---|
-| Maps: `insert`, `move_into` and their helpers | After **every store**, the map is one the protocol allows, so a death anywhere is safe | 379, for 78 of product code | 2.2 s | 4 of 4 |
-| Request translation (`translate`) | It accepts exactly what the block contract allows, for all inputs | 58 | 1.1 s | 4 of 4 |
-| Intent map's durability rule, one word of one page | A bit counted as durable is in every image a power cut may leave | 96 | under 12 s | 3 of 3, one of them the first draft of §2.1 |
+| Pilot | What is proved | Lines in total | Time | Slowest function | Defects rejected |
+|---|---|---|---|---|---|
+| Maps: `insert`, `move_into` and their helpers | After every store, a death leaves a map the protocol allows. During `insert`, each word is the old one or the final one | 380, for 78 of product code | 2.4 s | 0.4 s | 5 of 5 |
+| Request translation (`translate`) | It accepts exactly what the block contract allows, for all inputs | 58 | 1.3 s | not taken | 4 of 4 |
+| Intent map's durability rule, one word of one page | A bit counted as durable is in every image a power cut may leave, and a sync that succeeds makes durable what it covered | 130 | 1.2 s | under 0.1 s | 8 of 8, among them the first draft of §2.1 |
 
-All three pass with `--no-cheating`, which refuses unproved assumptions. The maps and the translator also build with stable Rust 1.97, and one unit test ran the translator there.
+All three pass with `--no-cheating`, which refuses unproved assumptions. The first versions of the maps and the translator were also built with stable Rust 1.97, and one unit test ran the translator there.
 
-**Limits of this evidence.** The pilots are transcriptions, not the shipped files. They leave out the `Mutants` switches and the listing functions of the maps, and the maps pilot adds one bounds check. The translator's proof does not say which refusal is given. The intent pilot models one word, not the file format. `CutState`, the largest target, has not been tried. The pilots' source is in the description of the pull request that adds this document.
+**The first specifications were too weak.** The review of this document found two holes, and we confirmed both by running the verifier on such a defect:
+
+- The maps' specification let `insert` leave **extra** blocks in the map between two stores. Such a block is later overwritten with no copy, which damages a held cut. A version that stores a neighbour's bit first was accepted, although five existing tests catch that defect in the shipped code (the reviewer's run).
+- The intent map's specification asked only that no bit is wrongly counted as durable. A `synced` that does nothing was accepted.
+
+The table shows the corrected versions, which reject both. No planted defect of ours had pointed at either hole. §4.6 and gate 1 are written with that in mind.
+
+**Limits of this evidence.**
+
+- The pilots are transcriptions, not the shipped files, and leave out the `Mutants` switches.
+- The maps pilot has neither the listing functions nor `clear`, `insert_range`, `put_word`, `remove_range`, `move_words` and `clear_words`, all of which store. It adds one bounds check.
+- The translator's proof does not say which refusal is given.
+- The intent pilot models one word, not a page and not the file format.
+- The author of the specifications chose the planted defects, except the two above.
+- `CutState`, the largest target, has not been tried.
+
+The pilots' source is in the description of the pull request that adds this document.
 
 ## 3. Goals and non-goals
 
@@ -104,14 +120,16 @@ flowchart TB
         LATER["Later: cut state, present map"]
     end
     subgraph trusted["Assumed: written down, tested by the rigs"]
-        MEM["Region: a word store is whole<br/>and stores keep their order"]
-        DISK["A completed sync is durable<br/>and a torn page is noticed"]
+        MEM["Region, implemented outside:<br/>a word store is whole, in order"]
+        DISK["A completed sync is durable,<br/>a torn page is noticed"]
+        CALLS["The order of calls<br/>the store keeps"]
         TOOLS["Verus, Z3, rustc, vstd"]
     end
     PUMP --> STORE
     STORE --> INTENT
     STORE --> MAPS
     INTENT -.-> DISK
+    INTENT -.-> CALLS
     MAPS -.-> MEM
     LATER -.-> MEM
     proved -.-> TOOLS
@@ -136,14 +154,28 @@ fn store(&mut self, at: usize, value: u64, perm: Ghost<Perm>)
         final(self).view() == old(self).view().update(at as int, value);
 ```
 
-A caller cannot make a store that would leave a bad state, so there is no crash point left to test. The permission is erased when the code is compiled.
+A caller cannot make a store that would leave a state outside `ok`. The proof is therefore worth as much as `ok` is exact. For the maps, `ok` says that every word is the old one or the final one. "Nothing was lost" is not enough, as §2.3 shows. The permission is erased when the code is compiled.
 
-**A power cut.** The intent map is a file. A ghost sequence holds every page image that the disk may be left with: the newest one known to be synced, and each one written since. The theorem for a page is the comment that the module already carries, made exact:
+**A power cut.** The intent map is a file. A ghost sequence holds every page image that the disk may be left with: the newest one known to be synced, and each one written since. The theorem has two sides:
 
 ```rust
-// A bit counted as durable is in every image a power cut may leave.
+// Safety: a bit counted as durable is in every image a power cut may leave.
 forall|i: int| 0 <= i < self.disk@.len() ==> within(self.durable, self.disk@[i])
+
+// Progress of one call, a postcondition of `synced`: a sync that succeeded
+// makes durable what it covered.
+ok ==> self.durable == old(self).durable | covered
 ```
+
+Without the second side, a map that never counts a bit as durable would pass. The store would then fail the volume, because a write waits for a bit that no sync gives it. The same holds for `covers`, `set` and `clear`: each states exactly what it returns or changes.
+
+`sync_begin` merges a second sync into one that is running. That is wrong, since the end of the first would make the second's bits durable. No caller does it today. The trial replaces the merge with a refusal.
+
+**What the model leaves out.** The tests of these stay:
+
+- The theorem is about one page. Which header is on the disk beside which bit pages, and the rules by which a start trusts the map, are outside it.
+- A crash of the machine while the region is in use is not modelled. `state.rs` refuses a state from another boot.
+- The writes to the image and to the copies are not modelled. Stage 2 needs them (§6).
 
 ### 4.3 What a caller must still get right
 
@@ -152,17 +184,28 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 - **Prefer no precondition.** A public function of the crate checks its input and returns an error, or is total.
 - **Where one remains,** its documentation states it, the call site has a `debug_assert!`, and the store's tests cover it. The maps already have such a rule: a map that is cleared must be one that nothing names.
 
+`move_words` and `clear_words` take the words to work on from their caller, and the rigs' `serve --plant d-by-c-summary` passes the wrong ones on purpose. They get no precondition and no assertion. Their theorem says what they do with the words they are given. That the words are the right ones is an obligation of the cut state, listed in §4.4 and proved in stage 2 if that comes.
+
 ### 4.4 The list of assumptions
 
-`crates/skyzfs-proved/TRUSTED.md` lists every assumption, with what tests it. CI fails when the source holds an `assume`, `admit`, `external_body`, `axiom` or `assume_specification` that the list does not name.
+`crates/skyzfs-proved/TRUSTED.md` lists every assumption, with what tests it. CI fails when the source holds an `assume`, `admit`, `axiom`, `assume_specification` or any attribute or specification of the `external` family (`external`, `external_body`, external type and trait specifications) that the list does not name.
+
+**That search does not see everything.** A trait that the crate declares and other code implements is an assumption with none of those words in it, and `--no-cheating` accepts it. So is every rule about the order of calls. Those rows are kept by hand: each public trait with its implementations outside the crate, and each rule that the module documentation puts on the caller. The review of a change to the crate checks them.
 
 | Assumption | Why we may believe it | Tested by |
 |---|---|---|
-| A 64-bit store to the region is whole, and the stores of one thread are seen in order by the next process | Release stores to locked tmpfs pages (`skyzfs-mapped`) | The daemon rig's kills |
+| `Region` keeps its contract: a 64-bit store is whole, changes no other word, and the stores of one thread are seen in order by the next process. Implemented outside the crate by `StoreRegion` (over `skyzfs-mapped`), `Plane` and `MemRegion` | Release stores to locked tmpfs pages. The other two are plain memory | `a_death_leaves_every_store_made_before_it` in `skyzfs-mapped`, and the daemon rig's kills |
+| A page's write has ended when a sync of the intent map begins | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`. It fails when the pages are written after the sync |
+| Two writes of one page of the intent map are never in flight together | The same blocking calls: one returns before the next is made | **No test.** It holds by construction, and a change to asynchronous writes would break it |
+| The file is synced before a start relies on what `read` found in it | `keep_intent` writes and syncs before it serves | **In part:** `a_start_that_cannot_keep_the_map_is_refused` fails without that sync, because it makes the sync fail. No power-cut test notices. The trial adds one |
+| `clear` is called only for a committed cut, with the changes since its instant | The order of calls at a release | `the_store_level_test_notices_each_defect_of_the_intent_map` |
+| A map that is cleared is one that nothing names, and `move_words` and `clear_words` get the right words | `CutState`'s order of calls | The cut state's program tests, and the rigs' plant `d-by-c-summary` |
 | A completed sync makes the covered writes durable | The device and the file system keep their word | The power-cut and replay rigs |
 | A torn page fails its CRC-32C | True but for a collision, about 1 in 4 billion for a random tear | Store tests with torn pages |
 | `usize` is 64 bits | We ship amd64 and arm64 only | A compile-time assertion |
 | Verus, Z3 and `rustc` are right | Widely used, but not themselves proved | Planted defects (§4.6), and the tests we keep |
+
+We tried the second and the fourth row in a scratch copy, by breaking the rule and running the store's cut tests.
 
 Whether `--no-cheating` can be used for the shipped crate depends on whether `crc32c` needs an assumed specification. If it does, the list and its check take its place.
 
@@ -171,18 +214,19 @@ Whether `--no-cheating` can be used for the shipped crate depends on whether `cr
 - **One pin for three things:** the Verus release, its Z3 version (4.16.0 today) and the matching `vstd` on crates.io. `vstd` is published only as dated pre-releases, so its version is exact (`=0.0.0-2026-...`). They move together, in a pull request of their own.
 - **Two compilers.** Verus brings its own Rust (1.100.1 today). The product goes on being built with our stable toolchain. The crate has to build with both.
 - **A job `verify`** in `ci.yml`, amd64 only, since the proofs do not depend on the processor given a 64-bit `usize`. It downloads the pinned release, checks its SHA-256 and runs `cargo verus`. It runs when `crates/skyzfs-proved/`, the pin or the workflow changes.
-- **A time budget** of 5 minutes for the job and 10 seconds for a function. A slow proof is usually a fragile one.
-- **Nobody needs Verus to work on the rest.** `cargo test` ignores the proofs.
+- **A time budget** of 5 minutes for the job and 10 seconds for a function. The pilots are far below both: their slowest function takes 0.4 seconds. A slow proof is usually a fragile one.
+- **Nobody needs Verus to work on the rest.** `cargo test` ignores the proofs. Everybody does build `vstd`, though, and `rust-toolchain.toml` follows stable while `vstd` is pinned. A weekly job builds the crate with beta Rust, so that we hear of a break before it reaches stable (§8).
 
-Failure of `verify` blocks a merge from the first deleted test onwards. The ruleset on `main` requires only the check `changes`, so this rests on the lead's rule that CI is green on the head, unless the owner adds the check to the ruleset.
+**Blocking a merge.** Failure of `verify` blocks a merge from the day the crate is on `main`, by the lead's rule that CI is green on the head. Before the first test is deleted it also becomes a required check in the ruleset of `main`, which the owner sets. A required check has to report on every pull request, so the job then always starts, and passes at once when nothing it covers has changed, as `changes` does.
 
 ### 4.6 Is the specification right?
 
-A proof shows that the code meets its specification. A weak specification is met by wrong code. Three measures:
+A proof shows that the code meets its specification. A weak specification is met by wrong code, and that happened twice in the pilots (§2.3). Four measures:
 
-1. **Specifications are reviewed as design.** They are kept apart from the proofs, in a file `spec.rs` for each module, and name the design section they state.
-2. **A few planted defects remain,** as patches outside the product code. The job applies each and requires the proof to fail. One per clause of the specification is enough, since they check the specification and not coverage.
-3. **The conformance suite and the rigs stay.** They judge the whole product from outside and share no assumption with the proofs.
+1. **Specifications are reviewed as design,** by a reviewer and the lead. They are kept apart from the proofs, in a file `spec.rs` for each module, and name the design section they state.
+2. **Someone else writes the list of defects.** It holds every defect that the module's existing tests catch, and what the reviewer adds. The author of the specification does not write it. A defect chosen by the author tests the clauses that are there, not the one that is missing. The proof must reject each, or the list says which test that stays catches it.
+3. **The planted defects are kept as patches** outside the product code. The job applies each and requires the proof to fail.
+4. **The conformance suite and the rigs stay.** They judge the whole product from outside and share no assumption with the proofs.
 
 ## 5. What happens to the tests
 
@@ -190,27 +234,36 @@ A proof shows that the code meets its specification. A weak specification is met
 
 ```mermaid
 flowchart TD
-    T["A test of a proved module"] --> Q1{"Does it check bytes,<br/>an old version, or a cost?"}
+    T["A test of a proved module"] --> Q1{"Does it check bytes, an old<br/>version, a cost, or that something<br/>happens in the end?"}
     Q1 -- yes --> KEEP["Keep"]
-    Q1 -- no --> Q2{"Does it check something<br/>on the list of assumptions?"}
+    Q1 -- no --> Q2{"Does it check something on the<br/>list of assumptions, or outside<br/>the model of §4.2?"}
     Q2 -- yes --> KEEP
-    Q2 -- no --> Q3{"Does a named theorem<br/>imply what it asserts?"}
+    Q2 -- no --> Q3{"Does every assertion in it<br/>follow from a named theorem?"}
     Q3 -- no --> KEEP
     Q3 -- yes --> DEL["Delete, and name the theorem<br/>in the pull request"]
 ```
 
-- The pull request that deletes tests has a table: each test, the theorem that replaces it, or why it stays.
-- A test is never deleted before its theorem is on `main` and the job `verify` has run on it.
-- A planted defect used by a rig (`serve --plant`) stays. None of those flags is in the two modules of the trial.
-- The store's own tests also plant the intent map's defects to show that they notice. In the trial those flags move to a wrapper in `skyzfs-local`, so those tests keep their controls. The two flags of the maps (`SUMMARY_AFTER_BIT`, `MOVE_CLEARS_FIRST`) break a rule between two stores, which a wrapper cannot do: they go, and the proof's own planted defects (§4.6) take their place.
+- **Every assertion counts, the positive ones too.** A test that says "covered after a sync" needs a theorem that says so. That no bit is wrongly counted is not enough. A test with one assertion left over keeps that part.
+- The pull request that deletes tests has a table: each test, the theorem for each of its assertions, or why it stays.
+- **No test is deleted before gate 1 has passed** (§6). After that, none is deleted before its theorem is on `main` and the job `verify` has run on it.
+- A planted defect used by a rig (`serve --plant`) stays. `d-by-c-summary` reaches the maps through the words its caller passes, and goes on working (§4.3).
+
+**The planted defects of the tests that stay.** Those tests use flags as controls, to show that they still notice. Code that is proved cannot carry a flag that breaks it. So:
+
+- A flag that a wrapper in `skyzfs-local` can imitate moves there. `INTENT_WRITE_UNCOVERED` answers "covered", and `INTENT_CLEARED_CHANGED` passes a wrong answer to `clear`.
+- Four flags act inside the proved code: `INTENT_SYNC_UNNARROWED` (the defect of §2.1), `INTENT_SET_UNWRITTEN`, `SUMMARY_AFTER_BIT` and `MOVE_CLEARS_FIRST`. Each becomes one of the patches of §4.6. CI applies the patch and requires two things: the proof fails, and the kept test that used the flag fails too. The control lives as long as the test does. It costs a build of `skyzfs-local` for each patch, in a job of its own beside `verify`.
 
 This is not weakening a test to make it pass. The claim is still checked, by something stronger.
 
 ### 5.2 A change to `CONTRIBUTING.md`
 
-The guide says that every invariant names the test that verifies it. Proposed text:
+The exception is for functions that have a theorem, and for nothing else in the crate. Steps 2 to 4 change together. Proposed text, to be added to each:
 
-> Every invariant you touch must name the test or the theorem that verifies it. Code in `skyzfs-proved` is written specification first: the failing proof takes the place of the failing test.
+> **Step 2.** For a function in `skyzfs-proved` that has a theorem, the failing proof takes the place of the failing test: write the specification first, and see the proof fail. Everything else in that crate is written test first, as here. Formats keep their golden bytes and their cross-version decode tests, proved or not.
+>
+> **Step 3.** `cargo test --workspace` and, for a change to `skyzfs-proved`, the job `verify` must pass at every commit on `main`.
+>
+> **Step 4.** Every invariant you touch must name the test or the theorem that verifies it: in the test's doc comment, or in the doc comment of the theorem in the module's `spec.rs`.
 
 ### 5.3 How much can go
 
@@ -231,7 +284,16 @@ These are **estimates**, from reading the lists of tests. They are not measureme
 | Uploader, lease, sweep, refs mark | 4.7k | 15.5k | 1.5 to 3k |
 | **All of it** | **23k** | **56k** | **14 to 22k** |
 
-The first group's rows add up to 7.8k, and we would not claim better than 6 to 9k. The total is 8 to 13% of the 172k lines of Rust tests. Against it stand the proofs: the maps pilot needed about four lines of specification and proof for each line of product code, and the systems in the Verus paper about five[^verus]. For the first group alone we expect 18 to 21k lines.
+The first group's rows add up to 7.8k, and we would not claim better than 6 to 9k. The total is 8 to 13% of the 172k lines of Rust tests. These were estimated before the rule of §5.1 asked for every assertion, so they are more likely too high than too low.
+
+**Against it stand the proofs.** The maps pilot needed about four lines of specification and proof for each line of product code, and the systems in the Verus paper about five[^verus]. At those ratios:
+
+| Proved | Product | Proof | Tests that may go |
+|---|---|---|---|
+| The first two rows | 3.5k | 14 to 18k | 3.7k |
+| The whole first group | 8.0k | 32 to 40k | 6 to 9k |
+
+We do not propose to prove the whole first group. A module where a proof adds little over its tests, a parser for instance, is better left tested, and stage 3 decides that for each one.
 
 The rigs (87k lines of Python, shell and C, with 64k more that test them) are not affected at all.
 
@@ -241,33 +303,53 @@ The rigs (87k lines of Python, shell and C, with 64k more that test them) are no
 flowchart LR
     S0["Stage 0<br/>This FIP"] --> S1["Stage 1: trial<br/>intent map and maps"]
     S1 --> G1{"Gate 1"}
-    G1 -- pass --> S2["Stage 2<br/>cut state"]
-    G1 -- fail --> STOP["Stop: remove the crate,<br/>restore the tests"]
+    G1 -- pass --> DEL["Delete the tests<br/>the trial replaced"]
+    DEL --> S2["Stage 2<br/>cut state"]
+    G1 -- fail --> STOP["Stop: move the code back.<br/>No test was deleted"]
     S2 --> G2{"Gate 2"}
     G2 -- pass --> S3["Stage 3<br/>present map, then others<br/>one at a time"]
     G2 -- fail --> HOLD["Keep stage 1,<br/>go no further"]
 ```
 
-**Stage 1, the trial.** Three pull requests, so that each can be reviewed and undone alone:
+**Stage 1, the trial.** Two pull requests, so that each can be reviewed and undone alone:
 
 1. The crate, the pin, the job `verify` and `TRUSTED.md`, with the maps moved in and proved.
-2. The intent map's rules moved in and proved. Reading and writing the page format goes with them, but a proof of the format is optional.
-3. The deletions, by the rule in §5.1.
+2. The intent map's rules moved in and proved, and the merge in `sync_begin` replaced by a refusal (§4.2). Reading and writing the page format goes with them. It has no theorem in the trial, so it stays test first.
 
-The trial deletes little: about 260 lines (six tests of the intent map and two of the maps). The intent map's model test, 465 lines, also exercises the cut state, so it stays until stage 2. The trial is a test of the method and not of the savings.
-
-**Gate 1.** All of these, or we stop:
+**Gate 1.** The lead judges it, with a reviewer, by **2027-01-29**. All of these, or we stop:
 
 | Criterion | Limit |
 |---|---|
-| Lines of specification and proof for each line of product code | At most 5 |
+| Lines of specification and proof for each line of product code | At most 5. Only functions that have a theorem count as product code. The page format does not, nor do blank lines and comments |
 | Time of the job `verify` | At most 5 minutes |
-| Planted defects rejected | All, the defect of §2.1 among them |
+| Defects rejected | Every one on the list of §4.6, the defect of §2.1 and the two of §2.3 among them |
 | Assumptions beyond the table in §4.4 | None that the review has not accepted |
-| Throughput | No loss in the topology benchmark that exceeds the spread of its model rows |
-| Upkeep | One real change to a proved module, and one upgrade of the pin, each done without rewriting a proof from the start |
+| Throughput | A loss of at most 3%, measured as below |
+| Upkeep, done by **2027-01-22** | One change to a proved module and one upgrade of the pin, each without rewriting a proof from the start |
 
-**Stage 2, the cut state.** `state.rs` is where a wrong rule makes a corrupt snapshot, and it has the most tests to retire. It is also the hardest proof: three held cuts, the records of copies, holes, and discards that are kept in memory only. The theorem is the one its first test is named after: every held cut reads as the volume was at its instant, after a death at any store. Its gate is the same as gate 1.
+- **Throughput.** The daemon keeps these maps only when it holds cuts, so both builds run with `--hold-cuts` and a releaser (`TB_SKZ_RELEASE=2`, builds named `<ref>+hooks` in `TB_SKYZFSD_REF`). One job runs before, after, after, before, between model rows. Five jobs. The figure is the median over jobs of after to before. The two "before" rows of a job show the noise: if their difference is above 3% in the median, there is no verdict and more jobs run.
+- **Upkeep.** We do not wait for a chance. If no change to the two modules has come up by 2027-01-15, the lead picks one. The upgrade is to the Verus release that is newest then. The author of the change is not the author of the proof, and not the reviewer, who changes no product code.
+- **Dates.** They assume that the trial starts by 2027-01-04. If it starts later, the lead moves both dates in this document at the start. A date that passes with a criterion open is a fail.
+
+**After gate 1,** one pull request deletes tests by the rule in §5.1. We expect seven tests, about 190 lines:
+
+| Test | Theorem it needs | What stays |
+|---|---|---|
+| `the_regions_named_are_counted_as_listed` | `named_count` is the number of regions `named` lists | |
+| `a_bit_covers_a_write_only_once_its_write_is_synced` | `covers` is true exactly when every bit is set and durable, with the postconditions of `set`, `clear`, `write_begin` and `synced` | Its last part, which reads the file back, and the control |
+| `a_bit_cleared_by_a_later_write_is_not_made_durable_by_an_earlier_sync` | The same, with the narrowing in `write_begin` | |
+| `a_bit_cleared_and_set_again_while_one_sync_runs_is_not_made_durable_by_it` | The same | The defect, as a patch |
+| `a_sync_covers_only_the_writes_issued_before_it_began` | The postconditions of `sync_begin` and `synced` | |
+| `a_bit_is_kept_where_its_region_changed_after_the_base` | `clear` keeps exactly the bits of the regions that changed | |
+| `the_first_block_in_a_range_is_found_over_several_words_of_the_summary` | `first_in` returns the smallest block of the maps in the range | |
+
+- The maps' other candidate, `a_map_is_listed_from_any_block_over_several_words_of_summary`, drives `CutState`, so it stays until stage 2.
+- The intent map's model test, 465 lines, also exercises the cut state. It stays until stage 2, with its controls.
+- The trial is a test of the method and not of the savings.
+
+**Stage 2, the cut state.** `state.rs` is where a wrong rule makes a corrupt snapshot, and it has the most tests to retire. It is also the hardest proof: three held cuts, the records of copies, holes, and discards that are kept in memory only. The theorem is the one its first test is named after: every held cut reads as the volume was at its instant, after a death at any store.
+
+That theorem speaks of the content of the image and the copies, so stage 2 first needs a model of their writes: which have ended, and which a death may leave done or not. The model is reviewed as a design change before the proof starts. Gate 2 has the criteria of gate 1 and that model, and gets its dates when stage 2 starts.
 
 **Stage 3, the rest,** one module per work package, each judged on its own. The second group of §5.3 needs a refactoring first and a proposal of its own.
 
@@ -286,21 +368,26 @@ The trial deletes little: about 260 lines (six tests of the intent map and two o
 
 | Risk | What we do |
 |---|---|
-| The specification is weaker than it looks | §4.6 |
+| The specification is weaker than it looks. It was, twice, in the pilots | §4.6, above all the list of defects written by someone else |
 | Verus changes quickly, and an upgrade breaks proofs | An exact pin, upgraded deliberately. An upgrade is part of gate 1 |
-| A proof breaks on a harmless change and blocks a fix | A time budget per function. In an emergency the fix merges with the restored tests in place of the proof, and the proof follows. The owner decides, case by case |
-| Only one session can maintain the proofs | A reviewer who did not write a proof makes the change that gate 1 asks for |
+| A new stable Rust does not build the pinned `vstd`, and the whole workspace stops building, not only `verify` | The weekly build with beta Rust (§4.5) gives some weeks of warning, and the pin is upgraded in that time. If there is no `vstd` that builds, `rust-toolchain.toml` names the last stable version that does until there is one |
+| A proof breaks on a harmless change and blocks a fix | A time budget per function. In an emergency the fix merges with the deleted tests restored in place of the proof, and the proof follows. The owner decides, case by case |
+| Only one session can maintain the proofs | An author who did not write the proof makes the change that gate 1 asks for |
 | Proofs are read as a promise about the whole product | `TRUSTED.md`, and the words in release notes: "these rules are proved", never "SkyZFS is verified" |
 | Specifications and proofs grow as the tests did | The limit of 5 lines for each line of code, checked at each gate |
 
-## 9. Questions for reviewers
+## 9. What the first review settled
 
-1. **Is the boundary right?** We propose a crate of its own. The alternative is to verify the modules in place, which moves less code but brings `vstd` into `skyzfs-local`.
-2. **Is the crash model enough?** It treats a store to the region as whole and ordered. It says nothing about a crash of the machine while the region is in use. We believe that is covered, since a new boot id makes the state untrusted.
-3. **May a second sync of the intent map begin while one runs?** `sync_begin` merges the two, and the pilot forbids it. In the store we read two callers, the start and the background sync, and the second begins none while one runs. If that holds, the merge can go. If not, the proof has to cover it.
-4. **Are the limits of gate 1 right,** above all 5 lines of proof for each line of code?
-5. **Should `verify` be a required check** in the ruleset once tests have been deleted?
-6. **Who approves a specification?** We propose the reviewer and the lead, as for a design change.
+| Question | Answer |
+|---|---|
+| A crate of its own, or the modules in place? | A crate of its own (§4.1) |
+| Is the crash model enough? | Not as first written. Exactness and the missing assumptions were added (§4.2, §4.4) |
+| Are the limits of gate 1 right? | Five lines is reasonable for proved code only, and may be tight for the cut state (§6) |
+| Is `verify` a required check? | Yes, before the first test is deleted (§4.5) |
+| Who approves a specification? | The reviewer and the lead, with a list of defects that the author did not write (§4.6) |
+| When may tests go? | Not before gate 1 has passed (§5.1) |
+
+**Still open:** whether to start the trial, and the two dates of gate 1.
 
 If this is accepted, the decision is recorded in `docs/skyzfs-design.md` §10.1.
 
