@@ -419,7 +419,9 @@ under_reap() {
 # FILE VALUE: VALUE into DIR/u/FILE whole, written aside and renamed: the
 # course's loop and its reads in the background read the writer's
 # progress while it writes it, and `>` truncates before it writes, so a
-# read between the two found it empty (run 50762490457).
+# read between the two found it empty (run 50762490457). The two marks a
+# stall reads while the writer runs (work-want-s.txt, work-read-s.txt)
+# are written so too: there with their second, or not there.
 under_put() {
     printf '%s\n' "$2" > "$CDIR/$1.new" && mv -f "$CDIR/$1.new" "$CDIR/$1"
 }
@@ -470,7 +472,7 @@ under_work() {
               [ $((k % 8)) != 0 ] || zpool sync "$POOL" || exit 4
               continue
           fi
-          [ -e "$CDIR/work-want-s.txt" ] || echo $((SECONDS - t0)) > "$CDIR/work-want-s.txt"
+          [ -e "$CDIR/work-want-s.txt" ] || under_put work-want-s.txt "$((SECONDS - t0))"
           zpool sync "$POOL" || exit 4
           [ ! -e "$CDIR/work-stop" ] || exit 0
           checks=$((checks + 1)); echo "$checks" > "$CDIR/work-checks.txt"
@@ -478,7 +480,7 @@ under_work() {
           if [ "$p" = 0 ]; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
           # The first read from BYTES on that showed the count, not past
           # (work.tsv's read_s).
-          [ "$p" != 1 ] || [ -e "$CDIR/work-read-s.txt" ] || echo $((SECONDS - t0)) > "$CDIR/work-read-s.txt"
+          [ "$p" != 1 ] || [ -e "$CDIR/work-read-s.txt" ] || under_put work-read-s.txt "$((SECONDS - t0))"
           if [ "$SECONDS" -ge "$past_until" ]; then echo no > "$CDIR/work-past.txt"; break; fi
       done
       zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
@@ -543,7 +545,7 @@ under_work() {
         if [ "$want_s" != - ]; then
             rig_error "the writer reached its $want bytes $want_s s after the store went down, and no status read from there on showed the count in $UNDER_DOWN_S s: the store not brought back, the writer stalled, not premise_past"
         fi
-        rig_error "the writer did not reach its $want bytes in $UNDER_DOWN_S s with the store down, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written: the writer stalled, not premise_past"
+        rig_error "the writer did not reach its $want bytes in $UNDER_DOWN_S s with the store down, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written by the time it stopped: the writer stalled, not premise_past"
     fi
     if [ "$how" = limit ]; then
         cache_verdict workload "the writer had not ended $UNDER_WORK_S s on, $(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0) bytes written"

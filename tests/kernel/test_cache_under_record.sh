@@ -259,7 +259,11 @@ is "at rest: the second read as the first, and the status between" \
 # work-checks.txt returns only once the writer has made one more status
 # read or has ended; ZSYNC_HANG: the seconds a sync after the status
 # said past takes; TRAIL_S: UNDER_TRAIL_S (1000 by default: no read
-# before the bytes). The course's clock starts at 1000 s (SECONDS).
+# before the bytes); MARK=want-s or read-s: the writer is held inside its
+# write of work-MARK.txt (the name there and empty where it writes in
+# place, before the rename where it writes aside) until it is told to
+# stop, and the course's first poll returns only once it is held there
+# ($T/wk/marking). The course's clock starts at 1000 s (SECONDS).
 # Prints the calls of the store and the course's verdicts and rig
 # errors, then work.tsv's store and ended. $T/wk/reads has the store's
 # steps and each status read with the files written by then, in order.
@@ -316,10 +320,28 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         # at the first, polled at the second, so the course has checked
         # at least once with the first read not past written (GATE).
         sleep() {
+            if [ "$BASHPID" = "$COURSE" ] && [ -n "${MARK:-}" ]; then
+                while [ ! -e "$T/wk/marking" ] && kill -0 "$WRITER" 2>/dev/null; do command sleep 0.05; done
+            fi
             if [ "$BASHPID" = "$COURSE" ] && [ -e "$CDIR/work-read-s.txt" ]; then
                 if [ -e "$T/wk/seen" ]; then : > "$T/wk/polled"; else : > "$T/wk/seen"; fi
             fi
             command sleep "$@"
+        }
+        # MARK: the writer's steps that write a file (the writer's alone:
+        # SKZ_WRITER), held where the file is the mark: echo and printf
+        # once `>` has made it, mv before it.
+        hold_mark() {
+            : > "$T/wk/marking"
+            while [ ! -e "$CDIR/work-stop" ]; do command sleep 0.05; done
+        }
+        in_mark() { [ -n "${MARK:-}" ] && [ -n "${SKZ_WRITER:-}" ] && [ -e "$CDIR/work-$MARK.txt" ] && [ ! -s "$CDIR/work-$MARK.txt" ]; }
+        echo() { if in_mark; then hold_mark; fi; builtin echo "$@"; }
+        # shellcheck disable=SC2059
+        printf() { if in_mark; then hold_mark; fi; builtin printf "$@"; }
+        mv() {
+            if [ -n "${MARK:-}" ] && [ -n "${SKZ_WRITER:-}" ] && [ "${*: -1}" = "$CDIR/work-$MARK.txt" ]; then hold_mark; fi
+            command mv "$@"
         }
         fast=$1
         read -r slow_n slow_s <<< "${SLOW:-1000000 0}"
@@ -390,7 +412,7 @@ stalled() { # [WSCRIPT]
     HOLD=1 STOP_S=2 WSCRIPT=$1 work_with 0 2 4
 }
 is "a writer that has not reached its bytes by UNDER_DOWN_S: the rig's error, the writer stalled, the store not brought back" \
-    "$(stalled)" "down rig_error the writer did not reach its 8388608 bytes in 2 s with the store down, 0 bytes written: the writer stalled, not premise_past |down|stalled"
+    "$(stalled)" "down rig_error the writer did not reach its 8388608 bytes in 2 s with the store down, 0 bytes written by the time it stopped: the writer stalled, not premise_past |down|stalled"
 is "... no status read and no store back before the stall" "$(reads_to_up)" "down "
 is "... and work.tsv says its bytes, not reached" "$(work_key want) $(work_key want_s) $(work_key past)" "8388608 - -"
 # The writer in its second file at the stall, which ends (and so reaches
@@ -405,13 +427,36 @@ late_stall() { # [WSCRIPT]
         "$(( $(work_key seconds) < $(cat "$T/wk/late") ))"
 }
 is "a file that ends after the stall: the stall's diagnosis, the writer's final counts" "$(late_stall)" \
-    "the writer did not reach its 8388608 bytes in 2 s with the store down, 8388608 bytes written: the writer stalled, not premise_past|- - 8388608 2 0|1"
+    "the writer did not reach its 8388608 bytes in 2 s with the store down, 8388608 bytes written by the time it stopped: the writer stalled, not premise_past|- - 8388608 2 0|1"
 # The planted fault: the stall's second and marks taken after the reap
 # (as 72b67e16).
 sed '0,/^        end_s=\$((SECONDS - t0))$/ s/^        end_s=\$((SECONDS - t0))$/        :/' "$SCRIPT" > "$T/reaptime.sh"
 is "planted: the stall's diagnosis taken after the writer stopped is caught" \
     "$(grep -c '^        end_s=' "$T/reaptime.sh") $(case $(late_stall "$T/reaptime.sh") in *'|- - 8388608 2 0|1') echo missed ;; *) echo caught ;; esac)" \
     "1 caught"
+# The stall falls while the writer writes a mark (MARK): the second it
+# reached its bytes (want_s), or the second of its first read that
+# showed the count (read_s). A mark not there yet is `-` in work.tsv and
+# in the words, never an empty second (#371's thread 5002551321:
+# "reached its 8388608 bytes  s after", where the check said missed).
+# Prints whether the writer was held there, the words, want_s and read_s.
+half_mark() { # MARK [WSCRIPT]
+    MARK=$1 WSCRIPT=$2 work_with 0 2 60 0 never > /dev/null
+    printf '%s|%s|%s|%s' "$([ -e "$T/wk/marking" ] && echo held)" \
+        "$(sed 's/^rig_error //' "$T/wk/calls" | grep -v '^down' | sed -E 's/ [0-9]+ s after/ N s after/')" \
+        "$(work_key want_s | sed -E 's/^[0-9]+$/N/')" "$(work_key read_s | sed -E 's/^[0-9]+$/N/')"
+}
+WANT_HALF="held|the writer did not reach its 8388608 bytes in 2 s with the store down, 8388608 bytes written by the time it stopped: the writer stalled, not premise_past|-|-"
+READ_HALF="held|the writer reached its 8388608 bytes N s after the store went down, and no status read from there on showed the count in 2 s: the store not brought back, the writer stalled, not premise_past|N|-"
+is "a stall while the writer writes the second it reached its bytes: not reached, no empty second" \
+    "$(half_mark want-s)" "$WANT_HALF"
+is "a stall while the writer writes the second of its first read: no read showed the count, no empty second" \
+    "$(half_mark read-s)" "$READ_HALF"
+# The planted fault: the two marks written in place with > (as c4327bf2).
+sed -E 's/under_put (work-(want|read)-s\.txt) "(\$\(\(SECONDS - t0\)\))"$/echo \3 > "$CDIR\/\1"/' "$SCRIPT" > "$T/tornmark.sh"
+is "planted: the marks written in place with > are caught" \
+    "$(grep -cE 'echo \$\(\(SECONDS - t0\)\) > "\$CDIR/work-(want|read)-s\.txt"$' "$T/tornmark.sh") $([ "$(half_mark want-s "$T/tornmark.sh")" = "$WANT_HALF" ] && echo missed || echo caught) $([ "$(half_mark read-s "$T/tornmark.sh")" = "$READ_HALF" ] && echo missed || echo caught)" \
+    "2 caught caught"
 # Its bytes reached at once, its reads showing the count and never past:
 # stalled at UNDER_DOWN_S with the store down all the while.
 notpast() { # [WSCRIPT]
