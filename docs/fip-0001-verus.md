@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | FIP | 0001 (SkyZFS Improvement Proposal) |
-| Status | **Reviewed; the start of the trial is not yet decided.** Nothing here is built |
+| Status | **Draft, for external review.** An independent project, not part of the current milestones. Nothing here is built |
 | Asks for | Approval of the trial in §6, stage 1, and of the rules in §4 and §5 |
 | Touches | `skyzfs-local` first. `CONTRIBUTING.md`, one CI job, one new crate |
 | Figures | Taken at `main` 875a30c. Rust counts are lines of code, without comments and blank lines |
@@ -227,13 +227,13 @@ Whether `--no-cheating` can be used for the shipped crate depends on whether `cr
 - **A time budget** of 5 minutes for the job and 10 seconds for a function. The pilots are far below both: their slowest function takes 0.4 seconds. A slow proof is usually a fragile one.
 - **Nobody needs Verus to work on the rest.** `cargo test` ignores the proofs. Everybody does build `vstd`, though, and `rust-toolchain.toml` follows stable while `vstd` is pinned. A weekly job builds the crate with beta Rust, so that we hear of a break before it reaches stable (§8).
 
-**Blocking a merge.** Failure of `verify` blocks a merge from the day the crate is on `main`, by the lead's rule that CI is green on the head. Before the first test is deleted it also becomes a required check in the ruleset of `main`, which the owner sets. A required check has to report on every pull request, so the job then always starts, and passes at once when nothing it covers has changed, as `changes` does.
+**Blocking a merge.** Failure of `verify` blocks a merge from the day the crate is on `main`, by the repository's rule that CI is green on the head. Before the first test is deleted it also becomes a required check in the ruleset of `main`, which the project owner sets. A required check has to report on every pull request, so the job then always starts, and passes at once when nothing it covers has changed, as `changes` does.
 
 ### 4.6 Is the specification right?
 
 A proof shows that the code meets its specification. A weak specification is met by wrong code, and that happened twice in the pilots (§2.3). Four measures:
 
-1. **Specifications are reviewed as design,** by a reviewer and the lead. They are kept apart from the proofs, in a file `spec.rs` for each module, and name the design section they state.
+1. **Specifications are reviewed as design,** by a reviewer and the project owner. They are kept apart from the proofs, in a file `spec.rs` for each module, and name the design section they state.
 2. **Someone else writes the list of defects.** It holds every defect that the module's existing tests catch, and what the reviewer adds. The author of the specification does not write it. A defect chosen by the author tests the clauses that are there, not the one that is missing. The proof must reject each, or the list says which test that stays catches it.
 3. **The planted defects are kept as patches** outside the product code. The job applies each and requires the proof to fail.
 4. **The conformance suite and the rigs stay.** They judge the whole product from outside and share no assumption with the proofs.
@@ -326,7 +326,7 @@ flowchart LR
 1. The crate, the pin, the job `verify` and `TRUSTED.md`, with the maps moved in and proved.
 2. The intent map's rules moved in and proved, and the merge in `sync_begin` replaced by a refusal (§4.2). Reading and writing the page format goes with them. It has no theorem in the trial, so it stays test first.
 
-**Gate 1.** The lead judges it, with a reviewer, by **2027-01-29**. All of these, or we stop:
+**Gate 1.** The project owner judges it, with a reviewer, within **25 days** of the start of the trial. All of these, or we stop:
 
 | Criterion | Limit |
 |---|---|
@@ -335,11 +335,11 @@ flowchart LR
 | Defects rejected | Every one on the list of §4.6, the defect of §2.1 and the two of §2.3 among them |
 | Assumptions beyond the table in §4.4 | None that the review has not accepted |
 | Throughput | A loss of at most 3%, measured as below |
-| Upkeep, done by **2027-01-22** | One change to a proved module and one upgrade of the pin, each without rewriting a proof from the start |
+| Upkeep, done within **18 days** of the start | One change to a proved module and one upgrade of the pin, each without rewriting a proof from the start |
 
 - **Throughput.** The daemon keeps these maps only when it holds cuts, so both builds run with `--hold-cuts` and a releaser (`TB_SKZ_RELEASE=2`, builds named `<ref>+hooks` in `TB_SKYZFSD_REF`). One job runs before, after, after, before, between model rows. Five jobs. The figure is the median over jobs of after to before. The two "before" rows of a job show the noise: if their difference is above 3% in the median, there is no verdict and more jobs run.
-- **Upkeep.** We do not wait for a chance. If no change to the two modules has come up by 2027-01-15, the lead picks one. The upgrade is to the Verus release that is newest then. The author of the change is not the author of the proof, and not the reviewer, who changes no product code.
-- **Dates.** They assume that the trial starts by 2027-01-04. If it starts later, the lead moves all three (the day on which a change is picked, upkeep, and the gate) by the same number of days, in this document, at the start. A date that passes with a criterion open is a fail.
+- **Upkeep.** We do not wait for a chance. If no change to the two modules has come up after 11 days, the project owner picks one. The upgrade is to the Verus release that is newest then. The author of the change is not the author of the proof, and not the reviewer, who changes no product code.
+- **Time.** Days are calendar days. The project owner sets the start, and it is recorded in this document with the three dates that follow from it. A date that passes with a criterion open is a fail.
 
 **After gate 1,** one pull request deletes tests by the rule in §5.1. We expect seven tests, about 190 lines:
 
@@ -359,7 +359,7 @@ flowchart LR
 
 **Stage 2, the cut state.** `state.rs` is where a wrong rule makes a corrupt snapshot, and it has the most tests to retire. It is also the hardest proof: three held cuts, the records of copies, holes, and discards that are kept in memory only. The theorem is the one its first test is named after: every held cut reads as the volume was at its instant, after a death at any store.
 
-That theorem speaks of the content of the image and the copies, so stage 2 first needs a model of their writes: which have ended, and which a death may leave done or not. The model is reviewed as a design change before the proof starts. Gate 2 has the criteria of gate 1 and that model, and gets its dates when stage 2 starts.
+That theorem speaks of the content of the image and the copies, so stage 2 first needs a model of their writes: which have ended, and which a death may leave done or not. The model is reviewed as a design change before the proof starts. Gate 2 has the criteria of gate 1 and that model, and gets its time limits when stage 2 starts.
 
 **Stage 3, the rest,** one module per work package, each judged on its own. The second group of §5.3 needs a refactoring first and a proposal of its own.
 
@@ -381,12 +381,12 @@ That theorem speaks of the content of the image and the copies, so stage 2 first
 | The specification is weaker than it looks. It was, twice, in the pilots | §4.6, above all the list of defects written by someone else |
 | Verus changes quickly, and an upgrade breaks proofs | An exact pin, upgraded deliberately. An upgrade is part of gate 1 |
 | A new stable Rust does not build the pinned `vstd`, and the whole workspace stops building, not only `verify` | The weekly build with beta Rust (§4.5) gives some weeks of warning, and the pin is upgraded in that time. If there is no `vstd` that builds, `rust-toolchain.toml` names the last stable version that does until there is one |
-| A proof breaks on a harmless change and blocks a fix | A time budget per function. In an emergency the fix merges with the deleted tests restored in place of the proof, and the proof follows. The owner decides, case by case |
+| A proof breaks on a harmless change and blocks a fix | A time budget per function. In an emergency the fix merges with the deleted tests restored in place of the proof, and the proof follows. The project owner decides, case by case |
 | Only one session can maintain the proofs | An author who did not write the proof makes the change that gate 1 asks for |
 | Proofs are read as a promise about the whole product | `TRUSTED.md`, and the words in release notes: "these rules are proved", never "SkyZFS is verified" |
 | Specifications and proofs grow as the tests did | The limit of 5 lines for each line of code, checked at each gate |
 
-## 9. What the first review settled
+## 9. What the reviews settled so far
 
 | Question | Answer |
 |---|---|
@@ -394,10 +394,10 @@ That theorem speaks of the content of the image and the copies, so stage 2 first
 | Is the crash model enough? | Not as first written. Exactness and the missing assumptions were added (§4.2, §4.4) |
 | Are the limits of gate 1 right? | Five lines is reasonable for proved code only, and may be tight for the cut state (§6) |
 | Is `verify` a required check? | Yes, before the first test is deleted (§4.5) |
-| Who approves a specification? | The reviewer and the lead, with a list of defects that the author did not write (§4.6) |
+| Who approves a specification? | A reviewer and the project owner, with a list of defects that the author did not write (§4.6) |
 | When may tests go? | Not before gate 1 has passed (§5.1) |
 
-**Still open:** whether to start the trial. The lead accepted the dates of gate 1 on 2026-12-22.
+**Still open:** what the external reviews find, and then whether and when to start the trial.
 
 If this is accepted, the decision is recorded in `docs/skyzfs-design.md` §10.1.
 
