@@ -64,16 +64,17 @@ Three pieces were transcribed from the shipped code and proved. Every planted de
 |---|---|---|---|---|---|
 | Maps: `insert`, `move_into` and their helpers | After every store, a death leaves a map the protocol allows. During `insert`, each bitmap word is the old one or the final one | 380, for 78 of product code | 2.4 s | 0.4 s | 5 of 5 |
 | Request translation (`translate`) | It accepts exactly what the block contract allows, for all inputs | 58 | 1.3 s | not taken | 4 of 4 |
-| Intent map's durability rule, one word of one page | A bit counted as durable is in every image a power cut may leave, and a sync that succeeds makes durable what it covered | 130 | 1.2 s | under 0.1 s | 8 of 8, among them the first draft of §2.1 |
+| Intent map's durability rule, one word of one page | A bit counted as durable is in every image a power cut may leave, and a sync that succeeds makes durable what it covered | 157 | 1.7 s | under 0.1 s | 11 of 11, among them the first draft of §2.1 |
 
 All three pass with `--no-cheating`, which refuses unproved assumptions. The first versions of the maps and the translator were also built with stable Rust 1.97, and one unit test ran the translator there.
 
-**The first specifications were too weak.** The review of this document found two holes, and we confirmed both by running the verifier on such a defect:
+**The first specifications were too weak.** The reviews of this document found three holes, and we confirmed each by running the verifier on such a defect:
 
 - The maps' specification let `insert` leave **extra** blocks in the map between two stores. Such a block is later overwritten with no copy, which damages a held cut. A version that stores a neighbour's bit first was accepted, although five existing tests catch that defect in the shipped code (the reviewer's run).
 - The intent map's specification asked only that no bit is wrongly counted as durable. A `synced` that does nothing was accepted.
+- When a counter of syncs was added to the intent map (§4.2), the contract of `write_begin` did not mention it. A version that resets the counter was accepted. The end of the running sync would then be ignored.
 
-The table shows the corrected versions, which reject both. No planted defect of ours had pointed at either hole. §4.6 and gate 1 are written with that in mind.
+The table shows the corrected versions, which reject all three. No planted defect of ours had pointed at any of them. §4.6 and gate 1 are written with that in mind.
 
 **Limits of this evidence.**
 
@@ -81,10 +82,10 @@ The table shows the corrected versions, which reject both. No planted defect of 
 - The maps pilot has neither the listing functions nor `clear`, `insert_range`, `put_word`, `remove_range`, `move_words` and `clear_words`, all of which store. It adds one bounds check.
 - The translator's proof does not say which refusal is given.
 - The intent pilot models one word, not a page and not the file format.
-- The author of the specifications chose the planted defects, except the two above.
+- The author of the specifications chose the planted defects, except those that a review named.
 - `CutState`, the largest target, has not been tried.
 
-The pilots' source is in the description of the pull request that adds this document.
+The pilots' source is in the descriptions of two pull requests: the intent map's in [skyzfs/skyzfs#376](https://github.com/skyzfs/skyzfs/pull/376), the other two in [skyzfs/skyzfs#374](https://github.com/skyzfs/skyzfs/pull/374).
 
 ## 3. Goals and non-goals
 
@@ -179,15 +180,17 @@ ok ==> self.durable == old(self).durable | covered
 
 Without the second side, a map that never counts a bit as durable would pass. The store would then fail the volume, because a write waits for a bit that no sync gives it. The same holds for `covers`, `set` and `clear`: each states exactly what it returns or changes.
 
+A contract gives the **whole** value after the call: the fields that change, and that every other field is as it was. A contract that lists the fields it thinks of says nothing about the rest, and nothing about a field added later. That was the third hole of §2.3.
+
 `sync_begin` merges a second sync into one that is running. That is wrong, since the end of the first would make the second's bits durable. No caller does it today. The trial replaces the merge with a refusal.
 
-The refusal has to be noticed. A caller that ignores it and then reports the end of its own sync brings the same defect back. So `sync_begin` returns an `Option` of a token, and `synced` takes the token by value. The token can be neither copied nor made elsewhere, and carries the number of its sync:
+The refusal has to be noticed. A caller that ignores it and then reports the end of its own sync brings the same defect back. So `sync_begin` returns an `Option` of a token, and `synced` takes the token by value. The token can be neither copied nor made elsewhere. It carries the number of its sync, and which map gave it: the sixteen random bytes of the start that keeps the map, which the map holds already.
 
 - A caller that was refused has no token, and cannot report an end.
 - A token used twice does not compile.
-- `synced` ignores a token that is not the running sync's, so it needs no precondition, and its theorem says which sync it ended.
+- `synced` ignores a token of another sync or of another map, so it needs no precondition, and its theorem says which sync it ended. If the ends of two maps' syncs are swapped, neither map counts anything as durable.
 
-We tried this in the intent map's pilot. It verifies, and a version that accepts an old token is rejected.
+We tried this in the intent map's pilot. It verifies, with a theorem for the swapped ends. A version that accepts an old token is rejected, and so is one that accepts another map's.
 
 **The token has a price.** One that is lost leaves the sync running for good: every later `sync_begin` is refused, no bit becomes durable, and the volume fails. The proof cannot see this, since it is a question of liveness. So:
 
@@ -221,6 +224,7 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 | A page's write has ended when a sync of the intent map begins | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`. It fails when the pages are written after the sync |
 | The result reported with a token is that of a sync of the intent map's file that covers every page written before the token was given | No page is written between `sync_begin` and the start of the file's sync, in either order, and the store reports what the file's sync returned | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit` fails when pages are written after the file's sync began and before `sync_begin`. `a_write_into_a_clean_region_begins_only_once_its_bit_is_synced` fails when a failed sync is reported as a good one |
 | Every token reaches `synced` while the volume serves | The store is to keep the token beside the sync under way, and every end of a sync goes through one function. A failed write or sync fails the volume for good, so a token lost there changes nothing | `a_write_into_a_clean_region_waits_for_the_map_and_no_other_request_does` for a write's sync, `a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own` for a header's, and most of the cut tests for the sync at a start |
+| No two maps in one process hold the same sixteen bytes | Every open writes new random bytes before it serves. A store has one intent map, and keeps the token beside it, so a swap would need a mistake as well | **No test.** The chance is about 1 in 2^128 |
 | Two writes of one page of the intent map are never in flight together | The same blocking calls: one returns before the next is made | **No test.** It holds by construction, and a change to asynchronous writes would break it |
 | The file is synced before a start relies on what `read` found in it | `keep_intent` writes and syncs before it serves | **In part:** `a_start_that_cannot_keep_the_map_is_refused` fails without that sync, because it makes the sync fail. No power-cut test notices. The trial adds one |
 | `clear` is called only for a committed cut, with the changes since its instant | The order of calls at a release | `the_store_level_test_notices_each_defect_of_the_intent_map` |
@@ -230,7 +234,7 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 | `usize` is 64 bits | We ship amd64 and arm64 only | A compile-time assertion |
 | Verus, Z3 and `rustc` are right | Widely used, but not themselves proved | Planted defects (§4.6), and the tests we keep |
 
-We tried the second, third, fourth and sixth row in a scratch copy, by breaking the rule and running the store's 106 cut tests. The shipped code has no token, so a lost one was imitated: from the first loss on, no sync of the map began or ended. Calling `sync_begin` after the file's sync, with no page written between the two, fails no test. That is right, since it does no harm.
+We tried the second, third, fourth and seventh row in a scratch copy, by breaking the rule and running the store's 106 cut tests. The shipped code has no token, so a lost one was imitated: from the first loss on, no sync of the map began or ended. Calling `sync_begin` after the file's sync, with no page written between the two, fails no test. That is right, since it does no harm.
 
 Whether `--no-cheating` can be used for the shipped crate depends on whether `crc32c` needs an assumed specification. If it does, the list and its check take its place.
 
@@ -246,9 +250,9 @@ Whether `--no-cheating` can be used for the shipped crate depends on whether `cr
 
 ### 4.6 Is the specification right?
 
-A proof shows that the code meets its specification. A weak specification is met by wrong code, and that happened twice in the pilots (§2.3). Four measures:
+A proof shows that the code meets its specification. A weak specification is met by wrong code, and that happened three times in the pilots (§2.3). Four measures:
 
-1. **Specifications are reviewed as design,** by a reviewer and the project owner. They are kept apart from the proofs, in a file `spec.rs` for each module, and name the design section they state.
+1. **Specifications are reviewed as design,** by a reviewer and the project owner. They are kept apart from the proofs, in a file `spec.rs` for each module, and name the design section they state. The review checks that each contract gives the whole value after the call (§4.2).
 2. **Someone else writes the list of defects.** It holds every defect that the module's existing tests catch, and what the reviewer adds. The author of the specification does not write it. A defect chosen by the author tests the clauses that are there, not the one that is missing. The proof must reject each, or the list says which test that stays catches it.
 3. **The planted defects are kept as patches** outside the product code. The job applies each and requires the proof to fail.
 4. **The conformance suite and the rigs stay.** They judge the whole product from outside and share no assumption with the proofs.
@@ -347,7 +351,7 @@ flowchart LR
 |---|---|
 | Lines of specification and proof for each line of product code | At most 5. Only functions that have a theorem count as product code. The page format does not, nor do blank lines and comments |
 | Time of the job `verify` | At most 5 minutes |
-| Defects rejected | Every one on the list of §4.6, the defect of §2.1 and the two of §2.3 among them |
+| Defects rejected | Every one on the list of §4.6, the defect of §2.1 and the three of §2.3 among them |
 | Assumptions beyond the table in §4.4 | None that the review has not accepted |
 | Tests that §4.4 promises | Every row that says the trial adds a test has that test on `main` |
 | Throughput | A loss of at most 3%, measured as below |
@@ -394,7 +398,7 @@ That theorem speaks of the content of the image and the copies, so stage 2 first
 
 | Risk | What we do |
 |---|---|
-| The specification is weaker than it looks. It was, twice, in the pilots | §4.6, above all the list of defects written by someone else |
+| The specification is weaker than it looks. It was, three times, in the pilots | §4.6, above all the list of defects written by someone else |
 | Verus changes quickly, and an upgrade breaks proofs | An exact pin, upgraded deliberately. An upgrade is part of gate 1 |
 | A new stable Rust does not build the pinned `vstd`, and the whole workspace stops building, not only `verify` | The weekly build with beta Rust (§4.5) gives some weeks of warning, and the pin is upgraded in that time. If there is no `vstd` that builds, `rust-toolchain.toml` names the last stable version that does until there is one |
 | A proof breaks on a harmless change and blocks a fix | A time budget per function. In an emergency the fix merges with the deleted tests restored in place of the proof, and the proof follows. The project owner decides, case by case |
