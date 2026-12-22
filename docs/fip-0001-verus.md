@@ -157,9 +157,12 @@ fn store(&mut self, at: usize, value: u64, perm: Ghost<Perm>)
 A caller cannot make a store that would leave a state outside `ok`. The proof is therefore worth as much as `ok` is exact. "Nothing was lost" is not enough, as §2.3 shows. For the maps, `ok` has to say that every word of the block bitmap is the old one or the final one:
 
 - **`insert`:** the pilot asks for this.
-- **`move_into`:** the pilot asks only that the two maps together name the blocks they named before, and that the target loses none. A source word could then gain the target's blocks between two stores. The shipped code does not do that, and its caller reads the two maps as one while it runs. The trial asks for the exact rule: a target word is the old one or the old one with the source's bits, and a source word is the old one, or zero once the target has its bits.
+- **`move_into`:** the pilot asks only that the two maps together name the blocks they named before, and that the target loses none. A source word could then gain the target's blocks between two stores. The shipped code does not do that, and its caller reads the two maps as one while it runs. The trial asks for the exact rule: a target word is the old one or the old one with the source's bits, and a source word is the old one, or zero once the target has its bits. A move of a map into itself would lose it. The caller never asks for one today, and the trial makes `move_into` do nothing then, so that it needs no precondition.
 
 The words of the summary have a rule of their own: the summary names every bitmap word that is not zero. It may name more. A move notes one bitmap word at a time, so a summary word passes through values that are neither the old one nor the final one, and each of them is allowed.
+
+- **Part of `ok`, at every store,** for `insert`, `insert_range`, `put_word`, `remove_range`, `move_into` and `clear`.
+- **Not part of `ok` for the map that `move_words` or `clear_words` empties.** Both end by clearing that map's whole summary, whatever words they were given. If the words missed one that is not zero, the summary no longer names it. Their theorem says that the rule holds afterwards if the words given include every word that is not zero. That they do is the cut state's obligation (§4.3).
 
 The permission is erased when the code is compiled.
 
@@ -178,7 +181,13 @@ Without the second side, a map that never counts a bit as durable would pass. Th
 
 `sync_begin` merges a second sync into one that is running. That is wrong, since the end of the first would make the second's bits durable. No caller does it today. The trial replaces the merge with a refusal.
 
-The refusal has to be noticed. A caller that ignores it and then calls `synced(true)` for its own sync brings the same defect back. So the result of `sync_begin` is `#[must_use]`, and what `synced` reports is a rule of its own in §4.4.
+The refusal has to be noticed. A caller that ignores it and then reports the end of its own sync brings the same defect back. So `sync_begin` returns an `Option` of a token, and `synced` takes the token by value. The token can be neither copied nor made elsewhere, and carries the number of its sync:
+
+- A caller that was refused has no token, and cannot report an end.
+- A token used twice does not compile.
+- `synced` ignores a token that is not the running sync's, so it needs no precondition, and its theorem says which sync it ended.
+
+We tried this in the intent map's pilot. It verifies, and a version that accepts an old token is rejected. What is left to assume is that the result reported with a token is that of a sync of the file that began after the token was given (§4.4).
 
 **What the model leaves out.** The tests of these stay:
 
@@ -193,7 +202,7 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 - **Prefer no precondition.** A public function of the crate checks its input and returns an error, or is total.
 - **Where one remains,** its documentation states it, the call site has a `debug_assert!`, and the store's tests cover it. The maps already have such a rule: a map that is cleared must be one that nothing names.
 
-`move_words` and `clear_words` take the words to work on from their caller, and the rigs' `serve --plant d-by-c-summary` passes the wrong ones on purpose. They get no precondition and no assertion. Their theorem says what they do with the words they are given. That the words are the right ones is an obligation of the cut state, listed in §4.4 and proved in stage 2 if that comes.
+`move_words` and `clear_words` take the words to work on from their caller, and the rigs' `serve --plant d-by-c-summary` passes the wrong ones on purpose. They get no precondition and no assertion. Their theorem says what they do with the words they are given. That the words include every one that is not zero is an obligation of the cut state, listed in §4.4 and proved in stage 2 if that comes.
 
 ### 4.4 The list of assumptions
 
@@ -205,7 +214,7 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 |---|---|---|
 | `Region` keeps its contract: a 64-bit store is whole, changes no other word, and the stores of one thread are seen in order by the next process. Implemented outside the crate by `StoreRegion` (over `skyzfs-mapped`), `Plane` and `MemRegion` | Release stores to locked tmpfs pages. The other two are plain memory | `a_death_leaves_every_store_made_before_it` in `skyzfs-mapped`, and the daemon rig's kills |
 | A page's write has ended when a sync of the intent map begins | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`. It fails when the pages are written after the sync |
-| `synced` reports the end of the sync that `sync_begin` accepted, and of no other | The store begins a sync only while none runs. `#[must_use]` on the result of `sync_begin` makes the compiler warn where it is ignored, and CI refuses warnings | **No test named yet.** The trial names one, or adds it |
+| The result reported with a token is that of a sync of the intent map's file that began after `sync_begin` gave the token | The store calls the two one after the other, and reports what the file's sync returned | The same power-cut test fails when the sync comes first. `a_write_into_a_clean_region_begins_only_once_its_bit_is_synced` covers a sync that fails |
 | Two writes of one page of the intent map are never in flight together | The same blocking calls: one returns before the next is made | **No test.** It holds by construction, and a change to asynchronous writes would break it |
 | The file is synced before a start relies on what `read` found in it | `keep_intent` writes and syncs before it serves | **In part:** `a_start_that_cannot_keep_the_map_is_refused` fails without that sync, because it makes the sync fail. No power-cut test notices. The trial adds one |
 | `clear` is called only for a committed cut, with the changes since its instant | The order of calls at a release | `the_store_level_test_notices_each_defect_of_the_intent_map` |
@@ -334,12 +343,13 @@ flowchart LR
 | Time of the job `verify` | At most 5 minutes |
 | Defects rejected | Every one on the list of §4.6, the defect of §2.1 and the two of §2.3 among them |
 | Assumptions beyond the table in §4.4 | None that the review has not accepted |
+| Tests that §4.4 promises | Every row that says the trial adds a test has that test on `main` |
 | Throughput | A loss of at most 3%, measured as below |
 | Upkeep, done within **18 days** of the start | One change to a proved module and one upgrade of the pin, each without rewriting a proof from the start |
 
 - **Throughput.** The daemon keeps these maps only when it holds cuts, so both builds run with `--hold-cuts` and a releaser (`TB_SKZ_RELEASE=2`, builds named `<ref>+hooks` in `TB_SKYZFSD_REF`). One job runs before, after, after, before, between model rows. Five jobs. The figure is the median over jobs of after to before. The two "before" rows of a job show the noise: if their difference is above 3% in the median, there is no verdict and more jobs run.
 - **Upkeep.** We do not wait for a chance. If no change to the two modules has come up after 11 days, the project owner picks one. The upgrade is to the Verus release that is newest then. The author of the change is not the author of the proof, and not the reviewer, who changes no product code.
-- **Time.** Days are calendar days. The project owner sets the start, and it is recorded in this document with the three dates that follow from it. A date that passes with a criterion open is a fail.
+- **Time.** Days are calendar days. The start is the day that the project owner records in this document, with the three dates that follow from it. No pull request of stage 1 opens before it. If day 18 or day 25 passes with its criterion open, the trial fails. Day 11 is not a deadline of the trial, but the day on which the project owner picks a change.
 
 **After gate 1,** one pull request deletes tests by the rule in §5.1. We expect seven tests, about 190 lines:
 
