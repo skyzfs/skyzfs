@@ -28,9 +28,9 @@ sandbox can continue from it.
 
 | # | Task | State |
 |---|---|---|
-| 1 | Record the start (FIP status, design D9) and vet the record | in progress |
-| 2 | Defect list for the maps and the intent map | not started |
-| 3 | PR 1: crate `skyzfs-proved`, pin, job `verify`, `TRUSTED.md`, maps moved in and proved; `CONTRIBUTING.md` change of §5.2; the maps' planted defects as patches and the CI job that applies them (§4.6.3, §5.1) | briefed to coding |
+| 1 | Record the start (FIP status, design D9) and vet the record | done (#377) |
+| 2 | Defect list for the maps and the intent map | done: `fip-0001-phase1-defects.md`, 215 defects |
+| 3 | PR 1: crate `skyzfs-proved`, pin, job `verify`, `TRUSTED.md`, maps moved in and proved; `CONTRIBUTING.md` change of §5.2; the maps' planted defects as patches and the CI job that applies them (§4.6.3, §5.1) | #378, in review |
 | 3a | The owner approves the maps' specification (§4.6.1), before PR 1 merges | not started |
 | 4 | PR 2: intent map moved in and proved, `sync_begin` refusal and token (§4.2), power-cut test for the start's file sync (§4.4); its planted defects as patches | not started |
 | 4a | The owner approves the intent map's specification, before PR 2 merges | not started |
@@ -58,3 +58,10 @@ sandbox can continue from it.
 
 - 2026-12-22: started on the owner's instruction ("Incorporate it into the
   task plan and drive the plan to completion").
+- 2026-12-22: the owner confirmed day 0.
+- 2026-12-22: the defect list found points for the pull requests. PR 1:
+  `move_words` with `from == to` or an index past the end; `insert`'s
+  precondition on the summary. PR 2: theorems over all pages (I09 and the
+  other wrong-page defects); tests for I40, I41, I86 and I89, which nothing
+  catches; no `Clone` on the intent map and `kept_by` during a sync (§4.2);
+  `compile_fail` tests for T16 to T18 and T20.

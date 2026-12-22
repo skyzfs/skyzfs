@@ -194,12 +194,13 @@ We tried this in the intent map's pilot. It verifies, with a theorem for the swa
 
 **The token has a price.** One that is lost, or given to the wrong map, leaves the sync running for good: every later `sync_begin` is refused, no bit becomes durable, and the volume fails. The proof cannot see this, since it is a question of liveness. So:
 
+- The map is no longer `Clone`, since a copy has the same bytes and count, and its token would end the original's sync. `kept_by`, which changes the bytes, ends a sync that is running without counting anything as durable; the old token is then ignored.
 - `sync_begin` and the token's type are both `#[must_use]`, with a message. The attribute on the type alone gives no warning, because the token comes inside an `Option`. Neither catches a token that is stored and then lost.
 - That every token reaches the `synced` of the map that gave it is a row of §4.4, and so is what the store reports with it.
 
 **What the model leaves out.** The tests of these stay:
 
-- The theorem is about one page. Which header is on the disk beside which bit pages, and the rules by which a start trusts the map, are outside it.
+- The theorems speak of the map over **all** its pages: a contract about one page does not see a change that uses the wrong one, and no test does either (the defect list). Which header is on the disk beside which bit pages, and the rules by which a start trusts the map, are outside it.
 - A crash of the machine while the region is in use is not modelled. `state.rs` refuses a state from another boot.
 - The writes to the image and to the copies are not modelled. Stage 2 needs them (§6).
 
@@ -221,12 +222,13 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 | Assumption | Why we may believe it | Tested by |
 |---|---|---|
 | `Region` keeps its contract: a 64-bit store is whole, changes no other word, and the stores of one thread are seen in order by the next process. Implemented outside the crate by `StoreRegion` (over `skyzfs-mapped`), `Plane` and `MemRegion` | Release stores to locked tmpfs pages. The other two are plain memory | `a_death_leaves_every_store_made_before_it` in `skyzfs-mapped`, and the daemon rig's kills |
-| A page's write has ended when a sync of the intent map begins | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`. It fails when the pages are written after the sync |
+| A page's write has ended, and ended well, when a sync of the intent map begins and is later reported as good | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`. It fails when the pages are written after the sync |
 | The result reported with a token is that of a sync of the intent map's file that covers every page written before the token was given | No page is written between `sync_begin` and the start of the file's sync, in either order, and the store reports what the file's sync returned | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit` fails when pages are written after the file's sync began and before `sync_begin`. `a_write_into_a_clean_region_begins_only_once_its_bit_is_synced` fails when a failed sync is reported as a good one |
 | Every token reaches the `synced` of the map that gave it, while the volume serves | The store is to keep the token beside the sync under way, and every end of a sync goes through one function. A failed write or sync fails the volume for good, so a token lost there changes nothing | `a_write_into_a_clean_region_waits_for_the_map_and_no_other_request_does` for a write's sync, `a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own` for a header's, and most of the cut tests for the sync at a start |
 | No two maps in one process hold the same sixteen bytes | Every open writes new random bytes before it serves. A store has one intent map, and keeps the token beside it, so a swap would need a mistake as well | **No test.** The chance is about 1 in 2^128 |
 | Two writes of one page of the intent map are never in flight together | The same blocking calls: one returns before the next is made | **No test.** It holds by construction, and a change to asynchronous writes would break it |
 | The file is synced before a start relies on what `read` found in it | `keep_intent` writes and syncs before it serves | **In part:** `a_start_that_cannot_keep_the_map_is_refused` fails without that sync, because it makes the sync fail. No power-cut test notices. The trial adds one |
+| `insert` is called on a map whose summary names every word that is not zero: it returns early on a set bit and repairs nothing | Every function keeps that rule at every store | The maps' proof, and the cut state's program tests |
 | `clear` is called only for a committed cut, with the changes since its instant | The order of calls at a release | `the_store_level_test_notices_each_defect_of_the_intent_map` |
 | A map that is cleared is one that nothing names, and `move_words` and `clear_words` get the right words | `CutState`'s order of calls | The cut state's program tests, and the rigs' plant `d-by-c-summary` |
 | A completed sync makes the covered writes durable | The device and the file system keep their word | The power-cut and replay rigs |
@@ -253,7 +255,7 @@ Whether `--no-cheating` can be used for the shipped crate depends on whether `cr
 A proof shows that the code meets its specification. A weak specification is met by wrong code, and that happened three times in the pilots (§2.3). Four measures:
 
 1. **Specifications are reviewed as design,** by a reviewer and the project owner. They are kept apart from the proofs, in a file `spec.rs` for each module, and name the design section they state. The review checks that each contract gives the whole value after the call (§4.2).
-2. **Someone else writes the list of defects.** It holds every defect that the module's existing tests catch, and what the reviewer adds. The author of the specification does not write it. A defect chosen by the author tests the clauses that are there, not the one that is missing. The proof must reject each, or the list says which test that stays catches it.
+2. **Someone else writes the list of defects.** It holds every defect that the module's existing tests catch, and what the reviewer adds. The author of the specification does not write it. A defect chosen by the author tests the clauses that are there, not the one that is missing. The proof must reject each, or the list says which test that stays catches it. Where neither does, the pull request that moves the module adds the test. Gate 1's "every listed defect rejected" is read by this rule.
 3. **The planted defects are kept as patches** outside the product code. The job applies each and requires the proof to fail.
 4. **The conformance suite and the rigs stay.** They judge the whole product from outside and share no assumption with the proofs.
 
@@ -280,7 +282,7 @@ flowchart TD
 **The planted defects of the tests that stay.** Those tests use flags as controls, to show that they still notice. Code that is proved cannot carry a flag that breaks it. So:
 
 - A flag that a wrapper in `skyzfs-local` can imitate moves there. `INTENT_WRITE_UNCOVERED` answers "covered", and `INTENT_CLEARED_CHANGED` passes a wrong answer to `clear`.
-- Four flags act inside the proved code: `INTENT_SYNC_UNNARROWED` (the defect of §2.1), `INTENT_SET_UNWRITTEN`, `SUMMARY_AFTER_BIT` and `MOVE_CLEARS_FIRST`. Each becomes one of the patches of §4.6. CI applies the patch and requires two things: the proof fails, and the kept test that used the flag fails too. The control lives as long as the test does. It costs a build of `skyzfs-local` for each patch, in a job of its own beside `verify`.
+- Six flags act inside the proved code: `INTENT_SYNC_UNNARROWED` (the defect of §2.1), `INTENT_SET_UNWRITTEN`, `INTENT_TORN_TRUSTED`, `INTENT_TOKEN_UNCHECKED`, `SUMMARY_AFTER_BIT` and `MOVE_CLEARS_FIRST`. Each becomes one of the patches of §4.6. CI applies the patch and requires two things: the proof fails, and the kept test that used the flag fails too. The control lives as long as the test does. It costs a build of `skyzfs-local` for each patch, in a job of its own beside `verify`.
 
 This is not weakening a test to make it pass. The claim is still checked, by something stronger.
 
