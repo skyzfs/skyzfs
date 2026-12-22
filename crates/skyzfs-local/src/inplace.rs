@@ -448,12 +448,6 @@ impl Mutants {
     /// The mark is recorded in the cut state only after the write's
     /// completion went to the transport.
     pub(crate) const MARK_AFTER_COMPLETION: u128 = 1 << 52;
-    /// A map's summary is noted after the block's bit, so that a death
-    /// between leaves a word that a pass misses.
-    pub(crate) const SUMMARY_AFTER_BIT: u128 = 1 << 53;
-    /// A map being taken is moved with each word cleared in the smaller
-    /// part before it is set in the larger.
-    pub(crate) const MOVE_CLEARS_FIRST: u128 = 1 << 54;
     /// A map let go is not cleared, at a release or at a start.
     pub(crate) const MAP_NOT_CLEARED: u128 = 1 << 55;
     /// A cut state begun in another boot is taken up.

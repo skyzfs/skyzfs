@@ -1,0 +1,31 @@
+The defect: a map's summary is noted after the block's bit, so that a
+death between the two leaves a word that a pass misses (design §5.2,
+"The cut state outlives the daemon, all of it").
+
+It was the flag SUMMARY_AFTER_BIT of the_tests_notice_each_defect_of_the_cut_state
+in skyzfs-local (FIP-0001 §5.1). The test below runs random programs of
+the same kind with a death at every store, and no flag. scripts/ci/verus.sh
+applies this patch and requires that the proof and the test fail.
+
+Proof: skyzfs_proved::maps::Maps::insert
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+
+diff --git a/crates/skyzfs-proved/src/maps.rs b/crates/skyzfs-proved/src/maps.rs
+index e75ec92a..8c2618c0 100644
+--- a/crates/skyzfs-proved/src/maps.rs
++++ b/crates/skyzfs-proved/src/maps.rs
+@@ -230,7 +230,12 @@ impl Maps {
+             assert forall|v: Seq<u64>| #[trigger] self.changing(v0, v, map as int, self.with(v0, map as int, only_word(block as int / 64, bit)))
+                 implies self.inserting(v0, v, map as int, block as int) by {}
+         }
+-        self.add(region, map, (block / 64) as usize, bit, perm);
++        proof { self.layout(map as int); }
++        let word = (block / 64) as usize;
++        let at = self.bits_base(map) + word;
++        let bits = region.load(at);
++        region.store(at, bits | bit, perm);
++        self.note_word(region, map, word, perm);
+     }
+ 
+     /// The end of `count` blocks from `first` on, inside the volume.

@@ -1390,16 +1390,10 @@ fn the_tests_notice_each_defect_of_the_cut_state() {
             Mutants::FREEZE_SPLIT,
             true,
         ),
-        (
-            "a map's summary noted after the block's bit",
-            Mutants::SUMMARY_AFTER_BIT,
-            true,
-        ),
-        (
-            "a map moved with each word cleared before it is set",
-            Mutants::MOVE_CLEARS_FIRST,
-            true,
-        ),
+        // "A map's summary noted after the block's bit" and "a map moved
+        // with each word cleared before it is set" are inside the proved
+        // code, which carries no flag: `crates/skyzfs-proved/defects` has
+        // each as a patch, and CI requires that a test here fails on it.
         (
             "a map let go and not cleared",
             Mutants::MAP_NOT_CLEARED,
@@ -3198,7 +3192,7 @@ fn the_slices_of_a_sparse_volume_read_the_map_and_hole_set_once_over() {
 fn the_first_block_in_a_range_is_found_over_several_words_of_the_summary() {
     const BLOCKS: u64 = 5 * RUN_LOOK + 100;
     let mut region = MemRegion::new(Maps::words(BLOCKS));
-    let maps = Maps::new(0, BLOCKS, Mutants(0));
+    let maps = Maps::new(0, BLOCKS);
     let in_first = [5, RUN_LOOK + 70, 3 * RUN_LOOK + 1];
     let in_second = [2 * RUN_LOOK + 9, BLOCKS - 1];
     for block in in_first {

@@ -32,6 +32,8 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      proved: ${{ steps.proofs.outputs.proved }}
+      defects: ${{ steps.proofs.outputs.defects }}
     steps:
       - uses: dorny/paths-filter@v4
         if: github.event_name == 'pull_request'
@@ -46,6 +48,25 @@ jobs:
               - "!**/*.md"
               - "!LICENSE"
               - "!contrib/**"
+      # What the proofs of crates/skyzfs-proved rest on (FIP-0001 §4.5):
+      # the crate, the pin (in it, and Cargo.lock for the packages that
+      # vstd brings), the scripts and this workflow. The planted defects
+      # also need the tests of skyzfs-local that must notice them.
+      - uses: dorny/paths-filter@v4
+        if: github.event_name == 'pull_request'
+        id: proofs
+        with:
+          filters: |
+            proved: &proved
+              - "crates/skyzfs-proved/**"
+              - "scripts/ci/*verus*"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - ".github/workflows/ci.yml"
+            defects:
+              - *proved
+              - "crates/skyzfs-local/src/inplace/state.rs"
+              - "crates/skyzfs-local/src/inplace/state/**"
 
   # Every shell script in the tree, contrib/ included, on every PR: not
   # gated by `changes`, so a PR that touches only contrib/ (or only
@@ -92,6 +113,12 @@ jobs:
       - run: python3 tests/lib/encryption_choice_guard.py
       - run: python3 tests/lib/test_encryption_choice_guard.py
       - run: bash tests/lib/test_skz_plain.sh
+      # The list of what the proofs assume names each `assume`, `axiom`
+      # or `external` in crates/skyzfs-proved (FIP-0001 §4.4); and the
+      # judge of the verifier's report. The proofs: the job `verify`.
+      - run: python3 scripts/ci/verus_trusted.py
+      - run: python3 scripts/ci/test_verus_trusted.py
+      - run: python3 scripts/ci/test_verus_report.py
       - run: bash tests/bench/test_copy_limit.sh
       - run: bash tests/bench/test_agent_beside.sh
       - run: bash tests/kernel/test_zfs_stuck.sh
@@ -253,6 +280,42 @@ jobs:
       - run: cargo test -p skyzfsd --features test-hooks
       - run: cargo test -p skyzfs-agent-cli --features test-hooks
 
+
+  # The proofs of crates/skyzfs-proved (FIP-0001 §4.5,
+  # docs/fip-0001-verus.md), with the pinned Verus release. amd64 only:
+  # they do not depend on the processor, given a `usize` of 64 bits. The
+  # budget is 5 minutes for the job and 10 seconds for a function: a slow
+  # proof is usually a fragile one. When it is skipped it reports
+  # "skipped", which passes as a required check.
+  verify:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.proved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      # Here too: a change to the list alone starts no `lint`.
+      - run: python3 scripts/ci/verus_trusted.py
+      - run: bash scripts/ci/verus.sh verify
+
+  # The planted defects of the proved code (FIP-0001 §4.6, §5.1): on each
+  # patch in crates/skyzfs-proved/defects the proof must fail, and so must
+  # the test that it names. They are what shows that both still notice.
+  proved-defects:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.defects == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      # While the names of the image's package mirrors do not resolve,
+      # use a mirror outside ubuntu.com (tests/lib/apt-fallback.sh).
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - name: libclang (the ublk binding, which the tests of skyzfs-local use)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+      - run: bash scripts/ci/verus.sh defects
 
   # The unit level on arm64 (M1.T21): clippy and the tests natively on
   # an arm64 runner, plain and with each feature that holds code the

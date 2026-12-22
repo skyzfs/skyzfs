@@ -1151,7 +1151,7 @@ impl<R: Region> CutState<R> {
         region.store(at::OPEN_ALSO, NO_MAP);
         if let Some(changed) = changed {
             // The open map is map 0: the count's word is 0.
-            let maps = Maps::new(at::HEADER, blocks, mutants);
+            let maps = Maps::new(at::HEADER as u32, blocks);
             for &(first, count) in changed {
                 maps.insert_range(&mut region, 0, first, count);
             }
@@ -1322,7 +1322,7 @@ impl<R: Region> CutState<R> {
         Self {
             region,
             blocks,
-            maps: Maps::new(at::HEADER, blocks, mutants),
+            maps: Maps::new(at::HEADER as u32, blocks),
             records_base: at::HEADER + Maps::words(blocks),
             capacity,
             holes_base: (version >= 3).then(|| holes_base(blocks, capacity)),
@@ -1334,7 +1334,7 @@ impl<R: Region> CutState<R> {
             replaced: 0,
             present_only: false,
             discards: None,
-            dmaps: Maps::new(0, blocks, Mutants::default()),
+            dmaps: Maps::new(0, blocks),
             more: MoreMutants::default(),
         }
     }

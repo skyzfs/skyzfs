@@ -59,6 +59,7 @@ class Plan(unittest.TestCase):
 
     def test_a_pull_request_that_touches_the_uploader(self):
         for path in ('crates/skyzfs-upload/src/lib.rs', 'bins/skyzfsd/src/serve.rs', 'crates/skyzfs-local/x.rs',
+                     'crates/skyzfs-proved/src/maps.rs',
                      'crates/skyzfs-ublk/src/a.rs', 'crates/skyzfs-blk/src/lib.rs', 'bins/skyzfs-nodeb/src/main.rs',
                      'crates/skynbd-engine/src/lib.rs', 'crates/skynbd-refs/src/s3.rs', 'crates/skynbd-store/Cargo.toml',
                      'crates/skynbd-format/src/x.rs', 'crates/skynbd-types/src/lib.rs', 'Cargo.toml', 'Cargo.lock',

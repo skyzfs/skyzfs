@@ -43,6 +43,7 @@ on:
       - crates/skyzfs-upload/**
       - crates/skyzfs-control/**
       - crates/skyzfs-local/**
+      - crates/skyzfs-proved/**
       - crates/skyzfs-blk/**
       - crates/skyzfs-uberblock/**
       - crates/skyzfs-mapped/**

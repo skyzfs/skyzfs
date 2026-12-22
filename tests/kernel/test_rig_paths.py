@@ -263,6 +263,35 @@ class RigPaths(unittest.TestCase):
                     without = [p for p in paths if p != 'crates/skyzfs-keys/**']
                     self.assertFalse(matches(path, without), w)
 
+    def test_the_proved_crate_starts_what_the_store_starts(self):
+        """Code of skyzfs-local moves to skyzfs-proved (FIP-0001): each
+        workflow that a change to the store starts, by subject or by its
+        closure, on a pull request or a push, starts on a change to the
+        proved code too, and so do the replay rig's daemon jobs, which its
+        job `plan` chooses by a pattern of its own. The control: a list
+        without the crate's line does not match a file of the crate."""
+        local, proved = 'crates/skyzfs-local/src/inplace/state/maps.rs', 'crates/skyzfs-proved/src/maps.rs'
+        by_name = set()
+        for f in glob.glob(os.path.join(WORKFLOWS, '*.yml')):
+            w = os.path.basename(f)
+            for event in ('pull_request', 'push'):
+                paths = workflow_paths(w, event)
+                if not matches(local, paths):
+                    continue
+                with self.subTest(workflow=w, event=event):
+                    self.assertTrue(matches(proved, paths), w)
+                    if 'crates/skyzfs-proved/**' in paths:
+                        by_name.add(w)
+                        self.assertFalse(matches(proved, [p for p in paths if p != 'crates/skyzfs-proved/**']), w)
+        self.assertTrue({'skyzfs-daemon-rig.yml', 'skyzfs-replay-rig.yml', 'skyzfs-control-rig.yml',
+                         'skyzfs-cut-daemon.yml'} <= by_name)
+        self.assertTrue(cut_plan.touches_upload([proved]))
+        with open(workflow_file('skyzfs-replay-rig.yml')) as fh:
+            chosen = re.findall(r"^ *daemon='(.*)'$", fh.read(), re.M)
+        self.assertEqual(len(chosen), 1)
+        self.assertRegex(local, chosen[0])
+        self.assertRegex(proved, chosen[0])
+
     def test_the_list_is_read_as_github_reads_it(self):
         """workflow_paths() reads the text; where PyYAML is at hand, it
         agrees with a YAML parser on every workflow's pull_request and
