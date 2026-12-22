@@ -62,7 +62,7 @@ Three pieces were transcribed from the shipped code and proved. Every planted de
 
 | Pilot | What is proved | Lines in total | Time | Slowest function | Defects rejected |
 |---|---|---|---|---|---|
-| Maps: `insert`, `move_into` and their helpers | After every store, a death leaves a map the protocol allows. During `insert`, each word is the old one or the final one | 380, for 78 of product code | 2.4 s | 0.4 s | 5 of 5 |
+| Maps: `insert`, `move_into` and their helpers | After every store, a death leaves a map the protocol allows. During `insert`, each bitmap word is the old one or the final one | 380, for 78 of product code | 2.4 s | 0.4 s | 5 of 5 |
 | Request translation (`translate`) | It accepts exactly what the block contract allows, for all inputs | 58 | 1.3 s | not taken | 4 of 4 |
 | Intent map's durability rule, one word of one page | A bit counted as durable is in every image a power cut may leave, and a sync that succeeds makes durable what it covered | 130 | 1.2 s | under 0.1 s | 8 of 8, among them the first draft of §2.1 |
 
@@ -154,10 +154,12 @@ fn store(&mut self, at: usize, value: u64, perm: Ghost<Perm>)
         final(self).view() == old(self).view().update(at as int, value);
 ```
 
-A caller cannot make a store that would leave a state outside `ok`. The proof is therefore worth as much as `ok` is exact. "Nothing was lost" is not enough, as §2.3 shows. For the maps, `ok` has to say that every word is the old one or the final one:
+A caller cannot make a store that would leave a state outside `ok`. The proof is therefore worth as much as `ok` is exact. "Nothing was lost" is not enough, as §2.3 shows. For the maps, `ok` has to say that every word of the block bitmap is the old one or the final one:
 
 - **`insert`:** the pilot asks for this.
 - **`move_into`:** the pilot asks only that the two maps together name the blocks they named before, and that the target loses none. A source word could then gain the target's blocks between two stores. The shipped code does not do that, and its caller reads the two maps as one while it runs. The trial asks for the exact rule: a target word is the old one or the old one with the source's bits, and a source word is the old one, or zero once the target has its bits.
+
+The words of the summary have a rule of their own: the summary names every bitmap word that is not zero. It may name more. A move notes one bitmap word at a time, so a summary word passes through values that are neither the old one nor the final one, and each of them is allowed.
 
 The permission is erased when the code is compiled.
 
