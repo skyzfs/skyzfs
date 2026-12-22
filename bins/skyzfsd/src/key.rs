@@ -7,7 +7,7 @@
 //!                 (--new-passphrase-file PATH | --new-recovery-key-file PATH)
 //! skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]
 //! skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH
-//! skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]
+//! skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] [SOURCE [--slot N]]
 //! ```
 //!
 //! Each is a process of its own, never a serving daemon's (its memory is
