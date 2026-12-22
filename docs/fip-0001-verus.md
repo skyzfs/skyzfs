@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | FIP | 0001 (SkyZFS Improvement Proposal) |
-| Status | **Trial (stage 1) started 2026-12-22**, on the owner's instruction to drive the plan. Day 11 (the owner picks an upkeep change): 2027-01-02. Day 18 (upkeep done): 2027-01-09. Day 25 (gate 1): 2027-01-16. State and tasks: [`fip-0001-phase1-notes.md`](fip-0001-phase1-notes.md) |
-| Asks for | Approval of the trial in §6, stage 1, and of the rules in §4 and §5 |
+| Status | **Trial (stage 1) started 2026-12-22**, on the owner's instruction to drive the plan. Day 11 (the owner picks an upkeep change if none has come up): 2027-01-02. Day 18 (upkeep done): 2027-01-09. Day 25 (gate 1): 2027-01-16. State and tasks: [`fip-0001-phase1-notes.md`](fip-0001-phase1-notes.md) |
+| Asks for | Nothing more for stage 1: the trial was started (§10.1, D9) |
 | Touches | `skyzfs-local` first. `CONTRIBUTING.md`, one CI job, one new crate |
 | Figures | Taken at `main` 875a30c. Rust counts are lines of code, without comments and blank lines |
 

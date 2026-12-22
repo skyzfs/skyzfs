@@ -590,7 +590,7 @@ Decision gates:
 
 ### 10.1 Decisions
 
-D1 to D3 were recorded on 2026-11-10, D4 on 2026-11-11, D5 and D6 on 2026-11-13, D7 on 2026-11-14, D8 on 2026-12-03 (its build text brought in line with the vetted M4.5 encryption note on 2026-12-16).
+D1 to D3 were recorded on 2026-11-10, D4 on 2026-11-11, D5 and D6 on 2026-11-13, D7 on 2026-11-14, D8 on 2026-12-03 (its build text brought in line with the vetted M4.5 encryption note on 2026-12-16), D9 on 2026-12-22.
 
 | # | Question | Decision |
 |---|---|---|
