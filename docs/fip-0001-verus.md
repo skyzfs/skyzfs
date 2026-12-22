@@ -173,9 +173,9 @@ The permission is erased when the code is compiled.
 // Safety: a bit counted as durable is in every image a power cut may leave.
 forall|i: int| 0 <= i < self.disk@.len() ==> within(self.durable, self.disk@[i])
 
-// Progress of one call, a postcondition of `synced`: a sync that succeeded
-// makes durable what it covered.
-ok ==> self.durable == old(self).durable | covered
+// Progress of one call, a postcondition of `synced`: if the token is that of
+// this map's running sync, a sync that succeeded makes durable what it covered.
+old(self).ends(token) && ok ==> self.durable == old(self).durable | covered
 ```
 
 Without the second side, a map that never counts a bit as durable would pass. The store would then fail the volume, because a write waits for a bit that no sync gives it. The same holds for `covers`, `set` and `clear`: each states exactly what it returns or changes.
@@ -188,14 +188,14 @@ The refusal has to be noticed. A caller that ignores it and then reports the end
 
 - A caller that was refused has no token, and cannot report an end.
 - A token used twice does not compile.
-- `synced` ignores a token of another sync or of another map, so it needs no precondition, and its theorem says which sync it ended. If the ends of two maps' syncs are swapped, neither map counts anything as durable.
+- `synced` ignores a token of another sync or of another map, so it needs no precondition, and its theorem says which sync it ended. If the ends of two maps' syncs are swapped, neither map gains a durable bit. Both keep the bits they had, and both stay as if their sync still ran, since the tokens are used up.
 
 We tried this in the intent map's pilot. It verifies, with a theorem for the swapped ends. A version that accepts an old token is rejected, and so is one that accepts another map's.
 
-**The token has a price.** One that is lost leaves the sync running for good: every later `sync_begin` is refused, no bit becomes durable, and the volume fails. The proof cannot see this, since it is a question of liveness. So:
+**The token has a price.** One that is lost, or given to the wrong map, leaves the sync running for good: every later `sync_begin` is refused, no bit becomes durable, and the volume fails. The proof cannot see this, since it is a question of liveness. So:
 
 - `sync_begin` and the token's type are both `#[must_use]`, with a message. The attribute on the type alone gives no warning, because the token comes inside an `Option`. Neither catches a token that is stored and then lost.
-- That every token reaches `synced` is a row of §4.4, and so is what the store reports with it.
+- That every token reaches the `synced` of the map that gave it is a row of §4.4, and so is what the store reports with it.
 
 **What the model leaves out.** The tests of these stay:
 
@@ -223,7 +223,7 @@ A proof holds only for callers that meet the preconditions, and `skyzfs-local` i
 | `Region` keeps its contract: a 64-bit store is whole, changes no other word, and the stores of one thread are seen in order by the next process. Implemented outside the crate by `StoreRegion` (over `skyzfs-mapped`), `Plane` and `MemRegion` | Release stores to locked tmpfs pages. The other two are plain memory | `a_death_leaves_every_store_made_before_it` in `skyzfs-mapped`, and the daemon rig's kills |
 | A page's write has ended when a sync of the intent map begins | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`. It fails when the pages are written after the sync |
 | The result reported with a token is that of a sync of the intent map's file that covers every page written before the token was given | No page is written between `sync_begin` and the start of the file's sync, in either order, and the store reports what the file's sync returned | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit` fails when pages are written after the file's sync began and before `sync_begin`. `a_write_into_a_clean_region_begins_only_once_its_bit_is_synced` fails when a failed sync is reported as a good one |
-| Every token reaches `synced` while the volume serves | The store is to keep the token beside the sync under way, and every end of a sync goes through one function. A failed write or sync fails the volume for good, so a token lost there changes nothing | `a_write_into_a_clean_region_waits_for_the_map_and_no_other_request_does` for a write's sync, `a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own` for a header's, and most of the cut tests for the sync at a start |
+| Every token reaches the `synced` of the map that gave it, while the volume serves | The store is to keep the token beside the sync under way, and every end of a sync goes through one function. A failed write or sync fails the volume for good, so a token lost there changes nothing | `a_write_into_a_clean_region_waits_for_the_map_and_no_other_request_does` for a write's sync, `a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own` for a header's, and most of the cut tests for the sync at a start |
 | No two maps in one process hold the same sixteen bytes | Every open writes new random bytes before it serves. A store has one intent map, and keeps the token beside it, so a swap would need a mistake as well | **No test.** The chance is about 1 in 2^128 |
 | Two writes of one page of the intent map are never in flight together | The same blocking calls: one returns before the next is made | **No test.** It holds by construction, and a change to asynchronous writes would break it |
 | The file is synced before a start relies on what `read` found in it | `keep_intent` writes and syncs before it serves | **In part:** `a_start_that_cannot_keep_the_map_is_refused` fails without that sync, because it makes the sync fail. No power-cut test notices. The trial adds one |
