@@ -3262,7 +3262,8 @@ fn key_commands_take_their_options() {
         "(--new-passphrase-file PATH | --new-recovery-key-file PATH)",
         "skyzfsd key remove --dir DIR SOURCE [--slot N] --position N [--yes]",
         "skyzfsd key change --dir DIR SOURCE [--slot N] --new-passphrase-file PATH",
-        "skyzfsd key restore-header --dir DIR --from FILE [--generation N] [SOURCE [--slot N]]",
+        "skyzfsd key restore-header --dir DIR --from FILE [--generation N] [--yes] \
+         [SOURCE [--slot N]]",
     ] {
         assert!(USAGE.contains(words), "{words}");
         assert!(HELP.contains(words), "{words}");
@@ -3273,8 +3274,69 @@ fn key_commands_take_their_options() {
         "the slots revert to those it holds",
         "sb.copy only after it",
         "the last slot is never removed",
+        // restore-header's --yes (M4.5h): what it overrides.
+        "Where sb/0 verifies under the key, a restore from the file is refused (exit 2, \
+         nothing written) unless --yes is given",
     ] {
         assert!(help.contains(words), "{words}");
+    }
+    let restore = key("key restore-header --dir /v --from /r --yes");
+    assert_eq!(
+        restore.action,
+        KeyAction::RestoreHeader {
+            from: "/r".into(),
+            generation: None,
+            yes: true
+        }
+    );
+}
+
+/// `accept-refs` (M4.5f step f4) in the help (M4.5h): its usage, the
+/// same lines as the usage's, and a paragraph under it that says what
+/// it does, when to give `--yes`, and its exit statuses.
+#[test]
+fn help_says_what_accept_refs_does() {
+    let usage = USAGE
+        .lines()
+        .skip_while(|line| !line.starts_with("  skyzfsd accept-refs "))
+        .take_while(|line| !line.starts_with("  skyzfsd key "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        usage.starts_with("  skyzfsd accept-refs --dir DIR [--run-dir DIR] [--yes]"),
+        "usage: {usage}"
+    );
+    assert!(
+        usage.contains("[--kdf-lock-dir DIR] [--kdf-lock-wait-s N]"),
+        "usage: {usage}"
+    );
+    let (_, after) = HELP
+        .split_once(&format!("{usage}\n"))
+        .expect("the help gives accept-refs' usage as the usage does");
+    let paragraph = after
+        .split("\n\n")
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for words in [
+        "Accept the bucket's refs of an encrypted volume",
+        "refs.mark",
+        "refs_refused",
+        "unlocked in this process",
+        "exit 19 before anything else",
+        "Without --yes nothing is written",
+        "find who wrote the bucket",
+        "on its channel",
+        "the daemon runs no KDF",
+        "Exit 0 said (and with --yes, written)",
+        "1 the challenge was used or past its 60 s",
+        "2 the command line, a plain volume, or a mark of another volume",
+        "5 a daemon holds the volume and does not answer its channel",
+        "19 the passphrase does not open the volume, or the daemon refused its proof",
+    ] {
+        assert!(paragraph.contains(words), "accept-refs' help: {words}");
     }
 }
 
