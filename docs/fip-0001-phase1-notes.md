@@ -1,0 +1,57 @@
+# FIP-0001 stage 1 ("phase 1"): the trial
+
+Rules and limits are in `fip-0001-verus.md` (§4 to §6); this file holds the
+state. Update it when a task changes state, so that a new session or a new
+sandbox can continue from it.
+
+## Dates
+
+| | |
+|---|---|
+| Start (day 0) | 2026-12-22 |
+| Day 11: the owner picks an upkeep change if none has come up | 2027-01-02 |
+| Day 18: upkeep done (one change to a proved module, one pin upgrade) | 2027-01-09 |
+| Day 25: gate 1, judged by the owner with a reviewer | 2027-01-16 |
+
+## Roles
+
+| Work | Who |
+|---|---|
+| Specification and proof, PR 1 and PR 2 | coding session (`skyzfs-coding`) |
+| List of defects (§4.6): every one the module's tests catch, plus the reviewer's own | reviewer subagent, not the specification's author |
+| Specification review (§4.6.1) | reviewer subagent, then the owner |
+| Upkeep change | not the proof's author and not the reviewer (testing session) |
+| Throughput measurement (§6), defect patches job | testing session (`skyzfs-testing`) |
+| Gate 1 judgement | owner, with a reviewer; the lead assembles the table |
+
+## Tasks
+
+| # | Task | State |
+|---|---|---|
+| 1 | Record the start (FIP status, design D9) and vet the record | in progress |
+| 2 | Defect list for the maps and the intent map | not started |
+| 3 | PR 1: crate `skyzfs-proved`, pin, job `verify`, `TRUSTED.md`, maps moved in and proved; `CONTRIBUTING.md` change of §5.2 | not started |
+| 4 | PR 2: intent map moved in and proved, `sync_begin` refusal and token (§4.2), power-cut test for the start's file sync (§4.4) | not started |
+| 5 | Planted defects as patches, applied by CI (§4.6.3, §5.1) | not started |
+| 6 | Weekly beta-Rust build of the crate (§4.5) | not started |
+| 7 | Throughput measurement, `--hold-cuts`, five jobs (§6) | not started (after PR 2) |
+| 8 | Upkeep change and pin upgrade | not started |
+| 9 | Gate 1 table for the owner | not started |
+| 10 | After a pass: the owner makes `verify` a required check, then the test deletions (§6, the table of seven tests) | not started |
+
+## Gate 1 criteria (measured values go here)
+
+| Criterion (§6) | Limit | Measured |
+|---|---|---|
+| Lines of spec and proof per product line | at most 5 | |
+| Time of `verify` | at most 5 min | |
+| Defects rejected | every one on the list | |
+| Assumptions beyond §4.4 | none unaccepted | |
+| Tests §4.4 promises | all on `main` | |
+| Throughput loss | at most 3% | |
+| Upkeep | by day 18 | |
+
+## Log
+
+- 2026-12-22: started on the owner's instruction ("Incorporate it into the
+  task plan and drive the plan to completion").

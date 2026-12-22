@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | FIP | 0001 (SkyZFS Improvement Proposal) |
-| Status | **Externally reviewed; the start of the trial is not yet decided.** An independent project, not part of the current milestones. Nothing here is built |
+| Status | **Trial (stage 1) started 2026-12-22**, on the owner's instruction to drive the plan. Day 11 (the owner picks an upkeep change): 2027-01-02. Day 18 (upkeep done): 2027-01-09. Day 25 (gate 1): 2027-01-16. State and tasks: [`fip-0001-phase1-notes.md`](fip-0001-phase1-notes.md) |
 | Asks for | Approval of the trial in §6, stage 1, and of the rules in §4 and §5 |
 | Touches | `skyzfs-local` first. `CONTRIBUTING.md`, one CI job, one new crate |
 | Figures | Taken at `main` 875a30c. Rust counts are lines of code, without comments and blank lines |
@@ -417,9 +417,9 @@ That theorem speaks of the content of the image and the copies, so stage 2 first
 | Who approves a specification? | A reviewer and the project owner, with a list of defects that the author did not write (§4.6) |
 | When may tests go? | Not before gate 1 has passed (§5.1) |
 
-**Still open:** whether and when to start the trial.
+**Decided 2026-12-22:** the trial starts that day (`docs/skyzfs-design.md` §10.1, D9).
 
-If this is accepted, the decision is recorded in `docs/skyzfs-design.md` §10.1.
+The decision is recorded in `docs/skyzfs-design.md` §10.1, D9.
 
 ## References
 
