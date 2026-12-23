@@ -1,0 +1,27 @@
+The defect: a bit page whose checksum does not hold, one torn by a power
+cut, is taken up as it reads.
+
+It was the flag INTENT_TORN_TRUSTED of
+the_model_test_notices_each_defect_of_the_map in skyzfs-local (FIP-0001
+§5.1). The page format has no theorem, so only the tests below have to
+fail.
+
+Proof: none
+Package: skyzfs-local
+Test: inplace::intent::tests::a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up
+Test: inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block
+
+diff --git a/crates/skyzfs-proved/src/intent/format.rs b/crates/skyzfs-proved/src/intent/format.rs
+index a139d49b..877ce760 100644
+--- a/crates/skyzfs-proved/src/intent/format.rs
++++ b/crates/skyzfs-proved/src/intent/format.rs
+@@ -159,9 +159,6 @@ impl IntentMap {
+         let mut words = Vec::with_capacity(shape.bit_pages() as usize * WORDS_PER_PAGE);
+         for p in 1..=shape.bit_pages() {
+             let bits = page(p);
+-            if !whole(bits) {
+-                return Err(Distrust::Torn(p));
+-            }
+             if u64::from_le_bytes(bits[..8].try_into().unwrap_or([0; 8])) != p {
+                 return Err(Distrust::Torn(p));
+             }

@@ -1,0 +1,27 @@
+The defect: a map is taken up whatever start token it names, so also
+after a start that did not keep it, whose writes it does not name.
+
+It was the flag INTENT_TOKEN_UNCHECKED of the tests of the intent map in
+skyzfs-local (FIP-0001 §5.1). The rules of trust have no theorem, so only
+the tests below have to fail.
+
+Proof: none
+Package: skyzfs-local
+Test: inplace::intent::tests::a_map_is_trusted_only_under_its_token_and_with_a_base
+Test: inplace::intent::model::a_map_is_not_taken_up_after_a_start_that_did_not_keep_it
+
+diff --git a/crates/skyzfs-proved/src/intent/format.rs b/crates/skyzfs-proved/src/intent/format.rs
+index a139d49b..515e6cf5 100644
+--- a/crates/skyzfs-proved/src/intent/format.rs
++++ b/crates/skyzfs-proved/src/intent/format.rs
+@@ -179,9 +179,7 @@ impl IntentMap {
+     /// up. Whether the start acknowledges a failure does not matter: see
+     /// `inplace/intent.rs` in `skyzfs-local`.
+     pub fn trust(&self, found: Option<[u8; 16]>) -> Result<(), Distrust> {
+-        if found != Some(self.token) {
+-            return Err(Distrust::Token);
+-        }
++        let _ = found;
+         if self.base.is_none() {
+             return Err(Distrust::NoBase);
+         }
