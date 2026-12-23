@@ -535,8 +535,11 @@ under_work() {
         [ "$how" = stalled ] || how=limit
         under_now
         end_s=$((UNDER_NOW - t0))
-        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
+        # The writer still runs and writes want_s before read_s: read_s is
+        # read first, so that a read_s found has its want_s, also where
+        # both come between the two reads.
         read_s=$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)
+        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
         : > "$CDIR/work-stop"
         under_reap "$WRITER" "$UNDER_STOP_S" || log "$NAME: the writer had not stopped $UNDER_STOP_S s after it was told to: killed and let go"
     else
@@ -548,8 +551,8 @@ under_work() {
     if [ -z "$end_s" ]; then
         under_now
         end_s=$((UNDER_NOW - t0))
-        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
         read_s=$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)
+        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
     fi
     printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\nwant\t%s\nwant_s\t%s\nread_s\t%s\n' \
         "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$end_s" "$store" \

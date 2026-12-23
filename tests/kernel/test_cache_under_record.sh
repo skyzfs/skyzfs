@@ -266,7 +266,9 @@ is "at rest: the second read as the first, and the status between" \
 # before the bytes); MARK=want-s or read-s: the writer is held inside its
 # write of work-MARK.txt (the name there and empty where it writes in
 # place, before the rename where it writes aside) until it is told to
-# stop ($T/wk/marking says it was). The course's clock starts at 1000 s.
+# stop ($T/wk/marking says it was); BETWEEN=1: the first of the two marks
+# (want-s, read-s) that the course reads returns, with what it read, once
+# the writer has written both. The course's clock starts at 1000 s.
 # Prints the calls of the store and the course's verdicts and rig
 # errors, then work.tsv's store and ended. $T/wk/reads has the store's
 # steps and each status read with the files written by then, in order.
@@ -369,7 +371,7 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
         clock_put clock 1000000
         # CAT_WAIT: the course's read of the writer's count of status
         # reads returns, with what it read, once the writer has made one
-        # more read or has ended.
+        # more read or has ended. BETWEEN: so the first read of a mark.
         cat() {
             local rc=0 out
             out=$(command cat "$@") || rc=$?
@@ -377,6 +379,10 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
                 while kill -0 "$WRITER" 2>/dev/null && [ "$(grep -c '^status' "$T/wk/reads")" -le "$out" ]; do
                     course_sleeps 0.05
                 done
+            fi
+            if [ -n "${BETWEEN:-}" ] && [ ! -e "$T/wk/between" ] && [[ "$*" == "$CDIR"/work-@(want|read)-s.txt ]]; then
+                : > "$T/wk/between"
+                while kill -0 "$WRITER" 2>/dev/null && [ ! -e "$CDIR/work-read-s.txt" ]; do course_sleeps 0.05; done
             fi
             [ "$rc" != 0 ] || printf '%s\n' "$out"
             return "$rc"
@@ -523,6 +529,24 @@ sed -E 's/under_put (work-(want|read)-s\.txt) "(\$\(\(UNDER_NOW - t0\)\))"$/echo
 is "planted: the marks written in place with > are caught" \
     "$(grep -cE 'echo \$\(\(UNDER_NOW - t0\)\) > "\$CDIR/work-(want|read)-s\.txt"$' "$T/tornmark.sh") $([ "$(half_mark want-s "$T/tornmark.sh")" = "$WANT_HALF" ] && echo missed || echo caught) $([ "$(half_mark read-s "$T/tornmark.sh")" = "$READ_HALF" ] && echo missed || echo caught)" \
     "2 caught caught"
+# Both marks land while the stall reads them (BETWEEN; the writer reaches
+# its bytes and makes its first read just after UNDER_DOWN_S): the writer
+# writes want_s before read_s, so the course reads read_s first, and a
+# read's second is never there without its bytes' second ("reached its
+# 8388608 bytes - s after", with want_s read first).
+between_marks() { # [WSCRIPT]
+    BETWEEN=1 WSCRIPT=$1 work_with 1.02 2 60 0 never > /dev/null
+    printf '%s|%s|%s|%s' "$([ -e "$T/wk/u/work-read-s.txt" ] && echo both)" \
+        "$(sed 's/^rig_error //' "$T/wk/calls" | grep -v '^down')" "$(work_key want_s)" "$(work_key read_s)"
+}
+WANT_BETWEEN="both|the writer reached its 8388608 bytes 2 s after the store went down, and no status read from there on showed the count in 2 s: the store not brought back, the writer stalled, not premise_past|2|-"
+is "both marks written while the stall reads them: the bytes' second is there wherever the read's is" \
+    "$(between_marks)" "$WANT_BETWEEN"
+# The planted fault: want_s read first (as f9c8d394).
+awk '/^        read_s=\$\(cat / && !done { held = $0; next } { print } held != "" { print held; held = ""; done = 1 }' "$SCRIPT" > "$T/wantfirst.sh"
+is "planted: the bytes' second read before the read's is caught" \
+    "$(grep -A1 '^        want_s=\$(cat ' "$T/wantfirst.sh" | grep -c '^        read_s=\$(cat ') $(between_marks "$T/wantfirst.sh" | grep -c 'bytes - s after')" \
+    "1 1"
 # Its bytes reached at once, its reads showing the count and never past:
 # stalled at UNDER_DOWN_S with the store down all the while.
 notpast() { # [WSCRIPT]
