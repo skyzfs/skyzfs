@@ -16,6 +16,12 @@
 #                      names fails and that the test it names fails, and
 #                      take it back
 #
+# A patch is a control only if the same edit in the right order, or with
+# the right value, is still proved. Otherwise the proof fails because the
+# edit took a step away from it, and says nothing of the defect. Whoever
+# writes a patch tries that, and says in its head what was proved. The
+# least edit is best: one line moved.
+#
 # VERUS_HOME: where the release is kept (default: target/verus in the
 # tree). Exit 1: the proofs or a defect are not as they must be; exit 2:
 # the release could not be had, or is not the pinned one.

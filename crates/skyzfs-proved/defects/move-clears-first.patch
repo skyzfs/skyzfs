@@ -4,25 +4,25 @@ set in the other, so that a death between the two loses its blocks
 
 It was the flag MOVE_CLEARS_FIRST of the_tests_notice_each_defect_of_the_cut_state
 in skyzfs-local (FIP-0001 §5.1). The test below runs random programs of
-the same kind with a death at every store, and no flag. scripts/ci/verus.sh
-applies this patch and requires that the proof and the test fail.
+the same kind with a death at every store, and no flag. The patch moves
+one line; in the right order the code is what it was, and is proved.
 
 Proof: skyzfs_proved::maps::Maps::move_words
 Package: skyzfs-local
 Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
 
 diff --git a/crates/skyzfs-proved/src/maps.rs b/crates/skyzfs-proved/src/maps.rs
-index e75ec92a..f5886074 100644
+index 66516e2a..171cc3fb 100644
 --- a/crates/skyzfs-proved/src/maps.rs
 +++ b/crates/skyzfs-proved/src/maps.rs
-@@ -548,9 +548,9 @@ impl Maps {
+@@ -579,9 +579,9 @@ impl Maps {
                  continue;
              }
              proof { self.word_added(v0, a, f, t, before, after, given(words@), word as int, bits); }
-+            region.store(base + word, 0, perm);
-             self.add(region, to, word, bits, perm);
++            region.store(base + word, 0);
+             self.add(region, to, word, bits);
              proof { self.word_taken(v0, a, region.view(), f, t, before, after, given(words@), word as int, bits); }
--            region.store(base + word, 0, perm);
+-            region.store(base + word, 0);
          }
          let ghost a = region.view();
          proof {

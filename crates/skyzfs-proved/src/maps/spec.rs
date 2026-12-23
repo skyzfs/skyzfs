@@ -13,9 +13,9 @@
 //! two of its stores. Each function that stores has two statements:
 //!
 //! - what a death may find **between two stores** (`inserting`,
-//!   `clearing`, `moving`, ...). The function is proved for every
-//!   permission that allows those states, so it makes no store that
-//!   leaves another one;
+//!   `clearing`, `moving`, ...). The function is proved for every rule of
+//!   the region that allows those states (`region.rs`), so it makes no
+//!   store that leaves another one;
 //! - what it leaves **at the end** (`inserted`, `cleared`, `moved`, ...),
 //!   the whole region: the words of the map, each bit of its summary,
 //!   and that every other word is as it was. An argument out of range
@@ -231,9 +231,12 @@ impl Maps {
         self.changing(v0, v, m, self.with(v0, m, self.block_mask(v0, m, block)))
     }
 
-    /// `insert`, at the end: the block is in the map, and every later
-    /// pass over the map finds it. Design §5.2, "A map of changed
-    /// blocks".
+    /// `insert`, at the end: the block is in the map. Where it was not,
+    /// the summary names its word, so every later pass over the map
+    /// finds it. Where it was, nothing changes, the summary included:
+    /// that a pass finds it then rests on the rule of the summary, which
+    /// `insert` neither checks nor repairs (`TRUSTED.md`). Design §5.2,
+    /// "A map of changed blocks".
     pub open(crate) spec fn inserted(&self, v0: Seq<u64>, v: Seq<u64>, m: int, block: int) -> bool {
         if m < MAPS && block < self.blocks {
             self.changed(v0, v, m, self.with(v0, m, self.block_mask(v0, m, block)))

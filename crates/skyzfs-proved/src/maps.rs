@@ -22,18 +22,22 @@
 //! at least). Everything else is checked, and a map, a block or a word
 //! out of range changes nothing. [`Maps::new`] and [`Maps::words`] ask
 //! for a `usize` of 64 bits, which the crate asserts when it is
-//! compiled. The permission each storing function takes is erased when
-//! the code is compiled; a caller that is not verified gives
-//! [`any_state`](crate::region::any_state).
+//! compiled.
 //!
-//! Two obligations are not preconditions, and no proof covers them
-//! (`TRUSTED.md`): a map that is cleared is one that nothing names, and
+//! Each function that stores also requires that the region's rule
+//! ([`crate::region`]) allows every state that `spec` gives it between
+//! two stores. That asks nothing of a caller that is not verified: it has
+//! no rule of its own, and the function is proved for them all.
+//!
+//! Three obligations are not preconditions, and no proof covers them
+//! (`TRUSTED.md`): a map that is cleared is one that nothing names;
 //! the words given to [`Maps::move_words`] and [`Maps::clear_words`]
-//! include every word of the map that is not zero.
+//! include every word of the map that is not zero; and the summary of the
+//! map given to [`Maps::insert`] names every such word already.
 
 use vstd::prelude::*;
 
-use crate::region::{Perm, Region, Words};
+use crate::region::{Region, Words};
 
 mod proof;
 pub mod spec;
@@ -165,30 +169,34 @@ impl Maps {
     }
 
     /// Note word `word` of map `map` in its summary.
-    fn note_word<R: Region>(&self, region: &mut R, map: usize, word: usize, perm: Ghost<Perm>)
+    fn note_word<R: Region>(&self, region: &mut R, map: usize, word: usize)
         requires
             self.fits(old(region).view().len()), map < MAPS, word < self.bits,
-            forall|v: Seq<u64>| #[trigger] self.noting(old(region).view(), v, map as int, word as int) ==> (perm@.ok)(v),
-        ensures self.noting(old(region).view(), final(region).view(), map as int, word as int),
+            forall|v: Seq<u64>| #[trigger] self.noting(old(region).view(), v, map as int, word as int) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.noting(old(region).view(), final(region).view(), map as int, word as int),
     {
         proof { use_type_invariant(self); self.set_name(region.view(), map as int, word as int); }
         let at = self.summary_base(map) + word / 64;
         let summary = region.load(at);
-        let bit = 1u64 << (word % 64);
-        if summary & bit == 0 {
-            region.store(at, summary | bit, perm);
+        let one = 1u64 << (word % 64);
+        if summary & one == 0 {
+            region.store(at, summary | one);
         }
     }
 
     /// Add the blocks of `mask` to word `word` of map `map`: its
     /// summary first, so that a pass never misses a word.
-    fn add<R: Region>(&self, region: &mut R, map: usize, word: usize, mask: u64, perm: Ghost<Perm>)
+    fn add<R: Region>(&self, region: &mut R, map: usize, word: usize, mask: u64)
         requires
             self.fits(old(region).view().len()), map < MAPS, word < self.bits, mask != 0,
             forall|v: Seq<u64>| #[trigger] self.changing(old(region).view(), v, map as int,
-                self.with(old(region).view(), map as int, only_word(word as int, mask))) ==> (perm@.ok)(v),
-        ensures self.changed(old(region).view(), final(region).view(), map as int,
-            self.with(old(region).view(), map as int, only_word(word as int, mask))),
+                self.with(old(region).view(), map as int, only_word(word as int, mask))) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.changed(old(region).view(), final(region).view(), map as int,
+                self.with(old(region).view(), map as int, only_word(word as int, mask))),
     {
         let ghost (v0, m) = (region.view(), map as int);
         let ghost to = self.with(v0, m, only_word(word as int, mask));
@@ -198,7 +206,7 @@ impl Maps {
             or_zero();
             assert forall|v: Seq<u64>| #[trigger] self.noting(v0, v, m, word as int) implies self.changing(v0, v, m, to) by {}
         }
-        self.note_word(region, map, word, perm);
+        self.note_word(region, map, word);
         let at = self.bits_base(map) + word;
         let bits = region.load(at);
         proof {
@@ -207,17 +215,19 @@ impl Maps {
             assert(self.changing(v0, region.view().update(at as int, bits | mask), m, to));
         }
         if bits | mask != bits {
-            region.store(at, bits | mask, perm);
+            region.store(at, bits | mask);
         }
     }
 
     /// Put block `block` in map `map`: its summary first, so that a pass
     /// never misses a word.
-    pub fn insert<R: Region>(&self, region: &mut R, map: usize, block: u64, perm: Ghost<Perm>)
+    pub fn insert<R: Region>(&self, region: &mut R, map: usize, block: u64)
         requires
             self.fits(old(region).view().len()),
-            forall|v: Seq<u64>| #[trigger] self.inserting(old(region).view(), v, map as int, block as int) ==> (perm@.ok)(v),
-        ensures self.inserted(old(region).view(), final(region).view(), map as int, block as int),
+            forall|v: Seq<u64>| #[trigger] self.inserting(old(region).view(), v, map as int, block as int) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.inserted(old(region).view(), final(region).view(), map as int, block as int),
     {
         proof { use_type_invariant(self); or_zero(); }
         if map >= MAPS || block >= self.blocks || self.contains(region, map, block) {
@@ -230,7 +240,7 @@ impl Maps {
             assert forall|v: Seq<u64>| #[trigger] self.changing(v0, v, map as int, self.with(v0, map as int, only_word(block as int / 64, bit)))
                 implies self.inserting(v0, v, map as int, block as int) by {}
         }
-        self.add(region, map, (block / 64) as usize, bit, perm);
+        self.add(region, map, (block / 64) as usize, bit);
     }
 
     /// The end of `count` blocks from `first` on, inside the volume.
@@ -244,13 +254,15 @@ impl Maps {
     /// Put blocks `first..first + count` in map `map`, a word at a time:
     /// each word's summary bit before the word, as [`Maps::insert`]
     /// does.
-    pub fn insert_range<R: Region>(&self, region: &mut R, map: usize, first: u64, count: u64, perm: Ghost<Perm>)
+    pub fn insert_range<R: Region>(&self, region: &mut R, map: usize, first: u64, count: u64)
         requires
             self.fits(old(region).view().len()),
             forall|v: Seq<u64>| #[trigger] self.inserting_range(old(region).view(), v, map as int, first as int,
-                self.up_to(first + count)) ==> (perm@.ok)(v),
-        ensures self.inserted_range(old(region).view(), final(region).view(), map as int, first as int,
-            self.up_to(first + count)),
+                self.up_to(first + count)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.inserted_range(old(region).view(), final(region).view(), map as int, first as int,
+                self.up_to(first + count)),
     {
         if map >= MAPS {
             return;
@@ -262,7 +274,8 @@ impl Maps {
         while block < end
             invariant
                 self.wf(), map < MAPS, m == map, f == first, self.fits(region.view().len()), end == self.up_to(first + count),
-                forall|v: Seq<u64>| #[trigger] self.inserting_range(v0, v, m, f, end as int) ==> (perm@.ok)(v),
+                region.rule() == old(region).rule(),
+                forall|v: Seq<u64>| #[trigger] self.inserting_range(v0, v, m, f, end as int) ==> (region.rule())(v),
                 first <= block, block <= end || block == first, block == first || block % 64 == 0 || block == end,
                 self.changed(v0, region.view(), m, self.with(v0, m, |i: int| range_mask(i, f, block as int))),
             decreases end - block,
@@ -270,7 +283,7 @@ impl Maps {
             let (word, mask, next) = range_step(block, end);
             let ghost v = region.view();
             proof { self.range_added(v0, v, m, f, block as int, next as int, end as int, word as int, mask); }
-            self.add(region, map, word as usize, mask, perm);
+            self.add(region, map, word as usize, mask);
             block = next;
         }
         proof { self.range_blocks(v0, region.view(), m, f, block as int, end as int); }
@@ -278,13 +291,15 @@ impl Maps {
 
     /// Take blocks `first..first + count` out of map `map`, a word at a
     /// time; the summary stays, a superset.
-    pub fn remove_range<R: Region>(&self, region: &mut R, map: usize, first: u64, count: u64, perm: Ghost<Perm>)
+    pub fn remove_range<R: Region>(&self, region: &mut R, map: usize, first: u64, count: u64)
         requires
             self.fits(old(region).view().len()),
             forall|v: Seq<u64>| #[trigger] self.removing_range(old(region).view(), v, map as int, first as int,
-                self.up_to(first + count)) ==> (perm@.ok)(v),
-        ensures self.removed_range(old(region).view(), final(region).view(), map as int, first as int,
-            self.up_to(first + count)),
+                self.up_to(first + count)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.removed_range(old(region).view(), final(region).view(), map as int, first as int,
+                self.up_to(first + count)),
     {
         if map >= MAPS {
             return;
@@ -296,7 +311,8 @@ impl Maps {
         while block < end
             invariant
                 self.wf(), map < MAPS, m == map, f == first, self.fits(region.view().len()), end == self.up_to(first + count),
-                forall|v: Seq<u64>| #[trigger] self.removing_range(v0, v, m, f, end as int) ==> (perm@.ok)(v),
+                region.rule() == old(region).rule(),
+                forall|v: Seq<u64>| #[trigger] self.removing_range(v0, v, m, f, end as int) ==> (region.rule())(v),
                 first <= block, block <= end || block == first, block == first || block % 64 == 0 || block == end,
                 self.changed(v0, region.view(), m, self.without(v0, m, f, block as int)),
             decreases end - block,
@@ -307,7 +323,7 @@ impl Maps {
             let bits = region.load(at);
             proof { self.range_removed(v0, region.view(), m, f, block as int, next as int, end as int, word as int, mask); }
             if bits & mask != 0 {
-                region.store(at, bits & !mask, perm);
+                region.store(at, bits & !mask);
             }
             block = next;
         }
@@ -316,12 +332,14 @@ impl Maps {
 
     /// Store `value` as word `word` of map `map`, its summary's bit
     /// first where the word is set.
-    pub fn put_word<R: Region>(&self, region: &mut R, map: usize, word: usize, value: u64, perm: Ghost<Perm>)
+    pub fn put_word<R: Region>(&self, region: &mut R, map: usize, word: usize, value: u64)
         requires
             self.fits(old(region).view().len()),
             forall|v: Seq<u64>| #[trigger] self.changing(old(region).view(), v, map as int,
-                self.putting(old(region).view(), map as int, word as int, value)) ==> (perm@.ok)(v),
-        ensures self.put(old(region).view(), final(region).view(), map as int, word as int, value),
+                self.putting(old(region).view(), map as int, word as int, value)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.put(old(region).view(), final(region).view(), map as int, word as int, value),
     {
         if map >= MAPS || word >= self.bits {
             return;
@@ -334,14 +352,14 @@ impl Maps {
             assert forall|v: Seq<u64>| #[trigger] self.noting(v0, v, m, word as int) && value != 0 implies self.changing(v0, v, m, to) by {}
         }
         if value != 0 {
-            self.note_word(region, map, word, perm);
+            self.note_word(region, map, word);
         }
         let at = self.bits_base(map) + word;
         proof {
             self.set_word(region.view(), m, word as int, value);
             assert(self.changing(v0, region.view().update(at as int, value), m, to));
         }
-        region.store(at, value, perm);
+        region.store(at, value);
     }
 
     /// The words of map `map` that its summary says may be set, in
@@ -390,12 +408,14 @@ impl Maps {
     }
 
     /// Clear map `map`: every word its summary names, then the summary.
-    pub fn clear<R: Region>(&self, region: &mut R, map: usize, perm: Ghost<Perm>)
+    pub fn clear<R: Region>(&self, region: &mut R, map: usize)
         requires
             self.fits(old(region).view().len()),
             forall|v: Seq<u64>| #[trigger] self.clearing(old(region).view(), v, map as int, self.named_by(old(region).view(), map as int))
-                ==> (perm@.ok)(v),
-        ensures self.cleared(old(region).view(), final(region).view(), map as int, self.named_by(old(region).view(), map as int)),
+                ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.cleared(old(region).view(), final(region).view(), map as int, self.named_by(old(region).view(), map as int)),
     {
         if map >= MAPS {
             return;
@@ -408,16 +428,18 @@ impl Maps {
             assert forall|v: Seq<u64>| #[trigger] self.clearing(v0, v, map as int, given(words@))
                 implies self.clearing(v0, v, map as int, self.named_by(v0, map as int)) by {}
         }
-        self.clear_words(region, map, &words, perm);
+        self.clear_words(region, map, &words);
     }
 
     /// Clear the words `words` of map `map`, then its summary:
     /// [`Maps::clear`] walking the words given.
-    pub fn clear_words<R: Region>(&self, region: &mut R, map: usize, words: &[usize], perm: Ghost<Perm>)
+    pub fn clear_words<R: Region>(&self, region: &mut R, map: usize, words: &[usize])
         requires
             self.fits(old(region).view().len()),
-            forall|v: Seq<u64>| #[trigger] self.clearing(old(region).view(), v, map as int, given(words@)) ==> (perm@.ok)(v),
-        ensures self.cleared(old(region).view(), final(region).view(), map as int, given(words@)),
+            forall|v: Seq<u64>| #[trigger] self.clearing(old(region).view(), v, map as int, given(words@)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.cleared(old(region).view(), final(region).view(), map as int, given(words@)),
     {
         if map >= MAPS {
             return;
@@ -430,7 +452,8 @@ impl Maps {
             invariant
                 self.wf(), m == map, map < MAPS, self.fits(region.view().len()), base == self.at(m, self.summary as int),
                 base + self.bits + 64 <= usize::MAX, base + self.bits <= region.view().len(),
-                forall|v: Seq<u64>| #[trigger] self.clearing(v0, v, m, given(words@)) ==> (perm@.ok)(v),
+                region.rule() == old(region).rule(),
+                forall|v: Seq<u64>| #[trigger] self.clearing(v0, v, m, given(words@)) ==> (region.rule())(v),
                 j <= words.len(), self.partly_cleared(v0, region.view(), m, given(words@.take(j as int))),
             decreases words.len() - j,
         {
@@ -441,7 +464,7 @@ impl Maps {
                     self.set_word(region.view(), m, word as int, 0);
                     assert(self.clearing(v0, region.view().update(base + word, 0), m, given(words@)));
                 }
-                region.store(base + word, 0, perm);
+                region.store(base + word, 0);
             }
             j += 1;
         }
@@ -450,14 +473,16 @@ impl Maps {
             let a = region.view();
             assert forall|n: Seq<u64>| #[trigger] self.unnaming(a, n, m, 0) implies self.clearing(v0, n, m, given(words@)) by {}
         }
-        self.clear_summary(region, map, perm);
+        self.clear_summary(region, map);
     }
 
-    fn clear_summary<R: Region>(&self, region: &mut R, map: usize, perm: Ghost<Perm>)
+    fn clear_summary<R: Region>(&self, region: &mut R, map: usize)
         requires
             self.fits(old(region).view().len()), map < MAPS,
-            forall|v: Seq<u64>| #[trigger] self.unnaming(old(region).view(), v, map as int, 0) ==> (perm@.ok)(v),
-        ensures self.unnaming(old(region).view(), final(region).view(), map as int, self.summary as int),
+            forall|v: Seq<u64>| #[trigger] self.unnaming(old(region).view(), v, map as int, 0) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.unnaming(old(region).view(), final(region).view(), map as int, self.summary as int),
     {
         let ghost (v0, m) = (region.view(), map as int);
         proof { use_type_invariant(self); self.layout(m); }
@@ -467,7 +492,8 @@ impl Maps {
             invariant
                 self.wf(), m == map, map < MAPS, self.fits(region.view().len()), base == self.at(m, 0),
                 base + self.stride() + 64 <= usize::MAX, base + self.stride() <= region.view().len(),
-                forall|v: Seq<u64>| #[trigger] self.unnaming(v0, v, m, 0) ==> (perm@.ok)(v),
+                region.rule() == old(region).rule(),
+                forall|v: Seq<u64>| #[trigger] self.unnaming(v0, v, m, 0) ==> (region.rule())(v),
                 i <= self.summary, self.unnaming(v0, region.view(), m, i as int),
             decreases self.summary - i,
         {
@@ -476,7 +502,7 @@ impl Maps {
                 assert(self.unnaming(v0, region.view().update(base + i, 0), m, 0));
             }
             if region.load(base + i) != 0 {
-                region.store(base + i, 0, perm);
+                region.store(base + i, 0);
             }
             i += 1;
         }
@@ -486,13 +512,15 @@ impl Maps {
     /// `to` before it is cleared in `from`, so that a death leaves the
     /// union whole. `from` is empty after. A move of a map into itself
     /// does nothing.
-    pub fn move_into<R: Region>(&self, region: &mut R, from: usize, to: usize, perm: Ghost<Perm>)
+    pub fn move_into<R: Region>(&self, region: &mut R, from: usize, to: usize)
         requires
             self.fits(old(region).view().len()),
             forall|v: Seq<u64>| #[trigger] self.moving(old(region).view(), v, from as int, to as int,
-                self.named_by(old(region).view(), from as int)) ==> (perm@.ok)(v),
-        ensures self.moved(old(region).view(), final(region).view(), from as int, to as int,
-            self.named_by(old(region).view(), from as int)),
+                self.named_by(old(region).view(), from as int)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.moved(old(region).view(), final(region).view(), from as int, to as int,
+                self.named_by(old(region).view(), from as int)),
     {
         if from >= MAPS || to >= MAPS || from == to {
             return;
@@ -505,17 +533,19 @@ impl Maps {
             assert forall|v: Seq<u64>| #[trigger] self.moving(v0, v, from as int, to as int, given(words@))
                 implies self.moving(v0, v, from as int, to as int, self.named_by(v0, from as int)) by {}
         }
-        self.move_words(region, from, to, &words, perm);
+        self.move_words(region, from, to, &words);
     }
 
     /// Move the words `words` of map `from` into map `to`, then clear
     /// `from`'s summary: [`Maps::move_into`] walking the words given
     /// rather than `from`'s own summary.
-    pub fn move_words<R: Region>(&self, region: &mut R, from: usize, to: usize, words: &[usize], perm: Ghost<Perm>)
+    pub fn move_words<R: Region>(&self, region: &mut R, from: usize, to: usize, words: &[usize])
         requires
             self.fits(old(region).view().len()),
-            forall|v: Seq<u64>| #[trigger] self.moving(old(region).view(), v, from as int, to as int, given(words@)) ==> (perm@.ok)(v),
-        ensures self.moved(old(region).view(), final(region).view(), from as int, to as int, given(words@)),
+            forall|v: Seq<u64>| #[trigger] self.moving(old(region).view(), v, from as int, to as int, given(words@)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule(),
+            self.moved(old(region).view(), final(region).view(), from as int, to as int, given(words@)),
     {
         if from >= MAPS || to >= MAPS || from == to {
             return;
@@ -529,7 +559,8 @@ impl Maps {
                 self.wf(), f == from, t == to, from < MAPS, to < MAPS, from != to,
                 self.fits(region.view().len()), base == self.at(f, self.summary as int),
                 base + self.bits + 64 <= usize::MAX, base + self.bits <= region.view().len(),
-                forall|v: Seq<u64>| #[trigger] self.moving(v0, v, f, t, given(words@)) ==> (perm@.ok)(v),
+                region.rule() == old(region).rule(),
+                forall|v: Seq<u64>| #[trigger] self.moving(v0, v, f, t, given(words@)) ==> (region.rule())(v),
                 j <= words.len(), self.partly_moved(v0, region.view(), f, t, given(words@.take(j as int))),
             decreases words.len() - j,
         {
@@ -548,9 +579,9 @@ impl Maps {
                 continue;
             }
             proof { self.word_added(v0, a, f, t, before, after, given(words@), word as int, bits); }
-            self.add(region, to, word, bits, perm);
+            self.add(region, to, word, bits);
             proof { self.word_taken(v0, a, region.view(), f, t, before, after, given(words@), word as int, bits); }
-            region.store(base + word, 0, perm);
+            region.store(base + word, 0);
         }
         let ghost a = region.view();
         proof {
@@ -559,7 +590,7 @@ impl Maps {
                 self.other(a, n, f, t);
             }
         }
-        self.clear_summary(region, from, perm);
+        self.clear_summary(region, from);
         proof { self.other(a, region.view(), f, t); }
     }
 
@@ -600,21 +631,57 @@ impl Maps {
         },
     {
         proof { use_type_invariant(self); }
-        let mut bits = self.union(region, maps, self.summary + word as usize);
-        proof { bits_kept(bits, (from % 64) as int); no_bits(); }
-        if word == from / 64 {
-            bits &= u64::MAX << (from % 64);
-        }
+        let bits = from_on(self.union(region, maps, self.summary + word as usize), word, from);
         if bits == 0 {
-            proof { self.none_in_word(region.view(), maps@, from as int, word as int, bits, 64); }
+            proof { no_bits(); self.none_in_word(region.view(), maps@, from as int, word as int, bits, 64); }
             return None;
         }
         let (at, _) = take_lowest(bits);
-        proof {
-            assert(bit(bits, at as int));
-            self.none_in_word(region.view(), maps@, from as int, word as int, bits, at as int);
-        }
+        proof { self.none_in_word(region.view(), maps@, from as int, word as int, bits, at as int); }
         Some(64 * word + at as u64)
+    }
+
+    /// The same for the words that `summary` has of word `i` of the
+    /// summaries: those named, from the word of `from` to that of the
+    /// block before `end`.
+    fn first_in_words<R: Words>(&self, region: &R, maps: &[usize], i: u64, summary: u64, from: u64, end: u64) -> (first: Option<u64>)
+        requires
+            self.fits(region.view().len()), from < end <= self.blocks, i <= (end - 1) / 64 / 64,
+            forall|k: int| 0 <= k < 64 ==> #[trigger] bit(summary, k)
+                == (from / 64 <= 64 * i + k <= (end - 1) / 64 && self.any(region.view(), maps@, i as int, k)),
+        ensures match first {
+            Some(b) => 4096 * i <= b && from <= b && self.found(region.view(), maps@, b as int)
+                && self.none_from(region.view(), maps@, 4096 * i, from as int, end as int, b as int),
+            None => self.none_from(region.view(), maps@, 4096 * i, from as int, end as int, 4096 * i + 4096),
+        },
+    {
+        let ghost v = region.view();
+        let mut summary = summary;
+        let ghost mut next: int = 0;
+        proof { use_type_invariant(self); }
+        while summary != 0
+            invariant
+                self.wf(), v == region.view(), self.fits(v.len()), from < end <= self.blocks, i <= (end - 1) / 64 / 64, 0 <= next <= 64,
+                forall|k: int| 0 <= k < 64 ==> #[trigger] bit(summary, k)
+                    == (next <= k && from / 64 <= 64 * i + k <= (end - 1) / 64 && self.any(v, maps@, i as int, k)),
+                self.none_from(v, maps@, 4096 * i, from as int, end as int, 64 * (64 * i + next)),
+            decreases summary,
+        {
+            let (lowest, others) = take_lowest(summary);
+            let word = 64 * i + lowest as u64;
+            proof { self.none_before(v, maps@, from as int, end as int, i as int, next, summary, word as int); }
+            if let Some(block) = self.first_in_word(region, maps, word, from) {
+                assert(self.any(v, maps@, i as int, lowest as int));
+                return Some(block);
+            }
+            summary = others;
+            proof { next = lowest + 1; }
+        }
+        proof {
+            no_bits();
+            self.none_before(v, maps@, from as int, end as int, i as int, next, summary, 64 * i + 64);
+        }
+        None
     }
 
     /// The first block in any of `maps` in `from..until`, or `None`
@@ -639,51 +706,36 @@ impl Maps {
             invariant
                 self.wf(), v == region.view(), self.fits(v.len()), from < end == self.up_to(until as int),
                 first_word == from / 64, last_word == (end - 1) / 64, first_word / 64 <= i <= last_word / 64 + 1,
-                forall|c: int| from <= c < end && c < 4096 * i ==> !#[trigger] self.found(v, maps@, c),
+                self.none_from(v, maps@, 0, from as int, end as int, 4096 * i),
             decreases last_word / 64 + 1 - i,
         {
-            let mut summary = self.union(region, maps, i as usize);
-            proof {
-                bits_kept(summary, (first_word % 64) as int);
-                bits_kept(summary, (last_word % 64) as int);
-                bits_kept(summary & (u64::MAX << (first_word % 64)), (last_word % 64) as int);
-            }
-            if i == first_word / 64 {
-                summary &= u64::MAX << (first_word % 64);
-            }
-            if i == last_word / 64 {
-                summary &= u64::MAX >> (63 - last_word % 64);
-            }
-            let ghost mut next: int = 0;
-            while summary != 0
-                invariant
-                    self.wf(), v == region.view(), self.fits(v.len()), from < end == self.up_to(until as int),
-                    first_word == from / 64, last_word == (end - 1) / 64, i <= last_word / 64, 0 <= next <= 64,
-                    forall|k: int| 0 <= k < 64 ==> #[trigger] bit(summary, k)
-                        == (next <= k && first_word <= 64 * i + k <= last_word && self.any(v, maps@, i as int, k)),
-                    forall|c: int| from <= c < end && c < 64 * (64 * i + next) ==> !#[trigger] self.found(v, maps@, c),
-                decreases summary,
-            {
-                let (lowest, others) = take_lowest(summary);
-                let word = 64 * i + lowest as u64;
-                proof {
-                    assert(bit(summary, lowest as int));
-                    self.none_before(v, maps@, from as int, end as int, i as int, next, summary, word as int);
-                }
-                if let Some(block) = self.first_in_word(region, maps, word, from) {
-                    return if block < end { Some(block) } else { None };
-                }
-                summary = others;
-                proof { next = lowest + 1; }
-            }
-            proof {
-                no_bits();
-                self.none_before(v, maps@, from as int, end as int, i as int, next, summary, 64 * i + 64);
+            let summary = up_to(from_on(self.union(region, maps, i as usize), i, first_word), i, last_word);
+            if let Some(block) = self.first_in_words(region, maps, i, summary, from, end) {
+                return if block < end { Some(block) } else { None };
             }
             i += 1;
         }
         None
     }
+}
+
+/// `x`, the word `word` of a map or of a summary, without the bits of
+/// what comes before `first`.
+fn from_on(x: u64, word: u64, first: u64) -> (kept: u64)
+    requires first / 64 <= word,
+    ensures forall|k: int| 0 <= k < 64 ==> #[trigger] bit(kept, k) == (bit(x, k) && first <= 64 * word + k),
+{
+    proof { bits_kept(x, (first % 64) as int); }
+    if word == first / 64 { x & (u64::MAX << (first % 64)) } else { x }
+}
+
+/// The same without the bits of what comes after `last`.
+fn up_to(x: u64, word: u64, last: u64) -> (kept: u64)
+    requires word <= last / 64,
+    ensures forall|k: int| 0 <= k < 64 ==> #[trigger] bit(kept, k) == (bit(x, k) && 64 * word + k <= last),
+{
+    proof { bits_kept(x, (last % 64) as int); }
+    if word == last / 64 { x & (u64::MAX >> (63 - last % 64)) } else { x }
 }
 
 /// The word of `block`, the bits in it of `block..end`, and the block

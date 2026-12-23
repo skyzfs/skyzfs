@@ -72,7 +72,7 @@
 //! what lets M3 change it.
 
 use skyzfs_proved::maps as proved;
-use skyzfs_proved::region::{any_state, Ghost, Perm, Words};
+use skyzfs_proved::region::Words;
 
 use super::{Region, MAPS};
 
@@ -97,7 +97,7 @@ impl<R: Region> Words for Stores<'_, R> {
 }
 
 impl<R: Region> skyzfs_proved::region::Region for Stores<'_, R> {
-    fn store(&mut self, at: usize, value: u64, _: Ghost<Perm>) {
+    fn store(&mut self, at: usize, value: u64) {
         self.0.store(at, value);
     }
 }
@@ -138,8 +138,7 @@ impl Maps {
 
     /// Put block `block` in map `map`.
     pub(super) fn insert(&self, region: &mut impl Region, map: usize, block: u64) {
-        self.0
-            .insert(&mut self.stores(region), map, block, any_state());
+        self.0.insert(&mut self.stores(region), map, block);
     }
 
     /// Put blocks `first..first + count` in map `map`. For a map nothing
@@ -152,7 +151,7 @@ impl Maps {
         count: u64,
     ) {
         self.0
-            .insert_range(&mut self.stores(region), map, first, count, any_state());
+            .insert_range(&mut self.stores(region), map, first, count);
     }
 
     /// The words set in any of `maps`, in order: a word `w` holds blocks
@@ -182,13 +181,12 @@ impl Maps {
     /// Move every block of map `from` into map `to`: a death leaves the
     /// union whole, and `from` is empty after.
     pub(super) fn move_into(&self, region: &mut impl Region, from: usize, to: usize) {
-        self.0
-            .move_into(&mut self.stores(region), from, to, any_state());
+        self.0.move_into(&mut self.stores(region), from, to);
     }
 
     /// Clear map `map`.
     pub(super) fn clear(&self, region: &mut impl Region, map: usize) {
-        self.0.clear(&mut self.stores(region), map, any_state());
+        self.0.clear(&mut self.stores(region), map);
     }
 
     /// Word `word` of map `map`: blocks `64 word .. 64 word + 64`.
@@ -199,8 +197,7 @@ impl Maps {
     /// Store `value` as word `word` of map `map` (the discard plane's
     /// masking, `state/discard.rs`).
     pub(super) fn put_word(&self, region: &mut impl Region, map: usize, word: usize, value: u64) {
-        self.0
-            .put_word(&mut self.stores(region), map, word, value, any_state());
+        self.0.put_word(&mut self.stores(region), map, word, value);
     }
 
     /// Take blocks `first..first + count` out of map `map` (the discard
@@ -213,7 +210,7 @@ impl Maps {
         count: u64,
     ) {
         self.0
-            .remove_range(&mut self.stores(region), map, first, count, any_state());
+            .remove_range(&mut self.stores(region), map, first, count);
     }
 
     /// Move the words `words` of map `from` into map `to`, then clear
@@ -227,15 +224,13 @@ impl Maps {
         to: usize,
         words: &[usize],
     ) {
-        self.0
-            .move_words(&mut self.stores(region), from, to, words, any_state());
+        self.0.move_words(&mut self.stores(region), from, to, words);
     }
 
     /// Clear the words `words` of map `map`, then its summary:
     /// [`Maps::clear`] walking the words given.
     pub(super) fn clear_words(&self, region: &mut impl Region, map: usize, words: &[usize]) {
-        self.0
-            .clear_words(&mut self.stores(region), map, words, any_state());
+        self.0.clear_words(&mut self.stores(region), map, words);
     }
 
     /// What a pass over map `map` costs, in words visited.

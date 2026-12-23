@@ -343,18 +343,23 @@ impl Maps {
         }
     }
 
+    /// No block of `from..end` is found in `start..until`.
+    pub open(crate) spec fn none_from(&self, v: Seq<u64>, maps: Seq<usize>, start: int, from: int, end: int, until: int) -> bool {
+        forall|c: int| start <= c < until && from <= c < end ==> !#[trigger] self.found(v, maps, c)
+    }
+
     /// `first_in`: no block is found before word `word`, the next one
     /// that the summary names.
     pub(crate) proof fn none_before(&self, v: Seq<u64>, maps: Seq<usize>, from: int, end: int, i: int, next: int, summary: u64, word: int)
         requires
             0 <= from, 0 <= i, 0 <= next <= 64, 64 * i <= word <= 64 * i + 64,
-            forall|c: int| from <= c < end && c < 64 * (64 * i + next) ==> !#[trigger] self.found(v, maps, c),
+            self.none_from(v, maps, 4096 * i, from, end, 64 * (64 * i + next)),
             forall|k: int| 0 <= k < 64 ==> #[trigger] bit(summary, k)
                 == (next <= k && from / 64 <= 64 * i + k <= (end - 1) / 64 && self.any(v, maps, i, k)),
             forall|k: int| 0 <= k < word - 64 * i ==> !#[trigger] bit(summary, k),
-        ensures forall|c: int| from <= c < end && c < 64 * word ==> !#[trigger] self.found(v, maps, c),
+        ensures self.none_from(v, maps, 4096 * i, from, end, 64 * word),
     {
-        assert forall|c: int| from <= c < end && c < 64 * word implies !#[trigger] self.found(v, maps, c) by {
+        assert forall|c: int| 4096 * i <= c < 64 * word && from <= c < end implies !#[trigger] self.found(v, maps, c) by {
             if c >= 64 * (64 * i + next) {
                 assert(!bit(summary, c / 64 - 64 * i));
             }
@@ -362,12 +367,12 @@ impl Maps {
     }
 
     /// Nor before bit `at` of that word, of which `bits` are those from
-    /// block `from` on.
+    /// block `from` on: at the word's end, where it has none.
     pub(crate) proof fn none_in_word(&self, v: Seq<u64>, maps: Seq<usize>, from: int, word: int, bits: u64, at: int)
         requires
             0 <= from, 0 <= at <= 64,
             forall|k: int| 0 <= k < 64 ==> #[trigger] bit(bits, k)
-                == (self.any(v, maps, self.summary + word, k) && (word == from / 64 ==> k >= from % 64)),
+                == (self.any(v, maps, self.summary + word, k) && from <= 64 * word + k),
             forall|k: int| 0 <= k < at ==> !#[trigger] bit(bits, k),
         ensures
             forall|c: int| from <= c && c / 64 == word && c % 64 < at ==> !#[trigger] self.any(v, maps, self.summary + word, c % 64),
