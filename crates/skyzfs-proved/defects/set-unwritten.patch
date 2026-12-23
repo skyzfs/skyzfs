@@ -1,0 +1,29 @@
+The defect: naming a region does not ask for its page to be written, so
+no sync makes the bit durable, and a write into the region waits for good.
+The proof that a bit relied on is on the disk accepts it: what rejects it
+is that a contract gives the whole map after the call (FIP-0001 §4.2).
+
+It was the flag INTENT_SET_UNWRITTEN of
+the_model_test_notices_each_defect_of_the_map in skyzfs-local (FIP-0001
+§5.1). The test below runs that test's programs without a flag. The patch
+takes three lines away and no proof step with them. The same three lines
+moved above the statement before them are proved.
+
+Proof: skyzfs_proved::intent::IntentMap::set
+Package: skyzfs-local
+Test: inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block
+
+diff --git a/crates/skyzfs-proved/src/intent.rs b/crates/skyzfs-proved/src/intent.rs
+index 2ab8da66..e5cb5798 100644
+--- a/crates/skyzfs-proved/src/intent.rs
++++ b/crates/skyzfs-proved/src/intent.rs
+@@ -734,9 +734,6 @@ impl IntentMap {
+         {
+             let ghost earlier = self@.durable.complement().intersect(between(regions.start as int, region as int));
+             put(&mut self.bits, region);
+-            if !is_set(&self.durable, region) {
+-                mark(&mut self.dirty, (region / PER_PAGE + 1) as usize);
+-            }
+             proof {
+                 pages_insert(earlier, region as int);
+                 let next = self@.durable.complement().intersect(between(regions.start as int, region + 1));

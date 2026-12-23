@@ -990,6 +990,9 @@ rec_rewind() {
 newest_ub() { timeout 60 zdb -e -p "$DEV" -uuuu "$POOL" 2> /dev/null; }
 # [KSTAT] -> those of committed's groups that wrote something.
 groups_written() { awk '$1 ~ /^[0-9]+$/ && $3 == "C" && $6 > 0 { print $1 }' "${1:-/proc/spl/kstat/zfs/$POOL/txgs}"; }
+# The newest group of the pool's txgs kstat: the open one, the first a
+# write from now on can be in.
+group_open() { awk '$1 ~ /^[0-9]+$/ { n = $1 } END { print n }' "${1:-/proc/spl/kstat/zfs/$POOL/txgs}"; }
 # KSTAT (a pool's txgs) -> "NEWEST quiet" when every group is committed
 # but the open one, else "NEWEST busy": a group quiescing (Q), waiting
 # (W) or syncing (S) may have an uberblock applied and not yet flushed.
@@ -1526,13 +1529,14 @@ status_until() {
     log "$NAME: the status's $2 was ${v:-nothing}, not at least $3, $4 s on"
     return 1
 }
-# FILE C G SECONDS [nudge]: node B's row (DIR/FILE) read again until it
+# FILE C G SECONDS [nudge [PHASE]]: node B's row (DIR/FILE) read again until it
 # names a cut counted after C of group G or later: one the uploader
 # committed, and so one a publish of G asked after C could be made by.
 # For up to SECONDS; with nudge, 4 KiB written and the pool synced
 # between two looks, so that the pool cuts (an idle pool's sync makes no
-# cut). 1 when it did not, which the check judges, with what the last
-# look read in ROW_SAID (the line logged).
+# cut); with a trim course's PHASE, each such write kept out of its T's
+# uberblock slot (ptrim_clear). 1 when it did not, which the check
+# judges, with what the last look read in ROW_SAID (the line logged).
 row_past() {
     local t0=$SECONDS st="" n="" g=""
     while :; do
@@ -1541,6 +1545,7 @@ row_past() {
         [[ $n =~ ^[0-9]+$ && $g =~ ^[0-9]+$ ]] && [ "$n" -gt "$2" ] && [ "$g" -ge "$3" ] && return 0
         [ $((SECONDS - t0)) -lt "$4" ] || break
         if [ "${5:-}" = nudge ]; then
+            [ -z "${6:-}" ] || ptrim_clear "$6" 28
             dd if=/dev/urandom of="$MNT/publish-nudge" bs=4K count=1 status=none
             z 60 zpool sync "$POOL"
         fi
@@ -2220,18 +2225,19 @@ rec_prewindc() {
 # changes nothing in the store (R6), so their content is still on the
 # volume, and the first cut after the rewind must be whole and carry it
 # (M4.2). The pool has autotrim=on and a trim batch of one group, and
-# each phase syncs a group at a time until the daemon counts the files'
-# blocks discarded (ptrim_free), so that the trim reaches the volume well
-# inside the 32 uberblocks of a label's ring at ashift 12 that -T can go
-# back to. No sweep: sweeps are opt-in
-# (`serve --sweep`, #313), and this course does not exercise them. Two
-# phases, each on its own setup:
+# each phase syncs the pool until the daemon counts the files' blocks
+# discarded (ptrim_free), while the groups that write leave T's
+# uberblock in the labels' rings (32 at ashift 12), so that -T can go
+# back to it. No sweep: sweeps are opt-in (`serve --sweep`, #313), and
+# this course does not exercise them. Two phases, each on its own setup:
 #
 # - a (ptrim_hole): files A written (marks a-begin and a-end around them
 #   and their sync; their group, the rewind's T, in DIR/a-txg), deleted
-#   (a-freed), trimmed (a-trimmed), and node B's row read until it names
-#   a cut counted after the trim (DIR/a-holed-row.txt): the trim's holes
-#   committed before the rewind (the check's premise_q1_hole_committed).
+#   (a-freed), trimmed (a-trimmed), autotrim off and the discards at rest
+#   (ptrim_rest), and node B's row read until it names a cut counted
+#   after the trim (DIR/a-holed-row.txt): the trim's holes committed
+#   before the rewind (the check's premise_q1_hole_committed). The pool
+#   imported at T has autotrim on again: T is from before it went off.
 #   Then the status (DIR/a-status.txt), the export, the abandoned top
 #   (DIR/a-top.txt, as prewind's), the mark a-rewind, `-T`, past the top
 #   (past_top, with the count above the rewind mark), and q1 published
@@ -2252,10 +2258,30 @@ rec_prewindc() {
 # `serve --plant rewind-not-whole`, ptrimkd runs b with `--plant
 # rewind-keeps-d`, each its own setup and serve (the plan's controls):
 # node B must fail them, and the check's table TRIM_CONTROLS says which
-# of its lines each must change. Before each export a group that wrote
-# into T's uberblock slot is the rig's error (ptrim_ring), and after it
-# the labels are read for the check's premise that -T loads T.
+# of its lines each must change. The groups that write are kept out of
+# T's uberblock slot (ptrim_clear); before each export one that wrote
+# there all the same is the rig's error (ptrim_ring), and after it the
+# labels are read for the check's premise that -T loads T.
 PTRIM_MB=8
+# PHASE MAX: the pool synced with nothing to write until its open group
+# is 1 to MAX past PHASE's T, modulo 32, so that the groups that write
+# next are not at T + 32k, where T's uberblock is overwritten
+# (ptrim_ring). Such a sync takes three groups that write nothing, and so
+# no uberblock (run 51277771319's kstat, groups 28 and 29). MAX 28
+# leaves room for one write, MAX 8 for an export, whose last group was 16
+# after the last that wrote in all 11 phases of runs 51231539479 and
+# 51277771319. A loop of writes calls it before each.
+ptrim_clear() {
+    local t n="" _k
+    t=$(cat "$RDIR/$1-txg")
+    for _k in $(seq 1 16); do
+        n=$(group_open)
+        [[ $n =~ ^[0-9]+$ ]] || rig_error "no group in the pool's txgs kstat (T $t)"
+        [ $(((n - t) % 32)) -ge 1 ] && [ $(((n - t) % 32)) -le "$2" ] && return 0
+        z 60 zpool sync "$POOL"
+    done
+    rig_error "the open group $n is not 1 to $2 past group $t modulo 32 after 16 syncs of an idle pool"
+}
 # PHASE: PTRIM_MB files of 1 MiB, PHASE-1 and on, between the marks
 # PHASE-begin and PHASE-end, synced; the newest group that wrote, which
 # holds them, in DIR/PHASE-txg.
@@ -2271,25 +2297,33 @@ ptrim_write() {
     echo "$t" > "$RDIR/$1-txg"
 }
 # PHASE: PHASE's files deleted (the mark PHASE-freed before; the status
-# before it in DIR/PHASE-free-status.txt), then 4 KiB written and the
-# pool synced, a group at a time, until the daemon's discard_blocks has
-# grown by the files' blocks (PTRIM_MB MiB): the frees left ZFS's defer
-# (two groups) and autotrim, with its batch of one group, discarded them.
-# At most PTRIM_NUDGES groups, else the rig's error. The groups taken in
+# before it in DIR/PHASE-free-status.txt), then nudges until the daemon's
+# discard_blocks has grown by the files' blocks (PTRIM_MB MiB): the frees
+# left ZFS's defer (two groups) and autotrim discarded them. At most
+# PTRIM_NUDGES nudges, else the rig's error. The nudges taken in
 # DIR/PHASE-trim-nudges.txt, the last status in DIR/PHASE-trim-status.txt,
 # and the mark PHASE-trimmed. No manual trim (`zpool trim`): it trims the
 # whole free space and persists its progress in a group a metaslab, about
 # 25 groups on a 512 MiB pool, which pushes T out of the labels' rings
-# (run 49938682463). Autotrim walks the pool's 16 metaslabs one per group
-# that wrote, resuming where it stopped: after the frees leave the defer,
-# up to 16 more groups. Run 49951186779 took 2 and 4 groups in phase a,
-# 12 and 16 in phase b after the -T import (the 16 a status read just too
-# soon: the discards were in the request log), so the bound is 20. A
-# wait that runs out is the rig's error, and so is a group that reaches
-# T's uberblock slot (ptrim_ring).
+# (run 49938682463).
+#
+# Autotrim, with its batch of one group, walks the pool's 16 metaslabs in
+# order, resuming where it stopped, and after each that had frees to trim
+# it waits for PTRIM_KICKS groups to sync, whether they wrote or not
+# (vdev_autotrim_thread: TXG_CONCURRENT_STATES + TXG_DEFER_SIZE kicks, one
+# from each spa_sync). A sync takes about three groups, so with one sync a
+# nudge a metaslab took up to two nudges and the walk about 27, not the 16
+# this bound was once drawn from: in run 51277771319 phase b's files were
+# in the metaslab the walk had just left, and their discards came with the
+# export's first group, after the 20th nudge. A nudge is therefore 4 KiB
+# written and synced, then PTRIM_KICKS - 1 syncs of the idle pool, a tenth
+# of a second apart so that the thread is waiting again at each: at least a
+# metaslab a nudge. The whole walk is then at most 17 nudges, one of them
+# for the wait at its end, and the frees leave the defer within the first.
 PTRIM_NUDGES=20
+PTRIM_KICKS=5
 ptrim_free() {
-    local k d0 d="" want
+    local k _i d0 d="" want
     ustatus "$1-free-status.txt"
     d0=$(skey "$1-free-status.txt" discard_blocks)
     [[ $d0 =~ ^[0-9]+$ ]] || rig_error "no discard_blocks in $1-free-status.txt"
@@ -2297,8 +2331,13 @@ ptrim_free() {
     mark "$1-freed"
     rm -f "$MNT/$1"-*
     for k in $(seq 1 "$PTRIM_NUDGES"); do
+        ptrim_clear "$1" 28
         dd if=/dev/urandom of="$MNT/ptrim-nudge" bs=4K count=1 status=none
         z 60 zpool sync "$POOL"
+        for _i in $(seq 2 "$PTRIM_KICKS"); do
+            sleep 0.1
+            z 60 zpool sync "$POOL"
+        done
         sleep 0.5
         ustatus "$1-trim-status.txt"
         d=$(skey "$1-trim-status.txt" discard_blocks)
@@ -2306,8 +2345,30 @@ ptrim_free() {
     done
     echo "$k" > "$RDIR/$1-trim-nudges.txt"
     [[ $d =~ ^[0-9]+$ ]] && [ "$d" -ge "$want" ] \
-        || rig_error "discard_blocks ${d:-none}, not ${want} ($d0 and $1's $((PTRIM_MB * 256)) blocks), $PTRIM_NUDGES groups after $1's files were deleted: autotrim did not discard them"
+        || rig_error "discard_blocks ${d:-none}, not ${want} ($d0 and $1's $((PTRIM_MB * 256)) blocks), $PTRIM_NUDGES nudges after $1's files were deleted: autotrim did not discard them"
     mark "$1-trimmed"
+}
+# PHASE: autotrim off, and the status until its discard_ops reads the same
+# twice half a second apart (DIR/PHASE-rest-status.txt), at most 20 looks,
+# else the rig's error. With the property off the thread issues no range
+# (vdev_autotrim_should_stop) and gets no kick (spa_sync), so no discard
+# comes after this. Each group frees metadata, blocks written while the
+# files were among it, and autotrim went on discarding it: in run
+# 51231539479 nine such blocks of the case were discarded 0.2 ms after the
+# cut node B's row was awaited to, which moved the trim's cut to the
+# export's.
+ptrim_rest() {
+    local v="" was="" _k
+    ptrim_clear "$1" 28
+    z 60 zpool set autotrim=off "$POOL"
+    for _k in $(seq 1 20); do
+        ustatus "$1-rest-status.txt"
+        v=$(skey "$1-rest-status.txt" discard_ops)
+        [[ $v =~ ^[0-9]+$ ]] && [ "$v" = "$was" ] && return 0
+        was=$v
+        sleep 0.5
+    done
+    rig_error "discard_ops ${v:-none} in $1-rest-status.txt, not the same at two looks in 20 with autotrim off: discards still come"
 }
 # PHASE: the groups that wrote after PHASE's T, counted in
 # DIR/PHASE-groups-after.txt; one at T + 32k is the rig's error. A
@@ -2356,9 +2417,11 @@ ptrim_publish() {
     status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true
 }
 ptrim_hole() {
-    local out c
+    local out c was now
     ptrim_write a
     ptrim_free a
+    ptrim_rest a
+    ptrim_clear a 8
     out=$(pagent ask cuts 2>> "$RDIR/agent.err") || rig_error "the agent's cuts after a's trim ended $?: $out"
     c=$(sed -n 's/.* count=\([0-9]*\) .*/\1/p' <<< "$out")
     [ -n "$c" ] || rig_error "a cuts answer with no count after a's trim: $out"
@@ -2367,12 +2430,18 @@ ptrim_hole() {
     # discards, and a discard can land after the ask: in run 50150417168
     # the ask counted 9, cut 10 was counted 0.3 ms before the last
     # discard and the trim's cut was 11. A row past C alone named 10.
+    # Since ptrim_rest none should; that none did is read below.
     # The row is awaited past C + 1; one not there in 180 s is the rig's
     # error, the premise named, and not left to the check.
-    row_past a-holed-row.txt $((c + 1)) 0 180 nudge \
+    row_past a-holed-row.txt $((c + 1)) 0 180 nudge a \
         || rig_error "premise_q1_hole_committed: node B's row did not pass cut $((c + 1)) (the count at the ask after a's trim, $c, and one) in 180 s: $ROW_SAID"
+    ptrim_clear a 8
     ptrim_ring a
     ustatus a-status.txt
+    was=$(skey a-rest-status.txt discard_ops)
+    now=$(skey a-status.txt discard_ops)
+    [[ $now =~ ^[0-9]+$ ]] && [ "$now" = "$was" ] \
+        || rig_error "premise_q1_hole_committed: discard_ops ${now:-none} at the export and ${was:-none} before the ask: a discard after the cut node B's row was awaited to, with autotrim off"
     ptrim_rewind a
     ptrim_publish a q1
 }
@@ -2389,8 +2458,10 @@ ptrim_stall() {
     ustatus b-down-status.txt
     ptrim_write b
     ptrim_free b
+    ptrim_clear b 28
     dd if=/dev/urandom of="$MNT/ptrim-nudge" bs=4K count=1 status=none
     z 60 zpool sync "$POOL"
+    ptrim_clear b 8
     ptrim_ring b
     ustatus b-status.txt
     ptrim_rewind b

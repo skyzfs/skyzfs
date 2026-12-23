@@ -67,6 +67,8 @@ jobs:
               - *proved
               - "crates/skyzfs-local/src/inplace/state.rs"
               - "crates/skyzfs-local/src/inplace/state/**"
+              - "crates/skyzfs-local/src/inplace/intent.rs"
+              - "crates/skyzfs-local/src/inplace/intent/**"
 
   # Every shell script in the tree, contrib/ included, on every PR: not
   # gated by `changes`, so a PR that touches only contrib/ (or only
@@ -300,12 +302,14 @@ jobs:
 
   # The planted defects of the proved code (FIP-0001 §4.6, §5.1): on each
   # patch in crates/skyzfs-proved/defects the proof must fail, and so must
-  # the test that it names. They are what shows that both still notice.
+  # each test that it names. A defect in the page format has no proof to
+  # fail, and its patch says so. They are what shows that both still
+  # notice.
   proved-defects:
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.defects == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       # While the names of the image's package mirrors do not resolve,
