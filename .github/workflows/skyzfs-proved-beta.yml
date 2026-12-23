@@ -1,0 +1,37 @@
+name: skyzfs-proved-beta
+
+# Builds crates/skyzfs-proved, and the vstd it is pinned to, with beta
+# Rust, so that we hear of a break before it reaches stable
+# (docs/fip-0001-verus.md §4.5). rust-toolchain.toml follows stable while
+# vstd is an exact pre-release, and everybody builds vstd. Weekly, by
+# dispatch, and on a pull request that changes this file. It runs no
+# proofs: ci.yml's job `verify` does, with the Rust that Verus brings.
+# On a red run, read the log first: the registry or the runner can fail,
+# and so can skyzfs-proved or another of its dependencies. If vstd does
+# not build, move the pin (crates/skyzfs-proved/verus-pin.env) before
+# that beta becomes stable, or see §8 of that document.
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/skyzfs-proved-beta.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Over rust-toolchain.toml, which says stable.
+      RUSTUP_TOOLCHAIN: beta
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@beta
+      - run: rustc --version && cargo --version
+      - run: cargo build --locked -p skyzfs-proved --all-targets
+      - run: cargo test --locked -p skyzfs-proved
