@@ -268,7 +268,8 @@ is "at rest: the second read as the first, and the status between" \
 # place, before the rename where it writes aside) until it is told to
 # stop ($T/wk/marking says it was); BETWEEN=1: the first of the two marks
 # (want-s, read-s) that the course reads returns, with what it read, once
-# the writer has written both. The course's clock starts at 1000 s.
+# the writer has written both; READ_S: the seconds each of the writer's
+# status reads takes (0 by default). The course's clock starts at 1000 s.
 # Prints the calls of the store and the course's verdicts and rig
 # errors, then work.tsv's store and ended. $T/wk/reads has the store's
 # steps and each status read with the files written by then, in order.
@@ -279,7 +280,8 @@ is "at rest: the second read as the first, and the status between" \
 # wake then. The writer and the course therefore take turns and never run
 # at once, and a status read in the background ends before the clock
 # moves. $T/wk/wake is when the writer wakes: at or before the clock while
-# it runs.
+# it runs. An interleaving of the two that no test here plans can so not
+# show up by chance: only the cache rig has them truly at once.
 clock_fns() {
     # The seam: the course's clock, defined over the course's own.
     under_now() { local c; read -r c < "$T/wk/clock"; UNDER_NOW=$((c / 1000)); }
@@ -385,6 +387,14 @@ work_with() { # FAST DOWN_S WORK_S [UP_S [PAST [PAST_S]]]
                 while kill -0 "$WRITER" 2>/dev/null && [ ! -e "$CDIR/work-read-s.txt" ]; do course_sleeps 0.05; done
             fi
             [ "$rc" != 0 ] || printf '%s\n' "$out"
+            return "$rc"
+        }
+        # READ_S: a status read of the writer's returns, with what it
+        # read, so many seconds of the clock on.
+        timeout() {
+            local rc=0
+            command timeout "$@" || rc=$?
+            if [ -n "${READ_S:-}" ] && [ -n "${SKZ_WRITER:-}" ]; then writer_waits "$READ_S"; fi
             return "$rc"
         }
         # The course's polls (its sleep) with work-read-s.txt there: seen
@@ -601,6 +611,23 @@ plant "$T/clockup.sh" '        if [ "$store" = down ] && [ $((UNDER_NOW - t0)) -
 is "planted: the store brought back on the clock, before the writer's bytes, is caught" \
     "$?|$(case $(stalled "$T/clockup.sh") in *'|down|stalled') echo missed ;; *) echo caught ;; esac) $([ "$(reads_to_up)" = "down " ] && echo missed || echo caught)" \
     "0|caught caught"
+# A status read takes time: the second it showed the count (read_s), the
+# second it said past (past_s) and the check against UNDER_PAST_S are of
+# the clock after the read. Files of 0.1 s, the bytes at the second, and
+# reads of 3 s: at 0.2 s to 3.2 s not past, at 3.3 s to 6.3 s past; and,
+# with none past, the first read ends past an UNDER_PAST_S of 2.
+after_read() { # [WSCRIPT]
+    READ_S=3 WSCRIPT=$1 work_with 0.1 30 60 0 1 > /dev/null
+    printf '%s %s %s %s|' "$(work_key want_s)" "$(work_key read_s)" "$(work_key past)" "$(cat "$T/wk/u/work-past-s.txt")"
+    READ_S=3 WSCRIPT=$1 work_with 0.1 30 60 0 never 2 > /dev/null
+    printf '%s %s' "$(work_key past)" "$(work_key checks)"
+}
+is "a read's second and the check against UNDER_PAST_S are the clock's after the read" "$(after_read)" "0 3 yes 6|no 1"
+# The planted fault: no clock read after the status read.
+awk '{ print } /^          p=0; under_past / { getline; if ($0 !~ /^          under_now$/) print }' "$SCRIPT" > "$T/before.sh"
+is "planted: the clock before the read taken for the one after it is caught" \
+    "$(($(grep -c '^          under_now$' "$SCRIPT") - $(grep -c '^          under_now$' "$T/before.sh"))) $([ "$(after_read "$T/before.sh")" = "0 3 yes 6|no 1" ] && echo missed || echo "caught $(after_read "$T/before.sh")")" \
+    "1 caught 0 0 yes 3|no 2"
 # The writer's progress files (its bytes and its files) are read while
 # it writes them: by the course's loop and its reads in the background
 # (#371's run 50762490457 saw a read of work-files.txt come back empty:

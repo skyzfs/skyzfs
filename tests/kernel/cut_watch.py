@@ -5,7 +5,9 @@ beside a recording on a daemon that uploads its cuts to object storage.
 Usage: cut_watch.py OUT NODEB ENDPOINT BUCKET VOLUME STOP
 
 NODEB is bins/skyzfs-nodeb; the keys are AWS_ACCESS_KEY_ID and
-AWS_SECRET_ACCESS_KEY. The watcher knows only the bucket, as node B
+AWS_SECRET_ACCESS_KEY. SKZ_NODEB_PASSPHRASE_FILE, where set, names the
+passphrase file node B reads an encrypted volume with; unset, node B is
+given --plain. The watcher knows only the bucket, as node B
 does. Until the file STOP exists it loops, twice a second:
 
 - `row`: head's commit, the cut's row (`skyzfs/cut`: the cut state's
@@ -125,6 +127,9 @@ class Watcher:
     def __init__(self, out, nodeb, endpoint, bucket, volume):
         self.out, self.nodeb = out, nodeb
         self.base = ['--plain', '--endpoint', endpoint, '--bucket', bucket, '--volume', volume]
+        passphrase = os.environ.get('SKZ_NODEB_PASSPHRASE_FILE', '')
+        if passphrase:
+            self.base[:1] = ['--passphrase-file', passphrase]
         self.image = os.path.join(out, 'watch.img')
         self.last = None        # (head, row, commit, token) of the last cut fetched
         self.blocks = {}        # its blocks that are not zeros
