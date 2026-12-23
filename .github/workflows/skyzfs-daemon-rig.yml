@@ -91,6 +91,7 @@ on:
       - crates/skyzfs-ublk/**
       - crates/skyzfs-ublk-sys/**
       - crates/skyzfs-local/**
+      - crates/skyzfs-proved/**
       - crates/skyzfs-fetch/**
       - crates/skyzfs-control/**
       - crates/skyzfs-keys/**

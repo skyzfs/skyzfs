@@ -1,0 +1,33 @@
+The defect: a map's summary is noted after the block's bit, so that a
+death between the two leaves a word that a pass misses (design §5.2,
+"The cut state outlives the daemon, all of it").
+
+It was the flag SUMMARY_AFTER_BIT of the_tests_notice_each_defect_of_the_cut_state
+in skyzfs-local (FIP-0001 §5.1). The test below runs random programs of
+the same kind with a death at every store, and no flag. The patch moves
+one line; in the right order the code is what it was, and is proved.
+
+Proof: skyzfs_proved::maps::Maps::add
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+
+diff --git a/crates/skyzfs-proved/src/maps.rs b/crates/skyzfs-proved/src/maps.rs
+index 66516e2a..8d04b8fe 100644
+--- a/crates/skyzfs-proved/src/maps.rs
++++ b/crates/skyzfs-proved/src/maps.rs
+@@ -206,7 +206,6 @@ impl Maps {
+             or_zero();
+             assert forall|v: Seq<u64>| #[trigger] self.noting(v0, v, m, word as int) implies self.changing(v0, v, m, to) by {}
+         }
+-        self.note_word(region, map, word);
+         let at = self.bits_base(map) + word;
+         let bits = region.load(at);
+         proof {
+@@ -217,6 +216,7 @@ impl Maps {
+         if bits | mask != bits {
+             region.store(at, bits | mask);
+         }
++        self.note_word(region, map, word);
+     }
+ 
+     /// Put block `block` in map `map`: its summary first, so that a pass
