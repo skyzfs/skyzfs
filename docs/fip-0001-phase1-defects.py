@@ -90,7 +90,6 @@ m("M84","first_in","for i in first_word / 64..=last_word / 64 {","for i in first
 m("M85","first_in","bits &= u64::MAX << (from % 64);","let _ = from;")
 m("M86","first_in","u64::from(bits.trailing_zeros())","u64::from(63 - bits.leading_zeros())")
 m("M87","first_in","until.min(self.blocks)","until")
-m("M88","first_in","summary &= u64::MAX >> (63 - last_word % 64);","")
 m("M89","blocks","if block < self.blocks {","if true {")
 m("M90","blocks","words.dedup();","")
 m("M91","blocks",".flat_map(",".take(1).flat_map(")

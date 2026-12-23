@@ -3,13 +3,15 @@
 Written for §4.6, measure 2, by a reviewer agent who wrote none of the specification or proof. `fip-0001-phase1-defects.py` holds the planted changes, for the patches of measure 3; it names the code at `main` 6464594.
 
 
-215 defects: 97 in the maps of changed blocks, 118 in the intent map. The proof has to reject 196 of them. The other 19 it cannot reject, or not in the trial, and a test has to (see 4 below). I did not write any of the specification or proof. Read at `main` 6464594.
+215 defects: 97 in the maps of changed blocks, 118 in the intent map. The proof has to reject 177 of them. The other 38 it cannot reject, or not in the trial, and a test has to (see 4 and 5 below). I did not write any of the specification or proof. Read at `main` 6464594.
 
 **How "caught by" was found.** I planted 190 of them one at a time in a scratch copy and ran the tests: 138 are caught and 52 are not. The other 25 were not run: 5 are what the shipped code does with an input nobody passes, and 20 concern the token of §4.2, which is not built.
 
 - Tests run: `inplace::state` and `inplace::intent`, the store's cut, discard, demote and evict tests as they apply, and for each defect that passed them, the store's other tests without the conformance suite.
 - **"none"** means that no test in those runs failed. It does not mean that the shipped code can reach the defect.
 - "+n" is how many further tests failed. For a defect caught early the two slowest death tests were not run, so n can be higher.
+
+Changes after the list was written (2026-12-23): §4.2 now requires `kept_by` to end a running sync, so I79 is withdrawn, T14 leaves `kept_by` out and T21 is added. M88 is under "Not defects" and is not planted by the script.
 
 **What to look at first**
 
@@ -20,6 +22,7 @@ Written for §4.6, measure 2, by a reviewer agent who wrote none of the specific
    - Page format and trust: I40, I41, I43, I80 to I84, I86 to I89, I97, I98. **No test catches I40, I41, I86 and I89 today.** A map read back over two full pages would.
    - The region's layout: M93, which the test of the format catches.
    - What the compiler has to refuse or warn about: T16, T17, T18, T20. They need `compile_fail` tests.
+5. **Helpers that stay unproved in `skyzfs-local`:** `set_words`, `weight`, `blocks_from` and `blocks` (M27 to M30, M71 to M82, M89 to M91). Tests have to reject these. **No test catches M29, M30, M71, M72, M79, M80 and M89 today**; PR 1 adds them.
 
 ### The clauses
 
@@ -222,7 +225,7 @@ Written for §4.6, measure 2, by a reviewer agent who wrote none of the specific
 | I76 | `clear` | only bits that are durable are cleared | U1 +3 | V |
 | I77 | `kept_by` | the header not marked to be written | K5 +5 | V |
 | I78 | `kept_by` | also drops the base | K4 +18 | V: `base` as it was |
-| I79 | `kept_by` | also drops the running sync | **none** | V for `syncing`. See T15 for the token |
+| I79 | `kept_by` | withdrawn: ending a running sync is required by §4.2 (see T21) | | |
 | I80 | `trust` | flag `INTENT_TOKEN_UNCHECKED` | K4 +6 | R: only the map's own token. **No theorem in the trial** |
 | I81 | `trust` | a map with no base is trusted | K4 +2 | R. **No theorem in the trial** |
 | I82 | `trust` | no start token found counts as the right one | K4 | R for `None`. **No theorem in the trial** |
@@ -258,13 +261,14 @@ No test exists for any of these. "A sync runs" is a field of its own here, as in
 | T11 | `synced` | the running sync is taken before the token is looked at | V: with a foreign token the sync **still runs**. S accepts it |
 | T12 | `synced` | the sync ended is not marked as ended when it covered no page | V: no sync runs afterwards, whatever it covered. Else no later sync begins |
 | T13 | `write_begin` | resets the counter (hole 3 of §2.3) | V: every other field as it was |
-| T14 | `set`, `clear`, `commit`, `kept_by` | any of them resets the counter or ends the running sync | V, for each of them. Hole 3 is not special to `write_begin` |
-| T15 | `kept_by` | changes the map's bytes while a sync runs | The token given before no longer fits, and that sync never ends. Say what happens: refused while a sync runs, or the token compares bytes that `kept_by` does not change |
+| T14 | `set`, `clear`, `commit` | any of them resets the counter or ends the running sync | V, for each of them. Hole 3 is not special to `write_begin` |
+| T15 | `kept_by` | changes the map's bytes while a sync runs | The token given before no longer fits. §4.2: `kept_by` ends the running sync; nothing becomes durable, the old token ends no later sync, a new sync can begin and writes the covered pages again |
 | T16 | token type | `derive(Clone)` or `Copy` | **No proof rejects it.** Needs a `compile_fail` test |
 | T17 | token type | a public field, constructor or `Default` | **No proof rejects it.** Needs a `compile_fail` test |
 | T18 | `synced` | takes `&SyncToken` | The theorem may still hold. Needs a `compile_fail` test (used twice) |
 | T19 | `IntentMap` | keeps `derive(Clone)`, as shipped | The crate builds without the derive. A copy has the same sixteen bytes and the same count, so its token ends the original's sync. The derive goes, or this is a row of §4.4 |
 | T20 | `sync_begin`, token type | `#[must_use]` removed | **No proof rejects it.** Needs a lint test, or a review by hand |
+| T21 | `kept_by` | leaves the running sync running | V: no sync runs afterwards, so a later `sync_begin` gives a token |
 
 ### Defects in the callers
 
