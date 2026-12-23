@@ -64,4 +64,4 @@ sandbox can continue from it.
   precondition on the summary. PR 2: theorems over all pages (I09 and the
   other wrong-page defects); tests for I40, I41, I86 and I89, which nothing
   catches; no `Clone` on the intent map and `kept_by` during a sync (§4.2);
-  `compile_fail` tests for T16 to T18 and T20.
+  `compile_fail` tests for T16 to T20.

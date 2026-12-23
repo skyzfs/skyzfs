@@ -3,7 +3,7 @@
 Written for §4.6, measure 2, by a reviewer agent who wrote none of the specification or proof. `fip-0001-phase1-defects.py` holds the planted changes, for the patches of measure 3; it names the code at `main` 6464594.
 
 
-215 defects: 97 in the maps of changed blocks, 118 in the intent map. The proof has to reject 177 of them. The other 38 it cannot reject, or not in the trial, and a test has to (see 4 and 5 below). I did not write any of the specification or proof. Read at `main` 6464594.
+215 defects: 97 in the maps of changed blocks, 118 in the intent map. The proof has to reject 176 of them. The other 39 it cannot reject, or not in the trial, and a test has to (see 4 and 5 below). I did not write any of the specification or proof. Read at `main` 6464594.
 
 **How "caught by" was found.** I planted 190 of them one at a time in a scratch copy and ran the tests: 138 are caught and 52 are not. The other 25 were not run: 5 are what the shipped code does with an input nobody passes, and 20 concern the token of §4.2, which is not built.
 
@@ -21,7 +21,7 @@ Changes after the list was written (2026-12-23): §4.2 now requires `kept_by` to
 4. **Defects that need a test, because no theorem covers them.**
    - Page format and trust: I40, I41, I43, I80 to I84, I86 to I89, I97, I98. **No test catches I40, I41, I86 and I89 today.** A map read back over two full pages would.
    - The region's layout: M93, which the test of the format catches.
-   - What the compiler has to refuse or warn about: T16, T17, T18, T20. They need `compile_fail` tests.
+   - What the compiler has to refuse or warn about: T16 to T20 (T19: the test requires `IntentMap: Clone` and must not compile). They need `compile_fail` tests.
 5. **Helpers that stay unproved in `skyzfs-local`:** `set_words`, `weight`, `blocks_from` and `blocks` (M27 to M30, M71 to M82, M89 to M91). Tests have to reject these. **No test catches M29, M30, M71, M72, M79, M80 and M89 today**; PR 1 adds them.
 
 ### The clauses
