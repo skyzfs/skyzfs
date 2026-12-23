@@ -24,27 +24,20 @@ documentation adds its row here, and the review checks that.
 | Nothing else stores into the region during a call | A call has the region by `&mut`, and one daemon at a time has the volume: a second is refused by its lock. A `MemRegion` can be shared, by tests alone | `a_second_instance_is_refused_on_real_files` in `skyzfs-local` for the lock, the compiler for the rest |
 | `insert` is called on a map whose summary names every word that is not zero: it returns early on a set bit and repairs nothing | Every function keeps that rule at every store; `move_words` and `clear_words` keep it only when they are given every word that is not zero | The maps' proof, and the cut state's program tests |
 | A map that is cleared is one that nothing names, and `move_words` and `clear_words` get every word of the map that is not zero | `CutState`'s order of calls | The cut state's program tests, and the rigs' plant `d-by-c-summary` |
+| The shape of an intent map has regions of at least one block (`Shape::region_blocks` is not 0). It is the one precondition that a caller of `src/intent.rs` can break | `skyzfs-local` refuses a region below 64 blocks before it makes a shape: `state.rs` the one that is asked for, `demote.rs` the one that it reads from a file. The third shape has a constant | A debug assertion where a map is made or read (`inplace/intent.rs` in `skyzfs-local`), so every test of the intent map. A 0 that comes through panics: it is a division by zero |
+| A page's write has ended, and ended well, when a sync of the intent map begins and is later reported as good | The store writes the pages by blocking calls on the thread that then begins the sync | `after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit`, which fails when the pages are written after the sync, and `a_write_into_a_clean_region_begins_only_once_its_bit_is_synced`, which fails when the store ignores a failed write of a page |
+| The result reported with a token is that of a sync of the intent map's file that covers every page written before the token was given | No page is written between `sync_begin` and the start of the file's sync, in either order, and the store reports what the file's sync returned | The same two tests: the first fails when pages are written after the file's sync began and before `sync_begin`, the second when a failed sync is reported as a good one |
+| Every token reaches the `synced` of the map that gave it, while the volume serves | The store keeps the token beside the sync under way, and every end of a sync goes through one function (`InPlace::intent_synced`), but for the sync of a start, which begins and ends in one. A failed write or sync fails the volume for good, so a token lost there changes nothing | `a_write_into_a_clean_region_waits_for_the_map_and_no_other_request_does` for a write's sync, `a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own` for a header's, and most tests of the cuts for the sync of a start |
+| No two intent maps in one process hold the same sixteen bytes | Every open writes new random bytes before it serves. A store has one intent map, and keeps the token beside it, so a swap would need a mistake as well | **No test.** The chance is about 1 in 2^128. That a map's own bytes are compared, all of them, is proved |
+| Two writes of one page of the intent map are never in flight together | The same blocking calls: one returns before the next is made | **No test.** It holds by construction, and a change to asynchronous writes would break it |
+| The intent map's file is synced before a start relies on what `read` found in it | `keep_intent` writes and syncs before it serves | `a_start_syncs_the_map_before_it_relies_on_a_bit_it_found`, by a power cut, and `a_start_that_cannot_keep_the_map_is_refused`, by a sync that fails. Both fail without that sync |
+| `IntentMap::clear` is called only for a committed cut, with the changes since its instant | The order of calls at a release | `the_store_level_test_notices_each_defect_of_the_intent_map` |
+| A completed sync makes the covered writes durable, and a write changes no page but its own | The device and the file system keep their word | The power-cut and replay rigs |
+| A torn page fails its CRC-32C | True but for a collision, about 1 in 4 billion for a random tear | `a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up`, and the power cuts of the model test `after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block` |
+| The intent map's page format and its rules of trust (`src/intent/format.rs`) do what they say: the bytes written hold what `Write::holds` says, `read` gives `found` what the bytes hold, and a map is trusted only under its own token and with a base | They have no theorem (FIP-0001 §6), and the verifier does not look at that file | The tests of the intent map in `skyzfs-local` (`inplace/intent/tests.rs`), `tests/intent.rs` here for a map of several pages, and the patches `torn-page-trusted` and `token-unchecked` in `defects/`, which those tests catch |
+| No code outside `src/intent.rs` makes, copies or drops unseen a `SyncToken`, or copies an `IntentMap` | The compiler refuses it, or warns. No proof covers it | The `compile_fail` examples in `src/intent.rs`, each beside one that compiles |
 | `usize` is 64 bits | We ship amd64 and arm64 only | A compile-time assertion in `src/lib.rs` |
-| Verus, Z3, `rustc` and `vstd` are right, with what `vstd` assumes of the standard library (here `Vec`, slices, `trailing_zeros`, `is_multiple_of`) | Widely used, but not themselves proved | The planted defects (`defects/`), and the tests we keep |
-
-## Assumptions that come with the intent map
-
-These rows of FIP-0001 §4.4 are about code that is not in the crate yet.
-The pull request that moves the intent map in moves them to the table
-above, with their tests:
-
-- a page's write has ended when a sync of the intent map begins;
-- the result reported with a token is that of a sync of the intent map's
-  file that covers every page written before the token was given;
-- every token reaches the `synced` of the map that gave it, while the
-  volume serves;
-- no two maps in one process hold the same sixteen bytes;
-- two writes of one page of the intent map are never in flight together;
-- the file is synced before a start relies on what `read` found in it;
-- `clear` (the intent map's) is called only for a committed cut, with the
-  changes since its instant;
-- a completed sync makes the covered writes durable;
-- a torn page fails its CRC-32C.
+| Verus, Z3, `rustc` and `vstd` are right, with what `vstd` assumes of the standard library (here `Vec`, slices, `Option`, `Range`, `mem::swap`, `trailing_zeros`, `count_ones`, `saturating_add`, `is_multiple_of`) | Widely used, but not themselves proved | The planted defects (`defects/`), and the tests we keep |
 
 ## Words in the source
 
@@ -63,3 +56,4 @@ line that it is on), and why it is there.
 | File | Line | Why |
 |---|---|---|
 | `src/maps/proof.rs` | `axiom_u64_trailing_zeros(x);` | Which bit `trailing_zeros` finds. An axiom by its name alone: `vstd` proves it |
+| `src/intent.rs` | `#[cfg_attr(verus_keep_ghost, verifier::external)] pub mod format;` | The page format and the rules of trust, which have no theorem (the row above). The proved code calls nothing in it |

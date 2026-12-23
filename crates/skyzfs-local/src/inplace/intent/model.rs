@@ -228,8 +228,8 @@ struct Run {
     /// The newest cut committed in object storage: its number.
     released: Option<u64>,
     /// The map's sync under way: how many of the file's writes it
-    /// covers.
-    syncing: Option<usize>,
+    /// covers, and its token.
+    syncing: Option<(usize, SyncToken)>,
     /// The writes that wait for that sync: blocks `from .. from + n`.
     waiting: Vec<(u64, u64)>,
     /// Whether a write that comes while a sync runs, into a region whose
@@ -290,8 +290,8 @@ impl Run {
     /// Write the pages to be written and begin a sync of the map.
     fn begin_sync(&mut self) -> Result<(), PowerCut> {
         self.write_pages()?;
-        self.map.sync_begin();
-        self.syncing = Some(self.file.sync_begin());
+        let token = self.map.sync_begin().expect("one sync at a time");
+        self.syncing = Some((self.file.sync_begin(), token));
         Ok(())
     }
 
@@ -300,13 +300,15 @@ impl Run {
     /// clear may have taken them) and wait for the next sync, which
     /// begins here (M2.3b's store does the same).
     fn end_sync(&mut self) -> Result<(), PowerCut> {
-        let Some(covered) = self.syncing else {
+        if self.syncing.is_none() {
+            return Ok(());
+        }
+        self.event()?;
+        let Some((covered, token)) = self.syncing.take() else {
             return Ok(());
         };
-        self.event()?;
-        self.syncing = None;
         self.file.sync_end(covered);
-        self.map.synced(true);
+        self.map.synced(token, true);
         for (from, n) in std::mem::take(&mut self.waiting) {
             if self.map.covers(from, n) {
                 self.apply(from, n)?;
@@ -566,17 +568,18 @@ fn after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block() {
     );
 }
 
-/// Each defect of the map's own rules fails the model test. A bit whose
-/// page is never written fails it by the bound on a cut's drain.
+/// Each defect of what drives the map fails the model test. A bit whose
+/// page is never written fails it by the bound on a cut's drain. The
+/// defects of the map's own rules are patches of `skyzfs-proved` that
+/// name the test above: `sync-unnarrowed`, `set-unwritten` and
+/// `torn-page-trusted`.
 #[test]
 fn the_model_test_notices_each_defect_of_the_map() {
     for mutant in [
         Mutants::INTENT_WRITE_UNCOVERED,
         Mutants::INTENT_CLEARED_CHANGED,
         Mutants::INTENT_CLEARED_BEFORE_COMMIT,
-        Mutants::INTENT_TORN_TRUSTED,
-        Mutants::INTENT_SYNC_UNNARROWED,
-        Mutants::INTENT_SET_UNWRITTEN,
+        Mutants::INTENT_SET_LOST,
     ] {
         assert!(
             programs(0..60, mutant).is_err(),
@@ -588,32 +591,22 @@ fn the_model_test_notices_each_defect_of_the_map() {
 /// A start that did not keep the map came between: it wrote a block
 /// whose region's bit was clear. The next start finds that start's
 /// token and does not take the map up; the defect does, and misses the
-/// block.
+/// block (`token-unchecked.patch` in `skyzfs-proved`).
 #[test]
 fn a_map_is_not_taken_up_after_a_start_that_did_not_keep_it() {
-    for (mutants, whole) in [(0, true), (Mutants::INTENT_TOKEN_UNCHECKED, false)] {
-        let mut run = Run::new(SMALL, mutants, u64::MAX);
-        let steps = [Step::Write(0, 1), Step::Cut, Step::Release];
-        run.start().ok();
-        for step in steps {
-            run.step(step).ok();
-        }
-        assert_eq!(run.map.named(), Vec::<u64>::new(), "every region cleared");
-        // The start between: token T2, block 70 written, no map kept.
-        run.file.sync();
-        let bytes = run.file.durable.clone();
-        match take_up(SMALL, &bytes, T2, Mutants(mutants)) {
-            Taken::Whole(why) => {
-                assert!(whole, "mutants {mutants:#x}");
-                assert_eq!(why, Distrust::Token);
-            }
-            Taken::Named(named) => {
-                assert!(!whole, "mutants {mutants:#x}");
-                assert!(
-                    !named.contains(&(70 / REGION_BLOCKS)),
-                    "the defect misses block 70"
-                );
-            }
-        }
+    let mut run = Run::new(SMALL, 0, u64::MAX);
+    let steps = [Step::Write(0, 1), Step::Cut, Step::Release];
+    run.start().ok();
+    for step in steps {
+        run.step(step).ok();
     }
+    assert_eq!(run.map.named(), Vec::<u64>::new(), "every region cleared");
+    // The start between: token T2, block 70 written, no map kept.
+    run.file.sync();
+    let bytes = run.file.durable.clone();
+    assert_eq!(
+        take_up(SMALL, &bytes, T2, Mutants::default()),
+        Taken::Whole(Distrust::Token),
+        "taken up, the map misses block 70"
+    );
 }

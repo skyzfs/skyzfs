@@ -487,20 +487,14 @@ impl Mutants {
     /// A start that does not trust the cut state but takes up the map
     /// begins the new state with none of the regions the map names.
     pub(crate) const INTENT_NOT_CARRIED: u128 = 1 << 67;
-    /// A map is taken up whatever start token it names.
-    pub(crate) const INTENT_TOKEN_UNCHECKED: u128 = 1 << 68;
-    /// A bit page whose checksum fails is taken up as it reads.
-    pub(crate) const INTENT_TORN_TRUSTED: u128 = 1 << 69;
-    /// A page written while a sync of the map runs leaves that sync's
-    /// record as it was: a bit the write clears and a later one sets
-    /// again is made durable by the sync (D1 of the review of #105).
-    pub(crate) const INTENT_SYNC_UNNARROWED: u128 = 1 << 70;
     /// When a sync of the map ends, every request that waits for the
     /// map begins, its bits durable or not.
     pub(crate) const INTENT_RELEASED_UNCHECKED: u128 = 1 << 71;
-    /// Setting a bit does not ask for its page to be written: no sync
-    /// makes it durable (the review's plant A9 on #105).
-    pub(crate) const INTENT_SET_UNWRITTEN: u128 = 1 << 72;
+    /// A bit that is set does not reach the map: no page is written for
+    /// it, and no sync makes it durable. (That setting a bit asks for its
+    /// page to be written, the review's plant A9 on #105, is proved:
+    /// `set-unwritten.patch` in `skyzfs-proved`.)
+    pub(crate) const INTENT_SET_LOST: u128 = 1 << 72;
     /// A cut that may follow a rewind does not move the rewind mark
     /// (work package M2.6a, rule (R)).
     pub(crate) const REWIND_UNSEEN: u128 = 1 << 73;
@@ -1375,6 +1369,11 @@ struct Intent<F> {
     /// A sync of the file under way on its helper, begun on the write
     /// path or for a header (M2.4d): when its first page was written.
     syncing: Option<std::time::Instant>,
+    /// The map's token of that sync, once it has begun. It goes back to
+    /// the map with the sync's result, in [`InPlace::intent_synced`] and
+    /// nowhere else but at a start: one that is lost leaves the map as if
+    /// the sync still ran, and no later one could begin.
+    token: Option<intent::SyncToken>,
     /// The writes and write-zeroes that wait for their regions' bits to
     /// be durable, in the order they came.
     waiting: VecDeque<Waiting>,
@@ -1426,6 +1425,11 @@ impl<F> Intent<F> {
             mutation_span(&waiting.request.op).map(|(offset, len)| (offset, offset + len, true))
         })
     }
+}
+
+/// The intent map refused a sync: it holds that one is under way.
+fn sync_refused() -> io::Error {
+    io::Error::other("a sync of the intent map is under way")
 }
 
 /// The bytes a write or a write-zeroes changes, as `(offset, len)`.
@@ -3341,6 +3345,7 @@ impl<D: Dir> InPlace<D> {
             file,
             syncs: Spent::default(),
             syncing: None,
+            token: None,
             waiting: VecDeque::new(),
             begun: 0,
             commits: 0,
@@ -3369,9 +3374,9 @@ impl<D: Dir> InPlace<D> {
             }
         }
         if sync {
-            intent.map.sync_begin();
+            let token = intent.map.sync_begin().ok_or_else(sync_refused)?;
             let synced = intent.file.sync();
-            intent.map.synced(synced.is_ok());
+            intent.map.synced(token, synced.is_ok());
             synced?;
         }
         Ok(())
@@ -3429,7 +3434,8 @@ impl<D: Dir> InPlace<D> {
     /// would leave a region the map does not name, and the bit's write
     /// cannot be known (the lead's answer (a) to question 1 on M2.3).
     /// Where the file cannot begin a sync on a helper, the sync is made
-    /// here.
+    /// here. The map refuses a second sync beside one under way, which
+    /// the store does not ask for; if it does, that is a failure too.
     fn begin_intent_sync(&mut self) {
         let direct = self.io.direct;
         let wake = self.wake.clone();
@@ -3454,7 +3460,7 @@ impl<D: Dir> InPlace<D> {
                 }
             });
         let begun = written.and_then(|()| {
-            intent.map.sync_begin();
+            intent.token = Some(intent.map.sync_begin().ok_or_else(sync_refused)?);
             intent.file.sync_begin(Box::new(move || {
                 if let Some(wake) = wake {
                     wake();
@@ -3502,7 +3508,10 @@ impl<D: Dir> InPlace<D> {
         let Some(intent) = &mut self.intent else {
             return;
         };
-        intent.map.synced(result.is_ok());
+        // No token where a page's write failed: no sync began.
+        if let Some(token) = intent.token.take() {
+            intent.map.synced(token, result.is_ok());
+        }
         if let Some(began) = intent.syncing.take() {
             if std::mem::take(&mut intent.syncing_header) {
                 intent.header_syncs.add(began.elapsed());
