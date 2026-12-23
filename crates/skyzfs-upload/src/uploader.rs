@@ -423,7 +423,21 @@ impl Sweeps {
             plants: crate::gc::GcPlants::default(),
         }
     }
+
+    /// These sweeps, each reading its roots from a version `version`
+    /// reads and judges (M4.5g: an encrypted volume's refs mark,
+    /// [`crate::mark::SweepCheck`]).
+    pub fn checked_by(mut self, version: Arc<dyn skynbd_engine::sweep::RootsVersion>) -> Self {
+        self.params.version = Some(version);
+        self
+    }
 }
+
+/// Why an uploader with a refs mark and sweeps not checked by it sweeps
+/// nothing (M4.5g): the safer default.
+pub const SWEEP_NOT_CHECKED: &str =
+    "an encrypted volume's sweep reads its roots from a version its refs mark checks, \
+     and these sweeps were given no such check: nothing is swept";
 
 /// The sweeps' figures since the uploader began, for the status (M4.4,
 /// design note §7: what the soak records per sweep).
@@ -1059,13 +1073,26 @@ where
                     self.swept.last_why = Some(why);
                     self.swept.retired_since = 0;
                     let margin_ms = sweeps.margin.as_millis() as u64;
-                    let (result, ended) = Self::keeping(
-                        driver.sweep(&sweeps.params, &gate, margin_ms, sweeps.plants),
-                        &mut self.lease,
-                        &mut self.lease_backoff,
-                        &mut self.lease_at,
-                    )
-                    .await;
+                    // An encrypted volume's sweep reads its roots only
+                    // from a version its mark checks (M4.5g).
+                    let unchecked = self.mark.is_some() && sweeps.params.version.is_none();
+                    let (result, ended) = if unchecked {
+                        let report = skynbd_engine::sweep::SweepReport {
+                            ended: Some(skynbd_engine::sweep::SweepEnd::Refused(
+                                SWEEP_NOT_CHECKED.into(),
+                            )),
+                            ..Default::default()
+                        };
+                        (Ok(Some(report)), Instant::now())
+                    } else {
+                        Self::keeping(
+                            driver.sweep(&sweeps.params, &gate, margin_ms, sweeps.plants),
+                            &mut self.lease,
+                            &mut self.lease_backoff,
+                            &mut self.lease_at,
+                        )
+                        .await
+                    };
                     let took = ended.saturating_duration_since(now);
                     self.swept.longest = self.swept.longest.max(took);
                     match result {

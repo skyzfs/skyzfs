@@ -142,30 +142,24 @@ impl From<skyzfs_crypt::AuthKind> for AuthFailure {
     }
 }
 
-/// What failed its authentication in a format error, if anything did: a
-/// tag or MAC, or a plain object where a sealed one is expected. A sealed
-/// object where a plain one is expected is not (a plain volume's).
-fn auth_of_format(e: &skynbd_format::FormatError) -> Option<AuthFailure> {
-    match e {
-        skynbd_format::FormatError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => {
-            Some((*kind).into())
+impl From<skynbd_engine::AuthFailed> for AuthFailure {
+    fn from(kind: skynbd_engine::AuthFailed) -> Self {
+        match kind {
+            skynbd_engine::AuthFailed::Frame => AuthFailure::Frame,
+            skynbd_engine::AuthFailed::Object => AuthFailure::Object,
+            skynbd_engine::AuthFailed::Superblock => AuthFailure::Superblock,
+            skynbd_engine::AuthFailed::Hash => AuthFailure::Hash,
         }
-        skynbd_format::FormatError::PlainWhereSealed { .. } => Some(AuthFailure::Object),
-        _ => None,
     }
 }
 
 /// What failed its authentication in an engine error, if anything did
-/// (the daemon plan's §1.10). A refs object this daemon could not encode
-/// or seal (`RefError::Encode`) is not: nothing was read.
+/// (the daemon plan's §1.10): the engine's one classification
+/// ([`skynbd_engine::auth_failed`]), which the sweep's give-up uses too
+/// (M4.5g). A refs object this daemon could not encode or seal
+/// (`RefError::Encode`) is not: nothing was read.
 pub fn auth_of(e: &EngineError) -> Option<AuthFailure> {
-    match e {
-        EngineError::Crypt(skyzfs_crypt::CryptError::Auth(kind)) => Some((*kind).into()),
-        EngineError::Format(f) => auth_of_format(f),
-        EngineError::Refs(RefError::Format(f)) => auth_of_format(f),
-        e if skynbd_engine::fails_its_hash(e) => Some(AuthFailure::Hash),
-        _ => None,
-    }
+    skynbd_engine::auth_failed(e).map(Into::into)
 }
 
 impl From<EngineError> for RemoteError {
@@ -842,6 +836,12 @@ mod tests {
                 RefError::Format(plain_where_sealed()).into(),
                 Some(AuthFailure::Object),
             ),
+            // A refs object refused at its opening for any other reason,
+            // a short header among them, as a start's check counts it.
+            (
+                RefError::Format(FormatError::Truncated).into(),
+                Some(AuthFailure::Object),
+            ),
             (
                 EngineError::Format(plain_where_sealed()),
                 Some(AuthFailure::Object),
@@ -868,6 +868,14 @@ mod tests {
                     magic: *b"SREF",
                     version: 2,
                 }),
+                None,
+            ),
+            (
+                RefError::Format(FormatError::SealedWherePlain {
+                    magic: *b"SREF",
+                    version: 2,
+                })
+                .into(),
                 None,
             ),
             (EngineError::Corrupt("the volume has no head".into()), None),
@@ -901,9 +909,9 @@ mod tests {
                 expected.superblock,
                 expected.hash
             ),
-            (1, 4, 1, 1)
+            (1, 5, 1, 1)
         );
-        assert_eq!(figures.errors, 11);
+        assert_eq!(figures.errors, 13);
         assert_eq!(figures.segment_id_reused, 0);
 
         let id = skynbd_types::SegmentId(ulid::Ulid::from(5u128));

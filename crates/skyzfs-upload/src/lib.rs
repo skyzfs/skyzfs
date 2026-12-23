@@ -61,7 +61,7 @@ pub use gc::{Cadence, CadenceConfig, InProcess, ReaderPin, Roots};
 pub use lease::{Chain, Keeper, LeaseState, LeaseWatch, Refused, StartCheck, StartChecked};
 pub use local::{CacheBase, CutsNow, Local, Released, Store, Uploadable};
 pub use look::{Seen, Unread};
-pub use mark::{Mark, MarkCheck, MarkFigures, MarkFile, MarkFiles};
+pub use mark::{Mark, MarkCheck, MarkFigures, MarkFile, MarkFiles, SweepCheck};
 pub use publish::{Answer, Known, Progress, PublishFigures, Publishing, Refusal, Request};
 pub use queued::{Desk, Queued};
 pub use remote::{

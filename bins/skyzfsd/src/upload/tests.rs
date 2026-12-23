@@ -2320,6 +2320,7 @@ fn the_sweeps_are_shown_each_under_its_key() {
         segment_bytes: 11,
         unsized_segments: 13,
         stray: vec!["a".into(), "b".into()],
+        auth: None,
     };
     let figures = skyzfs_upload::SweepFigures {
         sweeps: 21,
@@ -2585,4 +2586,48 @@ mod plants {
             Ok(()) => panic!("P-D5 was not caught"),
         }
     }
+}
+
+/// M4.5g: an encrypted volume's sweeps are handed the check of its refs
+/// mark, which reads and judges the version each sweep reads its roots
+/// from (a mark not yet armed refuses it); a plain volume's are as they
+/// were, and an uploader given no sweeps is given none.
+#[test]
+fn an_encrypted_volumes_sweeps_are_checked_by_its_mark() {
+    use skynbd_engine::sweep::Unread;
+    use skyzfs_upload::gc::CadenceConfig;
+    use skyzfs_upload::mark::{Identity, MemoryFiles};
+    let world = World::new();
+    let refs = world.refs();
+    let vol = remote().id;
+    block_on(refs.transact(
+        vol,
+        vec![skynbd_refs::RefOp::MetaPut {
+            key: "test/row".into(),
+            value: vec![1],
+        }],
+    ))
+    .expect("a refs object");
+    let mark = Mark::new(
+        Identity {
+            volume: vol,
+            lineage: vol,
+            kcv: [9; 16],
+        },
+        None,
+        Box::new(MemoryFiles::default()),
+        Duration::from_secs(3600),
+    )
+    .expect("a mark");
+    let sweeps = || Some(skyzfs_upload::Sweeps::new(CadenceConfig::default(), TTL));
+    let checked = checked_sweeps(sweeps(), Some(&mark), &refs, vol).expect("sweeps");
+    let version = checked.params.version.expect("checked by the mark");
+    match block_on(version.read(vol)) {
+        Err(Unread::Refused(why)) => assert!(why.contains("has not accepted a version"), "{why}"),
+        Err(other) => panic!("not refused: {other:?}"),
+        Ok(_) => panic!("a mark not armed let the sweep read its roots"),
+    }
+    let plain = checked_sweeps(sweeps(), None, &refs, vol).expect("sweeps");
+    assert!(plain.params.version.is_none());
+    assert!(checked_sweeps(None, Some(&mark), &refs, vol).is_none());
 }

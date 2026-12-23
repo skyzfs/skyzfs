@@ -39,7 +39,13 @@
 //!   made. A keeper given a start check ([`Keeper::with_start_check`],
 //!   the encrypted volume's step 8) makes it before the first take, and
 //!   again before each take until it passes; one that refuses ends the
-//!   keeper's work for the instance ([`Keeper::refused`]).
+//!   keeper's work for the instance ([`Keeper::refused`]). The check is
+//!   kept until a take ends (the lease held, or held by another), and a
+//!   check that passed is made again before a take where it asks to be
+//!   ([`StartCheck::again`]): the refs mark's, where its guard was
+//!   disarmed in the start's window (M4.5g, H′ across a kill;
+//!   [`crate::mark`]). A check made again is not passed until it passes
+//!   again, and is made before each take until it does.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -49,6 +55,8 @@ use std::time::Duration;
 use skynbd_refs::{LeaseOutcome, RefExpectation, RefStore, RenewOutcome};
 use skynbd_types::VolumeId;
 use tokio::time::Instant;
+
+use crate::plant::{planted, Plant};
 
 /// Where the lease stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,26 +194,50 @@ pub enum StartChecked {
 pub trait StartCheck: Send {
     /// Make the check.
     fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>>;
+
+    /// Whether the check, once passed, must be made again before the next
+    /// take: the refs mark's, where its guard was disarmed in the start's
+    /// window ([`crate::mark::MarkCheck`]). Never, by default.
+    fn again(&self) -> bool {
+        false
+    }
 }
 
 /// Start checks made one after the other (M4.5f: step 8, then the refs
-/// mark's): each that passes is not made again; the first that does not
-/// pass ends the check with its answer.
-pub struct Chain(pub Vec<Box<dyn StartCheck>>);
+/// mark's): each that passes is not made again, unless it asks to be
+/// ([`StartCheck::again`]), and then it and those after it are made again;
+/// the first that does not pass ends the check with its answer.
+pub struct Chain {
+    checks: Vec<Box<dyn StartCheck>>,
+    /// How many of `checks`, from the first, have passed.
+    passed: usize,
+}
+
+impl Chain {
+    /// The checks, made in this order.
+    pub fn new(checks: Vec<Box<dyn StartCheck>>) -> Self {
+        Self { checks, passed: 0 }
+    }
+}
 
 impl StartCheck for Chain {
     fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>> {
         Box::pin(async move {
-            while let Some(first) = self.0.first_mut() {
-                match first.check().await {
-                    StartChecked::Passed => {
-                        self.0.remove(0);
-                    }
+            if let Some(first) = self.checks[..self.passed].iter().position(|c| c.again()) {
+                self.passed = first;
+            }
+            while let Some(next) = self.checks.get_mut(self.passed) {
+                match next.check().await {
+                    StartChecked::Passed => self.passed += 1,
                     other => return other,
                 }
             }
             StartChecked::Passed
         })
+    }
+
+    fn again(&self) -> bool {
+        self.checks[..self.passed].iter().any(|c| c.again())
     }
 }
 
@@ -238,8 +270,12 @@ pub struct Keeper<R> {
     /// What the volume's refs are, where the keeper was told
     /// ([`Keeper::expecting`]).
     expect: Option<RefExpectation>,
-    /// The check before the first take, until it passes.
+    /// The check before the first take, until a take ends.
     start_check: Option<Box<dyn StartCheck>>,
+    /// Whether `start_check` has passed: it is made again only where it
+    /// asks ([`StartCheck::again`]), and is not passed while it is made
+    /// again.
+    start_passed: bool,
     /// Why the keeper does nothing more, where it does not.
     refused: Option<Refused>,
 }
@@ -257,6 +293,7 @@ impl<R: RefStore> Keeper<R> {
             watch: LeaseWatch::default(),
             expect: None,
             start_check: None,
+            start_passed: false,
             refused: None,
         }
     }
@@ -297,9 +334,19 @@ impl<R: RefStore> Keeper<R> {
                 return Some(LeaseState::None(why));
             }
         }
-        if let Some(check) = self.start_check.as_mut() {
+        if let Some(check) = self
+            .start_check
+            .as_mut()
+            .filter(|c| !self.start_passed || c.again())
+        {
+            // Not passed until it passes again: a check made again that
+            // does not pass is made at the next take, whether or not it
+            // still asks (a chain no longer counts it as passed).
+            if !planted(Plant::StartPassedKept) {
+                self.start_passed = false;
+            }
             match check.check().await {
-                StartChecked::Passed => self.start_check = None,
+                StartChecked::Passed => self.start_passed = true,
                 StartChecked::Retry(why) => return Some(LeaseState::None(why)),
                 StartChecked::Refused(why) => {
                     self.refused = Some(Refused::StartCheck(why.clone()));
@@ -365,7 +412,15 @@ impl<R: RefStore> Keeper<R> {
         let sent = Instant::now();
         self.state = match &self.state {
             LeaseState::Lost { .. } => return &self.state,
-            LeaseState::None(_) => self.take().await,
+            LeaseState::None(_) => {
+                let taken = self.take().await;
+                if !matches!(taken, LeaseState::None(_)) {
+                    // The take ended: held (it landed, and the refs mark's
+                    // start window with it), or held by another.
+                    self.start_check = None;
+                }
+                taken
+            }
             LeaseState::Held { epoch, .. } | LeaseState::Unsure { epoch, .. } => {
                 let epoch = *epoch;
                 self.renew(epoch).await
@@ -452,7 +507,7 @@ impl<R: RefStore> Keeper<R> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     use skynbd_refs::ObjectRefStore;
@@ -1091,5 +1146,72 @@ mod tests {
         );
         assert_eq!(store.requests(), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A start check that passes each time, counting its calls, and asks
+    /// to be made again while `again` is set (the refs mark's, its guard
+    /// disarmed in the start's window).
+    struct Asks {
+        calls: Arc<AtomicU64>,
+        again: Arc<AtomicBool>,
+    }
+
+    impl StartCheck for Asks {
+        fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.again.store(false, Ordering::SeqCst);
+            Box::pin(async { StartChecked::Passed })
+        }
+
+        fn again(&self) -> bool {
+            self.again.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A chain makes again, before the next take, the check that asks and
+    /// those after it, and not those before it; the keeper keeps its check
+    /// until a take ends, and drops it then (M4.5g, H′ across a kill).
+    #[tokio::test]
+    async fn a_check_that_asks_is_made_again_before_the_next_take() {
+        let vol = VolumeId(ulid::Ulid::from(11u128));
+        let (first, second) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let asks = Arc::new(AtomicBool::new(false));
+        let chain = Chain::new(vec![
+            Box::new(Asks {
+                calls: Arc::clone(&first),
+                again: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(Asks {
+                calls: Arc::clone(&second),
+                again: Arc::clone(&asks),
+            }),
+        ]);
+        let store = FaultStore::new(MemoryStore::new());
+        let mut k = Keeper::new(ObjectRefStore::new(store.clone()), vol, "a", TTL)
+            .with_start_check(Box::new(chain));
+        // The take fails on the store: the check passed is not made again.
+        store.arm(FaultOp::Any, "", 0).await;
+        assert!(matches!(k.keep().await, LeaseState::None(_)));
+        assert!(matches!(k.keep().await, LeaseState::None(_)));
+        assert_eq!(
+            (first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)),
+            (1, 1)
+        );
+        // The second asks: it alone is made again before the next take.
+        asks.store(true, Ordering::SeqCst);
+        assert!(matches!(k.keep().await, LeaseState::None(_)));
+        assert_eq!(
+            (first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)),
+            (1, 2)
+        );
+        store.disarm().await;
+        assert!(held(1)(k.keep().await));
+        // Held: the check is dropped, and never made again.
+        asks.store(true, Ordering::SeqCst);
+        assert!(held(1)(k.keep().await));
+        assert_eq!(
+            (first.load(Ordering::SeqCst), second.load(Ordering::SeqCst)),
+            (1, 2)
+        );
     }
 }

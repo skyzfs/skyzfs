@@ -56,21 +56,56 @@
 //! the snapshot rows (a publish, a retire) is admitted only once the mark
 //! is written with S′ = the rows it makes, and once its outcome is known
 //! (it landed, or a later read shows the rows) S is that outcome and S′
-//! is cleared, written again. A start that finds S′ accepts S or S′ and
-//! writes the bucket's as S before anything else.
+//! is cleared, written again. S′ is one slot: another change of the rows,
+//! made on the version an unresolved S′ was admitted on, is deferred (no
+//! verdict, nothing sent) until a newer version settles S′ (N1, the review
+//! of #364). A start that finds S′ accepts S or S′ and writes the bucket's
+//! as S before anything else, but where it reads the very version S′ was
+//! admitted on (its `seq` and body), whose If-Match the write's PUT still
+//! holds: S′ is kept there, and settled by the lease's take, the first
+//! guarded write, before any uploader work ([`MarkFile::accepting`]; the
+//! review of #364, thread 4991587837). `accept-refs` does the same.
+//!
+//! **H′ across a kill: the start's window** (M4.5g; the lead's ruling,
+//! option 2, no change to the file). H′ is kept in memory only, so a start
+//! begins with none; a commit of H′ that landed before the start read the
+//! bucket is restored by the start's walk. One whose PUT was in flight at
+//! the kill may land later, under its If-Match on the start's version.
+//! From a start's acceptance until the first guarded write after it lands
+//! (the window), a version past the start's whose head is neither H nor of
+//! H′ is no verdict, whoever reads it (a write's `admit`, the sweep's
+//! check): nothing is recorded or counted, and the guard is disarmed, so
+//! every write and sweep is refused with nothing recorded and nothing sent
+//! (the uploader has no lease then, so it does no work). Rules 1 and 2
+//! are judged before it, so a replay is refused there as anywhere. The
+//! keeper makes the start's check again before its next take
+//! ([`MarkCheck::again`]): the version read is judged as at a start, rules
+//! 1, 2 and 4 and the walk from its head to H, which accepts only a head
+//! that descends from H and records rule 3 otherwise. The first write that
+//! lands closes the window: no PUT made on the start's version can land
+//! after it.
 //!
 //! **Only an authenticated verdict is recorded** (the lead's ruling on
 //! #318's vet, item 1): a store error or a timeout on the refs GET or on
 //! a commit GET of the walk, and a commit not found, reach no verdict and
 //! record nothing (a commit not found is counted in
-//! [`MarkFigures::walk_missing`]); a refs object that fails its tag is
-//! counted ([`MarkFigures::auth_object`]) and not recorded. A rule that
+//! [`MarkFigures::walk_missing`]); a refs object refused at its opening
+//! (its tag, or any `RefError::Format`) is counted
+//! ([`MarkFigures::auth_object`]) and not recorded. A rule that
 //! fails on an authentic version records a refusal in the file at once,
 //! with a sync, and it is sticky: every later write is refused, a start
 //! refuses before it reads, until `accept-refs` writes the mark from the
 //! bucket's version ([`Mark::finish_accept`] on a serving daemon, after
 //! the client proved it holds the key; [`MarkFile::of`] in its own
 //! process otherwise).
+//!
+//! **The sweep's check** (M4.5g; the note's §6 and the daemon plan's
+//! §6.2): a sweep reads its roots from one version ([`SweepCheck`], one
+//! GET), which [`Mark::check`] judges by rules 1, 2 and 4 and rule 3 in its
+//! running form, as a write's version is judged; only a rule failing on
+//! the version opened is recorded (a store error, a timeout and a tag that
+//! fails are no verdict). A version that passes is written to `refs.mark`
+//! before the sweep's first DELETE.
 //!
 //! **Lazily written** otherwise: the mark in memory moves at every
 //! version accepted, and is written at most once per lease renewal
@@ -84,8 +119,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use skynbd_engine::sweep::{RootsVersion, Unread};
 use skynbd_format::{Codec, Commit};
-use skynbd_refs::{ObjectRefStore, RefError, RefsGuard, RefsRows, Refused, VersionView};
+use skynbd_refs::{
+    Admitted, ObjectRefStore, RefError, RefsGuard, RefsRows, Refused, Rows, VersionView,
+};
 use skynbd_store::{ObjectStore, StoreError};
 use skynbd_types::{CommitHash, VolumeId};
 use skyzfs_crypt::{LineageKey, ACCEPT_REFS_CHALLENGE_LEN};
@@ -254,6 +292,33 @@ impl MarkFile {
             refused: None,
             snaps: snaps_of(&view.rows),
         })
+    }
+
+    /// The mark that accepts `view` in place of `previous` (a start's
+    /// check, `accept-refs` on a serving daemon or in its own process):
+    /// [`Self::of`], no refusal, and S′ settled, unless `previous` holds
+    /// that very version (its `seq` and body digest) and an S′. A write
+    /// whose S′ was admitted on that version may still land: its PUT's
+    /// connection dropped after the body was sent, or the daemon was
+    /// killed in it, and its If-Match on that version still holds. S′ is
+    /// then kept (the review of #364, thread 4991587837), and settled when
+    /// a newer version is read or a write of the daemon lands past it,
+    /// as on a serving daemon; the lease's take, the first guarded write
+    /// after a start and before any uploader work, does either.
+    pub fn accepting(
+        identity: Identity,
+        view: &VersionView,
+        previous: Option<&MarkFile>,
+    ) -> Option<Self> {
+        let mut file = Self::of(identity, view)?;
+        if let Some(previous) = previous {
+            if (previous.seq, previous.body) == (view.seq, view.digest)
+                && !planted(Plant::StartSettlesUnchanged)
+            {
+                file.inflight = previous.inflight;
+            }
+        }
+        Some(file)
     }
 
     /// Which of volume, lineage and KCV differ from `identity`'s, in
@@ -671,7 +736,8 @@ pub struct MarkFigures {
     /// `accept_refs_refused`: `accept-refs` answers refused for a wrong
     /// MAC.
     pub accept_refused: u64,
-    /// Refs objects that failed their tag at a start's check (into
+    /// Refs objects refused at their opening at a start's check, a tag
+    /// that fails or any other `RefError::Format` (into
     /// `auth_failures_object`).
     pub auth_object: u64,
 }
@@ -773,8 +839,17 @@ struct Inner {
     armed: bool,
     /// H′: commits sent made on H whose outcome is not seen.
     inflight_heads: BTreeSet<CommitHash>,
+    /// The start's window: the `seq` a start's check accepted, until the
+    /// first guarded write after it lands (M4.5g, H′ across a kill). A
+    /// version past it whose head is neither H nor of H′ is no verdict
+    /// there ([`Mark::unknown_in_the_window`]).
+    window: Option<u64>,
     commits_since_write: u64,
     last_write: Instant,
+    /// Whether the mark in memory holds what `refs.mark` may not: the
+    /// last write of the file failed (M4.5g, B1, the review of #364).
+    /// Cleared by a write that succeeds, which writes the whole mark.
+    unsaved: bool,
     figures: MarkFigures,
     challenge: Option<Pending>,
 }
@@ -829,8 +904,10 @@ impl Mark {
                 file,
                 armed: false,
                 inflight_heads: BTreeSet::new(),
+                window: None,
                 commits_since_write: 0,
                 last_write: Instant::now(),
+                unsaved: false,
                 figures,
                 challenge: None,
             }),
@@ -888,7 +965,11 @@ impl Mark {
         let Some(file) = &inner.file else {
             return Ok(());
         };
-        self.files.write(&file.encode())?;
+        if let Err(e) = self.files.write(&file.encode()) {
+            inner.unsaved = true;
+            return Err(e);
+        }
+        inner.unsaved = false;
         inner.figures.seq_mark = file.seq;
         inner.commits_since_write = 0;
         inner.last_write = Instant::now();
@@ -931,6 +1012,64 @@ impl Mark {
         None
     }
 
+    /// The mark's `seq` as it stands, 0 with none: taken before a read of
+    /// the refs object whose version is judged after (the sweep's check, a
+    /// guarded write), so that a version below the mark only because a
+    /// write of this daemon landed while the read was in flight is told
+    /// from a replay ([`Self::moved_during`]; M4.5g, B1).
+    fn seq_before_read(&self) -> u64 {
+        self.inner().file.as_ref().map_or(0, |f| f.seq)
+    }
+
+    /// Whether `view`, read from a read begun with the mark at `since`,
+    /// is a version the mark moved past during the read: its `seq` at or
+    /// above `since` and below the mark's. The mark moves during a read
+    /// when a write of this daemon (a lease's renewal, a commit) lands, or
+    /// when another read of this daemon is judged, which may be of another
+    /// writer's version (node B's pin). That is no verdict, and nothing is
+    /// recorded: the mark judged no version below `since`. A version below
+    /// `since` is a replay, refused by rule 1.
+    fn moved_during(file: &MarkFile, view: &VersionView, since: u64) -> bool {
+        view.seq < file.seq && view.seq >= since && !planted(Plant::MovedMarkRefused)
+    }
+
+    /// Whether `view` is a version past the start's, read in the start's
+    /// window (from a start's acceptance until the first guarded write
+    /// after it lands), whose head is neither H nor a commit of H′ (M4.5g,
+    /// H′ across a kill; the lead's ruling, option 2). H′ is kept in
+    /// memory only, so a commit of this daemon whose PUT was in flight at
+    /// a kill, made on H under an If-Match on the start's version, may land
+    /// after the start read that version and before the lease's take lands;
+    /// its head is then one the mark does not know. Such a version is no
+    /// verdict: nothing is recorded or counted, the guard is disarmed (every
+    /// write and sweep refused, with nothing recorded), and the keeper makes
+    /// the start's check again ([`MarkCheck::again`]), whose walk accepts
+    /// only a head that descends from H and records rule 3 otherwise. Once
+    /// a write after the start lands, no PUT made on the start's version can
+    /// land, and the window is closed.
+    fn unknown_in_the_window(inner: &Inner, file: &MarkFile, view: &VersionView) -> bool {
+        let Some(start) = inner.window else {
+            return false;
+        };
+        view.seq > start
+            && view
+                .rows
+                .head()
+                .is_none_or(|c| c != file.head && !inner.inflight_heads.contains(&c))
+    }
+
+    /// The guard disarmed by a version [`Self::unknown_in_the_window`]: the
+    /// words of the no verdict.
+    fn disarm_in_the_window(inner: &mut Inner, view: &VersionView, start: u64) -> String {
+        inner.armed = false;
+        format!(
+            "refs seq {} is past the start's seq {start}, with a head the mark does not know, \
+             before the first write after the start landed: no verdict, nothing recorded; the \
+             start's check is made again",
+            view.seq
+        )
+    }
+
     /// A start's judgement of `view` by rules 1, 2 and 4 ([`Judged`]); a
     /// failure is recorded.
     pub fn judge_start(&self, view: &VersionView) -> Judged {
@@ -967,11 +1106,14 @@ impl Mark {
 
     /// A start's acceptance of `view`: S′ settled (S the bucket's rows,
     /// no S′), the mark moved to it, written, and the guard armed with H
-    /// its head. `Err` where the file cannot be written: nothing is
-    /// armed, and the check is made again.
+    /// its head. Where `view` is the very version the mark holds and S′
+    /// was admitted on, S′ is kept, written, and settled by the lease's
+    /// take ([`MarkFile::accepting`]). The start's window opens at `view`
+    /// ([module docs](self), the start's window). `Err` where the file cannot be
+    /// written: nothing is armed, and the check is made again.
     pub fn accept_start(&self, view: &VersionView) -> io::Result<()> {
         let mut inner = self.inner();
-        let Some(mut file) = MarkFile::of(self.identity, view) else {
+        let Some(mut file) = MarkFile::accepting(self.identity, view, inner.file.as_ref()) else {
             return Err(io::Error::other("the refs object names no head"));
         };
         if planted(Plant::InflightNotSettled) {
@@ -984,11 +1126,12 @@ impl Mark {
         }
         inner.armed = true;
         inner.inflight_heads.clear();
+        inner.window = Some(view.seq);
         inner.figures.seq_high = inner.figures.seq_high.max(view.seq);
         Ok(())
     }
 
-    /// Count a refs object that failed its tag at a start's check.
+    /// Count a refs object refused at its opening at a start's check.
     pub fn count_auth(&self) {
         self.inner().figures.auth_object += 1;
     }
@@ -1067,7 +1210,9 @@ impl Mark {
     /// back: refused as moved), the mark is written from V, the refusal
     /// cleared, and the guard armed on V. The commits in flight H′ are
     /// kept where V's head is H (they were made on it and may still
-    /// land), and emptied where it is not (none of them can land).
+    /// land), and emptied where it is not (none of them can land); S′ is
+    /// kept where V is the very version the mark holds, and settled
+    /// otherwise ([`MarkFile::accepting`]).
     pub fn finish_accept(
         &self,
         pending: &Pending,
@@ -1101,8 +1246,6 @@ impl Mark {
                 current.seq, v.seq
             )));
         }
-        let file = MarkFile::of(self.identity, v)
-            .ok_or_else(|| AcceptRefused::Failed("the refs object names no head".into()))?;
         let mut inner = self.inner();
         let first_built = planted(Plant::AcceptOverAMovingMark);
         let mark_now = inner.file.as_ref().map(|f| (f.seq, f.body));
@@ -1112,6 +1255,11 @@ impl Mark {
                 mark_now.map_or(0, |(seq, _)| seq)
             )));
         }
+        // S′ kept where V is the very version the mark holds and S′ was
+        // admitted on: that write may still land (the audit after thread
+        // 4991587837 of the review of #364).
+        let file = MarkFile::accepting(self.identity, v, inner.file.as_ref())
+            .ok_or_else(|| AcceptRefused::Failed("the refs object names no head".into()))?;
         let head_kept = inner.file.as_ref().map(|f| f.head) == Some(file.head);
         let previous = inner.file.replace(file);
         if let Err(e) = self.write(&mut inner) {
@@ -1125,10 +1273,209 @@ impl Mark {
         inner.figures.seq_high = inner.figures.seq_high.max(v.seq);
         Ok(())
     }
+
+    /// The sweep's check of `view`, the version it reads its roots from
+    /// (M4.5g; the note's §6, the daemon plan's §6.2). A refusal recorded
+    /// refuses at once, and so does a mark no start's check has armed;
+    /// then rules 1, 2 and 4, and rule 3 in its running form (head is H
+    /// or a commit of H′), as a write's version is judged, a rule that
+    /// fails recorded at once (an authenticated verdict: the version was
+    /// opened). A version that passes moves the mark in memory to it (S
+    /// settled where its rows are S′; S′ kept where they are S, since an
+    /// outcome not seen may still land) and is written to `refs.mark`
+    /// before this returns, so before the sweep's first DELETE; a write
+    /// that fails is no verdict, and the sweep deletes nothing. `since` is
+    /// the mark's `seq` taken before `view` was read: a version below the
+    /// mark and not below `since` was moved past by this daemon's own
+    /// write during the read, and is no verdict either (B1): the sweep
+    /// gives up and is made again at the next. So is a version past the
+    /// start's with a head the mark does not know, in the start's window
+    /// ([module docs](self), the start's window), which disarms the guard.
+    pub fn check(&self, view: &VersionView, since: u64) -> Result<(), Unread> {
+        let mut inner = self.inner();
+        if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
+            return Err(Unread::Refused(refusal.said()));
+        }
+        if !inner.armed {
+            return Err(Unread::Refused(
+                "the refs mark has not accepted a version yet: nothing is swept".into(),
+            ));
+        }
+        let Some(file) = inner.file.clone() else {
+            return Err(Unread::Refused("no refs mark: nothing is swept".into()));
+        };
+        if Self::moved_during(&file, view, since) {
+            return Err(Unread::NoVerdict {
+                why: format!(
+                    "the sweep's check: the refs read gave seq {}, and a write of this daemon \
+                     moved the mark from seq {since} to {} during the read: swept at the next",
+                    view.seq, file.seq
+                ),
+                auth: None,
+            });
+        }
+        let rule = Self::rules(&file, view);
+        if !matches!(rule, Some(Rule::Seq | Rule::Body))
+            && Self::unknown_in_the_window(&inner, &file, view)
+        {
+            let start = inner.window.unwrap_or_default();
+            return Err(Unread::NoVerdict {
+                why: format!(
+                    "the sweep's check: {}",
+                    Self::disarm_in_the_window(&mut inner, view, start)
+                ),
+                auth: None,
+            });
+        }
+        if let Some(rule) = rule {
+            return Err(Unread::Refused(self.record(&mut inner, view, rule).said()));
+        }
+        // Rule 3, running: H, or a commit of H′ (a commit whose reply was
+        // lost, seen landed).
+        let mut h = file.head;
+        match view.rows.head() {
+            Some(c) if c == h => {}
+            Some(c) if inner.inflight_heads.contains(&c) => {
+                h = c;
+                inner.inflight_heads.clear();
+                inner.commits_since_write += 1;
+            }
+            _ if planted(Plant::MarkSeqOnly) => {}
+            _ => {
+                return Err(Unread::Refused(
+                    self.record(&mut inner, view, Rule::Head).said(),
+                ))
+            }
+        }
+        let rows = rows_digest(&view.rows);
+        let (settled, inflight) = if rows == file.rows {
+            (file.rows, file.inflight)
+        } else {
+            (rows, None)
+        };
+        inner.file = Some(MarkFile {
+            seq: file.seq.max(view.seq),
+            body: if view.seq >= file.seq {
+                view.digest
+            } else {
+                file.body
+            },
+            head: h,
+            rows: settled,
+            inflight,
+            snaps: if rows == file.rows {
+                file.snaps.clone()
+            } else {
+                snaps_of(&view.rows)
+            },
+            ..file
+        });
+        inner.figures.seq_high = inner.figures.seq_high.max(view.seq);
+        if planted(Plant::SweepMarkUnwritten) {
+            return Ok(());
+        }
+        self.write(&mut inner).map_err(|e| Unread::NoVerdict {
+            why: format!("refs.mark could not be written before the sweep: {e}"),
+            auth: None,
+        })
+    }
+}
+
+/// The rows of `view` as a sweep reads them: one version.
+fn rows_of(view: VersionView) -> Rows {
+    let RefsRows { refs, pins, meta } = view.rows;
+    Rows {
+        refs: refs.into_iter().collect(),
+        pins: pins
+            .into_iter()
+            .flat_map(|(name, holders)| holders.into_iter().map(move |h| (name.clone(), h)))
+            .collect(),
+        meta: meta.into_iter().collect(),
+        one_version: true,
+    }
+}
+
+/// The sweep's reader of the version its roots come from (M4.5g): one GET
+/// of the refs object ([`ObjectRefStore::version_view`]), judged by
+/// [`Mark::check`]; the rows the sweep is handed are that version's.
+/// Only a rule failing on the version opened is recorded: a store error
+/// or a timeout on the GET, and a refs object refused at its opening (a
+/// tag that fails, a header too short, any `RefError::Format`), are no
+/// verdict (the sweep gives up with nothing deleted, and a refused object
+/// is named a sealed object's failure for `auth_failures`, as a start's
+/// check counts it: [`skynbd_engine::auth_failed`]).
+pub struct SweepCheck<S> {
+    mark: Arc<Mark>,
+    refs: Arc<ObjectRefStore<S>>,
+    vol: VolumeId,
+}
+
+impl<S: ObjectStore> SweepCheck<S> {
+    /// The check of `vol`'s sweeps by `mark`, reading through `refs`.
+    pub fn new(mark: Arc<Mark>, refs: Arc<ObjectRefStore<S>>, vol: VolumeId) -> Self {
+        Self { mark, refs, vol }
+    }
+
+    /// The version read and judged: its rows, or why none.
+    pub async fn run(&self, vol: VolumeId) -> Result<Rows, Unread> {
+        if vol != self.vol {
+            return Err(Unread::Refused(format!(
+                "the sweep's check is of {}, not {vol}",
+                self.vol
+            )));
+        }
+        // The mark as the read begins: a renewal of this daemon's own may
+        // land during it (B1).
+        let since = self.mark.seq_before_read();
+        let view = match self.refs.version_view(vol).await {
+            Ok(Some(view)) => view,
+            Ok(None) => {
+                return Err(Unread::NoVerdict {
+                    why: "the sweep's check: no refs object in the bucket".into(),
+                    auth: None,
+                })
+            }
+            Err(e @ RefError::Format(_)) => {
+                let why = format!("the sweep's check: the refs object is refused: {e}");
+                let auth = skynbd_engine::auth_failed(&skynbd_engine::EngineError::Refs(e));
+                return Err(Unread::NoVerdict { why, auth });
+            }
+            Err(e) => {
+                if planted(Plant::RefusalOnStoreError) {
+                    self.mark.refuse_planted(None);
+                }
+                return Err(Unread::NoVerdict {
+                    why: format!("the sweep's check: the refs GET: {e}"),
+                    auth: None,
+                });
+            }
+        };
+        self.mark.check(&view, since)?;
+        Ok(rows_of(view))
+    }
+}
+
+impl<S: ObjectStore> RootsVersion for SweepCheck<S> {
+    fn read(
+        &self,
+        vol: VolumeId,
+    ) -> Pin<Box<dyn Future<Output = Result<Rows, Unread>> + Send + '_>> {
+        Box::pin(self.run(vol))
+    }
 }
 
 impl RefsGuard for Mark {
-    fn admit(&self, _: VolumeId, read: &VersionView, after: &RefsRows) -> Result<(), Refused> {
+    fn before_read(&self, _: VolumeId) -> u64 {
+        self.seq_before_read()
+    }
+
+    fn admit(
+        &self,
+        _: VolumeId,
+        read: &VersionView,
+        since: u64,
+        after: &RefsRows,
+    ) -> Result<Admitted, Refused> {
         let mut inner = self.inner();
         if let Some(refusal) = inner.file.as_ref().and_then(|f| f.refused) {
             if !planted(Plant::RefusalNotSticky) {
@@ -1143,8 +1490,59 @@ impl RefsGuard for Mark {
         let Some(file) = inner.file.clone() else {
             return Err(Refused("no refs mark".into()));
         };
-        if let Some(rule) = Self::rules(&file, read) {
+        // A write of this daemon landed during the read (B1): nothing is
+        // recorded, and the write is read again, as after a lost etag race.
+        if Self::moved_during(&file, read, since) {
+            return Ok(Admitted::Moved);
+        }
+        // Rules 1 and 2 are judged first: a replay is refused in the
+        // start's window as anywhere. A version past the start's with a
+        // head the mark does not know is then no verdict in the window,
+        // whatever its rows: the start's check made again judges it whole.
+        let rule = Self::rules(&file, read);
+        if !matches!(rule, Some(Rule::Seq | Rule::Body))
+            && Self::unknown_in_the_window(&inner, &file, read)
+        {
+            let start = inner.window.unwrap_or_default();
+            return Err(Refused(Self::disarm_in_the_window(&mut inner, read, start)));
+        }
+        if let Some(rule) = rule {
             return Err(Refused(self.record(&mut inner, read, rule).said()));
+        }
+        let rows_read = rows_digest(&read.rows);
+        let rows_after = rows_digest(after);
+        let on_the_marks =
+            (read.seq, read.digest) == (file.seq, file.body) && rows_read == file.rows;
+        // N1 (the review of #364): S′ is one slot. A write that changes
+        // the snapshot rows, made on the version the mark holds while an S′
+        // admitted there is unresolved, and whose rows are not that S′, is
+        // deferred: nothing is recorded, nothing is sent, and S′ is kept.
+        // The write S′ is of may still land (its PUT's connection dropped
+        // after the body was sent, and the server may commit it under its
+        // If-Match on this version); replacing S′ would leave its rows in
+        // neither S nor S′, and the next read of them refused by rule 4.
+        // The deferred write is made again by its caller later (a publish
+        // backs off, a retire is answered with the error and made when asked again),
+        // and is admitted once a newer version is read or one of this
+        // daemon's writes lands past this one, either of which settles S′:
+        // a conditional PUT on this version cannot land after it. The
+        // lease's renewal and a commit leave the rows as they are and are
+        // never deferred, so a renewal, due every third of the lease's
+        // term, settles S′ whether the write landed or never will. The
+        // same change made again (its rows S′) is admitted.
+        if let Some(pending) = file.inflight {
+            if on_the_marks
+                && rows_after != rows_read
+                && rows_after != pending
+                && !planted(Plant::DifferentChangeAdmitted)
+            {
+                return Err(Refused(format!(
+                    "refs write deferred: another change of the snapshot rows was admitted on \
+                     seq {} and its outcome is not seen; made again once a newer version \
+                     settles it",
+                    file.seq
+                )));
+            }
         }
         // Rule 3, running: H, or a commit of H′.
         let head = read.rows.head();
@@ -1161,11 +1559,34 @@ impl RefsGuard for Mark {
             }
         }
         // S′: a write that changes the snapshot rows is admitted once the
-        // file holds S′ = the rows it makes; the rows read settle S.
-        let rows_read = rows_digest(&read.rows);
-        let rows_after = rows_digest(after);
-        let inflight = (rows_after != rows_read).then_some(rows_after);
+        // file holds S′ = the rows it makes; the rows read settle S. A
+        // write that leaves the rows as they are, made on the version the
+        // mark holds (its seq and body), keeps an S′ the mark has (B1, the
+        // review of #364): another write of this daemon was admitted on
+        // that version, and its outcome is not seen. It may have landed,
+        // and this write then loses the etag race and reads its version
+        // again; it may lose to this write, whose landing settles S. A
+        // newer version read settles S as its rows say, as before.
+        //
+        // A write that changes the rows writes the mark before its PUT
+        // also where the mark in memory holds its S′ already, if the last
+        // write of the file failed (B1, the review of #364): the same
+        // publish made again after its S′ could not be written computes
+        // the same S′, which is in memory and not on disk. A write that leaves the rows as they are makes a version
+        // whose rows the mark on disk accepts already (S and S′ in memory
+        // are rows read from versions judged, or an S′ written before its
+        // PUT, but for an S′ whose write failed, whose PUT was not sent),
+        // so it is not refused because a write of the file failed.
+        let inflight = if rows_after != rows_read {
+            Some(rows_after)
+        } else if on_the_marks && !planted(Plant::UnchangedWriteSettles) {
+            file.inflight
+        } else {
+            None
+        };
         let rows_changed = file.rows != rows_read || file.inflight != inflight;
+        let unsaved =
+            inner.unsaved && rows_after != rows_read && !planted(Plant::UnsavedSPrimeTrusted);
         let next = MarkFile {
             seq: file.seq.max(read.seq),
             body: if read.seq >= file.seq {
@@ -1185,7 +1606,7 @@ impl RefsGuard for Mark {
         };
         inner.file = Some(next);
         inner.figures.seq_high = inner.figures.seq_high.max(read.seq);
-        if rows_changed {
+        if rows_changed || unsaved {
             self.write(&mut inner)
                 .map_err(|e| Refused(format!("refs.mark could not be written: {e}")))?;
         }
@@ -1196,14 +1617,40 @@ impl RefsGuard for Mark {
                 inner.inflight_heads.insert(c);
             }
         }
-        Ok(())
+        Ok(Admitted::Yes)
     }
 
+    /// A write of this daemon landed at `written`. A completion older
+    /// than the mark changes nothing (B1, the late reply): its reply came
+    /// after a newer version was judged and the mark moved to it (a sweep's
+    /// check, or another write of this daemon), and that version was made
+    /// on this one, so taking the mark back to it would only reopen what
+    /// the mark has closed. Its head is H's or behind it, and H′ was
+    /// settled when the newer version was. A completion the mark has
+    /// already observed (its `seq` and body digest the mark's) changes
+    /// nothing either: the mark moved to it when a read judged it (a
+    /// sweep's check, or the read of a later write of this daemon, whose
+    /// S′ the mark may now hold), so it has nothing to settle, and settling
+    /// would clear the later write's S′ before that write's outcome is
+    /// known.
+    ///
+    /// Any write that lands closes the start's window: a PUT made on the
+    /// start's version can no longer land.
     fn landed(&self, _: VolumeId, written: &VersionView) {
         let mut inner = self.inner();
+        inner.window = None;
         let Some(file) = inner.file.clone() else {
             return;
         };
+        if written.seq < file.seq && !planted(Plant::LateReplyTaken) {
+            return;
+        }
+        if written.seq == file.seq
+            && written.digest == file.body
+            && !planted(Plant::ObservedReplyTaken)
+        {
+            return;
+        }
         let head = written.rows.head().unwrap_or(file.head);
         if head != file.head {
             inner.inflight_heads.clear();
@@ -1227,7 +1674,7 @@ impl RefsGuard for Mark {
         inner.figures.seq_high = inner.figures.seq_high.max(written.seq);
         let lazy_due = inner.commits_since_write >= LAZY_COMMITS
             || (inner.commits_since_write > 0 && inner.last_write.elapsed() >= self.lazy);
-        if rows_changed || lazy_due {
+        if rows_changed || lazy_due || inner.unsaved {
             // A write that fails is made again at the next.
             let _ = self.write(&mut inner);
         }
@@ -1335,11 +1782,19 @@ pub async fn descent<S: ObjectStore>(
 /// by the walk, S′ settled, and the mark written and armed. It never
 /// refuses the keeper for good: a refusal is the mark's, which the
 /// uploader reads first, and an accepted `accept-refs` clears it.
+///
+/// Once passed, it is made again before the next take where the guard was
+/// disarmed in the start's window ([`Self::again`]; M4.5g, H′ across a
+/// kill): the version read is judged as at a start, rules 1, 2 and 4 and
+/// the walk from its head to H, so that a head is accepted only where it
+/// descends from H, and rule 3 is recorded otherwise.
 pub struct MarkCheck<S> {
     mark: Arc<Mark>,
     refs: Arc<ObjectRefStore<S>>,
     objects: S,
     vol: VolumeId,
+    /// Whether the check has passed once.
+    passed: bool,
 }
 
 impl<S: ObjectStore + Clone> MarkCheck<S> {
@@ -1351,7 +1806,14 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
             refs,
             objects,
             vol,
+            passed: false,
         }
+    }
+
+    /// Whether the check, passed, must be made again before the next take:
+    /// the guard was disarmed in the start's window.
+    pub fn again(&self) -> bool {
+        self.passed && !self.mark.armed()
     }
 
     /// The check, once.
@@ -1385,7 +1847,9 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
                     let refusal = self.mark.refuse_head(&view);
                     return StartChecked::Retry(refusal.said());
                 };
-                let walked = if planted(Plant::MarkSeqOnly) {
+                let walked = if planted(Plant::MarkSeqOnly)
+                    || (self.passed && planted(Plant::RewalkAnyHead))
+                {
                     Walked::Met(0)
                 } else {
                     walk(&self.objects, self.vol, head, to, WALK_LIMIT).await
@@ -1418,7 +1882,10 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
             }
         }
         match self.mark.accept_start(&view) {
-            Ok(()) => StartChecked::Passed,
+            Ok(()) => {
+                self.passed = true;
+                StartChecked::Passed
+            }
             Err(e) => StartChecked::Retry(format!("writing refs.mark: {e}")),
         }
     }
@@ -1427,6 +1894,10 @@ impl<S: ObjectStore + Clone> MarkCheck<S> {
 impl<S: ObjectStore + Clone + Send + Sync> StartCheck for MarkCheck<S> {
     fn check(&mut self) -> Pin<Box<dyn Future<Output = StartChecked> + Send + '_>> {
         Box::pin(self.run())
+    }
+
+    fn again(&self) -> bool {
+        MarkCheck::again(self)
     }
 }
 

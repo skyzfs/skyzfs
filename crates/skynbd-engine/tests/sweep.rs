@@ -4,6 +4,15 @@
 //! asks; the tests run each with no defect, and
 //! `the_tests_notice_each_defect_of_the_sweep` runs each with the defect
 //! planted that it must catch.
+//!
+//! M4.5g adds the engine's half of the encryption note's test 14: the same
+//! world encrypted (a sealed superblock, sealed refs and segments, a
+//! sealed clone base), swept to exactly its closure and killed in each
+//! phase; a node substituted, a refs object and a clone base tampered
+//! with, each giving the sweep up with nothing deleted and the kind
+//! named; the dead slices in plaintext. Their plants (P18, P19 and
+//! P-G2) are caught with the failure each pins
+//! (`the_tests_notice_each_defect_of_an_encrypted_sweep`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,11 +24,15 @@ use skynbd_engine::sweep::{
     fsck_exact, sweep_volume, ClonePin, Gate, Open, Phase, Plants, RootPolicy, RootSet, Stage,
     SweepEnd, SweepParams, SweepReport,
 };
-use skynbd_engine::{keys, Engine, EngineConfig, EngineError};
-use skynbd_format::{CloneBase, Codec, Commit, CommitKind};
+use skynbd_engine::{keys, AuthFailed, Encryption, Engine, EngineConfig, EngineError};
+use skynbd_format::{CloneBase, Codec, Commit, CommitKind, NewSuperblock, Node, Superblock};
 use skynbd_refs::{refs_key, ObjectRefStore, RefOp, RefStore, Rows};
 use skynbd_store::{FaultOp, FaultStore, Listed, MemoryStore, ObjectStore, Precondition};
 use skynbd_types::{CommitHash, VolumeId};
+use skyzfs_crypt::{
+    make_passphrase_slot, CryptError, FrameSize, Kdf, KeyId, LineageKey, Passphrase, Slot,
+    SlotParams, SlotPosition, Suite, VolumeKey, KDF_OUT_LEN, SALT_LEN, SLOT_POSITIONS,
+};
 
 const KIB: u64 = 1024;
 
@@ -208,11 +221,74 @@ impl RootPolicy for Policy {
     }
 }
 
+/// The size of a world's volume.
+const WORLD_BYTES: u64 = 256 * KIB;
+
+/// A stand-in KDF for the encrypted world's superblock slot (BLAKE3 of the
+/// passphrase and the salt): made here, never opened.
+struct Stand;
+
+impl Kdf for Stand {
+    fn derive(
+        &self,
+        passphrase: &Passphrase,
+        salt: &[u8; SALT_LEN],
+        _: SlotParams,
+        out: &mut [u8; KDF_OUT_LEN],
+    ) -> Result<(), CryptError> {
+        let mut h = blake3::Hasher::new();
+        h.update(passphrase.as_bytes());
+        h.update(salt);
+        h.finalize_xof().fill(out);
+        Ok(())
+    }
+}
+
+/// The key of an encrypted world: its own lineage, 64 KiB frames.
+fn key_of(vol: VolumeId) -> Arc<LineageKey> {
+    Arc::new(LineageKey::new(
+        VolumeKey::from_bytes(&core::array::from_fn(|i| 9 + i as u8)),
+        vol.0.to_bytes(),
+        KeyId(1),
+        Suite::One,
+        FrameSize::K64,
+    ))
+}
+
+/// `vol`'s SSUP v3 under `key`, as `skyzfsd create` makes it.
+fn sealed_sb(key: &LineageKey, vol: VolumeId) -> Vec<u8> {
+    let slot: Slot = make_passphrase_slot(
+        &Stand,
+        &Passphrase::new(b"the world's passphrase".to_vec()),
+        key,
+        SlotPosition::new(0).expect("a position"),
+        SlotParams::DEFAULT,
+    )
+    .expect("a slot");
+    let mut slots: [Option<Slot>; SLOT_POSITIONS] = Default::default();
+    slots[0] = Some(slot);
+    NewSuperblock {
+        plain: Superblock {
+            vol_id: vol,
+            size: WORLD_BYTES,
+            format_major: 1,
+            created_at_ms: 1_753_000_000_000,
+            shard_bytes: cfg().shard_bytes,
+        },
+        generation: 1,
+        slots,
+    }
+    .encode(key, vol)
+    .expect("an SSUP v3")
+}
+
 struct World {
     clocked: Clocked,
     store: Store,
     refs: Refs,
     vol: VolumeId,
+    /// Plain, or the world's key (M4.5g).
+    enc: Encryption,
     eng: Engine<Store, Refs>,
     /// Head's commits, oldest first.
     commits: Vec<CommitHash>,
@@ -224,7 +300,7 @@ impl World {
         let store = FaultStore::new(clocked.clone());
         let refs = Arc::new(ObjectRefStore::new(store.clone()));
         let vol = VolumeId(ulid::Ulid::new());
-        let eng = Engine::create_volume(store.clone(), refs.clone(), vol, 256 * KIB, cfg())
+        let eng = Engine::create_volume(store.clone(), refs.clone(), vol, WORLD_BYTES, cfg())
             .await
             .expect("create");
         let first = eng.head_commit_hash();
@@ -233,9 +309,94 @@ impl World {
             store,
             refs,
             vol,
+            enc: Encryption::Plain,
             eng,
             commits: vec![first],
         }
+    }
+
+    /// The world encrypted (M4.5g): its superblock reserved and sealed,
+    /// its refs and segments sealed under its key.
+    async fn sealed() -> Self {
+        let clocked = Clocked::default();
+        let store = FaultStore::new(clocked.clone());
+        let vol = VolumeId(ulid::Ulid::new());
+        let key = key_of(vol);
+        let sb = sealed_sb(&key, vol);
+        store
+            .put(&keys::superblock(vol, 0), sb.clone().into())
+            .await
+            .expect("sb/0");
+        let refs = Arc::new(ObjectRefStore::sealed(store.clone(), Arc::clone(&key)));
+        let enc = Encryption::Sealed(key);
+        let eng = Engine::create_reserved(
+            store.clone(),
+            refs.clone(),
+            vol,
+            &sb,
+            EngineConfig {
+                encryption: enc.clone(),
+                ..cfg()
+            },
+        )
+        .await
+        .expect("the encrypted create");
+        let first = eng.head_commit_hash();
+        Self {
+            clocked,
+            store,
+            refs,
+            vol,
+            enc,
+            eng,
+            commits: vec![first],
+        }
+    }
+
+    /// A plain world, or an encrypted one.
+    async fn of(sealed: bool) -> Self {
+        if sealed {
+            Self::sealed().await
+        } else {
+            Self::new().await
+        }
+    }
+
+    fn cfg(&self) -> EngineConfig {
+        EngineConfig {
+            encryption: self.enc.clone(),
+            ..cfg()
+        }
+    }
+
+    /// The world's key, where it is encrypted.
+    fn key(&self) -> Option<&Arc<LineageKey>> {
+        match &self.enc {
+            Encryption::Sealed(key) => Some(key),
+            Encryption::Plain => None,
+        }
+    }
+
+    /// `clone`'s base, of this volume at `commit`: sealed for `clone` on
+    /// an encrypted world.
+    fn base_bytes(&self, clone: VolumeId, commit: CommitHash) -> Result<Vec<u8>, String> {
+        let base = CloneBase {
+            base_vol: self.vol,
+            base_commit: commit,
+            created_at_ms: 1,
+        };
+        match self.key() {
+            Some(key) => base.seal(key, clone),
+            None => base.encode(),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// Every key under the volume's prefix, sorted.
+    async fn keys(&self) -> Vec<String> {
+        let mut keys = self.clocked.inner.list(&self.prefix()).await.expect("list");
+        keys.sort();
+        keys
     }
 
     /// Commit `len` bytes of `seed` at `off`.
@@ -307,7 +468,7 @@ impl World {
             &self.store,
             &self.refs,
             self.vol,
-            &skynbd_engine::Encryption::Plain,
+            &self.enc,
             policy,
             params,
             gate,
@@ -317,20 +478,14 @@ impl World {
     }
 
     async fn exact(&self, policy: &Policy) -> skynbd_engine::sweep::ExactReport {
-        fsck_exact(
-            &self.store,
-            &self.refs,
-            self.vol,
-            &skynbd_engine::Encryption::Plain,
-            policy,
-        )
-        .await
-        .expect("fsck")
+        fsck_exact(&self.store, &self.refs, self.vol, &self.enc, policy)
+            .await
+            .expect("fsck")
     }
 
     /// Every block of head reads as written.
     async fn reads(&mut self, seed: u8) -> Result<(), String> {
-        let eng = Engine::open(self.store.clone(), self.refs.clone(), self.vol, cfg())
+        let eng = Engine::open(self.store.clone(), self.refs.clone(), self.vol, self.cfg())
             .await
             .map_err(|e| e.to_string())?;
         let got = eng.read(0, 8 * KIB).await.map_err(|e| e.to_string())?;
@@ -366,13 +521,18 @@ fn check(ok: bool, why: impl Into<String>) -> Result<(), String> {
 /// another way first: a snapshot at head, or head in the uploader's known
 /// window (B1 of the review of #313). Catches: head's parent not rooted.
 async fn pruned_to_the_roots(plants: u32) -> Result<(), String> {
+    pruned_to_the_roots_of(plants, false).await
+}
+
+/// [`pruned_to_the_roots`] on a plain or an encrypted world.
+async fn pruned_to_the_roots_of(plants: u32, sealed: bool) -> Result<(), String> {
     // (snapshot's commit, head in process, commits kept)
     for (snap, in_process, kept) in [
         (1usize, false, [false, true, true, false, true, true]),
         (5, false, [false, false, true, false, true, true]),
         (1, true, [false, true, true, false, true, true]),
     ] {
-        let mut w = World::new().await;
+        let mut w = World::of(sealed).await;
         w.history().await;
         let c = w.commits.clone();
         w.set_ref("snap/a", c[snap]).await;
@@ -404,6 +564,11 @@ async fn pruned_to_the_roots(plants: u32) -> Result<(), String> {
 /// the next sweep leaves the store exact (test 6, B2). Catches: the
 /// bottom-up order; a phase begun before the last drained.
 async fn killed_in_each_phase(plants: u32) -> Result<(), String> {
+    killed_in_each_phase_of(plants, false).await
+}
+
+/// [`killed_in_each_phase`] on a plain or an encrypted world.
+async fn killed_in_each_phase_of(plants: u32, sealed: bool) -> Result<(), String> {
     for (phase, n) in [
         (Phase::Manifests, 1),
         (Phase::Commits, 1),
@@ -413,7 +578,7 @@ async fn killed_in_each_phase(plants: u32) -> Result<(), String> {
         (Phase::Segments, 1),
         (Phase::Segments, 3),
     ] {
-        let mut w = World::new().await;
+        let mut w = World::of(sealed).await;
         w.history().await;
         w.commit(8 * KIB, 4 * KIB as usize, 9).await;
         // Garbage manifests: a failed publish's.
@@ -947,6 +1112,288 @@ async fn manifests_and_extras(plants: u32) -> Result<(), String> {
     check(exact.exact(), format!("{exact:?}"))
 }
 
+// ------------------------------------------------- an encrypted volume
+
+/// The world's shard 0 root, as the commit `c` reaches it: its key and
+/// its bytes.
+async fn shard_root(w: &World, c: &CommitHash) -> Result<(String, Bytes), String> {
+    let bytes = w
+        .clocked
+        .inner
+        .get(&w.commit_key(c), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let commit = Commit::decode(&bytes).map_err(|e| e.to_string())?;
+    let index = w
+        .clocked
+        .inner
+        .get(&keys::node(w.vol, &commit.shard_index), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Node::ShardIndex(shards) = Node::decode(&index).map_err(|e| e.to_string())? else {
+        return Err("the shard index is not one".into());
+    };
+    let root = shards
+        .first()
+        .copied()
+        .flatten()
+        .ok_or("shard 0 has no root")?;
+    let key = keys::node(w.vol, &root);
+    let bytes = w
+        .clocked
+        .inner
+        .get(&key, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((key, bytes))
+}
+
+/// `report` given up in the mark on `auth`, and `w` holding `before`:
+/// nothing deleted.
+async fn gave_up_on(
+    w: &World,
+    report: &SweepReport,
+    auth: AuthFailed,
+    before: &[String],
+    case: &str,
+) -> Result<(), String> {
+    check(
+        matches!(
+            report.ended,
+            Some(SweepEnd::GaveUp {
+                at: Stage::Mark,
+                ..
+            })
+        ),
+        format!(
+            "{case}: the sweep did not give up in the mark: {:?}",
+            report.ended
+        ),
+    )?;
+    check(
+        report.auth == Some(auth),
+        format!("{case}: the kind named is {:?}, not {auth:?}", report.auth),
+    )?;
+    let after = w.keys().await;
+    check(
+        after == before && report.deleted() == 0,
+        format!(
+            "{case}: {} keys deleted",
+            before.len().saturating_sub(after.len())
+        ),
+    )
+}
+
+/// The encryption note's test 14, the engine's half (M4.4's tests 1 and
+/// 7 with encryption on): an encrypted volume with history, a snapshot, a
+/// row's root, a lost attempt's segment and a clone's rowless pin on its
+/// sealed base is swept to exactly its roots' closure, and reads every
+/// block. Catches: a rowless pin ignored.
+async fn an_encrypted_volume_swept_to_its_closure(plants: u32) -> Result<(), String> {
+    let mut w = World::sealed().await;
+    w.history().await;
+    let c = w.commits.clone();
+    w.set_ref("snap/a", c[1]).await;
+    w.meta("root/x", c[2].to_vec()).await;
+    let clone = VolumeId(ulid::Ulid::new());
+    w.refs
+        .transact(
+            w.vol,
+            vec![RefOp::Pin {
+                name: "snap/gone".into(),
+                holder: format!("clone:{}", clone.0),
+            }],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let base = w.base_bytes(clone, c[3])?;
+    w.store
+        .put(&keys::clone_base(clone), base.into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let lost = format!("{}seg/{}", w.prefix(), ulid::Ulid::new());
+    w.store
+        .put(&lost, Bytes::from_static(b"a lost attempt's sealed bytes"))
+        .await
+        .map_err(|e| e.to_string())?;
+    w.meta("touch", vec![1]).await;
+    let policy = Policy::default();
+    let report = w.sweep(&policy, &params(plants)).await;
+    check(
+        report.ended == Some(SweepEnd::Done),
+        format!("{:?}", report.ended),
+    )?;
+    for (i, keep) in [false, true, true, true, true, true].iter().enumerate() {
+        check(
+            w.has(&w.commit_key(&c[i])).await == *keep,
+            format!("commit {i} kept: {}", !keep),
+        )?;
+    }
+    check(!w.has(&lost).await, "the lost attempt's segment kept")?;
+    let exact = w.exact(&policy).await;
+    check(exact.exact(), format!("{exact:?}"))?;
+    w.reads(5).await
+}
+
+/// Test 14: a node of head's tree replaced by another node's bytes (an
+/// older commit's shard root, which decodes as well): the sweep gives up
+/// in the mark, the hash named, nothing deleted. Catches: P18, the walk
+/// unverified (it marks the older tree and deletes head's segment).
+async fn a_substituted_node_gives_the_sweep_up(plants: u32) -> Result<(), String> {
+    let mut w = World::sealed().await;
+    w.history().await;
+    let c = w.commits.clone();
+    let (key, _) = shard_root(&w, &c[5]).await?;
+    let (_, older) = shard_root(&w, &c[1]).await?;
+    w.store.put(&key, older).await.map_err(|e| e.to_string())?;
+    w.meta("touch", vec![1]).await;
+    let before = w.keys().await;
+    let report = w.sweep(&Policy::default(), &params(plants)).await;
+    gave_up_on(&w, &report, AuthFailed::Hash, &before, "a substituted node").await
+}
+
+/// Test 14: the refs object with a byte flipped (its tag fails): the
+/// sweep gives up in the mark, a sealed object named, nothing deleted.
+/// Catches: P19, the refs object skipped (no rows: everything old goes).
+async fn a_tampered_refs_object_gives_the_sweep_up(plants: u32) -> Result<(), String> {
+    let mut w = World::sealed().await;
+    w.history().await;
+    w.meta("touch", vec![1]).await;
+    let key = refs_key(w.vol);
+    let mut bytes = w
+        .clocked
+        .inner
+        .get(&key, None)
+        .await
+        .map_err(|e| e.to_string())?
+        .to_vec();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    w.store
+        .put(&key, bytes.into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let before = w.keys().await;
+    let report = w.sweep(&Policy::default(), &params(plants)).await;
+    gave_up_on(
+        &w,
+        &report,
+        AuthFailed::Object,
+        &before,
+        "a tampered refs object",
+    )
+    .await
+}
+
+/// Test 14: a rowless pin's clone base with a byte flipped, and one put
+/// back plain (SCLN v1 where a sealed one is expected): the sweep gives
+/// up in the mark, a sealed object named, nothing deleted. Catches: P19,
+/// the base skipped (the commit only it holds is deleted).
+async fn a_tampered_base_gives_the_sweep_up(plants: u32) -> Result<(), String> {
+    for plain in [false, true] {
+        let case = if plain {
+            "a plain base"
+        } else {
+            "a base with a byte flipped"
+        };
+        let mut w = World::sealed().await;
+        w.history().await;
+        let held = w.commits[1];
+        let clone = VolumeId(ulid::Ulid::new());
+        w.refs
+            .transact(
+                w.vol,
+                vec![RefOp::Pin {
+                    name: "snap/gone".into(),
+                    holder: format!("clone:{}", clone.0),
+                }],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut base = w.base_bytes(clone, held)?;
+        if plain {
+            base = CloneBase {
+                base_vol: w.vol,
+                base_commit: held,
+                created_at_ms: 1,
+            }
+            .encode()
+            .map_err(|e| e.to_string())?;
+        } else {
+            let last = base.len() - 1;
+            base[last] ^= 1;
+        }
+        w.store
+            .put(&keys::clone_base(clone), base.into())
+            .await
+            .map_err(|e| e.to_string())?;
+        w.meta("touch", vec![1]).await;
+        let before = w.keys().await;
+        let report = w.sweep(&Policy::default(), &params(plants)).await;
+        gave_up_on(&w, &report, AuthFailed::Object, &before, case).await?;
+    }
+    Ok(())
+}
+
+/// The dead slices in plaintext (the encryption note's §6): a segment
+/// of 4 KiB a quarter overwritten, beside two of 1 KiB, gives the same
+/// *L* and *D* on an encrypted volume as on a plain one, though each
+/// segment is stored with its frame's 16-byte tag. Catches: P-G2, *D*
+/// from the stored sizes.
+async fn dead_slices_in_plaintext(plants: u32) -> Result<(), String> {
+    for sealed in [false, true] {
+        let mut w = World::of(sealed).await;
+        w.commit(0, 4 * KIB as usize, 1).await;
+        w.commit(0, KIB as usize, 2).await;
+        w.commit(0, KIB as usize, 3).await;
+        w.meta("touch", vec![1]).await;
+        let report = w.sweep(&Policy::default(), &params(plants)).await;
+        let case = if sealed { "encrypted" } else { "plain" };
+        check(
+            report.ended == Some(SweepEnd::Done),
+            format!("{case}: {:?}", report.ended),
+        )?;
+        let stored: u64 = w
+            .store
+            .list_sized(&format!("{}seg/", w.prefix()))
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter_map(|l| l.size)
+            .sum();
+        check(
+            report.segment_bytes == stored,
+            format!("{case}: segment bytes {} of {stored}", report.segment_bytes),
+        )?;
+        check(
+            (
+                report.live_slice_bytes,
+                report.dead_slice_bytes,
+                report.unsized_segments,
+            ) == (5 * KIB, KIB, 0),
+            format!(
+                "{case}: L {} and D {} ({} unsized), not {} and {}",
+                report.live_slice_bytes,
+                report.dead_slice_bytes,
+                report.unsized_segments,
+                5 * KIB,
+                KIB
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// M4.4's test 1 on an encrypted world: history pruned to the roots.
+async fn sealed_pruned_to_the_roots(plants: u32) -> Result<(), String> {
+    pruned_to_the_roots_of(plants, true).await
+}
+
+/// M4.4's test 6 on an encrypted world: a kill in each phase.
+async fn sealed_killed_in_each_phase(plants: u32) -> Result<(), String> {
+    killed_in_each_phase_of(plants, true).await
+}
+
 type Scenario = fn(u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>;
 
 fn scenarios() -> Vec<(&'static str, Scenario, u32)> {
@@ -1010,6 +1457,53 @@ fn scenarios() -> Vec<(&'static str, Scenario, u32)> {
             "the_mark_fetches_each_node_once",
             |p| Box::pin(the_mark_fetches_each_node_once(p)),
             Plants::NO_MEMORY,
+        ),
+        (
+            "sealed_pruned_to_the_roots",
+            |p| Box::pin(sealed_pruned_to_the_roots(p)),
+            Plants::PARENT_NOT_ROOTED,
+        ),
+        (
+            "sealed_killed_in_each_phase",
+            |p| Box::pin(sealed_killed_in_each_phase(p)),
+            Plants::BOTTOM_UP,
+        ),
+    ]
+}
+
+/// The encrypted sweep's scenarios (M4.5g, test 14), each with the plant
+/// it must catch and the failure that pins it.
+fn encrypted_scenarios() -> Vec<(&'static str, Scenario, u32, &'static str)> {
+    vec![
+        (
+            "an_encrypted_volume_swept_to_its_closure",
+            |p| Box::pin(an_encrypted_volume_swept_to_its_closure(p)),
+            Plants::ROWLESS_IGNORED,
+            "commit 3 kept: false",
+        ),
+        (
+            "a_substituted_node_gives_the_sweep_up",
+            |p| Box::pin(a_substituted_node_gives_the_sweep_up(p)),
+            Plants::UNVERIFIED_WALK,
+            "a substituted node: the sweep did not give up in the mark: Some(Done)",
+        ),
+        (
+            "a_tampered_refs_object_gives_the_sweep_up",
+            |p| Box::pin(a_tampered_refs_object_gives_the_sweep_up(p)),
+            Plants::SKIP_BAD_ROOT,
+            "a tampered refs object: the sweep did not give up in the mark: Some(Done)",
+        ),
+        (
+            "a_tampered_base_gives_the_sweep_up",
+            |p| Box::pin(a_tampered_base_gives_the_sweep_up(p)),
+            Plants::SKIP_BAD_ROOT,
+            "a base with a byte flipped: the sweep did not give up in the mark: Some(Done)",
+        ),
+        (
+            "dead_slices_in_plaintext",
+            |p| Box::pin(dead_slices_in_plaintext(p)),
+            Plants::STORED_SIZES,
+            "encrypted: L 5120 and D 1072 (0 unsized), not 5120 and 1024",
         ),
     ]
 }
@@ -1083,6 +1577,64 @@ async fn the_tests_notice_each_defect_of_the_sweep() {
             scenario(plant).await.is_err(),
             "{name} does not notice the plant {plant:#x}"
         );
+    }
+}
+
+#[tokio::test]
+async fn an_encrypted_volume_is_swept_to_its_closure() {
+    an_encrypted_volume_swept_to_its_closure(0)
+        .await
+        .expect("test 14");
+}
+
+#[tokio::test]
+async fn an_encrypted_volume_is_pruned_to_its_roots() {
+    sealed_pruned_to_the_roots(0).await.expect("test 14");
+}
+
+#[tokio::test]
+async fn an_encrypted_sweep_killed_in_any_phase_leaves_every_commit_whole() {
+    sealed_killed_in_each_phase(0).await.expect("test 14");
+}
+
+#[tokio::test]
+async fn a_substituted_node_gives_an_encrypted_sweep_up() {
+    a_substituted_node_gives_the_sweep_up(0)
+        .await
+        .expect("test 14");
+}
+
+#[tokio::test]
+async fn a_tampered_refs_object_gives_an_encrypted_sweep_up() {
+    a_tampered_refs_object_gives_the_sweep_up(0)
+        .await
+        .expect("test 14");
+}
+
+#[tokio::test]
+async fn a_tampered_clone_base_gives_an_encrypted_sweep_up() {
+    a_tampered_base_gives_the_sweep_up(0)
+        .await
+        .expect("test 14");
+}
+
+#[tokio::test]
+async fn the_dead_slices_of_an_encrypted_volume_are_in_plaintext() {
+    dead_slices_in_plaintext(0).await.expect("the dead slices");
+}
+
+/// P18, P19 and P-G2 (M4.5g), and M4.4's `ROWLESS_IGNORED` on a sealed
+/// base: each caught by its scenario with the failure that pins it.
+#[tokio::test]
+async fn the_tests_notice_each_defect_of_an_encrypted_sweep() {
+    for (name, scenario, plant, expect) in encrypted_scenarios() {
+        match scenario(plant).await {
+            Err(why) => assert!(
+                why.contains(expect),
+                "{name} notices the plant {plant:#x}, but not as pinned ({expect:?}): {why}"
+            ),
+            Ok(()) => panic!("{name} does not notice the plant {plant:#x}"),
+        }
     }
 }
 

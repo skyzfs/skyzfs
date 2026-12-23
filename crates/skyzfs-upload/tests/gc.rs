@@ -451,6 +451,63 @@ async fn no_sweep_with_a_cut_under_way() {
     assert!(up.at_rest().await);
 }
 
+/// M4.5g: a sweep given up on what failed its authentication is counted
+/// in the driver's `auth_failures` by its kind, as a cut's is: head's
+/// commit with another commit's bytes at its key fails its hash, the sweep
+/// gives up in the mark with nothing deleted, and `auth_failures_hash` is
+/// one.
+#[tokio::test]
+async fn a_sweep_given_up_on_a_failed_hash_counts_it() {
+    use skynbd_store::ObjectStore;
+    let mut fx = Fixture::new(403).await;
+    let store = fx.start();
+    let mut up = fx.driver(store, 8);
+    for i in 0..3u64 {
+        cut(&mut fx, &mut up, 10, i as u8, 7 + i);
+        cuts_only(&mut up).await;
+    }
+    let inner = fx.store.inner().clone();
+    let head = ObjectRefStore::new(inner.clone())
+        .get(fx.vol, "head")
+        .await
+        .expect("head")
+        .expect("a head")
+        .commit;
+    let other = keys_of(&fx)
+        .await
+        .into_iter()
+        .find(|k| k.contains("/commit/") && *k != keys::commit(fx.vol, &head))
+        .expect("another commit");
+    let bytes = inner.get(&other, None).await.expect("its bytes");
+    inner
+        .put(&keys::commit(fx.vol, &head), bytes)
+        .await
+        .expect("head's commit substituted");
+    touched(&fx).await;
+    let before = keys_of(&fx).await;
+    let report = up
+        .sweep(&params(), &Open, 0, GcPlants::default())
+        .await
+        .expect("the sweep")
+        .expect("at rest");
+    assert!(
+        matches!(report.ended, Some(SweepEnd::GaveUp { .. })),
+        "{report:?}"
+    );
+    assert_eq!(report.auth, Some(skynbd_engine::AuthFailed::Hash));
+    assert_eq!(keys_of(&fx).await, before, "nothing deleted");
+    let counted = up.figures().auth_failures;
+    assert_eq!(
+        (
+            counted.hash,
+            counted.object,
+            counted.frame,
+            counted.superblock
+        ),
+        (1, 0, 0, 0)
+    );
+}
+
 /// Test 5 (B1): a publish waits while cuts land; a sweep runs; the
 /// publish lands on the first cut that carries it, which no ref names
 /// any more and only the known window holds: `snap/t` names a commit
@@ -1553,6 +1610,41 @@ async fn an_uploader_that_does_not_sweep_says_so() {
     assert!(!up.control(Control::Sweep { force: true, reply }));
     assert_eq!(answer.try_recv(), Ok(SweepAsked::NotSweeping));
     assert_eq!(up.shown().sweeps, None);
+}
+
+/// M4.5g: an uploader with a refs mark whose sweeps no check of that
+/// mark reads the version for (the safer default): its sweep is refused
+/// before it begins, with its words, and deletes nothing.
+#[tokio::test(start_paused = true)]
+async fn an_uploader_with_a_mark_and_no_check_sweeps_nothing() {
+    use skyzfs_upload::mark::{Identity, Mark, MemoryFiles};
+    use skyzfs_upload::uploader::SWEEP_NOT_CHECKED;
+    let mut fx = Fixture::new(453).await;
+    let clock = Clock::new();
+    let mark = Mark::new(
+        Identity {
+            volume: fx.vol,
+            lineage: fx.vol,
+            kcv: [9; 16],
+        },
+        None,
+        Box::new(MemoryFiles::default()),
+        Duration::from_secs(3600),
+    )
+    .expect("a mark");
+    let mut up = sweeping(&mut fx, &clock, 0).await.with_mark(mark);
+    assert_eq!(turn_for(&mut up, 9 * MINUTE).await, 0, "within ten minutes");
+    let before = keys_of(&fx).await;
+    assert_eq!(turn_for(&mut up, 2 * MINUTE).await, 1, "the first");
+    let figures = up.sweep_figures();
+    assert_eq!((figures.done, figures.refused, figures.deleted), (0, 1, 0));
+    assert_eq!(
+        figures.last.as_ref().and_then(|r| r.ended.clone()),
+        Some(SweepEnd::Refused(SWEEP_NOT_CHECKED.into()))
+    );
+    let after = keys_of(&fx).await;
+    let gone: Vec<_> = before.iter().filter(|k| !after.contains(k)).collect();
+    assert!(gone.is_empty(), "deleted: {gone:?}");
 }
 
 fn ask(up: &mut Swept, force: bool) -> SweepAsked {
