@@ -220,8 +220,11 @@ encryption keys (version 32):
   every commit on head's chain. The encryption's overhead so counts
   against the 1.5. This is not design §9's criterion 1, whose L is the
   blocks ZFS holds allocated: a block that a commit carries and ZFS freed
-  counts here and not there, so this ratio can only read lower, and waste
-  of that kind is not seen. Criterion 1 is the efficiency rig's).
+  counts here and not there, which for the same bytes uploaded lowers the
+  ratio and hides waste of that kind. The bytes uploaded differ too: here
+  every PUT before the ask, there a window's cuts without lease renewals
+  and publishes. So this ratio can read lower or higher than criterion
+  1's, which is the efficiency rig's).
 - Controls: splain's three and one for each of the pins above:
   `ctl_plain`, `ctl_auth`, `ctl_mark`, `ctl_map_short` (a map whose
   segments' bytes are under its data), `ctl_stored_length` (a segment
