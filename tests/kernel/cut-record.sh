@@ -1517,13 +1517,14 @@ status_until() {
     log "$NAME: the status's $2 was ${v:-nothing}, not at least $3, $4 s on"
     return 1
 }
-# FILE C G SECONDS [nudge]: node B's row (DIR/FILE) read again until it
+# FILE C G SECONDS [nudge [PHASE]]: node B's row (DIR/FILE) read again until it
 # names a cut counted after C of group G or later: one the uploader
 # committed, and so one a publish of G asked after C could be made by.
 # For up to SECONDS; with nudge, 4 KiB written and the pool synced
 # between two looks, so that the pool cuts (an idle pool's sync makes no
-# cut). 1 when it did not, which the check judges, with what the last
-# look read in ROW_SAID (the line logged).
+# cut); with a trim course's PHASE, each such write kept out of its T's
+# uberblock slot (ptrim_clear). 1 when it did not, which the check
+# judges, with what the last look read in ROW_SAID (the line logged).
 row_past() {
     local t0=$SECONDS st="" n="" g=""
     while :; do
@@ -1532,6 +1533,7 @@ row_past() {
         [[ $n =~ ^[0-9]+$ && $g =~ ^[0-9]+$ ]] && [ "$n" -gt "$2" ] && [ "$g" -ge "$3" ] && return 0
         [ $((SECONDS - t0)) -lt "$4" ] || break
         if [ "${5:-}" = nudge ]; then
+            [ -z "${6:-}" ] || ptrim_clear "$6" 28
             dd if=/dev/urandom of="$MNT/publish-nudge" bs=4K count=1 status=none
             z 60 zpool sync "$POOL"
         fi
@@ -2256,7 +2258,7 @@ PTRIM_MB=8
 # no uberblock (run 51277771319's kstat, groups 28 and 29). MAX 28
 # leaves room for one write, MAX 8 for an export, whose last group was 16
 # after the last that wrote in all 11 phases of runs 51231539479 and
-# 51277771319, or for a few nudges.
+# 51277771319. A loop of writes calls it before each.
 ptrim_clear() {
     local t n="" _k
     t=$(cat "$RDIR/$1-txg")
@@ -2419,7 +2421,7 @@ ptrim_hole() {
     # Since ptrim_rest none should; that none did is read below.
     # The row is awaited past C + 1; one not there in 180 s is the rig's
     # error, the premise named, and not left to the check.
-    row_past a-holed-row.txt $((c + 1)) 0 180 nudge \
+    row_past a-holed-row.txt $((c + 1)) 0 180 nudge a \
         || rig_error "premise_q1_hole_committed: node B's row did not pass cut $((c + 1)) (the count at the ask after a's trim, $c, and one) in 180 s: $ROW_SAID"
     ptrim_clear a 8
     ptrim_ring a

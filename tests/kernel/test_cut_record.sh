@@ -1468,7 +1468,7 @@ is "ptrim_hole: written, freed and trimmed, autotrim off, the hole's commit awai
 # named, with what the last look read.
 ph_fn=$(sed -n '/^ptrim_hole() {$/,/^}$/p' "$SCRIPT")
 is "ptrim_hole's commit awaited past the cut count after the trim and one, 180 s, nudged" \
-    "$(grep -c '^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge \\$' <<< "$ph_fn")" 1
+    "$(grep -c '^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge a \\$' <<< "$ph_fn")" 1
 # shellcheck disable=SC2034,SC2317,SC2329  # the stubs and names are ptrim_hole's, run through eval
 ptrim_hole_trace() { ( # FN COUNT ROWS [REST EXPORT]: ptrim_hole (FN) with the ask's count, the rows each look reads ("N"), and discard_ops in its two statuses
     RDIR=$(mktemp -d); NAME=ptrimnw; MNT=$RDIR; POOL=p; looks=0
@@ -1510,7 +1510,7 @@ is "planted: a discard after the ask not looked for is caught" \
     "$(grep -c '^    true \\$' <<< "$ph_blind") $(ptrim_hole_trace "$ph_blind" 9 "11" 15 20 | grep -c '^rig_error')" "1 0"
 # The planted faults: the old wait (past C), and the bound's passing
 # swallowed. Each is caught by the two tests above.
-ph_old=$(printf '%s\n' "$ph_fn" | sed 's/^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge \\$/    row_past a-holed-row.txt "$c" 0 180 nudge \\/')
+ph_old=$(printf '%s\n' "$ph_fn" | sed 's/^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge a \\$/    row_past a-holed-row.txt "$c" 0 180 nudge a \\/')
 is "planted: a wait past C alone is caught" \
     "$(grep -c 'row_past a-holed-row.txt "\$c"' <<< "$ph_old") $([ "$(ptrim_hole_trace "$ph_old" 9 "10 10 11")" = "ring
 rc 0 looks=3" ] && echo missed || echo caught)" "1 caught"
@@ -1642,6 +1642,35 @@ is "ptrim_clear: no kstat is the rig's error" "$(clear_trace 9 "" 8)" "rig_error
 is "the exports are kept clear of T's slot, and the write before phase b's" \
     "$(steps_of ptrim_hole '^    ptrim_clear' | tail -n 1) $(steps_of ptrim_stall '^    ptrim_clear' | tr '\n' ' ')" \
     "ptrim_clear a 8 ptrim_clear b 28 ptrim_clear b 8 "
+# A row that comes late: ptrim_hole with the real row_past, ptrim_clear
+# and ptrim_ring, on a pool that takes three groups a sync, the first of
+# them written where there was a write (#383's review). T is 9 and the open
+# group 43 at the ask; the row passes at the twelfth look, after eleven
+# nudges, and the eleventh would write at 73, T + 64.
+frg=$(sed -n '/^ptrim_ring() {$/,/^}$/p' "$SCRIPT")
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+late_trace() { ( # FN: ptrim_hole (FN), the groups that wrote, the last three
+    RDIR=$(mktemp -d); NAME=ptrimnw; MNT=$RDIR; POOL=p; looks=0; open=43; dirty=""; wrote=(9)
+    ptrim_write() { echo 9 > "$RDIR/a-txg"; }; ptrim_free() { :; }
+    ptrim_rest() { echo "discard_ops 15" > "$RDIR/a-rest-status.txt"; }
+    ptrim_rewind() { :; }; ptrim_publish() { :; }
+    ustatus() { echo "discard_ops 15" > "$RDIR/$1"; }
+    skey() { sed -n "s/^$2 //p" "$RDIR/$1" | head -n 1; }
+    pagent() { echo 'cuts count=9 group=40 head=x'; }
+    nbrow() { looks=$((looks + 1)); printf 'row\tS\t%s\t40\n' "$((looks < 12 ? 10 : 11))" > "$RDIR/$1"; }
+    rowcut() { awk -F '\t' '$1 == "row" && NF == 4 { print $2, $3, $4 }' "$RDIR/$1"; }
+    group_open() { echo "$open"; }; groups_written() { printf '%s\n' "${wrote[@]}"; }
+    dd() { dirty=1; }; z() { [ -z "$dirty" ] || wrote+=("$open"); dirty=""; open=$((open + 3)); }
+    sleep() { :; }; log() { :; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$rp_fn"; eval "$fc"; eval "$frg"; eval "$1"
+    ptrim_hole; echo "rc=$? looks=$looks writes=$((${#wrote[@]} - 1)) last=${wrote[*]: -3}"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_hole: a row that comes late, each nudge kept out of T's slot" \
+    "$(late_trace "$ph_fn")" "rc=0 looks=12 writes=11 last=67 76 79"
+is "planted: the room taken once, before the wait, is caught" \
+    "$(late_trace "$(printf '%s\n' "$ph_fn" | sed 's/ 0 180 nudge a \\$/ 0 180 nudge \\/')")" \
+    "rig_error groups that wrote into the slot of group 9's uberblock (txg mod 32): 73: -T 9 would load an older one"
 is "group_open: the newest row, the open group" \
     "$(eval "$(grep '^group_open() ' "$SCRIPT")"; group_open <(printf '%s\n' '25 1 0x01 0 20 5 4992' 'txg birth state' '29 1 C 0 0 0' '30 2 O 0 0 0'))" 30
 is "no trim course sweeps (sweeps are opt-in, #313)" \
