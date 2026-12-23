@@ -24,8 +24,11 @@
 //! - **two maps** (`swapped_ends_change_nothing`): the end of a sync,
 //!   given to another map, changes nothing there.
 //!
-//! What the disk may hold after a power cut is said by `Disk`. That a
-//! disk does no worse is assumed (`TRUSTED.md`).
+//! What the disk may hold after a power cut is said by `Disk`, which
+//! keeps its own account: which writes each sync of the file covers, and
+//! which syncs ended well. It never asks the map, so a map that takes the
+//! end of one sync for that of another does not pass for safe. That a
+//! disk does no worse than `Disk` says is assumed (`TRUSTED.md`).
 
 use vstd::prelude::*;
 
@@ -149,7 +152,7 @@ pub ghost struct State {
 impl View for IntentMap {
     type V = State;
 
-    open(crate) spec fn view(&self) -> State {
+    open(super) spec fn view(&self) -> State {
         let IntentMap { shape, token, base, bits, durable, dirty, unsynced, syncing, running, begun } = *self;
         State {
             shape,
@@ -168,7 +171,7 @@ impl View for IntentMap {
 impl IntentMap {
     /// What every map has: room for the bits of each region of its volume,
     /// a record for each page, and no record of a sync that has ended.
-    pub open(crate) spec fn wf(&self) -> bool {
+    pub open(super) spec fn wf(&self) -> bool {
         let pages = self.shape.page_count();
         &&& usize::BITS == 64
         &&& self.shape.region_blocks > 0
@@ -188,11 +191,11 @@ pub open spec fn whole_records(records: Seq<Option<Vec<u64>>>, pages: int) -> bo
 }
 
 impl SyncToken {
-    pub open(crate) spec fn map(&self) -> Seq<u8> {
+    pub open(super) spec fn map(&self) -> Seq<u8> {
         self.map@
     }
 
-    pub open(crate) spec fn id(&self) -> int {
+    pub open(super) spec fn id(&self) -> int {
         self.id as int
     }
 }
@@ -342,20 +345,67 @@ impl State {
 
 // The disk.
 
-/// The writes of a map's bit pages, and which of them a sync that ended
-/// well has covered.
+/// The file of a map as the disk has it: the writes of its bit pages, and
+/// what the syncs of it cover. What the map believes of them has no part
+/// in it.
+///
+/// After a sync that failed, the next one that ends well covers only the
+/// pages written since the failed one began: Linux may drop what it could
+/// not write, and then report the next sync as good. One case is left out:
+/// the loss of a page written **while** the failed sync ran may be
+/// reported with that sync alone, and here the next one covers it. The
+/// store does not come there: a sync that fails ends the volume
+/// (`TRUSTED.md`).
 pub ghost struct Disk {
     /// For each bit page, the regions that each write of it named, in
     /// order.
     pub log: spec_fn(int) -> Seq<ISet<int>>,
-    /// For each bit page, how many of its writes a sync that ended well
-    /// has covered.
+    /// For each bit page, how many of its writes a power cut can no longer
+    /// take back: the last of them, or a later write, is there.
     pub sure: spec_fn(int) -> int,
-    /// The same, should the sync under way end well.
-    pub next: spec_fn(int) -> int,
+    /// Whether each bit page was written since the last sync began.
+    pub fresh: spec_fn(int) -> bool,
+    /// For each sync of the file that has begun, by the two parts of its
+    /// token: what `sure` is at least, once that sync has ended well.
+    pub syncs: spec_fn(Seq<u8>, int) -> Option<spec_fn(int) -> int>,
 }
 
 impl Disk {
+    /// Each page of `pages` is written, and names those of `bits` that lie
+    /// in it.
+    pub open spec fn written(self, pages: ISet<int>, bits: ISet<int>) -> Disk {
+        Disk {
+            log: |p: int| if pages.contains(p) {
+                (self.log)(p).push(bits.intersect(ISet::new(|r: int| page_of(r) == p)))
+            } else {
+                (self.log)(p)
+            },
+            fresh: |p: int| pages.contains(p) || (self.fresh)(p),
+            ..self
+        }
+    }
+
+    /// A sync of the file begins, that of the token `map` and `id`. It
+    /// covers every write so far of a page written since the last sync
+    /// began, and of any other page only what is sure already.
+    pub open spec fn sync_begun(self, map: Seq<u8>, id: int) -> Disk {
+        let covered = |p: int| if (self.fresh)(p) { (self.log)(p).len() as int } else { (self.sure)(p) };
+        Disk {
+            fresh: |p: int| false,
+            syncs: |m: Seq<u8>, i: int| if m == map && i == id { Some(covered) } else { (self.syncs)(m, i) },
+            ..self
+        }
+    }
+
+    /// The sync of the token `map` and `id` has ended well. It makes sure
+    /// what it covered when it began, and no more.
+    pub open spec fn synced(self, map: Seq<u8>, id: int) -> Disk {
+        match (self.syncs)(map, id) {
+            Some(covered) => Disk { sure: |p: int| if covered(p) > (self.sure)(p) { covered(p) } else { (self.sure)(p) }, ..self },
+            None => self,
+        }
+    }
+
     /// What a power cut may leave of page `page`, if it is whole: the
     /// newest write that a sync covered, or any later one. Before the
     /// first sync, anything. (That a page that is not whole is seen to be
@@ -395,7 +445,7 @@ impl World {
     pub open spec fn new(shape: Shape, token: [u8; 16]) -> World {
         World {
             map: State::new(shape, token),
-            disk: Disk { log: |p: int| Seq::empty(), sure: |p: int| 0, next: |p: int| 0 },
+            disk: Disk { log: |p: int| Seq::empty(), sure: |p: int| 0, fresh: |p: int| false, syncs: |m: Seq<u8>, i: int| None },
         }
     }
 
@@ -403,7 +453,12 @@ impl World {
     pub open spec fn found(shape: Shape, token: [u8; 16], base: Option<Base>, bits: ISet<int>) -> World {
         World {
             map: State::found(shape, token, base, bits),
-            disk: Disk { log: |p: int| seq![bits.intersect(ISet::new(|r: int| page_of(r) == p))], sure: |p: int| 1, next: |p: int| 1 },
+            disk: Disk {
+                log: |p: int| seq![bits.intersect(ISet::new(|r: int| page_of(r) == p))],
+                sure: |p: int| 1,
+                fresh: |p: int| false,
+                syncs: |m: Seq<u8>, i: int| None,
+            },
         }
     }
 
@@ -415,27 +470,18 @@ impl World {
             Step::Set { first, count } => World { map: map.set(first, count), ..self },
             Step::Clear { gone } => World { map: map.cleared(gone), ..self },
             // A write of each page to be written, after the earlier ones.
-            Step::WriteBegin => World {
-                map: map.written(),
-                disk: Disk {
-                    log: |p: int| if map.dirty.contains(p) {
-                        (disk.log)(p).push(map.bits.intersect(ISet::new(|r: int| page_of(r) == p)))
-                    } else {
-                        (disk.log)(p)
-                    },
-                    ..disk
-                },
-            },
-            // A sync of the file begins, which covers every write so far.
+            Step::WriteBegin => World { map: map.written(), disk: disk.written(map.dirty, map.bits) },
+            // A sync of the file begins, unless the map refuses it.
             Step::SyncBegin => if map.may_sync() {
-                World { map: map.sync_begun(), disk: Disk { next: |p: int| (disk.log)(p).len() as int, ..disk } }
+                World { map: map.sync_begun(), disk: disk.sync_begun(map.token, map.begun + 1) }
             } else {
                 self
             },
-            // The sync of the file that the token stands for has ended.
+            // The sync of the file that the token stands for has ended:
+            // any that has begun, whether or not the map still waits for it.
             Step::Synced { token, ok } => World {
                 map: map.synced(token, ok),
-                disk: if map.ends(token) && ok { Disk { sure: disk.next, ..disk } } else { disk },
+                disk: if ok { disk.synced(token.map(), token.id()) } else { disk },
             },
         }
     }
@@ -447,7 +493,7 @@ impl World {
     }
 
     /// Whatever a power cut leaves of the file names each region whose bit
-    /// counts as durable.
+    /// the map counts as durable.
     pub open spec fn safe(self) -> bool {
         self.disk.keeps(self.map.durable)
     }

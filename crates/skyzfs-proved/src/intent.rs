@@ -86,6 +86,25 @@
 //! let token = SyncToken { map: [1; 16], id: 1 };
 //! ```
 //!
+//! Nor is one made into that of another map, or of another sync. Each
+//! field has its own example, since the one above fails while either of
+//! them is private:
+//!
+//! ```
+//! use skyzfs_proved::intent::SyncToken;
+//! fn changed(mut token: SyncToken, other: SyncToken) { token = other; drop(token); }
+//! ```
+//!
+//! ```compile_fail,E0616
+//! use skyzfs_proved::intent::SyncToken;
+//! fn changed(mut token: SyncToken) { token.map = [1; 16]; }
+//! ```
+//!
+//! ```compile_fail,E0616
+//! use skyzfs_proved::intent::SyncToken;
+//! fn changed(mut token: SyncToken) { token.id = 1; }
+//! ```
+//!
 //! What a caller drops without a look is a warning, and here an error:
 //! what [`IntentMap::sync_begin`] answers, and a token by itself.
 //!
@@ -277,35 +296,35 @@ pub struct Write {
 #[derive(Debug)]
 pub struct SyncToken {
     /// The start token of the map that gave it.
-    pub(crate) map: [u8; 16],
+    map: [u8; 16],
     /// The number of its sync.
-    pub(crate) id: u64,
+    id: u64,
 }
 
 /// The intent map in memory: see the [module documentation](self).
 #[derive(Debug)]
 pub struct IntentMap {
-    pub(crate) shape: Shape,
+    shape: Shape,
     /// The start token of the start that keeps it.
-    pub(crate) token: [u8; 16],
-    pub(crate) base: Option<Base>,
+    token: [u8; 16],
+    base: Option<Base>,
     /// The bits as they are to be, one `WORDS_PER_PAGE` run a page.
-    pub(crate) bits: Vec<u64>,
+    bits: Vec<u64>,
     /// The bits the disk holds set for certain.
-    pub(crate) durable: Vec<u64>,
+    durable: Vec<u64>,
     /// Whether each page is to be written: the header (0), and the bit
     /// pages (from 1 on).
-    pub(crate) dirty: Vec<bool>,
+    dirty: Vec<bool>,
     /// For each bit page written since the last sync began, the bits it
     /// was written with last. Bit page `p` is at `p - 1`.
-    pub(crate) unsynced: Vec<Option<Vec<u64>>>,
+    unsynced: Vec<Option<Vec<u64>>>,
     /// For each bit page that the sync under way covers, the bits that
     /// every write of it since the covered one has set.
-    pub(crate) syncing: Vec<Option<Vec<u64>>>,
+    syncing: Vec<Option<Vec<u64>>>,
     /// Whether a sync is under way.
-    pub(crate) running: bool,
+    running: bool,
     /// How many syncs have begun: the number of the newest.
-    pub(crate) begun: u64,
+    begun: u64,
 }
 
 /// Whether two tokens of a start are the same, all sixteen bytes.

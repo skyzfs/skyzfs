@@ -18,7 +18,7 @@ use crate::maps::spec::bit;
 
 verus! {
 
-pub(crate) proof fn rounded_up(all: int, of: int)
+pub(super) proof fn rounded_up(all: int, of: int)
     requires 0 <= all, 0 < of,
     ensures
         all / of + (if all % of == 0 { 0int } else { 1 }) == (all + of - 1) / of,
@@ -39,7 +39,7 @@ pub(crate) proof fn rounded_up(all: int, of: int)
 
 // Regions and blocks.
 impl Shape {
-    pub(crate) proof fn region_inside(&self, r: int)
+    pub(super) proof fn region_inside(&self, r: int)
         requires self.region_blocks > 0, 0 <= r < self.region_count(),
         ensures 0 <= r * self.region_blocks < self.blocks,
     {
@@ -51,7 +51,7 @@ impl Shape {
         lemma_mul_is_commutative(of, self.region_count());
     }
 
-    pub(crate) proof fn touched_between(&self, first: int, count: int, end: int)
+    pub(super) proof fn touched_between(&self, first: int, count: int, end: int)
         requires
             self.region_blocks > 0, 0 <= first, 0 <= count,
             end == if first + count < self.blocks { first + count } else { self.blocks as int },
@@ -94,7 +94,7 @@ impl Shape {
     }
 
     /// The file's length is far from the end of a `u64`.
-    pub(crate) proof fn few_pages(&self)
+    pub(super) proof fn few_pages(&self)
         requires self.region_blocks > 0,
         ensures 0 <= self.region_count(), 0 <= self.page_count(), (self.page_count() + 1) * PAGE < u64::MAX,
     {
@@ -102,7 +102,7 @@ impl Shape {
     }
 
     /// Region `r` has a place in the vectors of bits.
-    pub(crate) proof fn has_place(&self, r: int)
+    pub(super) proof fn has_place(&self, r: int)
         requires self.region_blocks > 0, 0 <= r < self.region_count(),
         ensures 1 <= page_of(r) <= self.page_count(), 0 <= word_of(r) < self.page_count() * WORDS_PER_PAGE,
     {
@@ -111,7 +111,7 @@ impl Shape {
 
 // Bits.
 
-pub(crate) proof fn none_set(bits: Seq<u64>)
+pub(super) proof fn none_set(bits: Seq<u64>)
     requires forall|i: int| 0 <= i < bits.len() ==> #[trigger] bits[i] == 0,
     ensures regions_in(bits) == ISet::<int>::empty(), regions_in(bits) == ISet::new(|r: int| 0 <= r < 0),
 {
@@ -123,7 +123,7 @@ pub(crate) proof fn none_set(bits: Seq<u64>)
     assert(regions_in(bits) =~= ISet::new(|r: int| 0 <= r < 0));
 }
 
-pub(crate) proof fn put_bit(bits: Seq<u64>, r: int)
+pub(super) proof fn put_bit(bits: Seq<u64>, r: int)
     requires 0 <= r, word_of(r) < bits.len(),
     ensures regions_in(bits.update(word_of(r), bits[word_of(r)] | (1u64 << (bit_of(r) as u64)))) == regions_in(bits).insert(r),
 {
@@ -136,7 +136,7 @@ pub(crate) proof fn put_bit(bits: Seq<u64>, r: int)
     assert(regions_in(n) =~= regions_in(bits).insert(r));
 }
 
-pub(crate) proof fn take_bit(bits: Seq<u64>, r: int)
+pub(super) proof fn take_bit(bits: Seq<u64>, r: int)
     requires 0 <= r, word_of(r) < bits.len(),
     ensures regions_in(bits.update(word_of(r), bits[word_of(r)] & !(1u64 << (bit_of(r) as u64)))) == regions_in(bits).remove(r),
 {
@@ -151,7 +151,7 @@ pub(crate) proof fn take_bit(bits: Seq<u64>, r: int)
 
 // Counting.
 
-pub(crate) proof fn tally_none(regions: ISet<int>, from: int, to: int)
+pub(super) proof fn tally_none(regions: ISet<int>, from: int, to: int)
     requires forall|r: int| from <= r < to ==> !regions.contains(r),
     ensures tally(regions, from, to) == 0,
     decreases to - from,
@@ -162,7 +162,7 @@ pub(crate) proof fn tally_none(regions: ISet<int>, from: int, to: int)
 }
 
 /// Nothing is counted from `to` on.
-pub(crate) proof fn tally_past(regions: ISet<int>, from: int, to: int, end: int)
+pub(super) proof fn tally_past(regions: ISet<int>, from: int, to: int, end: int)
     requires from <= to <= end, forall|r: int| to <= r < end ==> !regions.contains(r),
     ensures tally(regions, from, end) == tally(regions, from, to),
     decreases end - to,
@@ -178,7 +178,7 @@ pub open spec fn between(from: int, to: int) -> ISet<int> {
 }
 
 /// One more region adds its page.
-pub(crate) proof fn pages_insert(regions: ISet<int>, r: int)
+pub(super) proof fn pages_insert(regions: ISet<int>, r: int)
     ensures pages_of(regions.insert(r)) == pages_of(regions).insert(page_of(r)),
 {
     let more = regions.insert(r);
@@ -197,7 +197,7 @@ pub(crate) proof fn pages_insert(regions: ISet<int>, r: int)
     assert(pages_of(more) =~= pages_of(regions).insert(page_of(r)));
 }
 
-pub(crate) proof fn tally_same(a: ISet<int>, b: ISet<int>, from: int, to: int)
+pub(super) proof fn tally_same(a: ISet<int>, b: ISet<int>, from: int, to: int)
     requires forall|r: int| from <= r < to ==> a.contains(r) == b.contains(r),
     ensures tally(a, from, to) == tally(b, from, to),
     decreases to - from,
@@ -241,7 +241,7 @@ proof fn ones_from(w: u64, regions: ISet<int>, first: int, k: int)
 }
 
 /// A whole word's regions are counted by its set bits.
-pub(crate) proof fn tally_word(bits: Seq<u64>, r: int)
+pub(super) proof fn tally_word(bits: Seq<u64>, r: int)
     requires 0 <= r, r % (PER_PAGE as int) % 64 == 0, r % (PER_PAGE as int) + 64 <= PER_PAGE, word_of(r) < bits.len(),
     ensures
         tally(regions_in(bits), 0, r + 64) == tally(regions_in(bits), 0, r) + nat_count_ones(bits[word_of(r)] as nat),
@@ -257,7 +257,7 @@ pub(crate) proof fn tally_word(bits: Seq<u64>, r: int)
     tally_most(regions_in(bits), r, r + 64);
 }
 
-pub(crate) proof fn tally_most(regions: ISet<int>, from: int, to: int)
+pub(super) proof fn tally_most(regions: ISet<int>, from: int, to: int)
     requires from <= to,
     ensures tally(regions, from, to) <= to - from,
     decreases to - from,
@@ -270,13 +270,13 @@ pub(crate) proof fn tally_most(regions: ISet<int>, from: int, to: int)
 // The middle of loops.
 impl IntentMap {
     /// Every field but those that a write or a sync's end changes.
-    pub(crate) open(crate) spec fn otherwise(&self, old: &IntentMap) -> bool {
+    pub(super) open(super) spec fn otherwise(&self, old: &IntentMap) -> bool {
         &&& self.shape == old.shape && self.token == old.token && self.base == old.base && self.bits == old.bits
         &&& self.running == old.running && self.begun == old.begun
     }
 
     /// The pages before `page` are written.
-    pub(crate) open(crate) spec fn written_until(&self, old: &IntentMap, page: int) -> bool {
+    pub(super) open(super) spec fn written_until(&self, old: &IntentMap, page: int) -> bool {
         let done = |p: int| p < page && old.dirty[p];
         &&& self.otherwise(old)
         &&& forall|p: int| 0 <= p < self.dirty.len() ==> #[trigger] self.dirty[p] == (p >= page && old.dirty[p])
@@ -297,7 +297,7 @@ impl IntentMap {
     }
 
     /// The records of the first `page` pages are used.
-    pub(crate) open(crate) spec fn synced_until(&self, old: &IntentMap, page: int, ok: bool) -> bool {
+    pub(super) open(super) spec fn synced_until(&self, old: &IntentMap, page: int, ok: bool) -> bool {
         &&& self.otherwise(old) && self.dirty == old.dirty && self.unsynced == old.unsynced
         &&& forall|p: int| 0 <= p < self.syncing.len() ==> #[trigger] self.syncing[p] == if p < page { None } else { old.syncing[p] }
         &&& forall|i: int| 0 <= i < self.durable.len() ==> #[trigger] self.durable[i]
@@ -309,7 +309,7 @@ impl IntentMap {
     }
 
     /// Whether a region of page `page` is in the record of the sync.
-    pub(crate) proof fn recorded_on(&self, page: int)
+    pub(super) proof fn recorded_on(&self, page: int)
         requires self.wf(), 1 <= page <= self.syncing.len(),
         ensures pages_of(regions_recorded(self.syncing@)).contains(page) <==> self.syncing[page - 1] is Some
             && exists|k: int| 0 <= k < PER_PAGE && #[trigger] bit(self.syncing[page - 1]->0[k / 64], k % 64),
@@ -332,7 +332,7 @@ impl IntentMap {
 }
 
 /// `and` keeps the bits that both words have, and `or` those that one has.
-pub(crate) proof fn and_or()
+pub(super) proof fn and_or()
     ensures
         forall|a: u64, b: u64, i: int| 0 <= i < 64 ==> #[trigger] bit(a & b, i) == (bit(a, i) && bit(b, i)),
         forall|a: u64, b: u64, i: int| 0 <= i < 64 ==> #[trigger] bit(a | b, i) == (bit(a, i) || bit(b, i)),
@@ -348,7 +348,7 @@ pub(crate) proof fn and_or()
 }
 
 impl State {
-    pub(crate) open(crate) spec fn writes_until(self, pages: Seq<int>, writes: Seq<Write>, page: int) -> bool {
+    pub(super) open(super) spec fn writes_until(self, pages: Seq<int>, writes: Seq<Write>, page: int) -> bool {
         &&& pages.len() == writes.len()
         &&& forall|i: int, j: int| 0 <= i < j < pages.len() ==> pages[i] < pages[j]
         &&& forall|p: int| self.dirty.contains(p) && p < page <==> #[trigger] pages.contains(p)
@@ -356,7 +356,7 @@ impl State {
     }
 
     /// One more page is written.
-    pub(crate) proof fn one_more(self, pages: Seq<int>, writes: Seq<Write>, page: int, write: Write)
+    pub(super) proof fn one_more(self, pages: Seq<int>, writes: Seq<Write>, page: int, write: Write)
         requires self.writes_until(pages, writes, page), self.dirty.contains(page), self.is_write(page, write),
         ensures self.writes_until(pages.push(page), writes.push(write), page + 1),
     {
@@ -380,10 +380,20 @@ spec fn holds(w: World) -> bool {
     let World { map, disk } = w;
     &&& w.safe()
     &&& forall|p: int| 0 <= #[trigger] (disk.sure)(p) <= (disk.log)(p).len()
-    &&& forall|r: int| #[trigger] map.unsynced.contains(r) ==> (disk.log)(page_of(r)).len() > 0 && (disk.log)(page_of(r)).last().contains(r)
-    &&& map.syncing matches Some(s) ==> {
-        &&& forall|p: int| (disk.sure)(p) <= #[trigger] (disk.next)(p) <= (disk.log)(p).len()
-        &&& (Disk { sure: disk.next, ..disk }).keeps(s)
+    &&& forall|m: Seq<u8>, i: int, p: int| (disk.syncs)(m, i) is Some ==> 0 <= #[trigger] ((disk.syncs)(m, i)->0)(p) <= (disk.log)(p).len()
+    &&& forall|r: int| #[trigger] map.unsynced.contains(r) ==> (disk.fresh)(page_of(r)) && (disk.log)(page_of(r)).len() > 0
+        && (disk.log)(page_of(r)).last().contains(r)
+    &&& map.syncing matches Some(s) ==> (disk.syncs)(map.token, map.begun) is Some && disk.synced(map.token, map.begun).keeps(s)
+}
+
+/// A disk that is sure of more writes keeps what it kept.
+proof fn more_sure(a: Disk, b: Disk, regions: ISet<int>)
+    requires a.log == b.log, a.keeps(regions), forall|p: int| 0 <= #[trigger] (a.sure)(p) <= (b.sure)(p),
+    ensures b.keeps(regions),
+{
+    assert forall|r: int, left: ISet<int>| regions.contains(r) && #[trigger] b.may_hold(page_of(r), left) implies #[trigger] left.contains(r) by {
+        assert((a.sure)(page_of(r)) <= (b.sure)(page_of(r)));
+        assert(a.may_hold(page_of(r), left));
     }
 }
 
@@ -412,30 +422,35 @@ proof fn holds_step(w: World, step: Step)
             write_is_safe(w, disk.sure, map.durable);
             assert((Disk { sure: disk.sure, ..n.disk }) == n.disk);
             if map.syncing is Some {
-                write_is_safe(w, disk.next, map.syncing->0);
+                let then = disk.synced(map.token, map.begun);
+                assert(Disk { sure: then.sure, ..disk } == then);
+                write_is_safe(w, then.sure, map.syncing->0);
+                assert(n.disk.synced(map.token, map.begun).sure =~= then.sure);
+                assert(Disk { sure: then.sure, ..n.disk } == n.disk.synced(map.token, map.begun));
             }
         },
         Step::SyncBegin => {
             if map.may_sync() {
-                assert(forall|p: int, left: ISet<int>| #[trigger] n.disk.may_hold(p, left) ==> disk.may_hold(p, left));
-                let (sure, s) = (n.disk.next, map.unsynced);
-                assert forall|r: int, left: ISet<int>| s.contains(r) && #[trigger] (Disk { sure, ..n.disk }).may_hold(page_of(r), left)
+                more_sure(disk, n.disk, map.durable);
+                let then = n.disk.synced(map.token, map.begun + 1);
+                assert forall|r: int, left: ISet<int>| map.unsynced.contains(r) && #[trigger] then.may_hold(page_of(r), left)
                     implies #[trigger] left.contains(r) by {
                     let log = (disk.log)(page_of(r));
+                    assert((then.sure)(page_of(r)) == log.len());
                     let i = choose|i: int| log.len() - 1 <= i < log.len() && #[trigger] log[i] == left;
                     assert(log[i] == log.last());
                 }
             }
         },
         Step::Synced { token, ok } => {
-            if map.ends(token) && ok {
-                assert forall|r: int, left: ISet<int>| map.durable.contains(r) && #[trigger] n.disk.may_hold(page_of(r), left)
-                    implies #[trigger] left.contains(r) by {
-                    assert(disk.may_hold(page_of(r), left));
-                }
-                assert forall|r: int, left: ISet<int>| map.syncing->0.contains(r) && #[trigger] n.disk.may_hold(page_of(r), left)
-                    implies #[trigger] left.contains(r) by {
-                    assert((Disk { sure: disk.next, ..disk }).may_hold(page_of(r), left));
+            if ok {
+                more_sure(disk, n.disk, map.durable);
+                if map.syncing is Some {
+                    let then = disk.synced(map.token, map.begun);
+                    more_sure(then, n.disk.synced(map.token, map.begun), map.syncing->0);
+                    if map.ends(token) {
+                        assert(n.disk == then);
+                    }
                 }
             }
         },
@@ -467,7 +482,7 @@ proof fn write_is_safe(w: World, sure: spec_fn(int) -> int, regions: ISet<int>)
     }
 }
 
-pub(crate) proof fn safe_after(shape: Shape, token: [u8; 16], base: Option<Base>, bits: ISet<int>, steps: Seq<Step>)
+pub(super) proof fn safe_after(shape: Shape, token: [u8; 16], base: Option<Base>, bits: ISet<int>, steps: Seq<Step>)
     ensures
         World::new(shape, token).after(steps).safe(),
         World::found(shape, token, base, bits).after(steps).safe(),
@@ -476,7 +491,7 @@ pub(crate) proof fn safe_after(shape: Shape, token: [u8; 16], base: Option<Base>
     holds_after(World::found(shape, token, base, bits), steps);
 }
 
-pub(crate) proof fn round(map: State, first: int, count: int, token: SyncToken)
+pub(super) proof fn round(map: State, first: int, count: int, token: SyncToken)
     requires map.may_sync(), map.set(first, count).written().sync_begun().ends(token),
     ensures map.set(first, count).written().sync_begun().synced(token, true).covers(first, count),
 {
