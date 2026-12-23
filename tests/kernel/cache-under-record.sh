@@ -104,8 +104,8 @@
 #   the course's second, one a line) and store.log, status-work.txt,
 #   pool-status.txt, end-status.txt (the drain);
 # - tune.txt (UNDER_LOADED, each and its value or absent), prescrub.out
-#   and prescrub.rc (the scrub), pre-down.txt (the drain after it: its
-#   seconds and the status);
+#   and prescrub.rc (the scrub), pre-down.txt (cache_rest after it:
+#   the drain's seconds and status, and the pool's last group);
 # - sizes-a.txt, status-sizes.txt, sizes-b.txt (under_at_rest): the
 #   lengths of the volume's copies.img, present.map and intent.map, a
 #   status, and the lengths again;
@@ -594,7 +594,8 @@ under_tune_loaded() {
 # 50130180188, both images: serve 2 held one such read from half a
 # second in until the store came back, 300 s later, was handed nothing
 # else, and the writer wrote nothing while the store was down); then the
-# uploader at rest (pre-down.txt: idle, no cut held), so that what the
+# uploader at rest (pre-down.txt: idle, no cut held, the cut of the
+# pool's last group counted), so that what the
 # scrub and the import wrote is committed and the regions written since
 # the last committed cut are, once the store is down, the writer's. The
 # blocks read are the base's, present and evictable: cache_used_image
@@ -606,8 +607,11 @@ under_hydrate() {
     lim "$UNDER_SCRUB_S" zpool scrub -w "$POOL" > "$CDIR/prescrub.out" 2>&1 || rc=$?
     echo "$rc" > "$CDIR/prescrub.rc"
     [ "$rc" = 0 ] || rig_error "zpool scrub -w before the store went down ended $rc: $(tail -n 2 "$CDIR/prescrub.out")"
-    drain u/pre-down.txt idle 1
-    if ! grep -qx 'upload_state idle' "$CDIR/pre-down.txt" || ! grep -qx 'cuts_held 0' "$CDIR/pre-down.txt"; then
+    # cache_rest and not the drain alone: a status read as the scrub
+    # returns can be from before the pool's last cut (run 51317144922).
+    cache_rest u/pre-down.txt
+    if ! grep -qx 'upload_state idle' "$CDIR/pre-down.txt" || ! grep -qx 'cuts_held 0' "$CDIR/pre-down.txt" \
+        || ! awk '$1 == "cut_group" { c = $2 } $1 == "pool_group" { p = $2 } END { exit !(c ~ /^[0-9]+$/ && p ~ /^[0-9]+$/ && c + 0 >= p + 0) }' "$CDIR/pre-down.txt"; then
         rig_error "the uploader was not at rest after the scrub, before the store went down (pre-down.txt)"
     fi
 }

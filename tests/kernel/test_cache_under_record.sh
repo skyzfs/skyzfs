@@ -884,7 +884,7 @@ is "planted: another file that defines the clock is caught" \
 # the module has them, tune.txt saying each; the scrub, then the
 # uploader at rest; a scrub that fails, or an uploader not at rest, the
 # rig's error. Prints the calls, the rig errors and tune.txt.
-hydrate_with() { # SCRUB_RC STATE HELD
+hydrate_with() { # SCRUB_RC STATE HELD [CUT_GROUP] (the pool's last group is 45)
     rm -rf "${T:?}/hy"; mkdir -p "$T/hy/r/u" "$T/hy/params"
     echo 0 > "$T/hy/params/metaslab_debug_load"
     (
@@ -895,7 +895,7 @@ hydrate_with() { # SCRUB_RC STATE HELD
         zfs_tune() { echo "tune $1 $2" >> "$T/hy/calls"; echo "$2" > "$ZFS_PARAMS/$1"; }
         lim() { echo "lim $1" >> "$T/hy/calls"; shift; "$@"; }
         eval "zpool() { echo \"zpool \$*\" >> \"$T/hy/calls\"; return $1; }"
-        eval "drain() { echo \"drain \$*\" >> \"$T/hy/calls\"; printf 'seconds 1\\nupload_state %s\\ncuts_held %s\\n' $2 $3 > \"\$RDIR/\$1\"; }"
+        eval "cache_rest() { echo \"rest \$*\" >> \"$T/hy/calls\"; printf 'seconds 1\\nupload_state %s\\ncuts_held %s\\ncut_group %s\\npool_group 45\\n' $2 $3 ${4:-45} > \"\$RDIR/\$1\"; }"
         rig_error() { echo "rig_error $*" >> "$T/hy/calls"; exit 2; }
         under_tune_loaded
         under_hydrate
@@ -904,7 +904,7 @@ hydrate_with() { # SCRUB_RC STATE HELD
 }
 is "hydration: the metaslab parameters set where present, the scrub, then the uploader at rest" \
     "$(hydrate_with 0 idle 0)" \
-    "tune metaslab_debug_load 1 lim 900 zpool scrub -w p drain u/pre-down.txt idle 1 |metaslab_debug_load:1 metaslab_debug_unload:absent "
+    "tune metaslab_debug_load 1 lim 900 zpool scrub -w p rest u/pre-down.txt |metaslab_debug_load:1 metaslab_debug_unload:absent "
 is "... the scrub's status kept, and the drain's" "$(cat "$T/hy/r/u/prescrub.rc") $(head -n 1 "$T/hy/r/u/pre-down.txt")" "0 seconds 1"
 is "hydration: a scrub that fails is the rig's error, before the drain" \
     "$(hydrate_with 1 idle 0 | cut -d'|' -f1 | sed 's/: .*//')" \
@@ -913,6 +913,8 @@ is "hydration: an uploader not at rest is the rig's error" \
     "$(hydrate_with 0 uploading 1 | cut -d'|' -f1 | sed 's/.*rig_error/rig_error/')" \
     "rig_error the uploader was not at rest after the scrub, before the store went down (pre-down.txt) "
 is "... nor with a cut held" "$(hydrate_with 0 idle 1 | cut -d'|' -f1 | grep -c 'rig_error the uploader was not at rest')" 1
+is "planted: ... nor idle in a status that does not count the cut of the pool's last group" \
+    "$(hydrate_with 0 idle 0 44 | cut -d'|' -f1 | grep -c 'rig_error the uploader was not at rest')" 1
 live=$(
     RECS=""; UPLOAD=1
     # shellcheck source=tests/kernel/cache-under-record.sh

@@ -52,7 +52,7 @@
 # - kill.tsv: the point, serve 2's exit status and how it ended
 #   (hook/rig/none); kill-row.txt, kill-log.txt; serve-2.log (the
 #   hook's own line); kill-pre-drain.txt (serve 1 at rest before its
-#   stop);
+#   stop, and `pool_group N`, the pool's last group that wrote);
 # - end-status.txt (serve 3 at rest), end-row.txt and end-log.txt;
 #   cend.sha256;
 # - moved.txt, rowset.txt (node B's row put on its own commit),
@@ -227,6 +227,43 @@ cache_writer_end() {
     wait "$WRITER" || rig_error "the writer failed: $(tail -n 2 "$CDIR/writer.log")"
     WRITER=""
 }
+# How long cache_counted waits, and where the pools' kstats are.
+CACHE_COUNTED_S=${CACHE_COUNTED_S:-300}
+CACHE_KSTAT=${CACHE_KSTAT:-/proc/spl/kstat/zfs}
+# After a sync, with nothing writing: until the pool has no group under
+# way and the status counts the cut of its newest group that wrote
+# (cut_group), that group then in CACHE_LAST. The daemon writes its
+# status every 100 ms, so a status read as the sync returns can still be
+# the one from before that cut, idle with none held (run 51317144922:
+# serve 1 was stopped with the cut held, and serve 2 committed it at its
+# start). Every group that writes is a cut. A daemon that does not count
+# it within CACHE_COUNTED_S is the check's to judge; a pool that was not
+# quiet by then, or a kstat with no group, is the rig's error.
+cache_counted() {
+    local t0=$SECONDS k=$CACHE_KSTAT/$POOL/txgs state st cut
+    while :; do
+        state=$(txg_state "$k") || rig_error "reading $k failed"
+        CACHE_LAST=$(groups_written "$k" | tail -n 1)
+        if [ "${state##* }" = quiet ] && [ -n "$CACHE_LAST" ]; then
+            st=$(timeout 30 "$SKYZFSD" status --dir "$VOL" --run-dir "$RUN" 2>&1) || st=""
+            cut=$(sed -n 's/^cut_group //p' <<< "$st")
+            [[ $cut =~ ^[0-9]+$ ]] && [ "$cut" -ge "$CACHE_LAST" ] && return 0
+        fi
+        [ $((SECONDS - t0)) -lt "$CACHE_COUNTED_S" ] || break
+        sleep 0.2
+    done
+    [ -n "$CACHE_LAST" ] || rig_error "no group that wrote in $k"
+    [ "${state##* }" = quiet ] || rig_error "$POOL was not quiet $CACHE_COUNTED_S s after its sync: $state"
+    log "$NAME: the status's cut_group was ${cut:-nothing}, not the pool's last group $CACHE_LAST, $CACHE_COUNTED_S s on"
+}
+# FILE: the daemon at rest with the pool imported and nothing writing:
+# cache_counted, then the drain's status in DIR/FILE, with a last line
+# `pool_group N`, the group the status must count.
+cache_rest() {
+    cache_counted
+    drain "$1" idle 1
+    echo "pool_group $CACHE_LAST" >> "$RDIR/$1"
+}
 # FILE K SECONDS: the status (DIR/FILE) until it says at least K
 # uploaded, for up to SECONDS; 1 if not.
 cache_uploaded() { status_until "$1" uploaded "$2" "$3"; }
@@ -242,7 +279,7 @@ cache_kill() {
     # fired 62 ms after serve 2 took the device over, with the writer
     # going and serve 1's last cuts still to upload).
     cache_writer_end
-    drain kill-pre-drain.txt idle 1
+    cache_rest kill-pre-drain.txt
     cp "$RDIR/kill-pre-drain.txt" "$CDIR/kill-pre-drain.txt"
     cache_stop 1
     if [ "$point" = kill ]; then SERVE_ARGS=(); else SERVE_ARGS=(--kill-at-upload "$point"); fi
@@ -321,7 +358,7 @@ rec_cnodesc() {
         || cache_verdict uploads "the cache volume uploaded no cut in 300 s with a writer on the pool"
     cache_writer_end
     z 60 zpool sync "$POOL"
-    drain nodesc-before.txt idle 1
+    cache_rest nodesc-before.txt
     mv "$RDIR/nodesc-before.txt" "$CDIR/"
     # Node B's commit onto head, guarded by the row it read: a cut of
     # C's committed between the read and the act moves the row, and the
