@@ -42,7 +42,7 @@ END = {'upload_state': 'idle', 'cuts_held': '0', 'upload_checked': 'matched', 'u
 FOUND = {'put:1': ('3', '0'), 'pending:1': ('3', '0'), 'swap:1': ('4', '1'), 'advance:1': ('3', '1'),
          'kill': ('3', '0')}
 # Serve 1 at rest before its stop (kill-pre-drain.txt).
-PRE = {'seconds': '1', 'upload_state': 'idle', 'cuts_held': '0', 'uploaded': '2', 'uploaded_whole': '1',
+PRE = {'seconds': '1', 'upload_state': 'idle', 'cuts_held': '0', 'cut_group': '33', 'pool_group': '33', 'uploaded': '2', 'uploaded_whole': '1',
        'upload_blocks': '90', 'upload_zero_blocks': '0'}
 
 
@@ -175,6 +175,15 @@ class Readers(unittest.TestCase):
                 fn(self.LOG + torn, DEV)
         # The last block of the volume is in it.
         self.assertEqual(cc.touched_blocks(f'1\t9\tcommit\t0\twrite\t{DEV // 512 - 8}\t8\t4096\n', DEV), 1)
+
+    def test_last_cut_group_of_one_instance(self):
+        # The cut line as run 51317144922 has it.
+        log = (self.LOG + '10\t9\tcut\t48\tflush\trewind\t2\t31\n11\t9\tcut\t58\tflush\trewind\t3\t33\n'
+               '12\t11\tcut\t2\tflush\titself\t4\t36\n')
+        self.assertEqual((cc.last_cut_group(log, '9'), cc.last_cut_group(log, '11'), cc.last_cut_group(self.LOG, '9')),
+                         (33, 36, None))
+        with self.assertRaises(cc.RigError):
+            cc.last_cut_group('10\t9\tcut\t48\tflush\trewind\t2\n', '9')
 
     def test_first_instance(self):
         self.assertEqual(cc.first_instance('4242\tadded\n4343\ttaken-over\n'), '4242')
@@ -358,12 +367,37 @@ class FindingsOf211(unittest.TestCase):
     def test_handover(self):
         # What the drain waits for, and not its time (N1, N2).
         for change in ({}, {'seconds': '305'}, {'seconds': ''}):
-            self.assertEqual(cc.judge_handover(dict(PRE, **change))[1], 'ok', change)
+            self.assertEqual(cc.judge_handover(dict(PRE, **change), 33)[1], 'ok', change)
         for change in ({'upload_state': 'uploading'}, {'cuts_held': '1'}, {'cuts_held': ''}):
-            self.assertEqual(cc.judge_handover(dict(PRE, **change))[1], 'FAILED', change)
+            self.assertEqual(cc.judge_handover(dict(PRE, **change), 33)[1], 'FAILED', change)
+
+    def test_a_handover_that_does_not_count_the_pools_last_group(self):
+        # The daemon made no cut of the last group that wrote, or did not
+        # say one: a verdict on it, whatever the log says.
+        for change in ({'cut_group': '31'}, {'cut_group': 'none'}):
+            for logged in (31, 33, None):
+                got = cc.judge_handover(dict(PRE, **change), logged)
+                self.assertEqual(got[1], 'FAILED', (change, logged))
+                self.assertIn('33', got[2])
+        self.assertEqual(cc.judge_handover({k: v for k, v in PRE.items() if k != 'cut_group'}, 33)[1], 'FAILED')
+        # The recording names no such group: the rig's.
+        self.assertEqual(cc.judge_handover({k: v for k, v in PRE.items() if k != 'pool_group'}, 33)[1], 'ERROR')
+
+    def test_a_cut_after_the_rest_is_the_rigs(self):
+        # Run 51317144922: at rest at group 31 by its status, and the
+        # request log has serve 1's cut of group 33. No verdict rests on
+        # a kill that landed on a cut serve 1 left held.
+        got = cc.judge_handover(dict(PRE, cut_group='31', pool_group='31'), 33)
+        self.assertEqual(got[1], 'ERROR')
+        lines = cc.judge_course(facts('swap:1', vol2=None, vol2_said='no base'))
+        v = verdicts(cc.rest_on_handover(got, lines))
+        self.assertEqual({k: v[k] for k in cc.RESTS_ON_HANDOVER},
+                         {k: 'ERROR' if k == 'head_at_kill' else 'INFO' for k in cc.RESTS_ON_HANDOVER})
+        # A log with no cut of serve 1's cannot show it: the rig's too.
+        self.assertEqual(cc.judge_handover(PRE, None)[1], 'ERROR')
 
     def test_lines_that_rest_on_a_failed_handover_are_info(self):
-        bad = cc.judge_handover(dict(PRE, cuts_held='1'))
+        bad = cc.judge_handover(dict(PRE, cuts_held='1'), 33)
         f = facts('advance:1', serve2_log='skyzfsd: serving\n', vol2=None, vol2_said='no base')
         f['end'].update(upload_bases_advanced='4', upload_blocks='9999')
         lines = cc.judge_course(f)
@@ -377,7 +411,7 @@ class FindingsOf211(unittest.TestCase):
         self.assertEqual(got['head_at_kill'], 'ERROR')
         self.assertEqual({k: x for k, x in got.items() if k not in cc.RESTS_ON_HANDOVER},
                          {k: x for k, x in v.items() if k not in cc.RESTS_ON_HANDOVER})
-        self.assertEqual(cc.rest_on_handover(cc.judge_handover(PRE), lines), lines)
+        self.assertEqual(cc.rest_on_handover(cc.judge_handover(PRE, 33), lines), lines)
 
     def test_the_hooks_own_line(self):
         for point in ('put:1', 'pending:1', 'swap:1', 'advance:1'):
@@ -514,7 +548,8 @@ class Main(unittest.TestCase):
                  # (11) 900: serve 1's bound and serve 3's are each
                  # instance's own (N3 and S6 of the review of #211).
                  'requests.tsv': ''.join(f'{k}\t{9 if k < 10 else 11}\tcommit\t{k}\twrite\t{8 * k}\t{8 * 30}\t0\n'
-                                         for k in range(40)),
+                                         for k in range(40))
+                 + '40\t9\tcut\t9\tflush\trewind\t3\t33\n41\t11\tcut\t9\tflush\titself\t4\t36\n',
                  'c/cend.sha256': sums, 'c/verdicts.tsv': ''}
         for fn, data in files.items():
             with open(os.path.join(self.rdir, fn), 'w') as fh:
@@ -613,6 +648,12 @@ class Main(unittest.TestCase):
         rc, v = self.run_main()
         self.assertEqual((rc, v['handover'], v['killed_at_point'], v['start_found']), (1, 'FAILED', 'INFO', 'INFO'))
         self.assertEqual(v['nodeb_head'], 'ok')
+
+    def test_a_cut_after_the_rest_is_read_from_the_log(self):
+        with open(os.path.join(self.rdir, 'requests.tsv'), 'a') as fh:
+            fh.write('42\t9\tcut\t10\tflush\trewind\t4\t36\n')
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['handover'], v['killed_at_point']), (2, 'ERROR', 'INFO'))
 
     def test_a_torn_request_log_is_the_rigs(self):
         torn = '553839323300\t15645\tcommit\t7\twrite\t0\t553861056026\t15894\tstart\t0\n'

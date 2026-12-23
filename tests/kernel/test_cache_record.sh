@@ -38,6 +38,7 @@ run_kill() { # point scen up1 up2 -> files in $T/k
         rig_error() { echo "$*" >> "$T/k/rig-error.txt"; exit 2; }
         cache_writer() { echo writer >> "$T/k/steps"; }
         cache_writer_end() { echo writer-end >> "$T/k/steps"; }
+        cache_counted() { echo counted >> "$T/k/steps"; CACHE_LAST=33; }
         cache_volume() { echo "volume $*" >> "$T/k/steps"; }
         cache_log() { echo "log $1" >> "$T/k/steps"; }
         nbrow() { : > "$RDIR/$1"; echo "row $1" >> "$T/k/steps"; }
@@ -83,7 +84,7 @@ is "a hook that fires: 137 by the hook" "$(cat "$T/k/c/kill.tsv")" "swap:1	137	h
 is "a hook that fires: no verdict" "$(pins)" ""
 is "a hook that fires: serve 1 uploads, its writer ends and it drains before its stop; serve 2's base read before its writer; the row and log after the kill, before serve 3" \
     "$(tr '\n' ' ' < "$T/k/steps")" \
-    "serve 1 writer status up-1.txt writer-end drain kill-pre-drain.txt idle 1 stop 1 serve 2 volume 2 soft writer row kill-row.txt log kill-log.txt serve 3 writer-end "
+    "serve 1 writer status up-1.txt writer-end counted drain kill-pre-drain.txt idle 1 stop 1 serve 2 volume 2 soft writer row kill-row.txt log kill-log.txt serve 3 writer-end "
 
 run_kill advance:1 exits3 1 1
 is "serve 2 that ends by itself with 3: kill.tsv has its status, not 137" "$(cat "$T/k/c/kill.tsv")" "advance:1	3	hook"
@@ -107,6 +108,110 @@ is "ckill, serve 2 uploads nothing: verdicts uploads and killed_at_point, the ri
 run_kill put:1 fires 0 1
 is "serve 1 uploads nothing: a verdict, and the course goes on to its point" \
     "$(pins)|$(cat "$T/k/c/kill.tsv")" "uploads |put:1	137	hook"
+
+# Serve 1's rest and the status's lag (run 51317144922, cswap): the
+# daemon writes its status every 100 ms, so a status read as the pool's
+# last sync returns can be from before that sync's cut. Serve 1 was then
+# stopped with the cut held, and serve 2 committed it, and died at its
+# hook, before it was asked for its base. The daemon here is a fake whose
+# status answers in turn from status.1, status.2, ... (the last again and
+# again), and which holds a cut until it has answered with the last; a
+# serve 2 given a held cut dies at its hook before anything is asked of
+# it, and one with none once the writer writes. cut-record.sh's own drain
+# and kstat readers, and the kstat of that run.
+cat > "$T/skyzfsd-lag" <<'EOF'
+#!/bin/bash
+cd "$(dirname "$0")/g" || exit 9
+case $1 in
+status)
+    n=$(($(cat asked) + 1)); echo "$n" > asked
+    last=$(ls status.* | wc -l); [ "$n" -le "$last" ] || n=$last
+    [ "$n" -lt "$last" ] || rm -f held
+    cat "status.$n" ;;
+volume)
+    if kill -0 "$(cat pid)" 2>/dev/null; then echo "volume id=ab base=$(printf '2b%.0s' {1..32})"
+    else echo "skyzfsd: no answer from the daemon's channel: Connection refused (os error 111)"; exit 1; fi ;;
+esac
+EOF
+chmod +x "$T/skyzfsd-lag"
+KSTAT_HEAD='txg      birth            state ndirty       nread        nwritten     reads    writes   otime        qtime        wtime        stime'
+kstat_row() { printf '%s 212707478071 %s 0 8192 %s 2 34 903816 882 8622 32665424\n' "$1" "$2" "$3"; }
+kstat_33() { echo "$KSTAT_HEAD"; kstat_row 31 C 757760; kstat_row 32 C 0; kstat_row 33 "${1:-C}" 1462272; [ "${1:-C}" != C ] || kstat_row 34 C 0; kstat_row 35 O 0; }
+run_lag() { # LIMIT_S STATUS... (each "STATE HELD GROUP"); the kstat in $T/kstat -> files in $T/g
+    local limit=$1 n=0 st
+    shift
+    rm -rf "${T:?}/g"; mkdir -p "$T/g/c" "$T/g/kstat/p"
+    cp "$T/kstat" "$T/g/kstat/p/txgs"
+    for st in "$@"; do
+        n=$((n + 1))
+        # shellcheck disable=SC2086
+        set -- $st
+        printf 'state serving\ncut_group %s\ncuts_held %s\nupload_state %s\nupload_blocks 248\n' "$3" "$2" "$1" > "$T/g/status.$n"
+    done
+    echo 0 > "$T/g/asked"; : > "$T/g/held"
+    (
+        set -euo pipefail
+        RECS=""; CACHE_NAMED=""; UPLOAD=1
+        # shellcheck source=tests/kernel/cache-record.sh
+        . "$SCRIPT"
+        eval "$(sed -n '/^serve_end() {$/,/^}$/p; /^drain() {$/,/^}$/p; /^groups_written() {/p; /^txg_state() {/p' "$CUT")"
+        RDIR=$T/g; CDIR=$T/g/c; WORK=$T/g; VOL=$T/g; RUN=$T/g; NAME=t; POOL=p; CACHE_KILL_WAIT_S=5
+        SKYZFSD=$T/skyzfsd-lag; CACHE_KSTAT=$T/g/kstat; CACHE_COUNTED_S=$limit
+        : > "$CDIR/verdicts.tsv"
+        log() { :; }
+        rig_error() { echo "$*" > "$T/g/rig-error.txt"; exit 2; }
+        cache_writer() { touch "$T/g/writing"; }
+        cache_writer_end() { rm -f "$T/g/writing"; }
+        cache_uploaded() { :; }
+        cache_log() { :; }
+        nbrow() { : > "$RDIR/$1"; }
+        serve_start() {
+            SERVE_LOG=$T/g/serve-$1.log; : > "$SERVE_LOG"
+            if [ "$1" = 2 ] && [ -e "$T/g/held" ]; then
+                echo "test hook --kill-at-upload: killed after the swap of commit 1 (group 33) landed" > "$SERVE_LOG"
+                bash -c 'kill -9 $$' &
+                SERVE_PID=$!
+                while kill -0 "$SERVE_PID" 2>/dev/null; do command sleep 0.05; done
+            elif [ "$1" = 2 ]; then
+                bash -c 'until [ -e "$1" ]; do sleep 0.05; done; kill -9 $$' _ "$T/g/writing" &
+                SERVE_PID=$!
+            else
+                command sleep 1000 &
+                SERVE_PID=$!
+            fi
+            echo "$SERVE_PID" > "$T/g/pid"
+        }
+        cache_stop() { kill -TERM "$SERVE_PID"; serve_end 10 || true; }
+        sleep() { command sleep 0.05; }
+        SERVE_ARGS=(); serve_start 1
+        cache_kill swap:1
+        kill "$SERVE_PID" 2>/dev/null || true
+    ) > "$T/g/out" 2>&1
+    echo $? > "$T/g/rc"
+}
+lag_said() { grep -E '^(cut_group|cuts_held|upload_state|pool_group) ' "$T/g/c/kill-pre-drain.txt" 2>&1 | tr '\n' ' '; }
+
+kstat_33 > "$T/kstat"
+run_lag 60 "idle 0 31" "idle 0 31" "committing 1 33" "idle 0 33"
+is "a status from before the last sync's cut is not taken for rest: serve 2 says its base before its hook can fire" \
+    "$(cat "$T/g/rc")|$(grep -o 'base=2b2b' "$T/g/c/volume-2.txt" 2>&1)|$(cat "$T/g/c/kill.tsv" 2>&1)" "0|base=2b2b|swap:1	137	hook"
+is "... and the status kept is the one that counts that cut, with the pool's group" "$(lag_said)" \
+    "cut_group 33 cuts_held 0 upload_state idle pool_group 33 "
+run_lag 60 "idle 0 33"
+is "a status that counts the last cut at once: the course goes on" "$(cat "$T/g/rc")|$(lag_said)" \
+    "0|cut_group 33 cuts_held 0 upload_state idle pool_group 33 "
+run_lag 1 "idle 0 31"
+is "planted: a daemon that never cuts the pool's last group: the course goes on after its limit, and the file says both groups" \
+    "$(cat "$T/g/rc")|$(lag_said)" "0|cut_group 31 cuts_held 0 upload_state idle pool_group 33 "
+kstat_33 S > "$T/kstat"
+run_lag 1 "idle 0 31"
+is "planted: a pool that is still syncing at the limit is the rig's error" \
+    "$(cat "$T/g/rc")|$(grep -c 'not quiet' "$T/g/rig-error.txt" 2>&1)" "2|1"
+echo "$KSTAT_HEAD" > "$T/kstat"
+run_lag 1 "idle 0 31"
+is "planted: a kstat with no group is the rig's error" "$(cat "$T/g/rc")|$(grep -c 'no group' "$T/g/rig-error.txt" 2>&1)" "2|1"
+is "cnodesc rests the same way: after its sync, before node B's commit" \
+    "$(order_of rec_cnodesc '^    (z 60 zpool sync|cache_rest|drain|for _i)')" "z cache_rest for "
 
 # serve 2's base: a failed read is left for the check, not the rig's
 # error (a hook may kill serve 2 before it answers); serve 1's is not.
@@ -166,6 +271,7 @@ run_nodesc() { # moves-failing setrow-rc status-reads-before-no_descent [ROW]
         cache_writer() { step writer; }
         cache_writer_end() { step writer-end; }
         cache_uploaded() { step "uploaded $1"; }
+        cache_counted() { CACHE_LAST=33; }
         z() { step "z $2 $3"; }
         drain() { : > "$RDIR/$1"; step "drain $1"; }
         nbrow() {
@@ -257,8 +363,8 @@ is "a course: verdicts emptied, the daemon's wrongs and the rig's errors judged,
     "$(order_of cache_course '^    (: >|ON_DAEMON_WRONG|ON_RIG_ERROR|cache_seed|cache_begin|cache_kill|cache_end)')" \
     ": ON_DAEMON_WRONG=cache_verdict ON_RIG_ERROR=cache_judged cache_seed cache_begin cache_kill cache_end "
 is "cnodesc: node B's commit is guarded by the row it read, and waits for C at rest first" \
-    "$(order_of rec_cnodesc '^    (drain|for _i)|^        (nbrow|guarded)')" \
-    "drain for nbrow guarded "
+    "$(order_of rec_cnodesc '^    (cache_rest|for _i)|^        (nbrow|guarded)')" \
+    "cache_rest for nbrow guarded "
 is "cnodesc: the status until no_descent, then 20 s more, then the row and log after" \
     "$(order_of rec_cnodesc '^    (until|sleep 20|ustatus|nbrow row-after|cache_log log-after|export_pool)')" \
     "until sleep ustatus nbrow cache_log export_pool "
