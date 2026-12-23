@@ -23,17 +23,19 @@
 //! - `clear` is for a map that nothing names; one a death left partly
 //!   cleared is finished by clearing it again.
 //!
-//! # This layout: flat
+//! # Where the code is
 //!
-//! A map is a bit for each block of the volume, in 64-bit words, with a
-//! summary before it: a bit for each of its words that may be non-zero.
-//! The summary's bit is stored before the word's, so it is never short
-//! of a word that is set. A move and a clearing visit only the words the
-//! summary names, so a pass costs the words set, not the volume; the
-//! summary itself is a sixty-fourth of the map, read whole by a pass. A
-//! move sets each word in `to` (its summary first) before it clears the
-//! word in `from`, and clears `from`'s summary last. For a TiB at 4 KiB
-//! blocks a map is 32 MiB and its summary 512 KiB.
+//! The layout (a bit for each block, with a summary before it) and every
+//! function that stores into a map are in `skyzfs_proved::maps`, whose
+//! `spec.rs` states the guarantees above and more, function by function,
+//! and Verus proves them (FIP-0001). [`Maps`] here gives that code the
+//! cut state's [`Region`], and has the listings that no theorem speaks
+//! of, which read through the proved functions: [`Maps::set_words`],
+//! [`Maps::weight`], [`Maps::blocks`] and [`Maps::blocks_from`].
+//!
+//! The proofs ask one thing of the code here, that the region holds the
+//! maps, which every call checks in a build with debug assertions. What
+//! they assume besides is in `crates/skyzfs-proved/TRUSTED.md`.
 //!
 //! # A layout in proportion to a cache (M3; design goal 9)
 //!
@@ -69,95 +71,78 @@
 //! volume, and this layout is enough; the region's format version is
 //! what lets M3 change it.
 
-use super::{Mutants, Region, MAPS};
+use skyzfs_proved::maps as proved;
+use skyzfs_proved::region::Words;
 
-/// The maps' layout in the region: see the [module documentation](self).
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Maps {
-    /// Where the first map's summary lies.
-    base: usize,
-    /// A map's summary, in words.
-    summary: usize,
-    /// A map's bits, in words.
-    bits: usize,
-    blocks: u64,
-    mutants: Mutants,
+use super::{Region, MAPS};
+
+const _: () = assert!(MAPS == proved::MAPS);
+
+/// A region as the proved code reads it.
+struct Loads<'a, R>(&'a R);
+
+/// A region as the proved code stores into it.
+struct Stores<'a, R>(&'a mut R);
+
+impl<R: Region> Words for Loads<'_, R> {
+    fn load(&self, at: usize) -> u64 {
+        self.0.load(at)
+    }
 }
 
-impl Maps {
-    /// The words of one map for a volume of `blocks` blocks: its
-    /// summary, then its bits.
-    fn shape(blocks: u64) -> (usize, usize) {
-        let bits = blocks.div_ceil(64) as usize;
-        (bits.div_ceil(64), bits)
+impl<R: Region> Words for Stores<'_, R> {
+    fn load(&self, at: usize) -> u64 {
+        self.0.load(at)
     }
+}
 
+impl<R: Region> skyzfs_proved::region::Region for Stores<'_, R> {
+    fn store(&mut self, at: usize, value: u64) {
+        self.0.store(at, value);
+    }
+}
+
+/// The maps in a region: see the [module documentation](self).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Maps(proved::Maps);
+
+impl Maps {
     /// The words every map takes in the region, for a volume of `blocks`
     /// blocks.
     pub(super) fn words(blocks: u64) -> usize {
-        let (summary, bits) = Self::shape(blocks);
-        MAPS * (summary + bits)
+        proved::Maps::words(blocks)
     }
 
     /// The maps of a volume of `blocks` blocks, from word `base` of the
     /// region on.
-    pub(super) fn new(base: usize, blocks: u64, mutants: Mutants) -> Self {
-        let (summary, bits) = Self::shape(blocks);
-        Self {
-            base,
-            summary,
-            bits,
-            blocks,
-            mutants,
-        }
+    pub(super) fn new(base: u32, blocks: u64) -> Self {
+        Self(proved::Maps::new(base, blocks))
     }
 
-    fn summary_base(&self, map: usize) -> usize {
-        self.base + map * (self.summary + self.bits)
+    /// `region` to read from: it must hold the maps.
+    fn loads<'a, R: Region>(&self, region: &'a R) -> Loads<'a, R> {
+        debug_assert!(self.0.end() <= region.words(), "the region holds the maps");
+        Loads(region)
     }
 
-    fn bits_base(&self, map: usize) -> usize {
-        self.summary_base(map) + self.summary
+    /// `region` to store into: it must hold the maps.
+    fn stores<'a, R: Region>(&self, region: &'a mut R) -> Stores<'a, R> {
+        debug_assert!(self.0.end() <= region.words(), "the region holds the maps");
+        Stores(region)
     }
 
     /// Whether block `block` is in map `map`.
     pub(super) fn contains(&self, region: &impl Region, map: usize, block: u64) -> bool {
-        region.load(self.bits_base(map) + (block / 64) as usize) & (1 << (block % 64)) != 0
+        self.0.contains(&self.loads(region), map, block)
     }
 
-    /// Note word `word` of map `map` in its summary.
-    fn note_word(&self, region: &mut impl Region, map: usize, word: usize) {
-        let at = self.summary_base(map) + word / 64;
-        let summary = region.load(at);
-        let bit = 1 << (word % 64);
-        if summary & bit == 0 {
-            region.store(at, summary | bit);
-        }
-    }
-
-    /// Put block `block` in map `map`: its summary first, so that a pass
-    /// never misses a word.
+    /// Put block `block` in map `map`.
     pub(super) fn insert(&self, region: &mut impl Region, map: usize, block: u64) {
-        let word = (block / 64) as usize;
-        let at = self.bits_base(map) + word;
-        let bits = region.load(at);
-        let bit = 1 << (block % 64);
-        if bits & bit != 0 {
-            return;
-        }
-        let after = self.mutants.has(Mutants::SUMMARY_AFTER_BIT);
-        if !after {
-            self.note_word(region, map, word);
-        }
-        region.store(at, bits | bit);
-        if after {
-            self.note_word(region, map, word);
-        }
+        self.0.insert(&mut self.stores(region), map, block);
     }
 
-    /// Put blocks `first..first + count` in map `map`, a word at a time:
-    /// each word's summary bit before the word, as [`Maps::insert`]
-    /// does. For a map nothing names yet (a state being begun, M2.3).
+    /// Put blocks `first..first + count` in map `map`. For a map nothing
+    /// names yet (a state being begun, M2.3).
     pub(super) fn insert_range(
         &self,
         region: &mut impl Region,
@@ -165,25 +150,8 @@ impl Maps {
         first: u64,
         count: u64,
     ) {
-        let end = first.saturating_add(count).min(self.blocks);
-        let mut block = first;
-        while block < end {
-            let word = (block / 64) as usize;
-            let within = block % 64;
-            let take = (64 - within).min(end - block);
-            let mask = if take == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << take) - 1) << within
-            };
-            self.note_word(region, map, word);
-            let at = self.bits_base(map) + word;
-            let bits = region.load(at);
-            if bits | mask != bits {
-                region.store(at, bits | mask);
-            }
-            block += take;
-        }
+        self.0
+            .insert_range(&mut self.stores(region), map, first, count);
     }
 
     /// The words set in any of `maps`, in order: a word `w` holds blocks
@@ -192,95 +160,48 @@ impl Maps {
         let mut words: Vec<usize> = maps
             .iter()
             .flat_map(|&map| self.noted_words(region, map))
-            .filter(|&word| {
-                maps.iter()
-                    .any(|&map| region.load(self.bits_base(map) + word) != 0)
-            })
+            .filter(|&word| self.union(region, maps, word) != 0)
             .collect();
         words.sort_unstable();
         words.dedup();
         words
     }
 
+    /// Word `word` of `maps` as one map.
+    fn union(&self, region: &impl Region, maps: &[usize], word: usize) -> u64 {
+        maps.iter()
+            .fold(0, |acc, &map| acc | self.word(region, map, word))
+    }
+
     /// The words of map `map` that its summary says may be set.
     pub(super) fn noted_words(&self, region: &impl Region, map: usize) -> Vec<usize> {
-        let base = self.summary_base(map);
-        let mut words = Vec::new();
-        for i in 0..self.summary {
-            let mut summary = region.load(base + i);
-            while summary != 0 {
-                words.push(i * 64 + summary.trailing_zeros() as usize);
-                summary &= summary - 1;
-            }
-        }
-        words
+        self.0.noted_words(&self.loads(region), map)
     }
 
-    /// Move every block of map `from` into map `to`: each word set in
-    /// `to` before it is cleared in `from`, so that a death leaves the
-    /// union whole. `from` is empty after.
+    /// Move every block of map `from` into map `to`: a death leaves the
+    /// union whole, and `from` is empty after.
     pub(super) fn move_into(&self, region: &mut impl Region, from: usize, to: usize) {
-        let first = self.mutants.has(Mutants::MOVE_CLEARS_FIRST);
-        for word in self.noted_words(region, from) {
-            let at_from = self.bits_base(from) + word;
-            let bits = region.load(at_from);
-            if bits == 0 {
-                continue;
-            }
-            if first {
-                region.store(at_from, 0);
-            }
-            self.note_word(region, to, word);
-            let at_to = self.bits_base(to) + word;
-            let there = region.load(at_to);
-            if there | bits != there {
-                region.store(at_to, there | bits);
-            }
-            if !first {
-                region.store(at_from, 0);
-            }
-        }
-        self.clear_summary(region, from);
+        self.0.move_into(&mut self.stores(region), from, to);
     }
 
-    /// Clear map `map`: every word its summary names, then the summary.
+    /// Clear map `map`.
     pub(super) fn clear(&self, region: &mut impl Region, map: usize) {
-        for word in self.noted_words(region, map) {
-            let at = self.bits_base(map) + word;
-            if region.load(at) != 0 {
-                region.store(at, 0);
-            }
-        }
-        self.clear_summary(region, map);
-    }
-
-    fn clear_summary(&self, region: &mut impl Region, map: usize) {
-        let base = self.summary_base(map);
-        for i in 0..self.summary {
-            if region.load(base + i) != 0 {
-                region.store(base + i, 0);
-            }
-        }
+        self.0.clear(&mut self.stores(region), map);
     }
 
     /// Word `word` of map `map`: blocks `64 word .. 64 word + 64`.
     pub(super) fn word(&self, region: &impl Region, map: usize, word: usize) -> u64 {
-        region.load(self.bits_base(map) + word)
+        self.0.word(&self.loads(region), map, word)
     }
 
-    /// Store `value` as word `word` of map `map`, its summary's bit
-    /// first where the word is set (the discard plane's masking,
-    /// `state/discard.rs`).
+    /// Store `value` as word `word` of map `map` (the discard plane's
+    /// masking, `state/discard.rs`).
     pub(super) fn put_word(&self, region: &mut impl Region, map: usize, word: usize, value: u64) {
-        if value != 0 {
-            self.note_word(region, map, word);
-        }
-        region.store(self.bits_base(map) + word, value);
+        self.0.put_word(&mut self.stores(region), map, word, value);
     }
 
-    /// Take blocks `first..first + count` out of map `map`, a word at a
-    /// time; the summary stays, a superset (the discard plane's clearing
-    /// by a write, `state/discard.rs`).
+    /// Take blocks `first..first + count` out of map `map` (the discard
+    /// plane's clearing by a write, `state/discard.rs`).
     pub(super) fn remove_range(
         &self,
         region: &mut impl Region,
@@ -288,24 +209,8 @@ impl Maps {
         first: u64,
         count: u64,
     ) {
-        let end = first.saturating_add(count).min(self.blocks);
-        let mut block = first;
-        while block < end {
-            let word = (block / 64) as usize;
-            let within = block % 64;
-            let take = (64 - within).min(end - block);
-            let mask = if take == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << take) - 1) << within
-            };
-            let at = self.bits_base(map) + word;
-            let bits = region.load(at);
-            if bits & mask != 0 {
-                region.store(at, bits & !mask);
-            }
-            block += take;
-        }
+        self.0
+            .remove_range(&mut self.stores(region), map, first, count);
     }
 
     /// Move the words `words` of map `from` into map `to`, then clear
@@ -319,40 +224,20 @@ impl Maps {
         to: usize,
         words: &[usize],
     ) {
-        for &word in words {
-            let at_from = self.bits_base(from) + word;
-            let bits = region.load(at_from);
-            if bits == 0 {
-                continue;
-            }
-            self.note_word(region, to, word);
-            let at_to = self.bits_base(to) + word;
-            let there = region.load(at_to);
-            if there | bits != there {
-                region.store(at_to, there | bits);
-            }
-            region.store(at_from, 0);
-        }
-        self.clear_summary(region, from);
+        self.0.move_words(&mut self.stores(region), from, to, words);
     }
 
     /// Clear the words `words` of map `map`, then its summary:
     /// [`Maps::clear`] walking the words given.
     pub(super) fn clear_words(&self, region: &mut impl Region, map: usize, words: &[usize]) {
-        for &word in words {
-            let at = self.bits_base(map) + word;
-            if region.load(at) != 0 {
-                region.store(at, 0);
-            }
-        }
-        self.clear_summary(region, map);
+        self.0.clear_words(&mut self.stores(region), map, words);
     }
 
     /// What a pass over map `map` costs, in words visited.
     pub(super) fn weight(&self, region: &impl Region, map: usize) -> u64 {
-        let base = self.summary_base(map);
-        (0..self.summary)
-            .map(|i| u64::from(region.load(base + i).count_ones()))
+        let region = self.loads(region);
+        (0..self.0.summary_words())
+            .map(|i| u64::from(self.0.summary_word(&region, map, i).count_ones()))
             .sum()
     }
 
@@ -369,26 +254,25 @@ impl Maps {
     ) -> (Vec<u64>, Option<u64>) {
         let mut blocks = Vec::new();
         let first_word = (from / 64) as usize;
-        for i in first_word / 64..self.summary {
+        let loads = self.loads(region);
+        for i in first_word / 64..self.0.summary_words() {
             let mut summary = maps
                 .iter()
-                .fold(0, |acc, &map| acc | region.load(self.summary_base(map) + i));
+                .fold(0, |acc, &map| acc | self.0.summary_word(&loads, map, i));
             if i == first_word / 64 {
                 summary &= u64::MAX << (first_word % 64);
             }
             while summary != 0 {
                 let word = i * 64 + summary.trailing_zeros() as usize;
                 summary &= summary - 1;
-                let mut bits = maps
-                    .iter()
-                    .fold(0, |acc, &map| acc | region.load(self.bits_base(map) + word));
+                let mut bits = self.union(region, maps, word);
                 if word == first_word {
                     bits &= u64::MAX << (from % 64);
                 }
                 while bits != 0 {
                     let block = word as u64 * 64 + u64::from(bits.trailing_zeros());
                     bits &= bits - 1;
-                    if block >= self.blocks {
+                    if block >= self.0.blocks() {
                         return (blocks, None);
                     }
                     if blocks.len() >= limit.max(1) {
@@ -413,38 +297,7 @@ impl Maps {
         from: u64,
         until: u64,
     ) -> Option<u64> {
-        let until = until.min(self.blocks);
-        if from >= until {
-            return None;
-        }
-        let first_word = (from / 64) as usize;
-        let last_word = ((until - 1) / 64) as usize;
-        for i in first_word / 64..=last_word / 64 {
-            let mut summary = maps
-                .iter()
-                .fold(0, |acc, &map| acc | region.load(self.summary_base(map) + i));
-            if i == first_word / 64 {
-                summary &= u64::MAX << (first_word % 64);
-            }
-            if i == last_word / 64 {
-                summary &= u64::MAX >> (63 - last_word % 64);
-            }
-            while summary != 0 {
-                let word = i * 64 + summary.trailing_zeros() as usize;
-                summary &= summary - 1;
-                let mut bits = maps
-                    .iter()
-                    .fold(0, |acc, &map| acc | region.load(self.bits_base(map) + word));
-                if word == first_word {
-                    bits &= u64::MAX << (from % 64);
-                }
-                if bits != 0 {
-                    let block = word as u64 * 64 + u64::from(bits.trailing_zeros());
-                    return (block < until).then_some(block);
-                }
-            }
-        }
-        None
+        self.0.first_in(&self.loads(region), maps, from, until)
     }
 
     /// The blocks in any of `maps`, in order.
@@ -457,12 +310,10 @@ impl Maps {
         words.dedup();
         let mut blocks = Vec::new();
         for word in words {
-            let mut bits = maps
-                .iter()
-                .fold(0, |acc, &map| acc | region.load(self.bits_base(map) + word));
+            let mut bits = self.union(region, maps, word);
             while bits != 0 {
                 let block = word as u64 * 64 + u64::from(bits.trailing_zeros());
-                if block < self.blocks {
+                if block < self.0.blocks() {
                     blocks.push(block);
                 }
                 bits &= bits - 1;

@@ -16,10 +16,17 @@ doc is the spec; the test suite is the spec made executable.
    - durability/crash behavior → integration test against `MemoryStore`
      first, then the fault-injecting store + MinIO (M1+)
    - user-visible guarantees → an E2E scenario S1–S14 (design §14.4)
-3. Implement until green. `cargo test --workspace` must pass at every
-   commit on `main`.
-4. Every invariant you touch (I1–I9, design §6.2) must name the test that
-   verifies it in the test's doc comment.
+
+   For a function in `skyzfs-proved` that has a theorem, the failing proof
+   takes the place of the failing test: write the specification first, and
+   see the proof fail. Everything else in that crate is written test
+   first, as here. Formats keep their golden bytes and their cross-version
+   decode tests, proved or not.
+3. Implement until green. `cargo test --workspace` and, for a change to
+   `skyzfs-proved`, the job `verify` must pass at every commit on `main`.
+4. Every invariant you touch (I1–I9, design §6.2) must name the test or
+   the theorem that verifies it: in the test's doc comment, or in the doc
+   comment of the theorem in the module's `spec.rs`.
 
 ## Ground rules
 
@@ -39,6 +46,7 @@ doc is the spec; the test suite is the spec made executable.
 ```sh
 cargo test --workspace          # unit + property tests (no network)
 cargo test -p skynbd-tree       # one crate
+scripts/ci/verus.sh verify      # the proofs of skyzfs-proved (amd64 Linux)
 # M1+: RUN_MINIO=1 cargo test -p tests-integration  (docker required)
 # M2+: tests/e2e/run.sh S1      (qemu-utils required)
 ```

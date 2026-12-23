@@ -42,6 +42,7 @@ on:
       - crates/skyzfs-ublk/**
       - crates/skyzfs-blk/**
       - crates/skyzfs-local/**
+      - crates/skyzfs-proved/**
       - Cargo.lock
       - Cargo.toml
       - rust-toolchain.toml

@@ -1,0 +1,35 @@
+The defect: an insert stores all ones into the block's word and then puts
+the word back, before it does its work. The region is right at the end,
+and a death between the two stores leaves 64 blocks in the map that
+nobody wrote. Found in the review of pull request 378: the proof accepted
+it while each store named the rule that it was held to, and so could name
+one that allows everything. The rule is now the region's.
+
+With `bits` stored in place of `u64::MAX` the same patch is proved: its
+own proof steps are enough.
+
+Proof: skyzfs_proved::maps::Maps::insert
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+
+diff --git a/crates/skyzfs-proved/src/maps.rs b/crates/skyzfs-proved/src/maps.rs
+index 66516e2a..2277cf65 100644
+--- a/crates/skyzfs-proved/src/maps.rs
++++ b/crates/skyzfs-proved/src/maps.rs
+@@ -240,6 +240,16 @@ impl Maps {
+             assert forall|v: Seq<u64>| #[trigger] self.changing(v0, v, map as int, self.with(v0, map as int, only_word(block as int / 64, bit)))
+                 implies self.inserting(v0, v, map as int, block as int) by {}
+         }
++        proof { self.layout(map as int); }
++        let at = self.bits_base(map) + (block / 64) as usize;
++        let bits = region.load(at);
++        proof {
++            let v0 = region.view();
++            assert(v0.update(at as int, bits) =~= v0);
++            assert(self.inserting(v0, v0, map as int, block as int));
++        }
++        region.store(at, u64::MAX);
++        region.store(at, bits);
+         self.add(region, map, (block / 64) as usize, bit);
+     }
+ 

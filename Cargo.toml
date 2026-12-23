@@ -20,6 +20,7 @@ members = [
     "crates/skyzfs-local",
     "crates/skyzfs-mapped",
     "crates/skyzfs-nvlist",
+    "crates/skyzfs-proved",
     "crates/skyzfs-uberblock",
     "crates/skyzfs-ublk",
     "crates/skyzfs-ublk-sys",
@@ -60,6 +61,7 @@ skyzfs-keys = { path = "crates/skyzfs-keys" }
 skyzfs-local = { path = "crates/skyzfs-local" }
 skyzfs-mapped = { path = "crates/skyzfs-mapped" }
 skyzfs-nvlist = { path = "crates/skyzfs-nvlist" }
+skyzfs-proved = { path = "crates/skyzfs-proved" }
 skyzfs-ublk = { path = "crates/skyzfs-ublk" }
 skyzfs-ublk-sys = { path = "crates/skyzfs-ublk-sys" }
 skyzfs-uberblock = { path = "crates/skyzfs-uberblock" }
