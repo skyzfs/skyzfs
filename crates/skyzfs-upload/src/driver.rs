@@ -781,7 +781,8 @@ impl<L: Local, R: Remote> Driver<L, R> {
     /// Sweep the volume's objects (M4.4), at rest only: `None` where the
     /// driver is not ([`Driver::at_rest`]). The roots it hands in are the
     /// publishes' ([`Publishing::in_process_roots`]) and the base a
-    /// `cache` volume's fetcher reads. Its error is counted as a step's.
+    /// `cache` volume's fetcher reads. Its error is counted as a step's,
+    /// and a sweep given up on an authentication failure by its kind.
     pub async fn sweep(
         &mut self,
         params: &skynbd_engine::sweep::SweepParams,
@@ -823,8 +824,16 @@ impl<L: Local, R: Remote> Driver<L, R> {
             plants,
         };
         let result = self.remote.sweep(&roots, params, gate).await;
-        if let Err(e) = &result {
-            self.figures.count_error(e);
+        match &result {
+            Err(e) => self.figures.count_error(e),
+            // A sweep given up on something that failed its
+            // authentication is counted by its kind (M4.5g, the
+            // encryption note's §6).
+            Ok(report) => {
+                if let Some(kind) = report.auth {
+                    self.figures.auth_failures.count(kind.into());
+                }
+            }
         }
         result.map(Some)
     }

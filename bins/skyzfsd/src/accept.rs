@@ -18,8 +18,9 @@
 //!   bucket's version V is read with the key, what it would accept is
 //!   said (the mark's `seq` and head, V's, whether V's head descends from
 //!   the mark's, the snapshot rows added, removed and changed), and with
-//!   `--yes` the mark is written from V, the refusal cleared. Without
-//!   `--yes` nothing is written.
+//!   `--yes` the mark is written from V, the refusal cleared (an S′ kept
+//!   where V is the very version the mark holds,
+//!   `MarkFile::accepting`). Without `--yes` nothing is written.
 //! - **A daemon serves it**: the channel's `accept-refs-begin` gives a
 //!   challenge and what the daemon would accept, which is said; with
 //!   `--yes` the answer carries the MAC of the challenge and V under a
@@ -222,7 +223,10 @@ pub fn accept(accepting: &Accepting, world: &mut dyn World) -> Output {
             String::new(),
         );
     }
-    let Some(file) = MarkFile::of(identity, &view) else {
+    // S′ kept where V is the very version the mark holds and S′ was
+    // admitted on: a killed daemon's PUT on it may still land (the audit
+    // after thread 4991587837 of the review of #364).
+    let Some(file) = MarkFile::accepting(identity, &view, mark.as_ref()) else {
         return said(
             Exit::Error,
             "the bucket's refs name no head: nothing to accept",

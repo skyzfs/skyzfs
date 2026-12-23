@@ -374,23 +374,44 @@ pub struct VersionView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
 
+/// A guard's answer to a write it does not refuse ([`RefsGuard::admit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admitted {
+    /// The write is sent.
+    Yes,
+    /// The version read is below one that a write through the same guard
+    /// landed while the read was in flight: no verdict on it, and the
+    /// write is not sent. It is made again on a fresh read, as after a
+    /// lost etag race, which its PUT would have lost.
+    Moved,
+}
+
 /// What every write of a guarded [`ObjectRefStore`] passes (M4.5f, the
-/// daemon plan's §1.11.2): `admit` after the version the write is made
-/// on has been read and opened (never on a store error, nor on an object
-/// that fails its tag) and before its PUT, and `landed` once the PUT has
-/// landed, with the version written. A write refused by `admit` sends
-/// nothing. Where no refs object is read, the store refuses the write
-/// itself and `admit` is not called: an absent object is no version, and
-/// a guard records verdicts on authenticated versions only.
+/// daemon plan's §1.11.2): `before_read` before the version the write is
+/// made on is read, `admit` after it has been read and opened (never on a
+/// store error, nor on an object that fails its tag) and before its PUT,
+/// and `landed` once the PUT has landed, with the version written. A
+/// write refused by `admit` sends nothing, and so does one it finds
+/// [`Admitted::Moved`]. Where no refs object is read, the store refuses
+/// the write itself and `admit` is not called: an absent object is no
+/// version, and a guard records verdicts on authenticated versions only.
 pub trait RefsGuard: Send + Sync {
-    /// Whether a write may be made on `read`, the version just read of
-    /// `vol`, whose rows the write makes `after`.
+    /// Where the guard stands as a write's read of `vol` begins (for the
+    /// refs mark, its `seq`), handed back to `admit` with the version
+    /// read: a version that the guard's own writes moved past while the
+    /// read was in flight is then told from a replay (M4.5g, B1).
+    fn before_read(&self, vol: VolumeId) -> u64;
+
+    /// Whether a write may be made on `read`, the version of `vol` read
+    /// from a read begun with the guard at `since` ([`Self::before_read`]),
+    /// whose rows the write makes `after`.
     fn admit(
         &self,
         vol: VolumeId,
         read: &VersionView,
+        since: u64,
         after: &RefsRows,
-    ) -> std::result::Result<(), Refused>;
+    ) -> std::result::Result<Admitted, Refused>;
 
     /// The write landed: `written` is the version it wrote.
     fn landed(&self, vol: VolumeId, written: &VersionView);
@@ -465,11 +486,14 @@ impl<S: ObjectStore> ObjectRefStore<S> {
     /// version the write is made on, `None` where no refs object was read:
     /// a guarded store then refuses the write without asking its guard,
     /// since nothing was opened that it could judge, and never makes a
-    /// refs object anew.
+    /// refs object anew. `since` is where the guard stood before the read
+    /// ([`RefsGuard::before_read`]); a version it finds moved past is
+    /// answered as a lost etag race, and the caller reads again.
     async fn put_guarded(
         &self,
         vol: VolumeId,
         read: Option<&VersionView>,
+        since: u64,
         state: &VolumeState,
         pre: Precondition,
     ) -> Result<std::result::Result<(), StoreError>> {
@@ -480,9 +504,15 @@ impl<S: ObjectStore> ObjectRefStore<S> {
                      writes none"
                 )));
             };
-            guard
-                .admit(vol, read, &state.view_rows())
+            let admitted = guard
+                .admit(vol, read, since, &state.view_rows())
                 .map_err(|Refused(why)| RefError::Refused(why))?;
+            if admitted == Admitted::Moved {
+                return Ok(Err(StoreError::PreconditionFailed(format!(
+                    "{}: a write through the same guard landed during the read",
+                    refs_key(vol)
+                ))));
+            }
         }
         let (bytes, seq, digest) = state.encode(self.key.as_deref(), vol)?;
         match self.store.put_if(&refs_key(vol), bytes, pre).await {
@@ -639,6 +669,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
         mut mutate: impl FnMut(&mut VolumeState) -> std::result::Result<(T, Vec<RefEvent>), T>,
     ) -> Result<T> {
         for _ in 0..RACE_RETRIES {
+            let since = self.guard.as_ref().map_or(0, |g| g.before_read(vol));
             let (mut state, pre) = self.load(vol).await?;
             let read = self.read_for_guard(&state, &pre);
             // The D-M3 fence. A thief's steal bumped the object's etag, so
@@ -670,7 +701,10 @@ impl<S: ObjectStore> ObjectRefStore<S> {
                     }
                 }
             }
-            match self.put_guarded(vol, read.as_ref(), &state, pre).await? {
+            match self
+                .put_guarded(vol, read.as_ref(), since, &state, pre)
+                .await?
+            {
                 Ok(()) => {
                     for ev in events {
                         let _ = self.events.send(ev);
@@ -702,6 +736,7 @@ impl<S: ObjectStore> ObjectRefStore<S> {
         mut mutate: impl FnMut(&mut VolumeState) -> std::result::Result<(T, Vec<RefEvent>), T>,
     ) -> Result<T> {
         for _ in 0..RACE_RETRIES {
+            let since = self.guard.as_ref().map_or(0, |g| g.before_read(vol));
             let (mut state, pre) = self.load(vol).await?;
             let read = self.read_for_guard(&state, &pre);
             let current = state.owner.as_ref().map(tuple_to_lease);
@@ -713,7 +748,10 @@ impl<S: ObjectStore> ObjectRefStore<S> {
             if let (Some(cfg), Some((_, _, expires))) = (&self.owner, &mut state.owner) {
                 *expires = (self.clock)().saturating_add(cfg.ttl_ms);
             }
-            match self.put_guarded(vol, read.as_ref(), &state, pre).await? {
+            match self
+                .put_guarded(vol, read.as_ref(), since, &state, pre)
+                .await?
+            {
                 Ok(()) => {
                     for ev in events {
                         let _ = self.events.send(ev);
