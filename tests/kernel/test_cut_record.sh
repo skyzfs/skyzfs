@@ -1534,21 +1534,25 @@ is "ptrim: both phases; ptrimnw phase a; ptrimkd phase b; autotrim on with a bat
     "zfs_tune create_pool ptrim_hole ptrim_stall export_pool zfs_untune |zfs_tune create_pool ptrim_hole export_pool zfs_untune |zfs_tune create_pool ptrim_stall export_pool zfs_untune |"
 is "the trim courses' pool and tunable" \
     "$(sed -n '/^rec_ptrim\(nw\|kd\)\?() {$/,/^}$/p' "$SCRIPT" | grep -cE '^    (zfs_tune zfs_trim_txg_batch 1|create_pool -o autotrim=on)$')" 6
-is "ptrim_hole: written, freed and trimmed, the hole's commit awaited, the ring, the status, the rewind, q1" \
-    "$(order_of ptrim_hole '^    (ptrim_write|ptrim_free|out=|c=|row_past|ptrim_ring|ustatus|ptrim_rewind|ptrim_publish)')" \
-    "ptrim_write ptrim_free out=\$(pagent c=\$(sed row_past ptrim_ring ustatus ptrim_rewind ptrim_publish "
+is "ptrim_hole: written, freed and trimmed, autotrim off, the hole's commit awaited, clear of T's slot, the ring, the status, the discards as before the ask, the rewind, q1" \
+    "$(order_of ptrim_hole '^    (ptrim_write|ptrim_free|ptrim_rest|ptrim_clear|out=|c=|row_past|ptrim_ring|ustatus|\[\[ \$now|ptrim_rewind|ptrim_publish)')" \
+    "ptrim_write ptrim_free ptrim_rest ptrim_clear out=\$(pagent c=\$(sed row_past ptrim_clear ptrim_ring ustatus [[ ptrim_rewind ptrim_publish "
 # ptrim_hole waits for the row past C + 1, C the count at the ask after
 # the trim (run 50150417168: the trim's cut was C + 2, and a row past C
 # named C + 1), and a row not there by the bound is the rig's error,
 # named, with what the last look read.
 ph_fn=$(sed -n '/^ptrim_hole() {$/,/^}$/p' "$SCRIPT")
 is "ptrim_hole's commit awaited past the cut count after the trim and one, 180 s, nudged" \
-    "$(grep -c '^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge \\$' <<< "$ph_fn")" 1
+    "$(grep -c '^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge a \\$' <<< "$ph_fn")" 1
 # shellcheck disable=SC2034,SC2317,SC2329  # the stubs and names are ptrim_hole's, run through eval
-ptrim_hole_trace() { ( # FN COUNT ROWS: ptrim_hole (FN) with the ask's count and the rows each look reads ("N")
+ptrim_hole_trace() { ( # FN COUNT ROWS [REST EXPORT]: ptrim_hole (FN) with the ask's count, the rows each look reads ("N"), and discard_ops in its two statuses
     RDIR=$(mktemp -d); NAME=ptrimnw; MNT=$RDIR; POOL=p; looks=0
     read -r -a rows <<< "$3"
-    ptrim_write() { :; }; ptrim_free() { :; }; ptrim_ring() { echo ring; }; ustatus() { :; }
+    ptrim_write() { :; }; ptrim_free() { :; }; ptrim_clear() { :; }; ptrim_ring() { echo ring; }
+    rest=${4:-15}; export_ops=${5-15}
+    ptrim_rest() { echo "discard_ops $rest" > "$RDIR/a-rest-status.txt"; }
+    ustatus() { echo "discard_ops $export_ops" > "$RDIR/$1"; }
+    skey() { sed -n "s/^$2 //p" "$RDIR/$1" | head -n 1; }
     ptrim_rewind() { :; }; ptrim_publish() { :; }
     eval "pagent() { echo 'cuts count=$2 group=40 head=x'; }"
     # Each look moves the clock 60 s: the third is the last in 180 s.
@@ -1568,18 +1572,29 @@ rc 0 looks=3"
 is "ptrim_hole: a row never past C + 1 by the bound is the rig's error, named, with the last look" \
     "$(ptrim_hole_trace "$ph_fn" 9 "10")" \
     "rig_error premise_q1_hole_committed: node B's row did not pass cut 10 (the count at the ask after a's trim, 9, and one) in 180 s: node B's row names cut 10 of group 40 (S), not one after 10 of group 0 or later, 180 s on"
+# A discard between the ask and the export: autotrim is off, so none may
+# come, and one that does is the rig's error before the rewind (in run
+# 51231539479, with autotrim on, it moved the trim's cut to the export's).
+is "ptrim_hole: a discard after the ask is the rig's error, named" \
+    "$(ptrim_hole_trace "$ph_fn" 9 "11" 15 20)" "ring
+rig_error premise_q1_hole_committed: discard_ops 20 at the export and 15 before the ask: a discard after the cut node B's row was awaited to, with autotrim off"
+is "ptrim_hole: a status with no discard_ops at the export is the rig's error" \
+    "$(ptrim_hole_trace "$ph_fn" 9 "11" 15 "" | grep -c '^rig_error premise_q1_hole_committed: discard_ops none at the export')" 1
+ph_blind=$(printf '%s\n' "$ph_fn" | sed 's/^    \[\[ \$now .*\\$/    true \\/')
+is "planted: a discard after the ask not looked for is caught" \
+    "$(grep -c '^    true \\$' <<< "$ph_blind") $(ptrim_hole_trace "$ph_blind" 9 "11" 15 20 | grep -c '^rig_error')" "1 0"
 # The planted faults: the old wait (past C), and the bound's passing
 # swallowed. Each is caught by the two tests above.
-ph_old=$(printf '%s\n' "$ph_fn" | sed 's/^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge \\$/    row_past a-holed-row.txt "$c" 0 180 nudge \\/')
+ph_old=$(printf '%s\n' "$ph_fn" | sed 's/^    row_past a-holed-row.txt \$((c + 1)) 0 180 nudge a \\$/    row_past a-holed-row.txt "$c" 0 180 nudge a \\/')
 is "planted: a wait past C alone is caught" \
     "$(grep -c 'row_past a-holed-row.txt "\$c"' <<< "$ph_old") $([ "$(ptrim_hole_trace "$ph_old" 9 "10 10 11")" = "ring
 rc 0 looks=3" ] && echo missed || echo caught)" "1 caught"
-ph_true=$(printf '%s\n' "$ph_fn" | sed 's/^        || rig_error "premise_q1_hole_committed: .*$/        || true/')
+ph_true=$(printf '%s\n' "$ph_fn" | sed 's/^        || rig_error "premise_q1_hole_committed: node B.*$/        || true/')
 is "planted: the bound's passing swallowed is caught" \
     "$(grep -c '^        || true$' <<< "$ph_true") $(ptrim_hole_trace "$ph_true" 9 "10" | grep -c '^rig_error premise_q1_hole_committed')" "1 0"
 is "ptrim_stall: the store down before the files, held through the import, then back, then q2" \
-    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_ring|ptrim_rewind|rm -f|ptrim_publish)')" \
-    "touch bash mark ustatus ptrim_write ptrim_free ptrim_ring ustatus ptrim_rewind ustatus bash rm ptrim_publish "
+    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_clear|ptrim_ring|ptrim_rewind|rm -f|ptrim_publish)')" \
+    "touch bash mark ustatus ptrim_write ptrim_free ptrim_clear ptrim_clear ptrim_ring ustatus ptrim_rewind ustatus bash rm ptrim_publish "
 is "ptrim_stall's statuses: at the stop, at the export, after the import" \
     "$(steps_of ptrim_stall '^    ustatus ')" 'ustatus b-down-status.txt
 ustatus b-status.txt
@@ -1597,15 +1612,16 @@ is "ptrim_free: the status, marked, deleted, groups until the discards, marked" 
     "$(order_of ptrim_free '^    (ustatus|mark|rm|for|echo|z )')" "ustatus mark rm for echo mark "
 is "ptrim_free: no manual trim (it writes a group a metaslab, run 49938682463)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -cE '^ +(z [0-9]+ )?zpool trim')" 0
-is "PTRIM_NUDGES is 20: the metaslab walk's 16 groups and the defer's" \
-    "$(grep -c '^PTRIM_NUDGES=20$' "$SCRIPT")" 1
-# ptrim_free: a group at a time until discard_blocks has grown by the
-# files' blocks, at most PTRIM_NUDGES groups.
+is "PTRIM_NUDGES is 20: the walk's 16 metaslabs, its last wait, and the defer's; PTRIM_KICKS 5, a metaslab's" \
+    "$(grep -cE '^(PTRIM_NUDGES=20|PTRIM_KICKS=5)$' "$SCRIPT")" 2
+# ptrim_free: a nudge at a time until discard_blocks has grown by the
+# files' blocks, at most PTRIM_NUDGES nudges.
 ff=$(sed -n '/^ptrim_free() {$/,/^}$/p' "$SCRIPT")
 is "ptrim_free is in the script" "$([ -n "$ff" ] && echo yes)" yes
 # shellcheck disable=SC2034,SC2317,SC2329  # run through eval
-free_trace() { ( # discard_blocks of each status in turn
-    RDIR=$(mktemp -d); MNT=$RDIR; POOL=p; PTRIM_MB=8; PTRIM_NUDGES=4
+free_trace() { ( # discard_blocks of each status in turn [PTRIM_KICKS]
+    RDIR=$(mktemp -d); MNT=$RDIR; POOL=p; PTRIM_MB=8; PTRIM_NUDGES=4; PTRIM_KICKS=${2:-1}
+    ptrim_clear() { :; }
     # shellcheck disable=SC2086  # one value a word
     printf '%s\n' $1 > "$RDIR/d"
     ustatus() { echo "discard_blocks $(head -n 1 "$RDIR/d")" > "$RDIR/$1"; sed -i 1d "$RDIR/d"; }
@@ -1621,9 +1637,117 @@ is "ptrim_free: the files' 2048 blocks discarded at the third group" \
     "$(free_trace "100 100 1000 2148")" "rc=0 nudges=3 mark a-freed sync sync sync mark a-trimmed "
 is "ptrim_free: one block short after the last group is the rig's error" \
     "$(free_trace "100 100 1000 2000 2147")" \
-    "rig_error discard_blocks 2147, not 2148 (100 and a's 2048 blocks), 4 groups after a's files were deleted: autotrim did not discard them"
+    "rig_error discard_blocks 2147, not 2148 (100 and a's 2048 blocks), 4 nudges after a's files were deleted: autotrim did not discard them"
+is "ptrim_free: a nudge is a write's sync and four of the idle pool" \
+    "$(free_trace "100 100 2148" 5)" "rc=0 nudges=2 mark a-freed sync sync sync sync sync sync sync sync sync sync mark a-trimmed "
 is "ptrim_free: a status with no discard_blocks before the frees is the rig's error" \
     "$(free_trace "x")" "rig_error no discard_blocks in a-free-status.txt"
+# The walk of vdev_autotrim_thread, a group a kick: every metaslab has
+# frees to trim, each takes five kicks before the next, and the files are
+# in the one the walk has just left, the sixteenth from it (run
+# 51277771319). A sync gives KICKS kicks: three groups a sync there, one
+# when the thread wakes too late for the groups that write nothing. The
+# discards show in the status of the next nudge at the latest.
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+walk_trace() { ( # FN KICKS: ptrim_free (FN) on that walk
+    RDIR=$(mktemp -d); MNT=$RDIR; POOL=p; PTRIM_MB=8; kicks=0; seen=100; per=$2
+    eval "$(grep -E '^PTRIM_(NUDGES|KICKS)=' "$SCRIPT")"
+    ptrim_clear() { :; }; mark() { :; }; dd() { :; }; sleep() { :; }
+    z() { kicks=$((kicks + per)); }
+    eval "$1"
+    ustatus() { echo "discard_blocks $seen" > "$RDIR/$1"; if [ "$kicks" -ge 80 ]; then seen=2148; fi; }
+    skey() { sed -n "s/^$2 //p" "$RDIR/$1" | head -n 1; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    ptrim_free a; echo "rc=$? nudges=$(cat "$RDIR/a-trim-nudges.txt")"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_free: the files in the metaslab the walk has just left are discarded within the bound, at one kick a sync" \
+    "$(walk_trace "$ff" 1)" "rc=0 nudges=17"
+is "ptrim_free: and at three kicks a sync" "$(walk_trace "$ff" 3)" "rc=0 nudges=7"
+ff_old=$(printf '%s\n' "$ff" | sed '/^        for _i in /,/^        done$/d')
+is "planted: a nudge of one sync, as in run 51277771319, does not get there" \
+    "$(grep -c 'zpool sync' <<< "$ff_old") $(walk_trace "$ff_old" 3 | cut -d, -f1)" "1 rig_error discard_blocks 100"
+is "ptrim_free: each write kept out of T's slot" \
+    "$(sed -n '/^        ptrim_clear "\$1" 28$/{n;p}' <<< "$ff" | grep -c '^        dd ')" 1
+# ptrim_rest: autotrim off, then discard_ops the same at two looks.
+fr=$(sed -n '/^ptrim_rest() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_rest is in the script" "$([ -n "$fr" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+rest_trace() { ( # discard_ops of each status in turn, the last again and again
+    RDIR=$(mktemp -d); POOL=p; looks=0; read -r -a ops <<< "$1"
+    ustatus() { local i=$looks; [ "$i" -lt "${#ops[@]}" ] || i=$((${#ops[@]} - 1)); looks=$((looks + 1))
+        [ "${ops[$i]}" = up ] && ops[i]=$looks && ops+=(up)
+        echo "discard_ops ${ops[$i]}" > "$RDIR/$1"; }
+    skey() { sed -n "s/^$2 //p" "$RDIR/$1" | head -n 1; }
+    ptrim_clear() { echo "clear $2"; }; z() { shift; echo "$*"; }; sleep() { :; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$fr"
+    ptrim_rest a; echo "rc=$? looks=$looks $(cat "$RDIR/a-rest-status.txt")"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_rest: autotrim off clear of T's slot, then the discards in flight waited out" \
+    "$(rest_trace "15 17 20 20 21")" "clear 28
+zpool set autotrim=off p
+rc=0 looks=4 discard_ops 20"
+is "ptrim_rest: discards that go on are the rig's error" "$(rest_trace "up" | tail -n 1)" \
+    "rig_error discard_ops 20 in a-rest-status.txt, not the same at two looks in 20 with autotrim off: discards still come"
+is "ptrim_rest: a status with no discard_ops, twice, is not rest" \
+    "$(rest_trace "none" | tail -n 1 | cut -d, -f1)" "rig_error discard_ops none in a-rest-status.txt"
+# ptrim_clear: the idle pool synced until the open group is 1 to MAX past
+# T modulo 32, so that a write or an export is not at T + 32k.
+fc=$(sed -n '/^ptrim_clear() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_clear is in the script" "$([ -n "$fc" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+clear_trace() { ( # T OPEN MAX [STEP]: the open group after it, and the syncs
+    RDIR=$(mktemp -d); POOL=p; echo "$1" > "$RDIR/a-txg"; g=$2; step=${4:-3}; n_z=0
+    group_open() { echo "$g"; }
+    z() { n_z=$((n_z + 1)); g=$((g + step)); }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$fc"
+    ptrim_clear a "$3"; echo "rc=$? open=$g syncs=$n_z"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_clear: an open group with room is left alone" "$(clear_trace 9 12 28)" "rc=0 open=12 syncs=0"
+is "ptrim_clear: a write about to be at T + 32 is moved past it" "$(clear_trace 9 41 28)" "rc=0 open=44 syncs=1"
+is "ptrim_clear: 29 to 31 past T is too near for a write" "$(clear_trace 9 38 28)" "rc=0 open=44 syncs=2"
+is "ptrim_clear: an export 16 groups before T + 32 is moved past it" "$(clear_trace 9 25 8)" "rc=0 open=43 syncs=6"
+is "ptrim_clear: and past T + 64" "$(clear_trace 54 118 8)" "rc=0 open=121 syncs=1"
+is "ptrim_clear: every start gets clear in 16 syncs" \
+    "$(for o in $(seq 10 41); do clear_trace 9 "$o" 8; done | grep -c '^rc=0')" 32
+is "ptrim_clear: a pool whose groups do not move is the rig's error" "$(clear_trace 9 41 8 0)" \
+    "rig_error the open group 41 is not 1 to 8 past group 9 modulo 32 after 16 syncs of an idle pool"
+is "ptrim_clear: no kstat is the rig's error" "$(clear_trace 9 "" 8)" "rig_error no group in the pool's txgs kstat (T 9)"
+is "the exports are kept clear of T's slot, and the write before phase b's" \
+    "$(steps_of ptrim_hole '^    ptrim_clear' | tail -n 1) $(steps_of ptrim_stall '^    ptrim_clear' | tr '\n' ' ')" \
+    "ptrim_clear a 8 ptrim_clear b 28 ptrim_clear b 8 "
+# A row that comes late: ptrim_hole with the real row_past, ptrim_clear
+# and ptrim_ring, on a pool that takes three groups a sync, the first of
+# them written where there was a write (#383's review). T is 9 and the open
+# group 43 at the ask; the row passes at the twelfth look, after eleven
+# nudges, and the eleventh would write at 73, T + 64.
+frg=$(sed -n '/^ptrim_ring() {$/,/^}$/p' "$SCRIPT")
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+late_trace() { ( # FN: ptrim_hole (FN), the groups that wrote, the last three
+    RDIR=$(mktemp -d); NAME=ptrimnw; MNT=$RDIR; POOL=p; looks=0; open=43; dirty=""; wrote=(9)
+    ptrim_write() { echo 9 > "$RDIR/a-txg"; }; ptrim_free() { :; }
+    ptrim_rest() { echo "discard_ops 15" > "$RDIR/a-rest-status.txt"; }
+    ptrim_rewind() { :; }; ptrim_publish() { :; }
+    ustatus() { echo "discard_ops 15" > "$RDIR/$1"; }
+    skey() { sed -n "s/^$2 //p" "$RDIR/$1" | head -n 1; }
+    pagent() { echo 'cuts count=9 group=40 head=x'; }
+    nbrow() { looks=$((looks + 1)); printf 'row\tS\t%s\t40\n' "$((looks < 12 ? 10 : 11))" > "$RDIR/$1"; }
+    rowcut() { awk -F '\t' '$1 == "row" && NF == 4 { print $2, $3, $4 }' "$RDIR/$1"; }
+    group_open() { echo "$open"; }; groups_written() { printf '%s\n' "${wrote[@]}"; }
+    dd() { dirty=1; }; z() { [ -z "$dirty" ] || wrote+=("$open"); dirty=""; open=$((open + 3)); }
+    sleep() { :; }; log() { :; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$rp_fn"; eval "$fc"; eval "$frg"; eval "$1"
+    ptrim_hole; echo "rc=$? looks=$looks writes=$((${#wrote[@]} - 1)) last=${wrote[*]: -3}"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_hole: a row that comes late, each nudge kept out of T's slot" \
+    "$(late_trace "$ph_fn")" "rc=0 looks=12 writes=11 last=67 76 79"
+is "planted: the room taken once, before the wait, is caught" \
+    "$(late_trace "$(printf '%s\n' "$ph_fn" | sed 's/ 0 180 nudge a \\$/ 0 180 nudge \\/')")" \
+    "rig_error groups that wrote into the slot of group 9's uberblock (txg mod 32): 73: -T 9 would load an older one"
+is "group_open: the newest row, the open group" \
+    "$(eval "$(grep '^group_open() ' "$SCRIPT")"; group_open <(printf '%s\n' '25 1 0x01 0 20 5 4992' 'txg birth state' '29 1 C 0 0 0' '30 2 O 0 0 0'))" 30
 is "no trim course sweeps (sweeps are opt-in, #313)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -c -- '--sweep')" 0
 # ptrim_ring: a group that wrote at T + 32k is the rig's error: T's

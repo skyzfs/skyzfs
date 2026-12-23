@@ -73,10 +73,16 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   upload_blocks is at most the blocks its instance (instances.tsv's
   first line) applied as writes, whether or not it made a whole cut.
 - handover: serve 1 came to rest before its stop (kill-pre-drain.txt:
-  upload_state idle and no cut held, what the drain waits for): the
+  upload_state idle, no cut held, and cut_group at pool_group, the
+  pool's last group that wrote, what cache_rest waits for): the
   premise of the kill's expectations. FAILED otherwise: with no writer
   and a local object store, a serve 1 that does not come to rest is
-  more likely the daemon than the rig (the review of #211, N1). The
+  more likely the daemon than the rig (the review of #211, N1). ERROR
+  where the request log has a cut of serve 1's of a later group: the
+  status was from before it, so serve 2 may have found it held, and
+  its hook fires on it as serve 2 starts (run 51317144922). ERROR too
+  where the log's last cut of serve 1's is older than cut_group, or
+  there is none: such a log cannot rule out a later one. The
   lines that rest on it (RESTS_ON_HANDOVER) then read INFO, so that no
   verdict rests on a kill that may not have landed where the course
   believes.
@@ -390,6 +396,19 @@ def touched_blocks(text, dev_bytes):
     return len(seen)
 
 
+def last_cut_group(text, pid):
+    """The request log -> the group of PID's last cut line, or None."""
+    last = None
+    for k, ln in enumerate(text.splitlines()):
+        f = ln.split('\t')
+        if len(f) < 3 or f[1] != pid or f[2] != 'cut':
+            continue
+        if len(f) != 8 or not f[7].isdigit():
+            raise RigError(f'request log line {k + 1}: a cut line with no group: {ln[:120]!r}')
+        last = int(f[7])
+    return last
+
+
 def first_instance(text):
     """instances.tsv -> the pid of its first line (serve 1)."""
     for ln in text.splitlines():
@@ -605,14 +624,32 @@ def judge_serve1(f):
             + ('' if ok else ': more, so blocks absent at the volume\'s creation went up'))
 
 
-def judge_handover(pre):
-    """The premise of the kill: serve 1 at rest before its stop, as the
-    drain waited for it (upload_state idle, no cut held)."""
-    ok = pre.get('upload_state') == 'idle' and pre.get('cuts_held') == '0'
-    return ('handover', 'ok' if ok else 'FAILED',
-            f'serve 1 before its stop: {pre.get("upload_state")}, {pre.get("cuts_held")} held, after '
-            f'{pre.get("seconds")} s' + ('' if ok else ': serve 1 did not come to rest, and the lines that rest on '
-                                         'the kill landing where the course believes read INFO'))
+def judge_handover(pre, last_cut):
+    """The premise of the kill: serve 1 at rest before its stop, as
+    cache_rest waited for it (upload_state idle, no cut held, cut_group
+    at the pool's last group that wrote), and no cut of serve 1's after
+    that (LAST_CUT, the group of its last cut in the request log)."""
+    idle = pre.get('upload_state') == 'idle' and pre.get('cuts_held') == '0'
+    cut, pool = num(pre, 'cut_group'), num(pre, 'pool_group')
+    seen = (f'serve 1 before its stop: {pre.get("upload_state")}, {pre.get("cuts_held")} held, after '
+            f'{pre.get("seconds")} s, its last cut of group {pre.get("cut_group")}, the pool\'s last group '
+            f'{pre.get("pool_group")}')
+    rests = ', and the lines that rest on the kill landing where the course believes read INFO'
+    if not idle:
+        return 'handover', 'FAILED', f'{seen}: serve 1 did not come to rest{rests}'
+    if pool is None:
+        return 'handover', 'ERROR', f'{seen}: the recording does not say which group the status must count{rests}'
+    if cut is None or cut < pool:
+        return 'handover', 'FAILED', f'{seen}: serve 1 did not cut the pool\'s last group, or did not say so{rests}'
+    if last_cut is None:
+        return 'handover', 'ERROR', f'{seen}: the request log has no cut of serve 1\'s{rests}'
+    if last_cut > cut:
+        return 'handover', 'ERROR', (f'{seen}: the request log has a cut of serve 1\'s of group {last_cut} after that, '
+                                     f'which serve 2 may have found held{rests}')
+    if last_cut < cut:
+        return 'handover', 'ERROR', (f'{seen}: the request log\'s last cut of serve 1\'s is of group {last_cut}, so it '
+                                     f'stops too early to show whether a later one was held{rests}')
+    return 'handover', 'ok', seen
 
 
 # The lines whose expectations rest on serve 1 at rest before its stop:
@@ -624,10 +661,11 @@ RESTS_ON_HANDOVER = ('killed_at_point', 'head_at_kill', 'cut_not_uploaded_twice'
 
 def rest_on_handover(handover, lines):
     """A course's lines, with those that rest on the handover INFO where
-    it failed (an ERROR, the rig's own, stays)."""
+    it does not read ok (an ERROR, the rig's own, stays)."""
     if handover[1] == 'ok':
         return lines
-    return [(k, 'INFO', f'{v}, not judged (handover failed): {d}')
+    why = 'handover failed' if handover[1] == 'FAILED' else 'handover not shown'
+    return [(k, 'INFO', f'{v}, not judged ({why}): {d}')
             if k in RESTS_ON_HANDOVER and v != 'ERROR' else (k, v, d) for k, v, d in lines]
 
 
@@ -867,6 +905,7 @@ def kill_facts(rdir, cdir, name, dev_bytes):
     f = start_facts(rdir, cdir)
     vol2, vol2_said = soft_volume(cdir, 'volume-2.txt')
     reqs = text(rdir, 'requests.tsv')
+    serve1 = first_instance(text(rdir, 'instances.tsv'))
     f.update(point=COURSES[name], vol2=vol2, vol2_said=vol2_said,
              vol4=read_volume(text(cdir, 'volume-4.txt')), kill=read_kill(text(cdir, 'kill.tsv')),
              kill_head=read_head(text(cdir, 'kill-row.txt')), kill_log=read_log(text(cdir, 'kill-log.txt')),
@@ -877,7 +916,8 @@ def kill_facts(rdir, cdir, name, dev_bytes):
              pre_drain=read_status(text(cdir, 'kill-pre-drain.txt')),
              serve2_log=text(cdir, 'serve-2.log'),
              written=applied_write_blocks(reqs, dev_bytes),
-             written_1=applied_write_blocks(reqs, dev_bytes, first_instance(text(rdir, 'instances.tsv'))),
+             written_1=applied_write_blocks(reqs, dev_bytes, serve1),
+             last_cut_1=last_cut_group(reqs, serve1),
              touched=touched_blocks(reqs, dev_bytes))
     return f
 
@@ -915,7 +955,7 @@ def judge(name, rdir, dev_bytes, rep, node_b):
             rep.put(*line)
         return
     f = kill_facts(rdir, cdir, name, dev_bytes)
-    handover = judge_handover(f['pre_drain'])
+    handover = judge_handover(f['pre_drain'], f['last_cut_1'])
     rep.put(*handover)
     for line in rest_on_handover(handover, judge_course(f)):
         rep.put(*line)
