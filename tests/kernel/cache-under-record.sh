@@ -196,6 +196,17 @@ for r in $RECS; do
     [ -n "$S3_DOWN" ] && [ -n "$S3_UP" ] || { echo "$r needs CUT_S3_DOWN and CUT_S3_UP" >&2; exit 64; }
 done
 
+# The course's clock: the second now, in UNDER_NOW. Every time of the
+# store's steps and of the work (under_store, under_work, its writer in
+# the background) is read here and nowhere else. The clock is the
+# shell's SECONDS and nothing chooses another: no variable is read, and
+# this file defines the function whenever it is sourced, over one that
+# came from the environment. The test of this file puts its own clock in
+# place by defining the function again after sourcing it
+# (test_cache_under_record.sh, which also holds that no other file
+# does).
+under_now() { UNDER_NOW=$SECONDS; }
+
 # FILE: the bucket's listing into DIR/u/FILE, sorted, with FILE.rc; with
 # no CUT_S3_LIST, FILE.rc says 127 and the check reads it as the rig's
 # error.
@@ -343,7 +354,8 @@ under_store() {
         S3_IS_DOWN="" ;;
     *) rig_error "no store step $1" ;;
     esac
-    printf '%s\t%s\n' "$1" "$SECONDS" >> "$CDIR/store.tsv"
+    under_now
+    printf '%s\t%s\n' "$1" "$UNDER_NOW" >> "$CDIR/store.tsv"
 }
 # SECONDS FILES STATUS: a line of work-trail.tsv (UNDER_TRAIL_COLUMNS)
 # from the status's text and the pool's alloc and frag; - for a figure
@@ -456,7 +468,8 @@ under_work() {
         "$CDIR/work-stop"
     tr ' ' '\t' <<< "$UNDER_TRAIL_COLUMNS" > "$CDIR/work-trail.tsv"
     under_store down
-    t0=$SECONDS
+    under_now
+    t0=$UNDER_NOW
     deadline=$((t0 + UNDER_WORK_S))
     past_until=$((t0 + UNDER_PAST_S))
     ( w=0; k=0; checks=0
@@ -472,34 +485,37 @@ under_work() {
               [ $((k % 8)) != 0 ] || zpool sync "$POOL" || exit 4
               continue
           fi
-          [ -e "$CDIR/work-want-s.txt" ] || under_put work-want-s.txt "$((SECONDS - t0))"
+          under_now
+          [ -e "$CDIR/work-want-s.txt" ] || under_put work-want-s.txt "$((UNDER_NOW - t0))"
           zpool sync "$POOL" || exit 4
           [ ! -e "$CDIR/work-stop" ] || exit 0
           checks=$((checks + 1)); echo "$checks" > "$CDIR/work-checks.txt"
-          p=0; under_past $((SECONDS - t0)) "$k" || p=$?
-          if [ "$p" = 0 ]; then echo yes > "$CDIR/work-past.txt"; echo $((SECONDS - t0)) > "$CDIR/work-past-s.txt"; break; fi
+          under_now
+          p=0; under_past $((UNDER_NOW - t0)) "$k" || p=$?
+          under_now
+          if [ "$p" = 0 ]; then echo yes > "$CDIR/work-past.txt"; echo $((UNDER_NOW - t0)) > "$CDIR/work-past-s.txt"; break; fi
           # The first read from BYTES on that showed the count, not past
           # (work.tsv's read_s).
-          [ "$p" != 1 ] || [ -e "$CDIR/work-read-s.txt" ] || under_put work-read-s.txt "$((SECONDS - t0))"
-          if [ "$SECONDS" -ge "$past_until" ]; then echo no > "$CDIR/work-past.txt"; break; fi
+          [ "$p" != 1 ] || [ -e "$CDIR/work-read-s.txt" ] || under_put work-read-s.txt "$((UNDER_NOW - t0))"
+          if [ "$UNDER_NOW" -ge "$past_until" ]; then echo no > "$CDIR/work-past.txt"; break; fi
       done
       zpool sync "$POOL" || exit 4 ) > "$CDIR/work.log" 2>&1 &
     WRITER=$!
     next_read=$((t0 + UNDER_TRAIL_S))
-    while [ "$SECONDS" -lt "$deadline" ]; do
+    while under_now; [ "$UNDER_NOW" -lt "$deadline" ]; do
         kill -0 "$WRITER" 2>/dev/null || break
-        if [ "$SECONDS" -ge "$next_read" ] && { [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; }; then
+        if [ "$UNDER_NOW" -ge "$next_read" ] && { [ -z "$tpid" ] || ! kill -0 "$tpid" 2>/dev/null; }; then
             # The files read before the bytes, which the writer writes
             # after them (under_put): a read found before the bytes then
             # has files from before them too.
             tfiles=$(cat "$CDIR/work-files.txt" 2>/dev/null || echo 0)
             if [ "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" -lt "$want" ]; then
-                under_trail_read $((SECONDS - t0)) "$tfiles" &
+                under_trail_read $((UNDER_NOW - t0)) "$tfiles" &
                 tpid=$!
-                next_read=$((SECONDS + UNDER_TRAIL_S))
+                next_read=$((UNDER_NOW + UNDER_TRAIL_S))
             fi
         fi
-        if [ ! -e "$CDIR/work-past.txt" ] && [ $((SECONDS - t0)) -ge "$UNDER_DOWN_S" ]; then
+        if [ ! -e "$CDIR/work-past.txt" ] && [ $((UNDER_NOW - t0)) -ge "$UNDER_DOWN_S" ]; then
             how=stalled
             break
         fi
@@ -517,9 +533,13 @@ under_work() {
     # (#371's thread 5001535141).
     if [ "$how" = stalled ] || kill -0 "$WRITER" 2>/dev/null; then
         [ "$how" = stalled ] || how=limit
-        end_s=$((SECONDS - t0))
-        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
+        under_now
+        end_s=$((UNDER_NOW - t0))
+        # The writer still runs and writes want_s before read_s: read_s is
+        # read first, so that a read_s found has its want_s, also where
+        # both come between the two reads.
         read_s=$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)
+        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
         : > "$CDIR/work-stop"
         under_reap "$WRITER" "$UNDER_STOP_S" || log "$NAME: the writer had not stopped $UNDER_STOP_S s after it was told to: killed and let go"
     else
@@ -529,9 +549,10 @@ under_work() {
         under_reap "$tpid" "$UNDER_STOP_S" || log "$NAME: the course's read in the background had not ended in $UNDER_STOP_S s: killed and let go"
     fi
     if [ -z "$end_s" ]; then
-        end_s=$((SECONDS - t0))
-        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
+        under_now
+        end_s=$((UNDER_NOW - t0))
         read_s=$(cat "$CDIR/work-read-s.txt" 2>/dev/null || echo -)
+        want_s=$(cat "$CDIR/work-want-s.txt" 2>/dev/null || echo -)
     fi
     printf 'written\t%s\nrc\t%s\nended\t%s\nseconds\t%s\nstore\t%s\npast\t%s\npast_s\t%s\nchecks\t%s\nfiles\t%s\nlive_files\t%s\nwant\t%s\nwant_s\t%s\nread_s\t%s\n' \
         "$(cat "$CDIR/work-written.txt" 2>/dev/null || echo 0)" "$rc" "$how" "$end_s" "$store" \

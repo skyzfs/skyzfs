@@ -24,17 +24,22 @@ tests/lib/minio-image.env and is taken from either of:
 MinIO is licensed under the GNU Affero General Public License, version 3
 (AGPL-3.0). The source of MinIO is at its upstream repository,
 https://github.com/minio/minio. The source of the fork's release named
-above is at https://github.com/pgsty/minio, revision d88f46cc. This
-project does not modify the image, and no crate or Dockerfile of this
-repository takes MinIO code: MinIO only runs beside the tests, as a
-separate program reached over HTTP.
+above is at https://github.com/pgsty/minio, revision
+d88f46ccee345a9c2fabe2d221d9a9e56bc11aec, as the image's label
+org.opencontainers.image.revision says. This project does not modify
+the image, and no crate or Dockerfile of this repository takes MinIO
+code: MinIO only runs beside the tests, as a separate program reached
+over HTTP.
 
-The image is built on Red Hat Universal Base Image 9 Micro (UBI 9
-Micro), whose layer Red Hat distributes under its Universal Base Image
-End User License Agreement. Its version and release are to be confirmed
-by the mirror workflow's label output.
+The image is built on Red Hat Universal Base Image 9 Micro, version 9.8
+(UBI 9.8; the image's labels name ubi9/ubi-micro, version 9.8, release
+1784702951), whose layer Red Hat distributes under its Universal Base
+Image End User License Agreement.
 
-The mirror workflow prints the image's own labels (source, revision,
-licence) and the config's history in its job summary. Where they and
-this notice differ, the labels and the fork's published source are
-authoritative.
+The mirror workflow prints the image's own labels and the config's
+history in its job summary. The image carries no label for its source or
+its licence (org.opencontainers.image.source and
+org.opencontainers.image.licenses are absent): the source and the
+licence above are from the fork's and MinIO's repositories. Where the
+labels that are there, or the fork's published source, differ from this
+notice, they are authoritative.
