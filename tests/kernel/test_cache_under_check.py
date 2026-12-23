@@ -1098,6 +1098,8 @@ class TheRigsOwn(Base):
             v, rc, lines = self.verdicts()
             self.assertEqual((v['workload'], rc), ('ERROR', 2), lines)
             self.assertIn('the writer stalled with the store down: ' + words, lines['workload'][1])
+            # The course reads the bytes once the writer has stopped, not at the stall: the line says so.
+            self.assertIn(', 4194304 bytes written by the time it stopped;', lines['workload'][1])
             self.assertIn('not premise_past', lines['workload'][1])
             self.assertNotIn('writes held', lines['workload'][1])
             for key in ('premise_past', 'count', 'pool_clean', 'rig_error'):
