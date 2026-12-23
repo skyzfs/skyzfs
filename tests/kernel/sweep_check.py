@@ -3,7 +3,8 @@
 §2): course S0, `srestart`, a forced sweep at a restart, judged EXACT;
 courses S1 and S2, `splain`, a retired snapshot collected and nothing a
 root reaches deleted, and `skillput`, S1's segment phase: the segments a
-killed upload left are collected (below, after S0's).
+killed upload left are collected; and S14, `senc`, splain's acts on an
+encrypted volume (below, after S0's).
 
     sweep_check.py NAME DIR LOG BASE DEV_BYTES     (cut-record.sh's CUT_CHECK)
     sweep_check.py last-write PUT_LOG REFS_KEY     (the course's quiet wait)
@@ -182,6 +183,49 @@ and at rest node B's listing, refs, `fsck` and `fsck --exact`.
 - INFO: `skillput_orphans` (the orphans, the last commit, the key the
   hook named), `skillput_exact`, `skillput_sweep`.
 
+**senc** (S14; sweep-record.sh's rec_senc). splain on an encrypted
+volume: the create, the serve and node B's reads take one passphrase
+file. Every premise, pin and control of splain is judged as there; and,
+from what node B read before the sweep (`map` of every commit on head's
+chain, `maps/`; `clone-of --plain`, `plain-read.txt`) and the status's
+encryption keys (version 32):
+
+- Premises: `premise_live` (those commits hold data), and
+  `premise_segments_old` (every segment listed after the sweep is older
+  than its reference less 16 s, so none was kept for its age and S11's
+  equality is asked).
+- Pins: `pin_encrypted` (`encryption 1` and a `key_id` before and after
+  the sweep, and node B's `--plain` refused in the words of an encrypted
+  volume), `pin_auth` (every `auth_failures_*`, `refs_replay_refusals_*`,
+  `refs_refused`, `refs_walk_missing`, `accept_refs_refused` and
+  `sb_refused` 0 after the sweep), `pin_mark` (`refs_seq_mark` after the
+  sweep not under `refs_seq_high` before the ask: the sweep writes
+  `refs.mark` before its first DELETE. Its order against the DELETE is not
+  seen), `pin_maps` (node B maps each commit, by eff_check.py's reader and
+  rule: the data within the plaintext of its segments),
+  `pin_stored_lengths` (each segment's stored length by node B is the
+  PUT's, E1, and the listing's, E2), `pin_slices` (S11 on sealed
+  segments: E2's sizes after the sweep sum to `sweep_last_segment_bytes`,
+  and their plaintext, n = T - 16 x ceil(T / (64 KiB + 16)), to live +
+  dead slice bytes), `pin_uploaded` (the stored bytes uploaded are at most
+  1.5 times the plaintext live bytes: U is every PUT's offered bytes
+  before the ask (E1), answered or not, nodes, refs, lease renewals and
+  manifests with the segments, L the `map_data_bytes` of every commit on
+  head's chain. The encryption's overhead so counts against the 1.5. L is
+  what the commits hold and not what ZFS reports live, which is less where
+  ZFS freed a block after its write: the criterion itself is the
+  efficiency rig's).
+- Controls: splain's three and one for each of the pins above:
+  `ctl_plain`, `ctl_auth`, `ctl_mark`, `ctl_map_short` (a map whose
+  segments' bytes are under its data), `ctl_stored_length` (a segment
+  offered without its tags), `ctl_stored_sizes` (the dead slices taken
+  from the stored sizes, as the engine's plant STORED_SIZES takes them),
+  `ctl_uploaded` (a byte over 1.5 times). Each must be `caught`.
+- INFO: `senc_uploaded_plain` (pin_uploaded's figure with the tags and
+  envelopes taken off, beside the status's `put_bytes_crypto`),
+  `senc_store`, `senc_deleted`, `senc_exact`, `senc_sweep`.
+- A map without the line `segment_bytes stored` is the rig's error.
+
 results.tsv gets the lines (KEY, VERDICT, DETAIL), which cut_summary.py
 prints. Each detail says what it rests on: `server`, `rig` (a premise),
 or `check` (a control). Exit 0: every line holds. Exit 1: a verdict.
@@ -194,9 +238,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import eff_check  # noqa: E402
 import nodeb_check  # noqa: E402
 
-COURSES = ('srestart', 'splain', 'skillput')
+COURSES = ('srestart', 'splain', 'skillput', 'senc')
 QUIET_BEFORE_NS = 35 * 10**9
 QUIET_AFTER_MS = 16_000
 WINDOW_MAX = 2
@@ -207,7 +252,10 @@ CONTROLS = ('ctl_extra', 'ctl_missing', 'ctl_young', 'ctl_busy', 'ctl_window', '
             'ctl_pending', 'ctl_store_extra')
 SPLAIN_CONTROLS = ('ctl_keep_all', 'ctl_manifest_by_name', 'ctl_missing')
 SKILLPUT_CONTROLS = ('ctl_seg_kept', 'ctl_missing')
-COURSE_CONTROLS = {'srestart': CONTROLS, 'splain': SPLAIN_CONTROLS, 'skillput': SKILLPUT_CONTROLS}
+SENC_CONTROLS = SPLAIN_CONTROLS + ('ctl_plain', 'ctl_auth', 'ctl_mark', 'ctl_map_short', 'ctl_stored_length',
+                                   'ctl_stored_sizes', 'ctl_uploaded')
+COURSE_CONTROLS = {'srestart': CONTROLS, 'splain': SPLAIN_CONTROLS, 'skillput': SKILLPUT_CONTROLS,
+                   'senc': SENC_CONTROLS}
 # control -> course -> what it must give: 'caught', or a tuple of the
 # answers allowed while runs have not shown which (none here).
 EXPECTED = {}
@@ -246,7 +294,7 @@ def read_put_log(text):
             raise RigError(f'put-log.tsv line {n} has {len(f)} columns, not 12: {line[:120]!r}')
         try:
             out.append({'seq': int(f[0]), 'begin': int(f[1]), 'end': int(f[2]), 'method': f[3], 'key': f[4],
-                        'status': f[8], 'outcome': f[9]})
+                        'offered': int(f[5]), 'status': f[8], 'outcome': f[9]})
         except ValueError:
             raise RigError(f'put-log.tsv line {n} does not read: {line[:120]!r}')
     return sorted(out, key=lambda r: r['seq'])
@@ -611,6 +659,204 @@ def control(name, course, got):
     return ('ok' if got in allowed else 'FAILED'), f'{got}; EXPECTED {"/".join(allowed)}'
 
 
+# ------------------------------------------------------------------ senc's rules (S14)
+SENC_ZERO = ('auth_failures_frame', 'auth_failures_object', 'auth_failures_superblock', 'auth_failures_hash',
+             'refs_replay_refusals_seq', 'refs_replay_refusals_body', 'refs_replay_refusals_head',
+             'refs_replay_refusals_rows', 'refs_refused', 'refs_walk_missing', 'accept_refs_refused', 'sb_refused')
+# Node B's words of an encrypted volume read with --plain (keyed.rs, ENCRYPTED_WORDS).
+ENCRYPTED_WORDS = 'the volume is encrypted: --plain does not read it'
+# Design §9's M4 row: the bytes uploaded within 1.5 times the live bytes, as a fraction.
+STORED_LIMIT = (3, 2)
+
+
+def figure(status, key):
+    """KEY's number in the status, or None."""
+    v = status.get(key)
+    return int(v) if v is not None and v.isdigit() else None
+
+
+def not_encrypted(statuses, plain_text, plain_rc):
+    """S14: every status of STATUSES ([(label, status)]) says `encryption 1` with a key's id, and node B, told the
+    volume is plain, refused it (exit 2) in the words of an encrypted one."""
+    bad = []
+    for label, st in statuses:
+        if st.get('encryption') != '1' or not figure(st, 'key_id'):
+            bad.append(f"the status {label}: encryption {st.get('encryption', 'absent')}, key_id "
+                       f"{st.get('key_id', 'absent')}")
+    if plain_rc != 2 or ENCRYPTED_WORDS not in flat(plain_text):
+        bad.append(f'node B clone-of --plain ended {plain_rc}: {flat(plain_text)[:160]}')
+    return bad
+
+
+def auth_failed(status):
+    """S14: the counters of an authentication that failed and of a refs version refused, not 0 or not there."""
+    return [f"{k} {status.get(k, 'absent')}" for k in SENC_ZERO if status.get(k) != '0']
+
+
+def mark_behind(before, status):
+    """S14: the version of the refs in `refs.mark` on disk after the sweep (refs_seq_mark) is not under the newest one
+    accepted before it was asked (refs_seq_high): the sweep read a version at least as new, and writes the mark
+    before its first DELETE."""
+    high, mark = figure(before, 'refs_seq_high'), figure(status, 'refs_seq_mark')
+    if not high or mark is None:
+        return [f"refs_seq_high {before.get('refs_seq_high', 'absent')} before the ask, refs_seq_mark "
+                f"{status.get('refs_seq_mark', 'absent')} after the sweep"]
+    return [f'refs_seq_mark {mark} after the sweep, under refs_seq_high {high} before it'] if mark < high else []
+
+
+def maps_wrong(maps):
+    """S14: a commit of head's chain that node B could not map (exit 3: not in the bucket; 4: its tree, or its two
+    rules), or whose map holds more data than its segments do (eff_check.map_within: its plaintext, stored sealed)."""
+    bad = []
+    for h, (rc, m, err) in maps.items():
+        if rc != 0:
+            bad.append(f'map of {h[:12]} ended {rc}: {flat(err)[:160]}')
+        else:
+            ok, why = eff_check.map_within(h, m)
+            bad.extend([] if ok else [why])
+    return bad
+
+
+def lengths_differ(maps, prefix, e1, listed):
+    """S14: node B's stored length of each segment a commit introduced is the length the daemon offered in the PUT the
+    store answered 2xx (E1), and the listed size (LISTED, E2 before the sweep)."""
+    bad = []
+    put = {r['key']: r['offered'] for r in e1 if r['method'] == 'PUT' and r['outcome'] == 'ok'}
+    for h, (rc, m, _) in maps.items():
+        for sid, n in m['segments'] if rc == 0 else []:
+            k = f'{prefix}seg/{sid}'
+            if put.get(k) != n:
+                bad.append(f"seg/{sid} of {h[:12]}: node B {n}, E1 {put.get(k, 'no PUT')}")
+            if listed.get(k, (None,))[0] != n:
+                bad.append(f"seg/{sid} of {h[:12]}: node B {n}, E2 {listed.get(k, ('not listed',))[0]}")
+    return bad
+
+
+def slices_differ(prefix, after, status):
+    """S11's equality on an encrypted volume: after a sweep that kept no segment for its age, the listed segments'
+    stored sizes sum to `sweep_last_segment_bytes`, their plaintext to live + dead slice bytes, and none is unsized."""
+    live, dead, stored, unsized = (figure(status, f'sweep_last_{k}') for k in (
+        'live_slice_bytes', 'dead_slice_bytes', 'segment_bytes', 'unsized_segments'))
+    if None in (live, dead, stored, unsized):
+        return ['the status lacks a figure of the slices']
+    sizes = {k: v[0] for k, v in after.items() if phase_of(k) == 'seg'}
+    plain = {k: None if n is None else eff_check.plain_len(n) for k, n in sizes.items()}
+    odd = sorted(k for k, n in plain.items() if n is None)
+    bad = [f'{k[len(prefix):]} is listed with {sizes[k]} bytes, no sealed segment\'s length' for k in odd[:4]]
+    if unsized:
+        bad.append(f'sweep_last_unsized_segments {unsized}')
+    if odd:
+        return bad
+    if sum(sizes.values()) != stored:
+        bad.append(f'{len(sizes)} segments listed hold {sum(sizes.values())} bytes (E2), sweep_last_segment_bytes {stored}')
+    if sum(plain.values()) != live + dead:
+        bad.append(f'their plaintext is {sum(plain.values())} bytes, live {live} + dead {dead} = {live + dead}')
+    return bad
+
+
+def uploaded_over(u, live):
+    """S14, design §9's criterion on what the course can name: U, the stored bytes uploaded, over 1.5 times LIVE, the
+    plaintext bytes the commits hold."""
+    num, den = STORED_LIMIT
+    return [f'{u} bytes uploaded are {u / live:.3f} times the {live} live, over {num / den}'] if u * den > live * num \
+        else []
+
+
+class Senc:
+    """S14's evidence of the course senc beside splain's, its premises, pins, INFO lines and controls."""
+
+    def __init__(self, files, prefix, e1, ask, before, status, listed_before, after, ref_ms):
+        self.prefix, self.e1, self.before, self.status = prefix, e1, before, status
+        self.listed, self.after, self.ref_ms = listed_before, after, ref_ms
+        self.plain_text, self.plain_rc = files.text('plain-read.txt'), files.int('plain-read.rc')
+        self.maps = {}
+        for h, _, _, _ in eff_check.parse_log(files.text('maps-log.tsv').splitlines()):
+            rc = files.int(f'maps/{h}.rc')
+            m = eff_check.parse_map(files.text(f'maps/{h}.tsv')) if rc == 0 else None
+            if m:
+                eff_check.map_labelled(h, m, True)
+            self.maps[h] = (rc, m, files.text(f'maps/{h}.err'))
+        ups = [r for r in e1 if r['method'] in WRITES and r['begin'] < ask]
+        self.uploaded = sum(r['offered'] for r in ups)
+        self.crypto = sum(eff_check.crypto_bytes(r['key'], prefix, r['offered']) for r in ups)
+        self.live = sum(m['map_data'] for rc, m, _ in self.maps.values() if rc == 0)
+
+    def premises(self, premise, accepted):
+        premise('premise_live', [] if self.live > 0 else
+                [f'the {len(self.maps)} commits of head\'s chain hold no data by their maps: no live bytes to judge by'],
+                f'{len(self.maps)} commits on head\'s chain before the sweep, {self.live} plaintext bytes by their maps')
+        if accepted:
+            segs = {k: v for k, v in self.after.items() if phase_of(k) == 'seg'}
+            premise('premise_segments_old', quiet_after(segs, self.ref_ms, ''),
+                    f'the {len(segs)} segments listed after the sweep are older than its reference less 16 s: none was '
+                    'kept for its age')
+
+    def pins(self, holds, accepted):
+        no = [] if accepted else ['no status of the sweep']
+        holds('pin_encrypted', no or self.check_encrypted(), 'server', 'S14: the status says encryption 1 and a key '
+              'before and after the sweep, and node B refuses the volume read as plain')
+        holds('pin_auth', no or auth_failed(self.status), 'server',
+              'S14: no authentication failed and no refs version was refused, the sweep\'s included')
+        holds('pin_mark', no or mark_behind(self.before, self.status), 'server',
+              f"S14: refs.mark on disk after the sweep at seq {self.status.get('refs_seq_mark')}, not under the "
+              f"{self.before.get('refs_seq_high')} accepted before it")
+        holds('pin_maps', maps_wrong(self.maps), 'server',
+              f'S14: node B maps the {len(self.maps)} commits, each within the plaintext of its segments')
+        holds('pin_stored_lengths', lengths_differ(self.maps, self.prefix, self.e1, self.listed), 'server',
+              f"S14: the {sum(len(m['segments']) for rc, m, _ in self.maps.values() if rc == 0)} segments' stored "
+              'lengths by node B are the PUTs\' (E1) and the listing\'s (E2)')
+        holds('pin_slices', no or slices_differ(self.prefix, self.after, self.status), 'server',
+              "S11 sealed: the segments' stored sizes (E2) are sweep_last_segment_bytes, their plaintext live + dead")
+        holds('pin_uploaded', uploaded_over(self.uploaded, self.live or 1), 'server',
+              f'S14: {self.uploaded} stored bytes uploaded before the sweep (E1, every PUT, node and refs object) are '
+              f'{self.uploaded / (self.live or 1):.3f} times the {self.live} plaintext live bytes, at most 1.5')
+
+    def check_encrypted(self):
+        return not_encrypted([('before the sweep', self.before), ('after it', self.status)], self.plain_text,
+                             self.plain_rc)
+
+    def info(self, out):
+        live = self.live or 1
+        out.put('senc_uploaded_plain', 'INFO', 'server',
+                f'the plaintext-based figure beside pin_uploaded, not judged: {self.uploaded - self.crypto} bytes less '
+                f'the encryption\'s {self.crypto}, {(self.uploaded - self.crypto) / live:.3f} times the live bytes; '
+                f"put_bytes_crypto {self.before.get('put_bytes_crypto', '-')} before the ask")
+        kept, stored = figure(self.status, 'sweep_last_live_slice_bytes'), figure(self.status, 'sweep_last_segment_bytes')
+        out.put('senc_store', 'INFO', 'server', f'left after the sweep: segments {stored} stored, live slices {kept} '
+                f"plaintext, {f'{stored / kept:.3f} times' if kept and stored is not None else 'no ratio'}")
+
+    def controls(self):
+        """Each rule on the run's evidence with one thing falsified."""
+        st = self.status
+        after = sum(v[0] or 0 for k, v in self.after.items() if phase_of(k) == 'seg')
+        h = next((x for x, (rc, m, _) in self.maps.items() if rc == 0 and m['segments'] and m['map_data']), None)
+        if h is None:
+            raise RigError('no commit of head\'s chain has a segment and data: the controls have nothing to alter')
+        rc, m, err = self.maps[h]
+        # One segment that is a tag short of the data the map reaches.
+        short = max(m['map_data'] - eff_check.TAG, 1)
+        less = dict(m, segments=[(m['segments'][0][0], short)], seg_bytes=short)
+        sid, n = m['segments'][0]
+        e1 = [dict(r, offered=eff_check.plain_len(n) or 0) if r['key'] == f'{self.prefix}seg/{sid}' else r
+              for r in self.e1]
+        num, den = STORED_LIMIT
+        return {
+            # A volume made plain: the status and node B's --plain read say so.
+            'ctl_plain': not_encrypted([('after it', dict(st, encryption='0', key_id='0'))], 'head\t0\t1', 0),
+            # A refs object that did not authenticate at the sweep's check.
+            'ctl_auth': auth_failed(dict(st, auth_failures_object='1')),
+            # No refs.mark on disk.
+            'ctl_mark': mark_behind(self.before, dict(st, refs_seq_mark='0')),
+            'ctl_map_short': maps_wrong({h: (rc, less, err)}),
+            # The daemon's PUT of a segment without its tags.
+            'ctl_stored_length': lengths_differ({h: (rc, m, err)}, self.prefix, e1, self.listed),
+            # The dead slices taken from the stored sizes, as the plant P19 (STORED_SIZES) takes them.
+            'ctl_stored_sizes': slices_differ(self.prefix, self.after, dict(
+                st, sweep_last_dead_slice_bytes=str(after - (figure(st, 'sweep_last_live_slice_bytes') or 0)))),
+            'ctl_uploaded': uploaded_over(self.live * num // den + 1, self.live),
+        }
+
+
 # ------------------------------------------------------------------ main
 class Lines:
     def __init__(self, name):
@@ -650,7 +896,7 @@ def judge(name, rdir):
         if name not in COURSES:
             raise RigError(f'not a sweep course: {name}')
         JUDGES[name](out, Files(rdir))
-    except (RigError, nodeb_check.RigError) as e:
+    except (RigError, nodeb_check.RigError, eff_check.RigError) as e:
         out.put('rig_error', 'ERROR', 'rig', str(e))
         out.rc = 2
     except Exception as e:  # noqa: BLE001 -- anything else is the rig's too, not a verdict
@@ -868,9 +1114,8 @@ def e4_pins(out, files, course, snap, holds, published):
               else [], 'kernel and server', f'S2 (E4), {ref_} at {snap}: {seen.text()}')
 
 
-def judge_splain(out, files):
-    """S1 and S2: splain's lines into OUT."""
-    name = 'splain'
+def judge_splain(out, files, name='splain'):
+    """S1 and S2: splain's lines into OUT. As NAME senc, the same acts on an encrypted volume, S14's lines too."""
     text_of, int_of = files.text, files.int
     prefix = text_of('prefix.txt').strip()
     e1 = read_put_log(text_of('proxy/put-log.tsv'))
@@ -881,7 +1126,7 @@ def judge_splain(out, files):
             ends[label] = answer
     tries = read_tries(text_of('sweep-tries.tsv'))
     if len(tries) != 1:
-        raise RigError(f'splain asks one sweep; sweep-tries.tsv has {len(tries)} lines')
+        raise RigError(f'{name} asks one sweep; sweep-tries.tsv has {len(tries)} lines')
     k, ask, answer, _ = tries[0]
     accepted = answer == 'accepted'
     status = read_status(text_of(f'sweep-{k}-status.txt')) if accepted else {}
@@ -939,6 +1184,9 @@ def judge_splain(out, files):
                                                               or listed_before[k][1] >= ref_ms - QUIET_AFTER_MS)]
         premise('premise_t1_old', young, f'the keys of {SPLAIN_GONE} older than the reference {ref_ms} less 16 s: '
                 'the sweep\'s age margin keeps neither')
+    senc = Senc(files, prefix, e1, ask, before, status, listed_before, after, ref_ms) if name == 'senc' else None
+    if senc:
+        senc.premises(premise, accepted)
     judged = out.rc == 0
 
     def holds(key, bad, rests, good):
@@ -976,17 +1224,20 @@ def judge_splain(out, files):
           'S2: fsck at rest clean, fsck --exact names nothing missing (E3, the same mark as the sweep\'s)')
     e4_pins(out, files, name, SPLAIN_KEPT, holds,
             not any(ln.startswith('premise_published\tERROR') for ln in out.lines))
+    if senc:
+        senc.pins(holds, accepted)
+        senc.info(out)
 
     per, odd = deleted_by_phase(e1, ask)
-    out.put('splain_deleted', 'INFO', 'server', 'E1 DELETEs of the sweep / E5: ' + ', '.join(
+    out.put(f'{name}_deleted', 'INFO', 'server', 'E1 DELETEs of the sweep / E5: ' + ', '.join(
         f"{p} {per[p]}/{status.get(f'sweep_last_deleted_{p}', '-')}" for p in PHASES)
         + (f'; outside the phases: {odd[:4]}' if odd else '')
-        + '; splain\'s garbage has no segment: the segment phase is pinned by skillput (pin_seg_collected, and '
+        + f'; {name}\'s garbage has no segment: the segment phase is pinned by skillput (pin_seg_collected, and '
         'pin_counts with the segment phase not 0)')
     extra = [ln for ln in exact_text.splitlines() if ln.startswith('extra\t')]
-    out.put('splain_exact', 'INFO', 'server', f'fsck --exact at rest: {len(extra)} extra (a commit the known window '
+    out.put(f'{name}_exact', 'INFO', 'server', f'fsck --exact at rest: {len(extra)} extra (a commit the known window '
             f"kept is one): {', '.join(ln.split(chr(9), 1)[1][len(prefix):] for ln in extra[:4])}")
-    out.put('splain_sweep', 'INFO', 'server', ', '.join(f"{x} {status.get(f'sweep_last_{x}', '-')}" for x in (
+    out.put(f'{name}_sweep', 'INFO', 'server', ', '.join(f"{x} {status.get(f'sweep_last_{x}', '-')}" for x in (
         'reference_ms', 'roots', 'young', 'took_ms', 'live_slice_bytes', 'dead_slice_bytes', 'segment_bytes',
         'stray', 'given_up')))
 
@@ -1007,7 +1258,9 @@ def judge_splain(out, files):
                                        e1 + [{'seq': 0, 'begin': ask + 1, 'end': ask + 2, 'method': 'DELETE',
                                               'key': head_key, 'status': '204', 'outcome': 'ok'}]),
     }
-    for c in SPLAIN_CONTROLS:
+    if senc:
+        got.update(senc.controls())
+    for c in COURSE_CONTROLS[name]:
         verdict, detail = control(c, name, 'caught' if got[c] else 'same')
         if verdict != 'ok':
             out.rc = max(out.rc, 1)
@@ -1155,7 +1408,12 @@ def judge_skillput(out, files):
         out.put(c, verdict, 'check', f"{detail}: {'; '.join(got[c])[:200] if got[c] else 'nothing found'}")
 
 
-JUDGES = {'srestart': judge_srestart, 'splain': judge_splain, 'skillput': judge_skillput}
+def judge_senc(out, files):
+    """S14: senc's lines into OUT, splain's with them."""
+    judge_splain(out, files, 'senc')
+
+
+JUDGES = {'srestart': judge_srestart, 'splain': judge_splain, 'skillput': judge_skillput, 'senc': judge_senc}
 
 
 def main(argv=None):

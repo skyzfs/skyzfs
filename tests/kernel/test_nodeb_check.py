@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -179,6 +180,27 @@ class Verdicts(unittest.TestCase):
 
     def test_flat(self):
         self.assertEqual(nodeb_check.flat("cannot import 'p':\n\tI/O error\n"), "cannot import 'p': I/O error")
+
+
+class HowNodeBReads(unittest.TestCase):
+    """tool_run gives node B --plain, or the passphrase file SKZ_NODEB_PASSPHRASE_FILE names, never both."""
+
+    def argv(self, passphrase):
+        nb = object.__new__(nodeb_check.NodeB)
+        nb.tool, nb.endpoint, nb.bucket = '/nb', 'E', 'B'
+        env = {'SKZ_NODEB_PASSPHRASE_FILE': passphrase}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(nodeb_check, 'run', side_effect=lambda argv, timeout: (0, argv, 0)) as run:
+            nb.tool_run(['get', '--volume', 'v', '--ref', 'head'])
+        return run.call_args[0][0]
+
+    def test_a_plain_volume(self):
+        self.assertEqual(self.argv(''), ['/nb', 'get', '--plain', '--endpoint', 'E', '--bucket', 'B',
+                                         '--volume', 'v', '--ref', 'head'])
+
+    def test_an_encrypted_volume(self):
+        self.assertEqual(self.argv('/p'), ['/nb', 'get', '--passphrase-file', '/p', '--endpoint', 'E', '--bucket', 'B',
+                                           '--volume', 'v', '--ref', 'head'])
 
 
 class VerifyPaths(unittest.TestCase):

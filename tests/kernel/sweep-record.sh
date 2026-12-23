@@ -57,6 +57,19 @@
 #             is exported and the uploader comes to rest; then the quiet
 #             premise's wait, one forced sweep and the store at rest, as
 #             splain's.
+#   senc      S14: splain's acts on an encrypted volume (M4.5g). The
+#             create, the serve and every read of node B after the create
+#             are given one passphrase file (sw_pre_senc), written anew by
+#             the rig, mode 0600, under WORK and never kept in DIR; the
+#             create also gets --no-recovery-key, a setting for this test
+#             only. The slot is made at the KDF's own parameters:
+#             `--slot-params floor` is a test hook that a default build
+#             refuses, and the course does not use it. Beside splain's
+#             evidence it keeps, once the uploader is at rest and before
+#             the quiet wait (sw_senc_maps), node B's `map` of every
+#             commit on head's chain (what each uploaded, stored and
+#             plaintext) and node B's `clone-of --plain`, which must refuse
+#             the volume.
 #
 # The daemon talks to MinIO through the counting proxy put_count.py, E1
 # (DIR/proxy/put-log.tsv: every request it sends, DELETEs included, on
@@ -281,6 +294,51 @@ sw_pre_splain() {
     SERVE_ARGS=(--sweep --sweep-first-s 86400)
 }
 
+# senc's PRE_CREATE (record()): splain's, then the choice of encryption.
+# The proxy's start asks node B for the volume's id by its name, before
+# there is a superblock for a passphrase to open, so node B's passphrase
+# is set after it.
+sw_pre_senc() {
+    local pass=$WORK/senc.pass
+    sw_pre_splain
+    rm -f "$pass"
+    (umask 077; head -c 32 /dev/urandom | base64 -w 0 > "$pass") || rig_error "the passphrase file could not be written"
+    CREATE_ARGS=(--passphrase-file "$pass" --no-recovery-key)
+    SERVE_ARGS+=(--passphrase-file "$pass")
+    export SKZ_NODEB_PASSPHRASE_FILE=$pass
+}
+
+# Node B's map of every commit on head's chain (DIR/maps-log.tsv, then
+# DIR/maps/HEX.tsv, .err and .rc), before the sweep can delete one; then
+# node B's clone-of, which reads the volume's superblock, told that the
+# volume is plain (DIR/plain-read.txt and .rc).
+# Node B's own error (2) at a map is the rig's; any other exit is the
+# judge's to read.
+sw_senc_maps() {
+    local h rc
+    local -a hs
+    mkdir -p "$RDIR/maps"
+    nodeb log > "$RDIR/maps-log.tsv" 2> "$RDIR/maps-log.err" || rig_error "node B log failed: $(tail -n 2 "$RDIR/maps-log.err")"
+    mapfile -t hs < <(awk -F '\t' '$1 == "commit" && $2 != "none" { print $2 }' "$RDIR/maps-log.tsv")
+    [ "${#hs[@]}" -gt 0 ] || rig_error "node B's log names no commit"
+    for h in "${hs[@]}"; do
+        rc=0
+        nodeb map --commit "$h" > "$RDIR/maps/$h.tsv" 2> "$RDIR/maps/$h.err" || rc=$?
+        echo "$rc" > "$RDIR/maps/$h.rc"
+        case $rc in
+            0|3|4) ;;
+            *) rig_error "node B map of $h ended with $rc: $(tail -n 2 "$RDIR/maps/$h.err")" ;;
+        esac
+    done
+    rc=0
+    timeout 60 "$NODEB" clone-of --plain --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" \
+        > "$RDIR/plain-read.txt" 2>&1 || rc=$?
+    echo "$rc" > "$RDIR/plain-read.rc"
+}
+
+# senc is splain with its volume encrypted, and the maps taken.
+rec_senc() { rec_splain; }
+
 rec_splain() {
     create_pool
     load 1
@@ -292,6 +350,7 @@ rec_splain() {
     export_pool
     end_row
     watcher_stop
+    [ "$NAME" != senc ] || sw_senc_maps
     : > "$RDIR/sweep-tries.tsv"
     sw_quiet_wait
     sw_sweep 1 || log "$NAME: the forced sweep was not accepted: $(cut -f3 "$RDIR/sweep-tries.tsv")"

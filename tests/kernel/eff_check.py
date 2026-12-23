@@ -32,6 +32,14 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
   subcommand `commit` reads them with the image, before the image is
   deleted, and writes facts/HEX.json (the recording then compresses
   zdb/HEX.txt; the judge reads only the facts).
+  On an encrypted volume (the status's `encryption 1`) a map also says
+  `segment_bytes stored`: its segments' lengths are the sealed bytes, the
+  frames' tags included, while its runs and map_data_bytes are plaintext.
+  U is the bytes offered, so stored too, and L is plaintext: the ratios
+  count the encryption's overhead against the 1.5. ratio_window_plain,
+  INFO, is the same ratio with the tags and envelopes taken off. That line
+  beside a plain volume's status, or an encrypted one's map without it, is
+  the rig's error.
 - listing.tsv: KEY SIZE of every object under the volume's prefix after
   the drain. status-open.txt, status-close.txt: `skyzfsd status`.
 - catchup.txt: KEY VALUE lines: `state` (`opened`, or `bound_hit` when
@@ -91,6 +99,12 @@ LABEL_BACK = 512 << 10                 # the two back labels
 CUT_ROW = 'skyzfs/cut'
 PUBLISH_META = ('skyzfs/snap/', 'skyzfs/pin/')
 KINDS = ('segment', 'node', 'commit', 'refs', 'other')
+# An encrypted volume's stored bytes (crates/skyzfs-crypt, frames.rs and object.rs): a segment is sealed in frames
+# of 64 KiB of plaintext, each with a tag of 16 bytes; the refs object and a snapshot's object carry a salt and a
+# tag, 48 bytes; a ZFS manifest the frame of its format too, 56.
+FRAME = 64 << 10
+TAG = 16
+SEALED_REFS, SEALED_SNAP, SEALED_MANIFEST = 48, 48, 56
 EMPTY = {'refs': {}, 'pins': frozenset(), 'meta': {}, 'owner': None}
 
 
@@ -174,9 +188,35 @@ def parse_log(lines):
     return out
 
 
+def plain_len(stored):
+    """The plaintext bytes of a segment of STORED bytes on an encrypted volume (n = T - 16 x ceil(T / (F + 16)), as
+    FrameSize::plain_len), or None where no plaintext gives it (a last frame of 16 bytes or fewer)."""
+    if stored <= 0:
+        return 0 if stored == 0 else None
+    frames = -(-stored // (FRAME + TAG))
+    if stored - (frames - 1) * (FRAME + TAG) <= TAG:
+        return None
+    return stored - TAG * frames
+
+
+def crypto_bytes(key, prefix, stored):
+    """The bytes encryption added within an object KEY of STORED bytes on an encrypted volume, as the daemon's meter
+    counts them (put_bytes_crypto): what the plaintext-based figures take off."""
+    rest = key[len(prefix):] if key.startswith(prefix) else ''
+    if rest.startswith('seg/'):
+        n = plain_len(stored)
+        return stored - n if n is not None else min(stored, TAG * -(-stored // (FRAME + TAG)))
+    for start, n in (('snap/', SEALED_SNAP), ('skyzfs/manifest/', SEALED_MANIFEST)):
+        if rest.startswith(start):
+            return min(stored, n)
+    return min(stored, SEALED_REFS) if rest == 'refs' else 0
+
+
 def parse_map(text):
-    """`map` lines -> runs, parent, segments, counts."""
-    m = {'runs': [], 'parent': None, 'segments': [], 'seg_count': None, 'seg_bytes': None, 'map_data': None}
+    """`map` lines -> runs, parent, segments, counts; `stored`: whether it says `segment_bytes stored`, which node B
+    prints for an encrypted volume alone (map_labelled holds it against the status)."""
+    m = {'runs': [], 'parent': None, 'segments': [], 'seg_count': None, 'seg_bytes': None, 'map_data': None,
+         'stored': False}
     for ln in text.splitlines():
         w = ln.split('\t')
         if w[0] == 'extent' and len(w) == 4 and w[3] in ('data', 'zero'):
@@ -189,6 +229,8 @@ def parse_map(text):
             m['seg_count'], m['seg_bytes'] = int(w[1]), int(w[2])
         elif w[0] == 'map_data_bytes' and len(w) == 2:
             m['map_data'] = int(w[1])
+        elif w == ['segment_bytes', 'stored'] and not m['stored']:
+            m['stored'] = True
         elif ln.strip():
             raise RigError(f'a map line the judge cannot read: {ln[:120]}')
     if m['seg_count'] is None or m['map_data'] is None:
@@ -196,6 +238,39 @@ def parse_map(text):
     if len(m['segments']) != m['seg_count'] or sum(s[1] for s in m['segments']) != m['seg_bytes']:
         raise RigError('a map whose segment lines do not sum to its segments line')
     return m
+
+
+def map_labelled(h, m, encrypted):
+    """The rig's error where commit H's map does not agree with the status on what its segment bytes are."""
+    if m['stored'] and not encrypted:
+        raise RigError(f'the map of {h[:16]} says segment_bytes stored, an encrypted volume\'s line, and the status '
+                       'says the volume is plain')
+    if encrypted and not m['stored']:
+        raise RigError(f'the map of {h[:16]} lacks the line segment_bytes stored, and the status says the volume is '
+                       'encrypted')
+
+
+def seg_plain(m):
+    """The plaintext bytes that map M's segments hold: its segments' bytes, less the tags where they are stored
+    sealed; None where a stored length is no sealed segment's."""
+    if not m.get('stored'):
+        return m['seg_bytes']
+    lens = [plain_len(n) for _, n in m['segments']]
+    return None if None in lens else sum(lens)
+
+
+def map_within(h, m):
+    """-> (ok, detail): commit H's map holds no more data, by its runs and by its map_data_bytes, than the segments it
+    introduced: their plaintext, where they are stored sealed."""
+    data = max(sum(ln for _, ln, k in m['runs'] if k == 'data'), m['map_data'])
+    if data > m['seg_bytes']:
+        return False, f'commit {h[:16]}: map data {data} > segments {m["seg_bytes"]}'
+    plain = seg_plain(m)
+    if plain is None:
+        return False, f'commit {h[:16]}: a segment stored in a length that no sealed plaintext gives'
+    if data > plain:
+        return False, f"commit {h[:16]}: map data {data} > the plaintext {plain} of segments {m['seg_bytes']}, stored"
+    return True, ''
 
 
 def parse_status(text):
@@ -539,10 +614,9 @@ def pin_map_agree(run, window):
 def pin_map_within(run, window, maps=None):
     maps = maps or run['maps']
     for h in window:
-        m = maps[h]
-        data = sum(ln for _, ln, k in m['runs'] if k == 'data')
-        if data > m['seg_bytes']:
-            return False, f'commit {h[:16]}: map data {data} > segments {m["seg_bytes"]}'
+        ok, detail = map_within(h, maps[h])
+        if not ok:
+            return False, detail
     return True, 'map_data_bytes <= segments BYTES for every commit'
 
 
@@ -1062,7 +1136,8 @@ def load(dirn):
             h = name[:-3]
             rc = int(read_text(os.path.join(dirn, 'map', name)).strip())
             text = read_text(os.path.join(dirn, 'map', f'{h}.tsv'), '')
-            m = parse_map(text) if rc == 0 else {'runs': [], 'segments': [], 'seg_bytes': 0, 'map_data': 0}
+            m = parse_map(text) if rc == 0 else {'runs': [], 'segments': [], 'seg_bytes': 0, 'map_data': 0,
+                                                    'stored': False}
             m['rc'] = rc
             m['err'] = (read_text(os.path.join(dirn, 'map', f'{h}.err'), '') or '').strip()[-200:]
             run['maps'][h] = m
@@ -1077,6 +1152,11 @@ def load(dirn):
     run['listing'] = [(w[0], int(w[1])) for w in (ln.split('\t') for ln in read_lines(lst))]
     run['status_open'] = parse_status(read_text(os.path.join(dirn, 'status-open.txt'), ''))
     run['status_close'] = parse_status(read_text(os.path.join(dirn, 'status-close.txt'), ''))
+    # 1 where the volume is encrypted (status version 32); absent before it, on a plain volume.
+    run['encrypted'] = run['status_close'].get('encryption') == '1'
+    for h, m in run['maps'].items():
+        if m['rc'] == 0:
+            map_labelled(h, m, run['encrypted'])
     run['lost_phase'] = os.path.exists(os.path.join(dirn, 'lost-phase.txt'))
     run['catchup'] = read_catchup(dirn)
     run['store'] = read_store(dirn)
@@ -1234,6 +1314,10 @@ def judge(run):
     # ---- the figures
     su = {k: sum(cuts[h]['u'][k] for h in window) for k in KINDS}
     U = sum(su.values())
+
+    def dead_in(m):
+        room = seg_plain(m)
+        return (m['seg_bytes'] if room is None else room) - m['map_data']
     lost = sum(cuts[h]['lost'] for h in window)
     orphan = sum(cuts[h]['orphan'] for h in window)
     L = sum(run['facts'][h]['l'] for h in window) if have_facts else 0
@@ -1245,7 +1329,7 @@ def judge(run):
              ('orphan_commits', sum(cuts[h]['orphan_commits'] for h in window), 'commit objects of a lost swap'),
              ('refs_unclassifiable', f"{sum(cuts[h]['unclass'][0] for h in window)} "
               f"{sum(cuts[h]['unclass'][1] for h in window)}", 'count, bytes (in U as lost: an upper bound)'),
-             ('u_dead_in_commit', sum(run['maps'][h]['seg_bytes'] - run['maps'][h]['map_data'] for h in window),
+             ('u_dead_in_commit', sum(dead_in(run['maps'][h]) for h in window),
               "segment bytes of the window's commits that their maps do not reach"),
              ('u_received_total', sum(r['received'] for h in window for r in per[h]), ''),
              ('u_wire_total', sum(r['wire'] for h in window for r in per[h]), ''),
@@ -1279,6 +1363,11 @@ def judge(run):
         verdict = 'INFO' if RATIO_LIMIT is None or name != 'ratio_window' else ('PASS' if v <= RATIO_LIMIT else 'FAIL')
         rows.append((name, verdict, f'{v:.3f}', f'{note} over K={len(window)} commits'))
     ratio('ratio_window', U, L, 'ΣU / ΣL')
+    if run['encrypted']:
+        crypto = sum(crypto_bytes(r['key'], run['prefix'], r['offered']) for h in window for r in per[h])
+        rows.append(('u_crypto', 'INFO', crypto, 'the tags and envelopes within u_total: ratio_window counts them'))
+        ratio('ratio_window_plain', U - crypto, L, '(ΣU - the encryption\'s bytes) / ΣL, beside ratio_window: not the '
+              'criterion')
     ratio('ratio_no_lost', U - lost - orphan, L, '(ΣU - lost - orphan) / ΣL')
     ratio('ratio_alloc', U, alloc, 'ΣU / Σalloc, the trivial ratio, not the criterion')
     rows.extend(first_cut_rows(run, window, cuts))

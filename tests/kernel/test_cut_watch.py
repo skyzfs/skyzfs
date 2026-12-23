@@ -9,6 +9,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -102,6 +103,25 @@ class Pure(unittest.TestCase):
         self.assertIsNone(cw.row_cut('unreadable 0200'))
         with self.assertRaises(cw.RigError):
             cw.parse_row('head\tnone\n')
+
+
+class HowNodeBReads(unittest.TestCase):
+    """--plain, or the passphrase file SKZ_NODEB_PASSPHRASE_FILE names, never both."""
+
+    def base(self, env):
+        with mock.patch.dict(os.environ, env):
+            if not env:
+                os.environ.pop('SKZ_NODEB_PASSPHRASE_FILE', None)
+            return cw.Watcher('/out', 'nb', 'http://x', 'b', 'v').base
+
+    def test_a_plain_volume(self):
+        want = ['--plain', '--endpoint', 'http://x', '--bucket', 'b', '--volume', 'v']
+        self.assertEqual(self.base({}), want)
+        self.assertEqual(self.base({'SKZ_NODEB_PASSPHRASE_FILE': ''}), want)
+
+    def test_an_encrypted_volume(self):
+        self.assertEqual(self.base({'SKZ_NODEB_PASSPHRASE_FILE': '/p'}),
+                         ['--passphrase-file', '/p', '--endpoint', 'http://x', '--bucket', 'b', '--volume', 'v'])
 
 
 class Fake(unittest.TestCase):

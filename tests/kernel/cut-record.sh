@@ -110,7 +110,7 @@
 # publish_check.py (their CUT_CHECK).
 # The sweep rig's courses (skyzfs-sweep-rig.yml, M4.T0's sweep courses;
 # in sweep-record.sh, which says what they do) are made then too, by name
-# only: srestart, splain and skillput, with sweep_check.py as their
+# only: srestart, splain, skillput and senc, with sweep_check.py as their
 # CUT_CHECK. They alone serve with --sweep.
 # The agent rig's courses (skyzfs-agent-rig.yml, M2.T5 stage 1; in
 # agent-record.sh, which says what they do) are made then too, by name
@@ -189,6 +189,11 @@ SKYZFSD=${CUT_SKYZFSD:-}
 HOLD=${CUT_HOLD:-0}
 UPLOAD=${CUT_UPLOAD:-0}
 NODEB=${CUT_NODEB:-}
+# The passphrase file node B reads the recording's volume with, where it is
+# encrypted (senc alone: sw_pre_senc sets it, once the volume's name is
+# taken); unset, node B is given --plain. cut_watch.py and nodeb_check.py
+# read it from the environment. It is a course's to set, never the caller's.
+unset SKZ_NODEB_PASSPHRASE_FILE
 S3_ENDPOINT=${SKZ_S3_ENDPOINT:-}
 S3_BUCKET=${SKZ_S3_BUCKET:-}
 # unostore: the commands that take object storage down and bring it back.
@@ -267,7 +272,7 @@ CHYDB_NAMED="chydm chydl chydu"
 BUSY_NAMED="busy"
 # The sweep rig's courses (skyzfs-sweep-rig.yml; sweep-record.sh), by
 # name only: the only courses that serve with --sweep.
-SWEEP_NAMED="srestart splain skillput"
+SWEEP_NAMED="srestart splain skillput senc"
 KNOWN="$ALL $BUSY_NAMED"
 [ "$UPLOAD" != 1 ] || { ALL="$ALL $UPLOAD_ONLY"; KNOWN="$ALL $UPLOAD_NAMED $PUBLISH_NAMED $SWEEP_NAMED $AGENT_NAMED $RESTORE_NAMED $BOUND_NAMED $CACHE_NAMED $CLONE_NAMED $UNDER_NAMED $FULL_NAMED $EVICT_NAMED $CHOLD_NAMED $BAR_NAMED $CSTART_NAMED $CREBASE_NAMED $CKEEP_NAMED $CHYD_NAMED $CHYDB_NAMED $KEVICT_NAMED $CTAGS_NAMED $BUSY_NAMED"; }
 RECS=${*:-$ALL}
@@ -775,7 +780,14 @@ holder_ended() {
     [ "$rc" = 0 ] || rig_error "the holder ended with $rc $1: $(tail -n 2 "$RDIR/holder.log" 2>/dev/null)"
 }
 # Node B's COMMAND on the recording's volume in object storage.
-nodeb() { local c=$1; shift; timeout 300 "$NODEB" "$c" --plain --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "$@"; }
+nodeb() {
+    local c=$1; shift
+    if [ -n "${SKZ_NODEB_PASSPHRASE_FILE:-}" ]; then
+        timeout 300 "$NODEB" "$c" --passphrase-file "$SKZ_NODEB_PASSPHRASE_FILE" --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "$@"
+    else
+        timeout 300 "$NODEB" "$c" --plain --endpoint "$S3_ENDPOINT" --bucket "$S3_BUCKET" --volume "cut-$NAME" "$@"
+    fi
+}
 # The watcher beside the daemon, node B's side of the uploads.
 watcher_start() {
     rm -f "${WORK:?}/watch.stop"
@@ -2905,6 +2917,7 @@ record() {
         srestart) PRE_CREATE=sweep_proxy_start ;;
         splain) PRE_CREATE=sw_pre_splain ;;
         skillput) PRE_CREATE=sw_pre_skillput ;;
+        senc) PRE_CREATE=sw_pre_senc ;;
         pchannel) PRE_SERVE=ulease_other ;;
         aplain|adaemon|arare|arun|afail|aretain|rlater) SERVE_ARGS=("${AGENT_SERVE[@]}") ;;
         abound) SERVE_ARGS=("${AGENT_SERVE[@]}"); CREATE_ARGS=(--zero-fill) ;;
