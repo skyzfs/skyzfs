@@ -187,10 +187,13 @@ and at rest node B's listing, refs, `fsck` and `fsck --exact`.
 volume: the create, the serve and node B's reads take one passphrase
 file. Every premise, pin and control of splain is judged as there; and,
 from what node B read before the sweep (`map` of every commit on head's
-chain, `maps/`; `clone-of --plain`, `plain-read.txt`) and the status's
+chain, `maps/`, by `refs-maps.txt` and `maps-log.tsv`;
+`clone-of --plain`, `plain-read.txt`) and the status's
 encryption keys (version 32):
 
-- Premises: `premise_live` (those commits hold data), and
+- Premises: `premise_chain` (the log's rows are the one chain from head
+  to the first commit, each map's parent its row's, so none was left out),
+  `premise_live` (those commits hold data; asked where `pin_maps` holds), and
   `premise_segments_old` (every segment listed after the sweep is older
   than its reference less 16 s, so none was kept for its age and S11's
   equality is asked).
@@ -201,8 +204,11 @@ encryption keys (version 32):
   `sb_refused` 0 after the sweep), `pin_mark` (`refs_seq_mark` after the
   sweep not under `refs_seq_high` before the ask: the sweep writes
   `refs.mark` before its first DELETE. Its order against the DELETE is not
-  seen), `pin_maps` (node B maps each commit, by eff_check.py's reader and
-  rule: the data within the plaintext of its segments),
+  seen), `pin_maps` (node B reads the chain and maps each commit, by
+  eff_check.py's reader and rule: the data within the plaintext of its
+  segments, `map_data_bytes` the sum of the data runs. Where it fails,
+  what needs the maps is NOT JUDGED: `pin_uploaded` and its control
+  always, `pin_stored_lengths` and the maps' controls with no map left),
   `pin_stored_lengths` (each segment's stored length by node B is the
   PUT's, E1, and the listing's, E2), `pin_slices` (S11 on sealed
   segments: E2's sizes after the sweep sum to `sweep_last_segment_bytes`,
@@ -704,6 +710,25 @@ def mark_behind(before, status):
     return [f'refs_seq_mark {mark} after the sweep, under refs_seq_high {high} before it'] if mark < high else []
 
 
+def chain_gaps(head, log, log_rc, maps):
+    """The rig's: the log's rows are not the one chain from HEAD (read before them) through `none`, or a map names
+    another parent than its row. A log that ended 4 stops at the commit it could not read (Senc.maps_bad's)."""
+    if not log:
+        return [] if log_rc else ['the log has no row']
+    bad = [] if log[0][0] == head else [f"the log begins at {log[0][0][:12]}, head is {(head or 'none')[:12]}"]
+    for (h, parent, _, _), older in zip(log, [row[0] for row in log[1:]] + [None]):
+        if parent != older and not (older is None and log_rc):
+            bad.append(f"{h[:12]}'s parent is {(parent or 'none')[:12]}, the next row {(older or 'none')[:12]}")
+    if len({row[0] for row in log}) != len(log):
+        bad.append('the log names a commit twice')
+    for h, parent, _, _ in log:
+        rc, m, _ = maps[h]
+        if rc == 0 and m['parent'] != parent:
+            bad.append(f"the map of {h[:12]} says parent {(m['parent'] or 'none')[:12]}, the log "
+                       f"{(parent or 'none')[:12]}")
+    return bad
+
+
 def maps_wrong(maps):
     """S14: a commit of head's chain that node B could not map (exit 3: not in the bucket; 4: its tree, or its two
     rules), or whose map holds more data than its segments do (eff_check.map_within: its plaintext, stored sealed)."""
@@ -769,8 +794,11 @@ class Senc:
         self.prefix, self.e1, self.before, self.status = prefix, e1, before, status
         self.listed, self.after, self.ref_ms = listed_before, after, ref_ms
         self.plain_text, self.plain_rc = files.text('plain-read.txt'), files.int('plain-read.rc')
+        self.head = read_refs(files.text('refs-maps.txt')).get('head')
+        self.log, self.log_rc = eff_check.parse_log(files.text('maps-log.tsv').splitlines()), files.int('maps-log.rc')
+        self.log_err = files.text('maps-log.err')
         self.maps = {}
-        for h, _, _, _ in eff_check.parse_log(files.text('maps-log.tsv').splitlines()):
+        for h, _, _, _ in self.log:
             rc = files.int(f'maps/{h}.rc')
             m = eff_check.parse_map(files.text(f'maps/{h}.tsv')) if rc == 0 else None
             if m:
@@ -779,19 +807,29 @@ class Senc:
         ups = [r for r in e1 if r['method'] in WRITES and r['begin'] < ask]
         self.uploaded = sum(r['offered'] for r in ups)
         self.crypto = sum(eff_check.crypto_bytes(r['key'], prefix, r['offered']) for r in ups)
-        self.live = sum(m['map_data'] for rc, m, _ in self.maps.values() if rc == 0)
+        self.maps_bad = ([f'node B log ended {self.log_rc}: {flat(self.log_err)[:160]}'] if self.log_rc else []) \
+            + maps_wrong(self.maps)
+        self.mapped = [h for h, (rc, _, _) in self.maps.items() if rc == 0]
+        # The live bytes, None where pin_maps fails: a part of the chain, or a count its map does not bear out, is no
+        # figure to hold the uploaded bytes against.
+        self.live = None if self.maps_bad else sum(m['map_data'] for _, m, _ in self.maps.values())
 
     def premises(self, premise, accepted):
-        premise('premise_live', [] if self.live > 0 else
-                [f'the {len(self.maps)} commits of head\'s chain hold no data by their maps: no live bytes to judge by'],
-                f'{len(self.maps)} commits on head\'s chain before the sweep, {self.live} plaintext bytes by their maps')
+        premise('premise_chain', chain_gaps(self.head, self.log, self.log_rc, self.maps),
+                f'the {len(self.log)} commits mapped are the chain from head, each the parent of the one before it')
+        if self.live is not None:
+            premise('premise_live', [] if self.live > 0 else
+                    [f'the {len(self.maps)} commits of head\'s chain hold no data by their maps: no live bytes to '
+                     'judge by'],
+                    f'{len(self.maps)} commits on head\'s chain before the sweep, {self.live} plaintext bytes by '
+                    'their maps')
         if accepted:
             segs = {k: v for k, v in self.after.items() if phase_of(k) == 'seg'}
             premise('premise_segments_old', quiet_after(segs, self.ref_ms, ''),
                     f'the {len(segs)} segments listed after the sweep are older than its reference less 16 s: none was '
                     'kept for its age')
 
-    def pins(self, holds, accepted):
+    def pins(self, holds, accepted, out):
         no = [] if accepted else ['no status of the sweep']
         holds('pin_encrypted', no or self.check_encrypted(), 'server', 'S14: the status says encryption 1 and a key '
               'before and after the sweep, and node B refuses the volume read as plain')
@@ -800,13 +838,19 @@ class Senc:
         holds('pin_mark', no or mark_behind(self.before, self.status), 'server',
               f"S14: refs.mark on disk after the sweep at seq {self.status.get('refs_seq_mark')}, not under the "
               f"{self.before.get('refs_seq_high')} accepted before it")
-        holds('pin_maps', maps_wrong(self.maps), 'server',
+        holds('pin_maps', self.maps_bad, 'server',
               f'S14: node B maps the {len(self.maps)} commits, each within the plaintext of its segments')
-        holds('pin_stored_lengths', lengths_differ(self.maps, self.prefix, self.e1, self.listed), 'server',
-              f"S14: the {sum(len(m['segments']) for rc, m, _ in self.maps.values() if rc == 0)} segments' stored "
-              'lengths by node B are the PUTs\' (E1) and the listing\'s (E2)')
+        if self.mapped:
+            holds('pin_stored_lengths', lengths_differ(self.maps, self.prefix, self.e1, self.listed), 'server',
+                  f"S14: the {sum(len(self.maps[h][1]['segments']) for h in self.mapped)} segments' stored lengths by "
+                  'node B are the PUTs\' (E1) and the listing\'s (E2)')
+        else:
+            out.put('pin_stored_lengths', 'NOT JUDGED', 'server', 'no commit has a map (pin_maps)')
         holds('pin_slices', no or slices_differ(self.prefix, self.after, self.status), 'server',
               "S11 sealed: the segments' stored sizes (E2) are sweep_last_segment_bytes, their plaintext live + dead")
+        if self.live is None:
+            out.put('pin_uploaded', 'NOT JUDGED', 'server', 'no live bytes to hold the uploaded ones against (pin_maps)')
+            return
         holds('pin_uploaded', uploaded_over(self.uploaded, self.live or 1), 'server',
               f'S14: {self.uploaded} stored bytes uploaded before the sweep (E1, every PUT, node and refs object) are '
               f'{self.uploaded / (self.live or 1):.3f} times the {self.live} plaintext live bytes, at most 1.5')
@@ -816,45 +860,47 @@ class Senc:
                              self.plain_rc)
 
     def info(self, out):
-        live = self.live or 1
+        plain = self.uploaded - self.crypto
         out.put('senc_uploaded_plain', 'INFO', 'server',
-                f'the plaintext-based figure beside pin_uploaded, not judged: {self.uploaded - self.crypto} bytes less '
-                f'the encryption\'s {self.crypto}, {(self.uploaded - self.crypto) / live:.3f} times the live bytes; '
+                f'the plaintext-based figure beside pin_uploaded, not judged: {plain} bytes less the encryption\'s '
+                f"{self.crypto}, {f'{plain / self.live:.3f} times the live bytes' if self.live else 'no ratio'}; "
                 f"put_bytes_crypto {self.before.get('put_bytes_crypto', '-')} before the ask")
         kept, stored = figure(self.status, 'sweep_last_live_slice_bytes'), figure(self.status, 'sweep_last_segment_bytes')
         out.put('senc_store', 'INFO', 'server', f'left after the sweep: segments {stored} stored, live slices {kept} '
                 f"plaintext, {f'{stored / kept:.3f} times' if kept and stored is not None else 'no ratio'}")
 
     def controls(self):
-        """Each rule on the run's evidence with one thing falsified."""
+        """Each rule on the run's evidence with one thing falsified; None where the run left nothing to falsify."""
         st = self.status
         after = sum(v[0] or 0 for k, v in self.after.items() if phase_of(k) == 'seg')
-        h = next((x for x, (rc, m, _) in self.maps.items() if rc == 0 and m['segments'] and m['map_data']), None)
-        if h is None:
-            raise RigError('no commit of head\'s chain has a segment and data: the controls have nothing to alter')
-        rc, m, err = self.maps[h]
-        # One segment that is a tag short of the data the map reaches.
-        short = max(m['map_data'] - eff_check.TAG, 1)
-        less = dict(m, segments=[(m['segments'][0][0], short)], seg_bytes=short)
-        sid, n = m['segments'][0]
-        e1 = [dict(r, offered=eff_check.plain_len(n) or 0) if r['key'] == f'{self.prefix}seg/{sid}' else r
-              for r in self.e1]
         num, den = STORED_LIMIT
-        return {
+        got = {
             # A volume made plain: the status and node B's --plain read say so.
             'ctl_plain': not_encrypted([('after it', dict(st, encryption='0', key_id='0'))], 'head\t0\t1', 0),
             # A refs object that did not authenticate at the sweep's check.
             'ctl_auth': auth_failed(dict(st, auth_failures_object='1')),
             # No refs.mark on disk.
             'ctl_mark': mark_behind(self.before, dict(st, refs_seq_mark='0')),
-            'ctl_map_short': maps_wrong({h: (rc, less, err)}),
-            # The daemon's PUT of a segment without its tags.
-            'ctl_stored_length': lengths_differ({h: (rc, m, err)}, self.prefix, e1, self.listed),
+            'ctl_map_short': None,
+            'ctl_stored_length': None,
             # The dead slices taken from the stored sizes, as the plant P19 (STORED_SIZES) takes them.
             'ctl_stored_sizes': slices_differ(self.prefix, self.after, dict(
                 st, sweep_last_dead_slice_bytes=str(after - (figure(st, 'sweep_last_live_slice_bytes') or 0)))),
-            'ctl_uploaded': uploaded_over(self.live * num // den + 1, self.live),
+            'ctl_uploaded': uploaded_over(self.live * num // den + 1, self.live) if self.live else None,
         }
+        h = next((x for x in self.mapped if self.maps[x][1]['segments'] and self.maps[x][1]['map_data']), None)
+        if h is not None:
+            rc, m, err = self.maps[h]
+            # One segment that is a tag short of the data the map reaches.
+            short = max(m['map_data'] - eff_check.TAG, 1)
+            less = dict(m, segments=[(m['segments'][0][0], short)], seg_bytes=short)
+            got['ctl_map_short'] = maps_wrong({h: (rc, less, err)})
+            # The daemon's PUT of a segment without its tags.
+            sid, n = m['segments'][0]
+            e1 = [dict(r, offered=eff_check.plain_len(n) or 0) if r['key'] == f'{self.prefix}seg/{sid}' else r
+                  for r in self.e1]
+            got['ctl_stored_length'] = lengths_differ({h: (rc, m, err)}, self.prefix, e1, self.listed)
+        return got
 
 
 # ------------------------------------------------------------------ main
@@ -1225,7 +1271,7 @@ def judge_splain(out, files, name='splain'):
     e4_pins(out, files, name, SPLAIN_KEPT, holds,
             not any(ln.startswith('premise_published\tERROR') for ln in out.lines))
     if senc:
-        senc.pins(holds, accepted)
+        senc.pins(holds, accepted, out)
         senc.info(out)
 
     per, odd = deleted_by_phase(e1, ask)
@@ -1261,6 +1307,9 @@ def judge_splain(out, files, name='splain'):
     if senc:
         got.update(senc.controls())
     for c in COURSE_CONTROLS[name]:
+        if got[c] is None:
+            out.put(c, 'NOT JUDGED', 'check', 'the run left nothing to falsify (pin_maps, or a premise)')
+            continue
         verdict, detail = control(c, name, 'caught' if got[c] else 'same')
         if verdict != 'ok':
             out.rc = max(out.rc, 1)

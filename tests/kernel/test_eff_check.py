@@ -1838,6 +1838,13 @@ class TestEncrypted(unittest.TestCase):
                                                    label=fx.encrypted)
             self.assertIn('> segments', self.fails(fx, 'map_within_segments'))
 
+    def test_map_data_bytes_that_is_not_the_sum_of_the_data_runs_fails(self):
+        for make in (self.fx, base):
+            for n in (SEG_LEN - 1, SEG_LEN + 1):
+                fx = make()
+                fx.map_override[hx(3)] = self.map_text(SEG_LEN, [SEG_LEN, SEG_LEN], map_data=n, label=fx.encrypted)
+                self.assertIn(f'map_data_bytes {n}, its data runs {SEG_LEN}', self.fails(fx, 'map_within_segments'))
+
     def test_data_within_the_stored_bytes_and_past_their_plaintext_fails(self):
         fx = self.fx()
         fx.map_override[hx(3)] = self.map_text(2 * (SEG_LEN - 16) + 1, [SEG_LEN, SEG_LEN])

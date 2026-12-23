@@ -261,8 +261,9 @@ def seg_plain(m):
 
 def map_within(h, m):
     """-> (ok, detail): commit H's map holds no more data, by its runs and by its map_data_bytes, than the segments it
-    introduced: their plaintext, where they are stored sealed."""
-    data = max(sum(ln for _, ln, k in m['runs'] if k == 'data'), m['map_data'])
+    introduced: their plaintext, where they are stored sealed; and the two are one number, as node B sums it."""
+    runs = sum(ln for _, ln, k in m['runs'] if k == 'data')
+    data = max(runs, m['map_data'])
     if data > m['seg_bytes']:
         return False, f'commit {h[:16]}: map data {data} > segments {m["seg_bytes"]}'
     plain = seg_plain(m)
@@ -270,6 +271,8 @@ def map_within(h, m):
         return False, f'commit {h[:16]}: a segment stored in a length that no sealed plaintext gives'
     if data > plain:
         return False, f"commit {h[:16]}: map data {data} > the plaintext {plain} of segments {m['seg_bytes']}, stored"
+    if runs != m['map_data']:
+        return False, f"commit {h[:16]}: map_data_bytes {m['map_data']}, its data runs {runs}"
     return True, ''
 
 

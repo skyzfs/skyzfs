@@ -308,19 +308,27 @@ sw_pre_senc() {
     export SKZ_NODEB_PASSPHRASE_FILE=$pass
 }
 
-# Node B's map of every commit on head's chain (DIR/maps-log.tsv, then
-# DIR/maps/HEX.tsv, .err and .rc), before the sweep can delete one; then
+# Head (DIR/refs-maps.txt) and node B's map of every commit on its chain
+# (DIR/maps-log.tsv, .err and .rc, then DIR/maps/HEX.tsv, .err and .rc),
+# before the sweep can delete one, the pool exported; then
 # node B's clone-of, which reads the volume's superblock, told that the
 # volume is plain (DIR/plain-read.txt and .rc).
-# Node B's own error (2) at a map is the rig's; any other exit is the
-# judge's to read.
+# Node B's own error (2) at the log or a map is the rig's; an exit that
+# says a commit is not there or does not read is the judge's to read.
 sw_senc_maps() {
     local h rc
     local -a hs
     mkdir -p "$RDIR/maps"
-    nodeb log > "$RDIR/maps-log.tsv" 2> "$RDIR/maps-log.err" || rig_error "node B log failed: $(tail -n 2 "$RDIR/maps-log.err")"
+    sw_refs refs-maps.txt
+    rc=0
+    nodeb log > "$RDIR/maps-log.tsv" 2> "$RDIR/maps-log.err" || rc=$?
+    echo "$rc" > "$RDIR/maps-log.rc"
+    case $rc in
+        0|4) ;;
+        *) rig_error "node B log ended with $rc: $(tail -n 2 "$RDIR/maps-log.err")" ;;
+    esac
     mapfile -t hs < <(awk -F '\t' '$1 == "commit" && $2 != "none" { print $2 }' "$RDIR/maps-log.tsv")
-    [ "${#hs[@]}" -gt 0 ] || rig_error "node B's log names no commit"
+    [ "${#hs[@]}" -gt 0 ] || [ "$rc" = 4 ] || rig_error "node B's log names no commit"
     for h in "${hs[@]}"; do
         rc=0
         nodeb map --commit "$h" > "$RDIR/maps/$h.tsv" 2> "$RDIR/maps/$h.err" || rc=$?

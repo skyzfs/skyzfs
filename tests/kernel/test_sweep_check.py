@@ -1356,6 +1356,7 @@ def right_senc(d):
         'sweep-1-objects.tsv': senc_listing(SPLAIN_AFTER), 'objects-rest.tsv': senc_listing(SPLAIN_AFTER),
         'maps-log.tsv': ''.join(f"commit\t{C[c]}\t{C[c - 1] if c > 1 else 'none'}\t{10 * c}\t1\n"
                                 for c in (4, 3, 2, 1)),
+        'maps-log.rc': '0\n', 'maps-log.err': '', 'refs-maps.txt': f'head\t{C[4]}\t9\n',
         'plain-read.txt': WORDS + '\n', 'plain-read.rc': '2\n',
     }
     for c in range(1, 5):
@@ -1382,13 +1383,16 @@ class Senc(Splain):
         return {ln.split('\t')[0]: ln.split('\t', 2)[1:] for ln in lines}, rc
 
     def assert_failed(self, pin, *others):
-        """PIN failed, and of senc's own pins no other but OTHERS; every control still caught."""
+        """PIN failed, and of senc's own pins no other but OTHERS; every control still caught. With pin_maps failed there
+        are no live bytes: pin_uploaded and its control are not judged."""
         got, rc = self.judge()
         self.assertEqual(rc, 1, got)
+        off = ('pin_uploaded', 'ctl_uploaded') if pin == 'pin_maps' else ()
         for p in SENC_PINS + (pin,):
-            self.assertEqual(got[p][0], 'FAILED' if p == pin or p in others else 'ok', (p, got[p]))
+            self.assertEqual(got[p][0], 'NOT JUDGED' if p in off else 'FAILED' if p == pin or p in others else 'ok',
+                             (p, got[p]))
         for c in sc.SENC_CONTROLS:
-            self.assertEqual(got[c][0], 'ok', (c, got[c]))
+            self.assertEqual(got[c][0], 'NOT JUDGED' if c in off else 'ok', (c, got[c]))
         return got[pin][1]
 
 
@@ -1399,7 +1403,7 @@ class TheRightSenc(Senc):
         for k, (v, _) in got.items():
             self.assertIn(v, ('ok', 'INFO'), (k, v))
         for k in SENC_PINS + ('pin_t1_collected', 'pin_t2_kept', 'pin_counts', 'pin_closure', 'pin_not_put_again',
-                              'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head', 'premise_live',
+                              'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head', 'premise_chain', 'premise_live',
                               'premise_segments_old'):
             self.assertEqual(got[k][0], 'ok', k)
         self.assertEqual({c for c in got if c.startswith('ctl_')}, set(sc.SENC_CONTROLS))
@@ -1474,6 +1478,42 @@ class TheSencPins(Senc):
             self.write(f'maps/{C[2]}.rc', rc + '\n')
             self.assertIn(f'ended {rc}', self.assert_failed('pin_maps'))
 
+    def test_no_commit_node_b_can_map(self):
+        for c in range(1, 5):
+            self.write(f'maps/{C[c]}.rc', '4\n')
+        got, rc = self.judge()
+        self.assertEqual((rc, got['pin_maps'][0]), (1, 'FAILED'), got)
+        self.assertNotIn('rig_error', got)
+        for k in ('pin_stored_lengths', 'pin_uploaded', 'ctl_map_short', 'ctl_stored_length', 'ctl_uploaded'):
+            self.assertEqual(got[k][0], 'NOT JUDGED', (k, got[k]))
+        for k in ('pin_encrypted', 'pin_auth', 'pin_mark', 'pin_slices', 'pin_t1_collected', 'ctl_plain', 'ctl_auth',
+                  'ctl_mark', 'ctl_stored_sizes'):
+            self.assertEqual(got[k][0], 'ok', (k, got[k]))
+
+    def test_a_chain_node_b_cannot_read_to_its_end(self):
+        # C2 is not there: the log stops at C3 and ends 4.
+        self.write('maps-log.tsv', f'commit\t{C[4]}\t{C[3]}\t40\t1\ncommit\t{C[3]}\t{C[2]}\t30\t1\n')
+        self.write('maps-log.rc', '4\n')
+        self.write('maps-log.err', 'the commit is not there\n')
+        self.assertIn('log ended 4: the commit is not there', self.assert_failed('pin_maps'))
+
+    def test_heads_commit_not_there(self):
+        self.write('maps-log.tsv', '')
+        self.write('maps-log.rc', '4\n')
+        got, rc = self.judge()
+        self.assertEqual((rc, got['pin_maps'][0], got['pin_uploaded'][0]), (1, 'FAILED', 'NOT JUDGED'), got)
+
+    def test_a_count_of_data_its_runs_do_not_bear_out(self):
+        # A byte over 1.5 times the live bytes, and a count of one commit's data that would take it under.
+        lines = sized(splain_e1())
+        u = sum(int(f[5]) for f in (ln.split('\t') for ln in lines) if f[3] == 'PUT' and int(f[1]) < ASK)
+        lines.append(req(950, 100 * S, 100 * S + 1, 'PUT', f'{P}seg/lost', outcome='refused', status='503').replace(
+            '\t10\t10\t10\t', f'\t{4 * SEG_LIVE * 3 // 2 - u + 1}\t0\t0\t'))
+        self.e1(lines)
+        self.assert_failed('pin_uploaded')
+        self.write(f'maps/{C[2]}.tsv', senc_map(2).replace(f'map_data_bytes\t{SEG_LIVE}', f'map_data_bytes\t{SEG_PLAIN}'))
+        self.assertIn(f'map_data_bytes {SEG_PLAIN}, its data runs {SEG_LIVE}', self.assert_failed('pin_maps'))
+
     def test_a_map_whose_segments_hold_less_than_its_data(self):
         self.write(f'maps/{C[2]}.tsv', senc_map(2, stored=SEG_LIVE - 1))
         self.assertIn('> segments', self.assert_failed('pin_maps', 'pin_stored_lengths'))
@@ -1547,6 +1587,26 @@ class TheSencPins(Senc):
 
 
 class TheSencPremises(Senc):
+    def rows(self, *cs):
+        return ''.join(f"commit\t{C[c]}\t{C[c - 1] if c > 1 else 'none'}\t{10 * c}\t1\n" for c in cs)
+
+    def test_a_log_that_is_not_the_whole_chain(self):
+        for rows, words in ((self.rows(4, 2, 1), 'the next row'), (self.rows(3, 2, 1), 'the log begins at'),
+                            (self.rows(4, 3, 2), 'the next row none'), ('commit\tnone\n', 'no row'),
+                            (self.rows(4, 3, 3, 2, 1), 'twice')):
+            with self.subTest(words):
+                self.write('maps-log.tsv', rows)
+                self.assertIn(words, self.assert_premise('premise_chain')['premise_chain'][1])
+
+    def test_a_log_that_stopped_early_still_begins_at_head_without_a_gap(self):
+        self.write('maps-log.rc', '4\n')
+        self.write('maps-log.tsv', self.rows(3))
+        self.assertIn('begins at', self.assert_premise('premise_chain')['premise_chain'][1])
+
+    def test_a_map_of_another_parent_than_the_logs(self):
+        self.write(f'maps/{C[3]}.tsv', senc_map(3).replace(C[2], C[1]))
+        self.assertIn('the map of', self.assert_premise('premise_chain')['premise_chain'][1])
+
     def test_no_live_bytes(self):
         for c in range(1, 5):
             self.write(f'maps/{C[c]}.tsv', senc_map(c, data=0))
@@ -1566,7 +1626,7 @@ class TheSencPremises(Senc):
         self.assertIn('lacks the line segment_bytes stored', got['rig_error'][1])
 
     def test_a_file_missing_is_the_rigs_error(self):
-        for fn in ('maps-log.tsv', f'maps/{C[3]}.rc', 'plain-read.txt'):
+        for fn in ('maps-log.tsv', 'maps-log.rc', 'refs-maps.txt', f'maps/{C[3]}.rc', 'plain-read.txt'):
             right_senc(self.d)
             os.unlink(os.path.join(self.d, fn))
             got, rc = self.judge()

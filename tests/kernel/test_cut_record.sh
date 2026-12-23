@@ -1444,7 +1444,8 @@ nodeb_args() { (
 ); }
 is "nodeb: a plain volume" "$(nodeb_args "")" "refs --plain --endpoint E --bucket B --volume cut-x --more"
 is "nodeb: an encrypted volume" "$(nodeb_args /p)" "refs --passphrase-file /p --endpoint E --bucket B --volume cut-x --more"
-# sw_senc_maps with a stand-in for node B: FAKE_MAP is map's exit.
+# sw_senc_maps with stand-ins for node B: map's exit, then the log's exit
+# and rows.
 # shellcheck disable=SC2034,SC2329  # read and called by the function under test
 senc_maps_of() { (
     RDIR=$T/maps-$1; NAME=x; NODEB=$T/nbr; S3_ENDPOINT=E; S3_BUCKET=B
@@ -1453,13 +1454,16 @@ senc_maps_of() { (
     rig_error() { echo "rig error: $*"; exit 2; }
     nodeb() {
         case $1 in
-            log) printf 'commit\tc2\tc1\t9\t1\ncommit\tc1\tnone\tnone\t1\n' ;;
+            log) printf '%b' "$FAKE_ROWS"; return "$FAKE_LOG" ;;
             map) echo "map of $3"; [ "$3" = c1 ] || return "$FAKE_MAP" ;;
         esac
     }
     set -e
-    FAKE_MAP=$1
+    FAKE_MAP=$1; FAKE_LOG=${2:-0}; FAKE_ROWS=${3-'commit\tc2\tc1\t9\t1\ncommit\tc1\tnone\tnone\t1\n'}
+    sw_refs() { echo "refs" > "$RDIR/$1"; }
     eval "$(sed -n '/^sw_senc_maps() {$/,/^}$/p' "$SWEEP")"; sw_senc_maps < /dev/null
+    [ "$(cat "$RDIR/refs-maps.txt")" = refs ] || echo "no refs-maps.txt"
+    [ "$FAKE_LOG" = 0 ] || { echo "log $(cat "$RDIR/maps-log.rc"), $(find "$RDIR/maps" -name '*.rc' | wc -l) maps"; exit 0; }
     echo "$(cat "$RDIR/maps/c2.tsv") $(cat "$RDIR/maps/c2.rc"), $(cat "$RDIR/maps/c1.tsv") $(cat "$RDIR/maps/c1.rc"), plain $(cat "$RDIR/plain-read.rc") $(cat "$RDIR/plain-read.txt")"
 ); }
 said='the volume is encrypted: clone-of --plain --endpoint E --bucket B --volume cut-x'
@@ -1469,6 +1473,13 @@ is "sw_senc_maps: a map that ended 3 or 4 is the judge's to read" \
     "$(senc_maps_of 4)" "map of c2 4, map of c1 0, plain 2 $said"
 is "sw_senc_maps: node B's own error at a map is the rig's" \
     "$(senc_maps_of 2)" "rig error: node B map of c2 ended with 2: "
+is "sw_senc_maps: a log that ended 4 is the judge's to read, the commits before the break mapped" \
+    "$(senc_maps_of 0 4 'commit\tc2\tc1\t9\t1\n')" "log 4, 1 maps"
+is "sw_senc_maps: a log that ended 4 at head is the judge's too" "$(senc_maps_of 0 4 '')" "log 4, 0 maps"
+is "sw_senc_maps: node B's own error at the log is the rig's" \
+    "$(senc_maps_of 0 2)" "rig error: node B log ended with 2: "
+is "sw_senc_maps: a log that names no commit and ended 0 is the rig's error" \
+    "$(senc_maps_of 0 0 'commit\tnone\n')" "rig error: node B's log names no commit"
 is "sw_sweep: the reader rows, the status, the listing before, the ask, the status until a sweep ended, the listing after" \
     "$(sed -n '/^sw_sweep() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (nodeb [a-z]+( --prefix [^ ]+)? > "\$RDIR/[^"]*"|ustatus "[^"]*"|ask=\$\(sw_now\))|^        ustatus "[^"]*"' \
         | sed 's/^ *//' | tr '\n' '|')" \
