@@ -35,7 +35,7 @@ sandbox can continue from it.
 | 4 | PR 2: intent map moved in and proved, `sync_begin` refusal and token (§4.2), power-cut test for the start's file sync (§4.4); its planted defects as patches | done: #382 merged 2026-12-23 |
 | 4a | The owner approves the intent map's specification, before PR 2 merges | done: approved 2026-12-23 |
 | 6 | Weekly beta-Rust build of the crate (§4.5) | done: #385 merged 2026-12-23. The lead checks the weekly run: nothing alerts anyone reliably when it fails |
-| 7 | Throughput measurement, `--hold-cuts`, five jobs (§6) | running (testing): the first five jobs gave no verdict, five more under way |
+| 7 | Throughput measurement, `--hold-cuts`, five jobs (§6) | done: passes over ten jobs (loss 0.1%), see the log |
 | 8 | Upkeep change and pin upgrade | not started |
 | 9 | Gate 1 table for the owner | not started |
 | 10 | After a pass: the owner makes `verify` a required check, then the test deletions (§6, the table of seven tests) | not started |
@@ -51,7 +51,7 @@ sandbox can continue from it.
 | Defects rejected | every one on the list | |
 | Assumptions beyond §4.4 | none unaccepted | |
 | Tests §4.4 promises | all on `main` | |
-| Throughput loss | at most 3% | |
+| Throughput loss | at most 3% | 0.1% (median of ten jobs) |
 | Upkeep | by day 18 | |
 
 ## Log
@@ -72,3 +72,8 @@ sandbox can continue from it.
   (runs 51401250459, 51401274692, 51401295934, 51401321091, 51401347286):
   after/before 1.032, 0.994, 0.996, 1.004, 1.006, median 1.004; the two
   "before" rows differ by 4.1% in the median, above 3%, so no verdict yet.
+- 2026-12-23: throughput passes. Five more jobs (runs 51429949456,
+  51429974213, 51429998610, 51430019965, 51430040949, on `ff3a2ba8` with
+  the benchmark's files unchanged): after/before 0.992, 0.992, 1.006, 0.998,
+  1.000. Over all ten the median is 0.999 and the median difference of the
+  "before" rows 1.8%, within 3%.
