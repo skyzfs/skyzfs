@@ -615,9 +615,11 @@ def judge_work(work, bound):
         else:
             how = (f'reached its {want} bytes {reached} s after the store went down and no status read from there on '
                    f'showed the count')
+        # written is the writer's final count: the course reads it once the writer has stopped or was killed,
+        # so it can be past what the stall found (its bytes not reached).
         return 'workload', 'ERROR', (f'the writer stalled with the store down: it {how} in {work.get("seconds", "?")} '
-                                     f's (UNDER_DOWN_S), {w} bytes written; the rig\'s, not premise_past: the count '
-                                     f'is not judged')
+                                     f's (UNDER_DOWN_S), {w} bytes written by the time it stopped; the rig\'s, '
+                                     f'not premise_past: the count is not judged')
     if work['ended'] != 'yes':
         return 'workload', 'FAILED', f'the writer had not ended at its limit, {w} bytes written: writes held'
     if work['rc'] != '0':
