@@ -1,0 +1,31 @@
+The defect: a page written while a sync of the map runs leaves that
+sync's record as it was. A bit that the write clears and a later write
+sets again is then made durable by the sync, though the disk may keep the
+write that cleared it: the next upload misses a block (the first finding
+of the review of pull request 105; FIP-0001 §2.1).
+
+It was the flag INTENT_SYNC_UNNARROWED of
+the_model_test_notices_each_defect_of_the_map in skyzfs-local (FIP-0001
+§5.1). The first test below runs that test's programs without a flag. The
+patch takes three lines away and no proof step with them. The same three
+lines moved below the next statement are proved.
+
+Proof: skyzfs_proved::intent::IntentMap::write_begin
+Package: skyzfs-local
+Test: inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block
+Test: inplace::intent::tests::a_bit_cleared_and_set_again_while_one_sync_runs_is_not_made_durable_by_it
+
+diff --git a/crates/skyzfs-proved/src/intent.rs b/crates/skyzfs-proved/src/intent.rs
+index 2ab8da66..24e7430e 100644
+--- a/crates/skyzfs-proved/src/intent.rs
++++ b/crates/skyzfs-proved/src/intent.rs
+@@ -805,9 +805,6 @@ impl IntentMap {
+                     let words = words_at(&self.bits, from);
+                     proof { assert(regions_on(page as int, words@) =~= self@.bits.intersect(ISet::new(|r: int| page_of(r) == page))); }
+                     narrow(&mut self.durable, from, &words);
+-                    if let Some(covered) = &mut self.syncing[page - 1] {
+-                        narrow(covered, 0, &words);
+-                    }
+                     self.unsynced[page - 1] = Some(words.clone());
+                     Holds::Bits { page: page as u64, words }
+                 };

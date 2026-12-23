@@ -270,7 +270,14 @@ class RigPaths(unittest.TestCase):
         proved code too, and so do the replay rig's daemon jobs, which its
         job `plan` chooses by a pattern of its own. The control: a list
         without the crate's line does not match a file of the crate."""
-        local, proved = 'crates/skyzfs-local/src/inplace/state/maps.rs', 'crates/skyzfs-proved/src/maps.rs'
+        for local, proved in (
+            ('crates/skyzfs-local/src/inplace/state/maps.rs', 'crates/skyzfs-proved/src/maps.rs'),
+            ('crates/skyzfs-local/src/inplace/intent.rs', 'crates/skyzfs-proved/src/intent/format.rs'),
+        ):
+            self.starts_what_it_starts(local, proved)
+
+    def starts_what_it_starts(self, local, proved):
+        """One pair of files of the test above."""
         by_name = set()
         for f in glob.glob(os.path.join(WORKFLOWS, '*.yml')):
             w = os.path.basename(f)

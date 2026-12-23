@@ -4100,9 +4100,9 @@ fn a_write_that_waited_does_not_begin_after_the_volume_failed() {
 /// A sync of the map that ends without making durable a bit set before
 /// it began, with no commit since to clear it, fails the volume: the
 /// map is wrong, and to set the bit again and sync would go on for
-/// ever (the addendum to the review of #106). The defect of the map
-/// that gets there: setting a bit does not ask for its page to be
-/// written. The write fails with the volume.
+/// ever (the addendum to the review of #106). The defect that gets
+/// there: the bit does not reach the map, so its page is not written.
+/// The write fails with the volume.
 ///
 /// The store runs on a thread of the test's, which sends what it saw
 /// before it drops the store: where the volume does not fail, the drop
@@ -4113,7 +4113,7 @@ fn a_sync_of_the_map_that_leaves_a_bit_set_before_it_unwritten_fails_the_volume(
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let disk = created(51, 0);
-            let mut store = committed_one(&disk, Mutants::INTENT_SET_UNWRITTEN, io);
+            let mut store = committed_one(&disk, Mutants::INTENT_SET_LOST, io);
             submit(&mut store, 1, write_op(150, 0x66));
             let mut done = Vec::new();
             polled(&mut store, &mut done, 1, DRAIN);
@@ -4620,6 +4620,68 @@ fn a_map_is_not_taken_up_after_a_start_that_did_not_keep_it() {
     );
     group(&mut store, 200, 8, 80);
     assert_eq!(store.cut_map(1).len() as u64, VOLUME_BLOCKS);
+}
+
+/// A start syncs the intent map's file before it relies on a bit that it
+/// found there. The daemon before it died with the page of region 2
+/// written and not synced; the machine ran on, so the start finds the bit
+/// set, in what a power cut can still lose, and a write into the region
+/// goes on without a sync of its own. The power cut then keeps the map's
+/// header, which names the start's token, and loses every other write
+/// that no sync covered. The write was flushed: the next cut has to hold
+/// its block.
+#[test]
+fn a_start_syncs_the_map_before_it_relies_on_a_bit_it_found() {
+    for io in [IoMode::default()].into_iter().chain(OTHER_IO) {
+        let case = format!("{io:?}");
+        let disk = created(41, 0);
+        let mut store = committed_one(&disk, 0, io);
+        // The map is synced for this write, and region 0 is all it names.
+        write(&mut store, 5, 0x56).unwrap();
+        assert_eq!(intent_of(&store).named, 1, "{case}");
+        // A write whose bit's page is written, and whose sync is not
+        // over when the daemon dies. It has not begun.
+        disk.hold_syncs_of(intent::INTENT_NAME);
+        submit(&mut store, 1, write_op(150, 0x66));
+        polled(&mut store, &mut Vec::new(), 1, Duration::from_millis(20));
+        disk.halt_after(0);
+        disk.kill();
+        disk.release_syncs();
+        drop(store);
+        disk.clear_faults();
+
+        let mut store = start_as(&disk, 0, &region(), io, AFTER_A_REBOOT);
+        assert_eq!(
+            store.intent_at_start(),
+            Some(&IntentAtStart::TakenUp {
+                named: 2,
+                regions: 4
+            }),
+            "{case}"
+        );
+        let syncs = intent_of(&store).syncs.count;
+        write(&mut store, 150, 0x77).unwrap();
+        assert_eq!(intent_of(&store).syncs.count, syncs, "{case}: covered");
+        assert!(run(&mut store, 9, Op::Flush).result.is_ok());
+        drop(store);
+        disk.power_cut(crate::sim::BySector(|name: Option<&str>, sector: u64| {
+            if name == Some(intent::INTENT_NAME) && sector < BLOCK / crate::io::SECTOR {
+                crate::sim::Fate::Latest
+            } else {
+                crate::sim::Fate::Durable
+            }
+        }));
+
+        let mut store = start_as(&disk, 0, &region(), io, AFTER_A_REBOOT);
+        assert!(
+            matches!(store.intent_at_start(), Some(IntentAtStart::TakenUp { .. })),
+            "{case}: {:?}",
+            store.intent_at_start()
+        );
+        group(&mut store, 200, 8, 80);
+        assert!(store.cut_map(1).contains(&150), "{case}: the block is lost");
+        assert_eq!(cut_block(&mut store, 1, 150), vec![0x77; BLOCK as usize]);
+    }
 }
 
 /// A start that cannot write and sync the intent map is refused before

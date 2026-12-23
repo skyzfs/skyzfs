@@ -13,8 +13,13 @@
 #                      get, then for each patch in
 #                      crates/skyzfs-proved/defects (or for those named)
 #                      apply it, require that the proof of the function it
-#                      names fails and that the test it names fails, and
+#                      names fails and that each test it names fails, and
 #                      take it back
+#
+# The head of a patch has one line `Proof: ` with the function, one line
+# `Package: `, and a line `Test: ` for each test. `Proof: none` is for a
+# defect in code that has no theorem, and for nothing else: the patch may
+# touch only the files in $unproved, and its tests alone must fail.
 #
 # A patch is a control only if the same edit in the right order, or with
 # the right value, is still proved. Otherwise the proof fails because the
@@ -35,6 +40,8 @@ home=${VERUS_HOME:-$root/target/verus}
 verus=$home/$VERUS_VERSION/verus-x86-linux
 tmp=$(mktemp -d)
 applied=""
+# The files of the crate that the verifier does not look at.
+unproved="crates/skyzfs-proved/src/intent/format.rs"
 
 clean_up() {
     if [ -n "$applied" ]; then
@@ -100,7 +107,7 @@ verify() {
     [ "$status" -eq 0 ] || exit 1
 }
 
-# The value of header $1 of patch $2.
+# The value of header $1 of patch $2, one line for each time it is there.
 header() {
     local value
     value=$(sed -n "s/^$1: //p" "$2")
@@ -108,31 +115,45 @@ header() {
     echo "$value"
 }
 
+# Whether the proof of $1 fails, or none is asked for.
+proof_fails() {
+    if [ "$1" = none ]; then
+        echo "no proof is asked: $unproved has no theorem"
+        return 0
+    fi
+    prove "$tmp/report" 2>"$tmp/errors" || true
+    python3 "$root/scripts/ci/verus_report.py" --must-fail "$1" "$tmp/report" && return 0
+    cat "$tmp/errors"
+    return 1
+}
+
 defect() {
-    local patch=$1 proof package test
+    local patch=$1 proof package tests test touched
     proof=$(header Proof "$patch") || exit 2
     package=$(header Package "$patch") || exit 2
-    test=$(header Test "$patch") || exit 2
+    tests=$(header Test "$patch") || exit 2
     echo "== $(basename "$patch")"
+    touched=$(git -C "$root" apply --numstat "$patch" | cut -f3 | sort -u)
+    if [ "$proof" = none ] && [ "$touched" != "$unproved" ]; then
+        error "$patch asks for no proof, and touches more than $unproved"
+    fi
     git -C "$root" apply "$patch" || {
         echo "it no longer applies: write it again for the code as it is" >&2
         return 1
     }
     applied=$patch
     local ok=0
-    prove "$tmp/report" 2>"$tmp/errors" || true
-    if ! python3 "$root/scripts/ci/verus_report.py" --must-fail "$proof" "$tmp/report"; then
-        cat "$tmp/errors"
-        ok=1
-    fi
-    (cd "$root" && cargo test --locked -p "$package" --lib "$test" -- --exact) >"$tmp/test" 2>&1 || true
-    if grep -qxF "test $test ... FAILED" "$tmp/test"; then
-        echo "the test $test fails on it"
-    else
-        echo "the test $test does not fail on it" >&2
-        tail -40 "$tmp/test" >&2
-        ok=1
-    fi
+    proof_fails "$proof" || ok=1
+    while read -r test; do
+        (cd "$root" && cargo test --locked -p "$package" --lib "$test" -- --exact) >"$tmp/test" 2>&1 </dev/null || true
+        if grep -qxF "test $test ... FAILED" "$tmp/test"; then
+            echo "the test $test fails on it"
+        else
+            echo "the test $test does not fail on it" >&2
+            tail -40 "$tmp/test" >&2
+            ok=1
+        fi
+    done <<<"$tests"
     git -C "$root" apply -R "$patch"
     applied=""
     return "$ok"
