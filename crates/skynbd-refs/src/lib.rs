@@ -23,7 +23,7 @@ mod redb_store;
 pub use acting::ActingRefStore;
 pub use cadence::CadencedRefStore;
 pub use object_store::{
-    refs_key, ObjectRefStore, RefsGuard, RefsRows, RefsVersion, Refused, VersionView,
+    refs_key, Admitted, ObjectRefStore, RefsGuard, RefsRows, RefsVersion, Refused, VersionView,
 };
 pub use redb_store::RedbRefStore;
 

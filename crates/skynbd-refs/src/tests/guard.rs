@@ -23,8 +23,8 @@ use skynbd_types::VolumeId;
 use skyzfs_crypt::{FrameSize, KeyId, LineageKey, Suite, VolumeKey};
 
 use crate::{
-    refs_key, ObjectRefStore, RefError, RefOp, RefStore, RefsGuard, RefsRows, Refused, TxnOutcome,
-    VersionView,
+    refs_key, Admitted, ObjectRefStore, RefError, RefOp, RefStore, RefsGuard, RefsRows, Refused,
+    TxnOutcome, VersionView,
 };
 
 fn vol() -> VolumeId {
@@ -54,15 +54,23 @@ fn run<F: Future>(f: F) -> F::Output {
 /// What a [`Recorder`] was told, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Told {
-    Admit { read: VersionView, after: RefsRows },
+    Admit {
+        read: VersionView,
+        since: u64,
+        after: RefsRows,
+    },
     Landed(VersionView),
 }
 
-/// A guard that records what it is told and refuses while `refuse`.
+/// A guard that records what it is told and refuses while `refuse`; it
+/// answers [`Admitted::Moved`] `moved` times first. Where it stands before
+/// a read is the count of reads begun before it.
 #[derive(Default)]
 struct Recorder {
     told: Mutex<Vec<Told>>,
     refuse: Mutex<bool>,
+    moved: Mutex<u32>,
+    reads: Mutex<u64>,
 }
 
 impl Recorder {
@@ -76,15 +84,33 @@ impl Recorder {
 }
 
 impl RefsGuard for Recorder {
-    fn admit(&self, _: VolumeId, read: &VersionView, after: &RefsRows) -> Result<(), Refused> {
+    fn before_read(&self, _: VolumeId) -> u64 {
+        let mut reads = self.reads.lock().expect("the reads");
+        *reads += 1;
+        *reads - 1
+    }
+
+    fn admit(
+        &self,
+        _: VolumeId,
+        read: &VersionView,
+        since: u64,
+        after: &RefsRows,
+    ) -> Result<Admitted, Refused> {
         self.told.lock().expect("the record").push(Told::Admit {
             read: read.clone(),
+            since,
             after: after.clone(),
         });
         if *self.refuse.lock().expect("the switch") {
             return Err(Refused("the recorder refuses".into()));
         }
-        Ok(())
+        let mut moved = self.moved.lock().expect("the moves");
+        if *moved > 0 {
+            *moved -= 1;
+            return Ok(Admitted::Moved);
+        }
+        Ok(Admitted::Yes)
     }
 
     fn landed(&self, _: VolumeId, written: &VersionView) {
@@ -153,7 +179,12 @@ fn check_every_write_is_admitted_and_landed() -> Result<(), String> {
             return Err(format!("the transaction: {out:?}"));
         }
         let told = recorder.told();
-        let [Told::Admit { read, after }, Told::Landed(written)] = told.as_slice() else {
+        let [Told::Admit {
+            read,
+            since: 0,
+            after,
+        }, Told::Landed(written)] = told.as_slice()
+        else {
             return Err(format!("told {told:?}"));
         };
         if read != &before {
@@ -264,6 +295,55 @@ fn check_a_refusal_sends_nothing() -> Result<(), String> {
     })
 }
 
+/// A write its guard finds moved (B1) is not sent: it is read again,
+/// with where the guard stands taken again before the read, and sent once
+/// admitted.
+fn check_a_moved_write_is_read_again() -> Result<(), String> {
+    run(async {
+        let bucket = MemoryStore::new();
+        ObjectRefStore::sealed(bucket.clone(), key())
+            .transact(vol(), vec![cas("head", None, 1)])
+            .await
+            .map_err(|e| e.to_string())?;
+        let recorder = Arc::new(Recorder::default());
+        *recorder.moved.lock().expect("the moves") = 2;
+        let guarded =
+            ObjectRefStore::sealed(bucket.clone(), key()).with_guard(Arc::clone(&recorder) as _);
+        let head = Some(crate::RefValue {
+            commit: [1; 32],
+            generation: 0,
+        });
+        let out = guarded
+            .transact(vol(), vec![cas("head", head, 2)])
+            .await
+            .map_err(|e| e.to_string())?;
+        if out != TxnOutcome::Committed {
+            return Err(format!("a moved write gave {out:?}"));
+        }
+        let told = recorder.told();
+        let sinces: Vec<u64> = told
+            .iter()
+            .filter_map(|t| match t {
+                Told::Admit { since, read, .. } if read.seq == 1 => Some(*since),
+                _ => None,
+            })
+            .collect();
+        let landed: Vec<u64> = told
+            .iter()
+            .filter_map(|t| match t {
+                Told::Landed(v) => Some(v.seq),
+                _ => None,
+            })
+            .collect();
+        if sinces != [0, 1, 2] || landed != [2] {
+            return Err(format!(
+                "admits of seq 1 since {sinces:?}, landed at {landed:?}: told {told:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// No `admit` on a store error, nor on an object that fails its tag.
 fn check_no_admit_without_an_authentic_version() -> Result<(), String> {
     run(async {
@@ -342,6 +422,7 @@ fn a_guarded_store_tells_its_guard_of_every_write() {
     check_every_write_is_admitted_and_landed().expect("admitted and landed");
     check_a_refusal_sends_nothing().expect("nothing sent");
     check_no_admit_without_an_authentic_version().expect("no admit");
+    check_a_moved_write_is_read_again().expect("read again");
 }
 
 #[test]

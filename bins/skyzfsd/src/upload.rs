@@ -1283,7 +1283,7 @@ impl Uploads {
                     remote.id,
                 )));
             }
-            keeper = keeper.with_start_check(Box::new(Chain(checks)));
+            keeper = keeper.with_start_check(Box::new(Chain::new(checks)));
             crypto = Some(key.crypto);
         }
         Ok(Self {
@@ -1374,6 +1374,7 @@ impl Uploads {
             encryption.crypto = self.crypto.clone();
         }
         publishes.mark = self.mark.clone();
+        publishes.sweeps = checked_sweeps(publishes.sweeps.take(), self.mark.as_ref(), &refs, vol);
         let base_pin = publishes.base_pin;
         let sealed = encryption_of(self.crypto.as_ref().map(|crypto| crypto.key()));
         #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -1707,6 +1708,24 @@ impl<V: Volume, F: FnMut() -> Result<(), String>> Volume for Leased<'_, V, F> {
                 Err((OpenError::Refused(why), lock))
             }
         }
+    }
+}
+
+/// `sweeps`, each checked by `mark` where the volume has one (M4.5g): the
+/// version of `vol`'s refs the sweep reads its roots from is read through
+/// `refs` and judged by the mark's rules before any DELETE. A plain volume's
+/// sweeps are as they were.
+pub fn checked_sweeps<S: ObjectStore + 'static>(
+    sweeps: Option<skyzfs_upload::Sweeps>,
+    mark: Option<&Arc<Mark>>,
+    refs: &Arc<ObjectRefStore<S>>,
+    vol: skynbd_types::VolumeId,
+) -> Option<skyzfs_upload::Sweeps> {
+    match (sweeps, mark) {
+        (Some(sweeps), Some(mark)) => Some(sweeps.checked_by(Arc::new(
+            skyzfs_upload::SweepCheck::new(Arc::clone(mark), Arc::clone(refs), vol),
+        ))),
+        (sweeps, _) => sweeps,
     }
 }
 

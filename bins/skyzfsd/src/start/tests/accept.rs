@@ -304,6 +304,40 @@ fn offline_it_says_and_writes_only_with_yes() {
     assert!(mark.snaps.contains_key("snap/t"), "{:?}", mark.snaps);
 }
 
+/// `accept-refs --yes` in its own process, of the very version the mark
+/// holds (its `seq` and body) while an S′ admitted there is unresolved: a
+/// publish's PUT that a killed daemon sent on that version may still land
+/// under its If-Match, so S′ is kept (the audit after the review of #364,
+/// thread 4991587837); the refusal is cleared as ever. Of another version,
+/// S′ is settled (`offline_it_says_and_writes_only_with_yes`).
+#[test]
+fn offline_on_the_marks_own_version_it_keeps_s_prime() {
+    let v = volume(&passphrase());
+    let view = bucket_view();
+    let held = MarkFile {
+        seq: view.seq,
+        body: view.digest,
+        head: [0x33; 32],
+        inflight: Some([0x77; 32]),
+        refused: Some(Refusal {
+            seq: 10,
+            head: Some([0x44; 32]),
+            rule: Rule::Head,
+        }),
+        ..refused_mark(identity())
+    };
+    DirFiles(v.dir()).write(&held.encode()).expect("refs.mark");
+    let mut seen = Seen::new(true);
+    seen.bucket = Some((view, Descent::By(0)));
+    let got = accept(&accepting(&v, true), &mut seen);
+    assert_eq!(got.exit, Exit::Done, "{got:?}");
+    let mark = mark_in(&v);
+    assert_eq!(Some(&mark), seen.written.as_ref());
+    assert_eq!((mark.seq, mark.body), (9, [0x99; 32]));
+    assert_eq!(mark.refused, None, "the refusal is cleared");
+    assert_eq!(mark.inflight, Some([0x77; 32]), "S′ kept on its version");
+}
+
 #[test]
 fn held_with_a_channel_that_does_not_answer_is_5() {
     let v = volume(&passphrase());
