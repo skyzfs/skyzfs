@@ -357,8 +357,8 @@ pub type Counts = spec_fn(int) -> int;
 /// not write, and then report the next sync as good. One case is left out:
 /// the loss of a page written **while** the failed sync ran may be
 /// reported with that sync alone, and here the next one covers it. The
-/// store does not come there: a sync that fails ends the volume
-/// (`TRUSTED.md`).
+/// store may sync the map again after a failed sync, but it begins no
+/// write then, so nothing rests on it (`TRUSTED.md`).
 pub ghost struct Disk {
     /// For each bit page, the regions that each write of it named, in
     /// order.
