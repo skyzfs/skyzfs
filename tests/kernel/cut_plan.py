@@ -36,6 +36,8 @@ UPLOAD_PATHS = (
     'crates/skyzfs-control/',
     'bins/skyzfsd/',
     'crates/skyzfs-local/',
+    # The maps of changed blocks, which skyzfs-local builds on (FIP-0001).
+    'crates/skyzfs-proved/',
     # The daemon's fetch of blocks from object storage (#203).
     'crates/skyzfs-fetch/',
     'crates/skyzfs-ublk/',

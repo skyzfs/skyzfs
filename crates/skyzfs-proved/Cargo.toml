@@ -1,0 +1,19 @@
+[package]
+name = "skyzfs-proved"
+description = "The rules of SkyZFS that are proved with Verus: decisions and data structures, no I/O (FIP-0001)"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The Verus library. Its version belongs to the pinned Verus release
+# (verus-pin.env), so it is exact, and it moves only with that pin.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+# Set by Verus's rustc alone: the proofs are erased without it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
+
+[package.metadata.verus]
+verify = true
