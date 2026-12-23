@@ -30,12 +30,12 @@ sandbox can continue from it.
 |---|---|---|
 | 1 | Record the start (FIP status, design D9) and vet the record | done (#377) |
 | 2 | Defect list for the maps and the intent map | done: `fip-0001-phase1-defects.md`, 215 defects |
-| 3 | PR 1: crate `skyzfs-proved`, pin, job `verify`, `TRUSTED.md`, maps moved in and proved; `CONTRIBUTING.md` change of §5.2; the maps' planted defects as patches and the CI job that applies them (§4.6.3, §5.1) | #378, in review |
-| 3a | The owner approves the maps' specification (§4.6.1), before PR 1 merges | not started |
-| 4 | PR 2: intent map moved in and proved, `sync_begin` refusal and token (§4.2), power-cut test for the start's file sync (§4.4); its planted defects as patches | not started |
-| 4a | The owner approves the intent map's specification, before PR 2 merges | not started |
-| 6 | Weekly beta-Rust build of the crate (§4.5) | not started |
-| 7 | Throughput measurement, `--hold-cuts`, five jobs (§6) | not started (after PR 2) |
+| 3 | PR 1: crate `skyzfs-proved`, pin, job `verify`, `TRUSTED.md`, maps moved in and proved; `CONTRIBUTING.md` change of §5.2; the maps' planted defects as patches and the CI job that applies them (§4.6.3, §5.1) | done: #378 merged 2026-12-23 |
+| 3a | The owner approves the maps' specification (§4.6.1), before PR 1 merges | done: approved 2026-12-23 |
+| 4 | PR 2: intent map moved in and proved, `sync_begin` refusal and token (§4.2), power-cut test for the start's file sync (§4.4); its planted defects as patches | done: #382 merged 2026-12-23 |
+| 4a | The owner approves the intent map's specification, before PR 2 merges | done: approved 2026-12-23 |
+| 6 | Weekly beta-Rust build of the crate (§4.5) | done: #385 merged 2026-12-23. The lead checks the weekly run: nothing alerts anyone reliably when it fails |
+| 7 | Throughput measurement, `--hold-cuts`, five jobs (§6) | running (testing): the first five jobs gave no verdict, five more under way |
 | 8 | Upkeep change and pin upgrade | not started |
 | 9 | Gate 1 table for the owner | not started |
 | 10 | After a pass: the owner makes `verify` a required check, then the test deletions (§6, the table of seven tests) | not started |
@@ -47,7 +47,7 @@ sandbox can continue from it.
 | Criterion (§6) | Limit | Measured |
 |---|---|---|
 | Lines of spec and proof per product line | at most 5 | |
-| Time of `verify` | at most 5 min | |
+| Time of `verify` | at most 5 min | 47 s on #382 (one run) |
 | Defects rejected | every one on the list | |
 | Assumptions beyond §4.4 | none unaccepted | |
 | Tests §4.4 promises | all on `main` | |
@@ -65,3 +65,10 @@ sandbox can continue from it.
   other wrong-page defects); tests for I40, I41, I86 and I89, which nothing
   catches; no `Clone` on the intent map and `kept_by` during a sync (§4.2);
   `compile_fail` tests for T16 to T20.
+- 2026-12-23: #378 and #382 merged; the owner approved both specifications.
+  Testing flakes fixed on the way: #383 (publish rig `ptrim`), #384 (cache
+  rig `cswap`).
+- 2026-12-23: throughput, before `63fc4778`, after `08bd4191`, five jobs
+  (runs 51401250459, 51401274692, 51401295934, 51401321091, 51401347286):
+  after/before 1.032, 0.994, 0.996, 1.004, 1.006, median 1.004; the two
+  "before" rows differ by 4.1% in the median, above 3%, so no verdict yet.
