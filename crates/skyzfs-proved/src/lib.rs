@@ -2,10 +2,11 @@
 //! ships (FIP-0001, `docs/fip-0001-verus.md`): decisions and data
 //! structures, with no I/O.
 //!
-//! Now it holds [`maps`], the maps of changed blocks of a held cut
-//! (`docs/skyzfs-design.md` §5.2). The rules of the intent map follow.
+//! It holds [`maps`], the maps of changed blocks of a held cut, and
+//! [`mod@intent`], the intent map (`docs/skyzfs-design.md` §5.2 has both).
 //!
-//! A function is proved when it is in this crate. What is proved of it
+//! A function is proved when it is in this crate, but for the module
+//! [`intent::format`], which says so itself. What is proved of a function
 //! is in the module's `spec.rs`, apart from the proofs, and what the
 //! proofs assume is in `TRUSTED.md`, which CI holds against the source.
 //! A plain `cargo build` or `cargo test` erases the specifications and
@@ -16,6 +17,7 @@
 //! [Verus]: https://github.com/verus-lang/verus
 #![forbid(unsafe_code)]
 
+pub mod intent;
 pub mod maps;
 pub mod region;
 

@@ -7,6 +7,10 @@ license-file.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The intent map's page format and its reasons for distrust, which are not
+# proved.
+crc32c = { workspace = true }
+thiserror = { workspace = true }
 # The Verus library. Its version belongs to the pinned Verus release
 # (verus-pin.env), so it is exact, and it moves only with that pin.
 vstd = "=0.0.0-2026-12-20-0236"

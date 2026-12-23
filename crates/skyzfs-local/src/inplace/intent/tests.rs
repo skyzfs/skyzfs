@@ -1,6 +1,7 @@
 //! The intent map's own rules, without a store: its format, its trust,
 //! and what it holds durable at each step.
 
+use super::proved::format::seal;
 use super::*;
 
 const ID: [u8; 16] = [7; 16];
@@ -31,9 +32,14 @@ fn write_out(map: &mut IntentMap, file: &mut Vec<u8>) {
 fn settled(map: &mut IntentMap) -> Vec<u8> {
     let mut file = Vec::new();
     write_out(map, &mut file);
-    map.sync_begin();
-    map.synced(true);
+    sync(map, true);
     file
+}
+
+/// A whole sync of `map`'s file, which ends well or not.
+fn sync(map: &mut IntentMap, ok: bool) {
+    let token = map.sync_begin().expect("no sync runs");
+    map.synced(token, ok);
 }
 
 const BASE: Base = Base {
@@ -110,7 +116,9 @@ fn a_map_reads_back_as_written() {
 }
 
 /// A page torn by a power cut, or one of another place, is seen, and
-/// so are another format, volume or shape.
+/// so are another format, volume or shape. The defect that takes a torn
+/// bit page up as it reads: `torn-page-trusted.patch` in
+/// `skyzfs-proved`.
 #[test]
 fn a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up() {
     let mut map = IntentMap::new(shape(), T1, Mutants::default());
@@ -152,18 +160,11 @@ fn a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up() {
     assert_eq!(other(&|s| s.blocks += 64), Err(Distrust::Shape));
     assert_eq!(read(&file[..PAGE], shape()), Err(Distrust::Shape));
     assert_eq!(read(&file[..100], shape()), Err(Distrust::Format));
-    // The defect takes a torn bit page up as it reads.
-    let mut torn = file.clone();
-    torn[PAGE + 100] = 0;
-    assert_eq!(
-        IntentMap::read(&torn, shape(), Mutants(Mutants::INTENT_TORN_TRUSTED))
-            .map(|m| m.named().len()),
-        Ok(1000 - 8)
-    );
 }
 
 /// A map is taken up only by the start after the one that kept it, and
-/// only with a base.
+/// only with a base. The defect that asks for no token:
+/// `token-unchecked.patch` in `skyzfs-proved`.
 #[test]
 fn a_map_is_trusted_only_under_its_token_and_with_a_base() {
     let mut map = IntentMap::new(shape(), T1, Mutants::default());
@@ -178,9 +179,6 @@ fn a_map_is_trusted_only_under_its_token_and_with_a_base() {
     write_out(&mut map, &mut file);
     let read = IntentMap::read(&file, shape(), Mutants::default()).expect("whole");
     assert_eq!(read.trust(Some(T2)), Ok(()));
-    let unchecked =
-        IntentMap::read(&file, shape(), Mutants(Mutants::INTENT_TOKEN_UNCHECKED)).expect("whole");
-    assert_eq!(unchecked.trust(Some(T1)), Ok(()), "the defect");
 }
 
 /// A bit is durable only once a sync that began after its write has
@@ -204,8 +202,7 @@ fn a_bit_covers_a_write_only_once_its_write_is_synced() {
     assert!(map.covers(4 * 64, 64));
     let image = map.write_begin();
     assert_eq!(image.len(), 1);
-    map.sync_begin();
-    map.synced(true);
+    sync(&mut map, true);
     assert!(map.covers(4 * 64, 64));
     assert!(!map.covers(5 * 64, 1), "written cleared");
     map.set(5 * 64 + 3, 70);
@@ -213,14 +210,12 @@ fn a_bit_covers_a_write_only_once_its_write_is_synced() {
     assert!(!map.covers(5 * 64, 1), "set, not written");
     write_out(&mut map, &mut file);
     assert!(!map.covers(5 * 64, 1), "written, not synced");
-    map.sync_begin();
     // A failed sync makes nothing durable.
-    map.synced(false);
+    sync(&mut map, false);
     assert!(!map.covers(5 * 64, 1));
     map.set(5 * 64, 1);
     write_out(&mut map, &mut file);
-    map.sync_begin();
-    map.synced(true);
+    sync(&mut map, true);
     assert!(map.covers(5 * 64, 64));
     assert!(map.covers(6 * 64, 64));
     assert!(!map.covers(7 * 64, 1));
@@ -247,16 +242,15 @@ fn a_bit_cleared_by_a_later_write_is_not_made_durable_by_an_earlier_sync() {
     write_out(&mut map, &mut file);
     map.clear(|first, _| first < 2 * 64);
     write_out(&mut map, &mut file);
-    map.sync_begin();
-    map.synced(true);
+    sync(&mut map, true);
     assert_eq!(map.named(), [0, 1]);
     map.set(2 * 64, 1);
     write_out(&mut map, &mut file);
-    map.sync_begin();
+    let token = map.sync_begin().expect("no sync runs");
     // While that sync runs, region 2 is let go and the page written.
     map.clear(|first, _| first < 64);
     write_out(&mut map, &mut file);
-    map.synced(true);
+    map.synced(token, true);
     assert!(map.covers(0, 64), "set in both writes");
     assert!(!map.covers(64, 1), "cleared in the later write");
     assert!(!map.covers(2 * 64, 1), "cleared in the later write");
@@ -277,26 +271,19 @@ fn a_bit_cleared_by_a_later_write_is_not_made_durable_by_an_earlier_sync() {
 /// into region 2). The disk may keep the clearing write and lose the
 /// last, and the sync covered only the first: region 2 is not durable
 /// when the sync ends, and a write there must wait for the next one.
-/// The defect (`INTENT_SYNC_UNNARROWED`) calls it durable, and so did
-/// the first draft, which looked at the last write alone.
+/// The defect calls it durable (`sync-unnarrowed.patch` in
+/// `skyzfs-proved`), and so did the first draft, which looked at the last
+/// write alone.
 #[test]
 fn a_bit_cleared_and_set_again_while_one_sync_runs_is_not_made_durable_by_it() {
-    for mutants in [0, Mutants::INTENT_SYNC_UNNARROWED] {
-        let durable = a_bit_cleared_and_set_again_while_one_sync_runs(Mutants(mutants));
-        assert_eq!(durable, mutants != 0, "mutants {mutants:#x}");
-    }
-}
-
-/// Whether region 2 is called durable in D1's case, under `mutants`.
-fn a_bit_cleared_and_set_again_while_one_sync_runs(mutants: Mutants) -> bool {
-    let mut map = IntentMap::new(shape(), T1, mutants);
+    let mut map = IntentMap::new(shape(), T1, Mutants::default());
     let mut file = settled(&mut map);
     map.commit(BASE);
     map.clear(|first, _| first < 3 * 64);
     // The page, with region 2 named, written and not yet synced; then
     // a sync begins, which covers that write.
     write_out(&mut map, &mut file);
-    map.sync_begin();
+    let token = map.sync_begin().expect("no sync runs");
     // While that sync runs: region 2 let go, its page written ...
     map.clear(|first, _| first < 2 * 64);
     write_out(&mut map, &mut file);
@@ -304,16 +291,14 @@ fn a_bit_cleared_and_set_again_while_one_sync_runs(mutants: Mutants) -> bool {
     // written again.
     map.set(2 * 64, 1);
     write_out(&mut map, &mut file);
-    map.synced(true);
+    map.synced(token, true);
     assert!(map.covers(0, 2 * 64), "set in every write");
-    let durable = map.covers(2 * 64, 1);
+    assert!(!map.covers(2 * 64, 1), "the disk may hold the second write");
     // The next sync covers the last write, and makes it durable.
     map.set(2 * 64, 1);
     write_out(&mut map, &mut file);
-    map.sync_begin();
-    map.synced(true);
+    sync(&mut map, true);
     assert!(map.covers(2 * 64, 1));
-    durable
 }
 
 /// A sync covers only the writes issued before it began: a bit set in a
@@ -325,19 +310,17 @@ fn a_sync_covers_only_the_writes_issued_before_it_began() {
     map.commit(BASE);
     map.clear(|_, _| false);
     write_out(&mut map, &mut file);
-    map.sync_begin();
-    map.synced(true);
+    sync(&mut map, true);
     assert_eq!(map.named(), Vec::<u64>::new());
     map.set(0, 1);
     write_out(&mut map, &mut file);
-    map.sync_begin();
+    let token = map.sync_begin().expect("no sync runs");
     map.set(64, 1);
     write_out(&mut map, &mut file);
-    map.synced(true);
+    map.synced(token, true);
     assert!(map.covers(0, 1), "written before the sync began");
     assert!(!map.covers(64, 1), "written while it ran");
-    map.sync_begin();
-    map.synced(true);
+    sync(&mut map, true);
     assert!(map.covers(64, 1), "covered by the next");
 }
 
