@@ -1403,7 +1403,7 @@ class TheRightSenc(Senc):
         for k, (v, _) in got.items():
             self.assertIn(v, ('ok', 'INFO'), (k, v))
         for k in SENC_PINS + ('pin_t1_collected', 'pin_t2_kept', 'pin_counts', 'pin_closure', 'pin_not_put_again',
-                              'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head', 'premise_chain', 'premise_live',
+                              'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head', 'premise_chain', 'premise_carried',
                               'premise_segments_old'):
             self.assertEqual(got[k][0], 'ok', k)
         self.assertEqual({c for c in got if c.startswith('ctl_')}, set(sc.SENC_CONTROLS))
@@ -1416,7 +1416,9 @@ class TheRightSenc(Senc):
         lines = [ln.split('\t') for ln in sized(splain_e1())]
         u = sum(int(f[5]) for f in lines if f[3] == 'PUT' and int(f[1]) < ASK)
         self.assertIn(f'{u} stored bytes uploaded', got['pin_uploaded'][1])
-        self.assertIn(f'{u / (4 * SEG_LIVE):.3f} times the {4 * SEG_LIVE} plaintext', got['pin_uploaded'][1])
+        self.assertIn(f'{u / (4 * SEG_LIVE):.3f} times the {4 * SEG_LIVE} bytes of plaintext data the commits carry',
+                      got['pin_uploaded'][1])
+        self.assertIn('not criterion 1', got['pin_uploaded'][1])
         self.assertEqual(got['senc_uploaded_plain'][0], 'INFO')
         # The fixture's other objects are of 10 bytes, all taken as envelope where one is sealed: the refs, t1's and
         # t2's two keys each.
@@ -1440,6 +1442,11 @@ class TheSencPins(Senc):
     def test_a_status_that_says_plain(self):
         self.write('sweep-1-status.txt', senc_status(encryption='0', key_id='0'))
         self.assertIn('encryption 0', self.assert_failed('pin_encrypted'))
+
+    def test_node_bs_plain_read_ended_otherwise_than_2_with_the_words(self):
+        for rc in ('0', '1', '4'):
+            self.write('plain-read.rc', rc + '\n')
+            self.assertIn(f'clone-of --plain ended {rc}', self.assert_failed('pin_encrypted'))
 
     def test_a_status_that_says_plain_before_the_sweep_alone(self):
         self.write('sweep-1-before.txt', senc_status(before=True, encryption='0'))
@@ -1504,7 +1511,7 @@ class TheSencPins(Senc):
         self.assertEqual((rc, got['pin_maps'][0], got['pin_uploaded'][0]), (1, 'FAILED', 'NOT JUDGED'), got)
 
     def test_a_count_of_data_its_runs_do_not_bear_out(self):
-        # A byte over 1.5 times the live bytes, and a count of one commit's data that would take it under.
+        # A byte over 1.5 times the data carried, and a count of one commit's data that would take it under.
         lines = sized(splain_e1())
         u = sum(int(f[5]) for f in (ln.split('\t') for ln in lines) if f[3] == 'PUT' and int(f[1]) < ASK)
         lines.append(req(950, 100 * S, 100 * S + 1, 'PUT', f'{P}seg/lost', outcome='refused', status='503').replace(
@@ -1550,13 +1557,13 @@ class TheSencPins(Senc):
         self.write('sweep-1-objects.tsv', senc_listing(SPLAIN_AFTER, {f'{P}seg/seg1': (64 << 10) + 32}))
         self.assertIn("no sealed segment's length", self.assert_failed('pin_slices'))
 
-    def test_the_uploaded_bytes_over_1_5_times_the_live_ones(self):
+    def test_the_uploaded_bytes_over_1_5_times_the_data_carried(self):
         lines = sized(splain_e1())
         # A segment no commit names, of the bytes that take U over: its PUT refused counts as well.
         lines.append(req(950, 100 * S, 100 * S + 1, 'PUT', f'{P}seg/lost', outcome='refused', status='503').replace(
             '\t10\t10\t10\t', f'\t{2 * SEG_STORED}\t0\t0\t'))
         self.e1(lines)
-        self.assertIn('over 1.5', self.assert_failed('pin_uploaded'))
+        self.assertRegex(self.assert_failed('pin_uploaded'), 'over 1.5; not criterion 1')
 
     def test_the_encryptions_overhead_counts_against_the_1_5(self):
         live = 4 * SEG_LIVE
@@ -1607,11 +1614,11 @@ class TheSencPremises(Senc):
         self.write(f'maps/{C[3]}.tsv', senc_map(3).replace(C[2], C[1]))
         self.assertIn('the map of', self.assert_premise('premise_chain')['premise_chain'][1])
 
-    def test_no_live_bytes(self):
+    def test_no_data_carried(self):
         for c in range(1, 5):
             self.write(f'maps/{C[c]}.tsv', senc_map(c, data=0))
         got, rc = self.judge()
-        self.assertEqual((rc, got['premise_live'][0]), (2, 'ERROR'), got)
+        self.assertEqual((rc, got['premise_carried'][0]), (2, 'ERROR'), got)
 
     def test_a_segment_kept_for_its_age(self):
         text = senc_listing([k for k in SPLAIN_AFTER if k != f'{P}seg/seg4']) \

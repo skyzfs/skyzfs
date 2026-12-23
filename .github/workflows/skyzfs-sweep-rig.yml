@@ -32,8 +32,9 @@ name: skyzfs-sweep-rig
 # node B's refused --plain read, no authentication failed, refs.mark was
 # written, the segments' stored lengths are the proxy's and the
 # listing's, the live and dead slices are their plaintext, and the stored
-# bytes uploaded are at most 1.5 times the plaintext live bytes (the
-# plaintext-based figure is an INFO line beside it).
+# bytes uploaded are at most 1.5 times the plaintext data the commits
+# carry (the plaintext-based figure is an INFO line beside it). That is
+# not criterion 1, which is over the blocks ZFS holds allocated.
 #
 # Exit 1 is a verdict against the daemon (or a control that differs from
 # EXPECTED), exit 2 the rig's own error, a premise not met included.

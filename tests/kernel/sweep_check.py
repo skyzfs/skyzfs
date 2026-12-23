@@ -193,7 +193,7 @@ encryption keys (version 32):
 
 - Premises: `premise_chain` (the log's rows are the one chain from head
   to the first commit, each map's parent its row's, so none was left out),
-  `premise_live` (those commits hold data; asked where `pin_maps` holds), and
+  `premise_carried` (those commits hold data; asked where `pin_maps` holds), and
   `premise_segments_old` (every segment listed after the sweep is older
   than its reference less 16 s, so none was kept for its age and S11's
   equality is asked).
@@ -214,13 +214,14 @@ encryption keys (version 32):
   segments: E2's sizes after the sweep sum to `sweep_last_segment_bytes`,
   and their plaintext, n = T - 16 x ceil(T / (64 KiB + 16)), to live +
   dead slice bytes), `pin_uploaded` (the stored bytes uploaded are at most
-  1.5 times the plaintext live bytes: U is every PUT's offered bytes
+  1.5 times the plaintext data the commits carry: U is every PUT's offered bytes
   before the ask (E1), answered or not, nodes, refs, lease renewals and
-  manifests with the segments, L the `map_data_bytes` of every commit on
-  head's chain. The encryption's overhead so counts against the 1.5. L is
-  what the commits hold and not what ZFS reports live, which is less where
-  ZFS freed a block after its write: the criterion itself is the
-  efficiency rig's).
+  manifests with the segments, the data carried the `map_data_bytes` of
+  every commit on head's chain. The encryption's overhead so counts
+  against the 1.5. This is not design §9's criterion 1, whose L is the
+  blocks ZFS holds allocated: a block that a commit carries and ZFS freed
+  counts here and not there, so this ratio can only read lower, and waste
+  of that kind is not seen. Criterion 1 is the efficiency rig's).
 - Controls: splain's three and one for each of the pins above:
   `ctl_plain`, `ctl_auth`, `ctl_mark`, `ctl_map_short` (a map whose
   segments' bytes are under its data), `ctl_stored_length` (a segment
@@ -671,7 +672,8 @@ SENC_ZERO = ('auth_failures_frame', 'auth_failures_object', 'auth_failures_super
              'refs_replay_refusals_rows', 'refs_refused', 'refs_walk_missing', 'accept_refs_refused', 'sb_refused')
 # Node B's words of an encrypted volume read with --plain (keyed.rs, ENCRYPTED_WORDS).
 ENCRYPTED_WORDS = 'the volume is encrypted: --plain does not read it'
-# Design §9's M4 row: the bytes uploaded within 1.5 times the live bytes, as a fraction.
+# The bytes uploaded within 1.5 times the data the commits carry, as a fraction. The number is that of design §9's
+# criterion 1, the rule is not: criterion 1 is over the blocks ZFS holds allocated (eff_check.py's ratio_window).
 STORED_LIMIT = (3, 2)
 
 
@@ -779,12 +781,12 @@ def slices_differ(prefix, after, status):
     return bad
 
 
-def uploaded_over(u, live):
-    """S14, design §9's criterion on what the course can name: U, the stored bytes uploaded, over 1.5 times LIVE, the
-    plaintext bytes the commits hold."""
+def uploaded_over(u, carried):
+    """S14: U, the stored bytes uploaded, over 1.5 times CARRIED, the plaintext data the commits carry, freed by ZFS
+    since or not. Not criterion 1, whose L is what ZFS holds allocated."""
     num, den = STORED_LIMIT
-    return [f'{u} bytes uploaded are {u / live:.3f} times the {live} live, over {num / den}'] if u * den > live * num \
-        else []
+    return [f'{u} bytes uploaded are {u / carried:.3f} times the {carried} bytes of data the commits carry, over '
+            f'{num / den}; not criterion 1'] if u * den > carried * num else []
 
 
 class Senc:
@@ -810,18 +812,18 @@ class Senc:
         self.maps_bad = ([f'node B log ended {self.log_rc}: {flat(self.log_err)[:160]}'] if self.log_rc else []) \
             + maps_wrong(self.maps)
         self.mapped = [h for h, (rc, _, _) in self.maps.items() if rc == 0]
-        # The live bytes, None where pin_maps fails: a part of the chain, or a count its map does not bear out, is no
+        # The plaintext data the commits carry, None where pin_maps fails: a part of the chain, or a count its map does not bear out, is no
         # figure to hold the uploaded bytes against.
-        self.live = None if self.maps_bad else sum(m['map_data'] for _, m, _ in self.maps.values())
+        self.carried = None if self.maps_bad else sum(m['map_data'] for _, m, _ in self.maps.values())
 
     def premises(self, premise, accepted):
         premise('premise_chain', chain_gaps(self.head, self.log, self.log_rc, self.maps),
                 f'the {len(self.log)} commits mapped are the chain from head, each the parent of the one before it')
-        if self.live is not None:
-            premise('premise_live', [] if self.live > 0 else
-                    [f'the {len(self.maps)} commits of head\'s chain hold no data by their maps: no live bytes to '
+        if self.carried is not None:
+            premise('premise_carried', [] if self.carried > 0 else
+                    [f'the {len(self.maps)} commits of head\'s chain hold no data by their maps: nothing to '
                      'judge by'],
-                    f'{len(self.maps)} commits on head\'s chain before the sweep, {self.live} plaintext bytes by '
+                    f'{len(self.maps)} commits on head\'s chain before the sweep, {self.carried} plaintext bytes by '
                     'their maps')
         if accepted:
             segs = {k: v for k, v in self.after.items() if phase_of(k) == 'seg'}
@@ -848,12 +850,13 @@ class Senc:
             out.put('pin_stored_lengths', 'NOT JUDGED', 'server', 'no commit has a map (pin_maps)')
         holds('pin_slices', no or slices_differ(self.prefix, self.after, self.status), 'server',
               "S11 sealed: the segments' stored sizes (E2) are sweep_last_segment_bytes, their plaintext live + dead")
-        if self.live is None:
-            out.put('pin_uploaded', 'NOT JUDGED', 'server', 'no live bytes to hold the uploaded ones against (pin_maps)')
+        if self.carried is None:
+            out.put('pin_uploaded', 'NOT JUDGED', 'server', 'no data carried to hold the uploaded bytes against (pin_maps)')
             return
-        holds('pin_uploaded', uploaded_over(self.uploaded, self.live or 1), 'server',
+        holds('pin_uploaded', uploaded_over(self.uploaded, self.carried or 1), 'server',
               f'S14: {self.uploaded} stored bytes uploaded before the sweep (E1, every PUT, node and refs object) are '
-              f'{self.uploaded / (self.live or 1):.3f} times the {self.live} plaintext live bytes, at most 1.5')
+              f'{self.uploaded / (self.carried or 1):.3f} times the {self.carried} bytes of plaintext data '
+              'the commits carry, at most 1.5; not criterion 1, whose L is what ZFS holds allocated')
 
     def check_encrypted(self):
         return not_encrypted([('before the sweep', self.before), ('after it', self.status)], self.plain_text,
@@ -863,7 +866,7 @@ class Senc:
         plain = self.uploaded - self.crypto
         out.put('senc_uploaded_plain', 'INFO', 'server',
                 f'the plaintext-based figure beside pin_uploaded, not judged: {plain} bytes less the encryption\'s '
-                f"{self.crypto}, {f'{plain / self.live:.3f} times the live bytes' if self.live else 'no ratio'}; "
+                f"{self.crypto}, {f'{plain / self.carried:.3f} times the data the commits carry' if self.carried else 'no ratio'}; "
                 f"put_bytes_crypto {self.before.get('put_bytes_crypto', '-')} before the ask")
         kept, stored = figure(self.status, 'sweep_last_live_slice_bytes'), figure(self.status, 'sweep_last_segment_bytes')
         out.put('senc_store', 'INFO', 'server', f'left after the sweep: segments {stored} stored, live slices {kept} '
@@ -886,7 +889,7 @@ class Senc:
             # The dead slices taken from the stored sizes, as the plant P19 (STORED_SIZES) takes them.
             'ctl_stored_sizes': slices_differ(self.prefix, self.after, dict(
                 st, sweep_last_dead_slice_bytes=str(after - (figure(st, 'sweep_last_live_slice_bytes') or 0)))),
-            'ctl_uploaded': uploaded_over(self.live * num // den + 1, self.live) if self.live else None,
+            'ctl_uploaded': uploaded_over(self.carried * num // den + 1, self.carried) if self.carried else None,
         }
         h = next((x for x in self.mapped if self.maps[x][1]['segments'] and self.maps[x][1]['map_data']), None)
         if h is not None:

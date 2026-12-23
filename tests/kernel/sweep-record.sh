@@ -62,9 +62,9 @@
 #             are given one passphrase file (sw_pre_senc), written anew by
 #             the rig, mode 0600, under WORK and never kept in DIR; the
 #             create also gets --no-recovery-key, a setting for this test
-#             only. The slot is made at the KDF's own parameters:
-#             `--slot-params floor` is a test hook that a default build
-#             refuses, and the course does not use it. Beside splain's
+#             only. The slot is made at the KDF's own parameters,
+#             those that a user's passphrase gets, and not with the test
+#             hook `--slot-params floor`. Beside splain's
 #             evidence it keeps, once the uploader is at rest and before
 #             the quiet wait (sw_senc_maps), node B's `map` of every
 #             commit on head's chain (what each uploaded, stored and
