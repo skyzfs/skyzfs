@@ -366,6 +366,27 @@ impl Maps {
         }
     }
 
+    /// `first_in`: `block` is the first of word `64 i + k`, which the
+    /// summary names, and there is none before that word.
+    pub(crate) proof fn found_in_word(&self, v: Seq<u64>, maps: Seq<usize>, from: int, end: int, i: int, k: int, block: int)
+        requires
+            0 <= i, 0 <= k < 64, self.any(v, maps, i, k), from <= block, block / 64 == 64 * i + k,
+            self.any(v, maps, self.summary + 64 * i + k, block % 64),
+            self.none_from(v, maps, 4096 * i, from, end, 64 * (64 * i + k)),
+            forall|c: int| from <= c < block && c / 64 == 64 * i + k
+                ==> !#[trigger] self.any(v, maps, self.summary + 64 * i + k, c % 64),
+        ensures
+            self.found(v, maps, block), 4096 * i <= block,
+            self.none_from(v, maps, 4096 * i, from, end, block),
+            end <= block ==> self.none_from(v, maps, 4096 * i, from, end, 4096 * i + 4096),
+    {
+        assert forall|c: int| 4096 * i <= c < block && from <= c < end implies !#[trigger] self.found(v, maps, c) by {
+            if c >= 64 * (64 * i + k) {
+                assert(c / 64 == 64 * i + k);
+            }
+        }
+    }
+
     /// Nor before bit `at` of that word, of which `bits` are those from
     /// block `from` on: at the word's end, where it has none.
     pub(crate) proof fn none_in_word(&self, v: Seq<u64>, maps: Seq<usize>, from: int, word: int, bits: u64, at: int)

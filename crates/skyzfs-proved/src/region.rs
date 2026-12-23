@@ -11,7 +11,7 @@
 //! `docs/skyzfs-design.md` §5.2, "The cut state outlives the daemon, all
 //! of it": the words are in memory that the kernel keeps when the
 //! process dies, and a death can fall between any two stores. So a region
-//! has a rule, [`Region::rule`]: which states may be left in it. Each
+//! has a rule, `Region::rule`: which states may be left in it. Each
 //! store must leave a state that the rule allows.
 //!
 //! The rule belongs to the region and not to the store, so the code

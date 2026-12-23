@@ -650,7 +650,7 @@ impl Maps {
             forall|k: int| 0 <= k < 64 ==> #[trigger] bit(summary, k)
                 == (from / 64 <= 64 * i + k <= (end - 1) / 64 && self.any(region.view(), maps@, i as int, k)),
         ensures match first {
-            Some(b) => 4096 * i <= b && from <= b && self.found(region.view(), maps@, b as int)
+            Some(b) => 4096 * i <= b && from <= b < end && self.found(region.view(), maps@, b as int)
                 && self.none_from(region.view(), maps@, 4096 * i, from as int, end as int, b as int),
             None => self.none_from(region.view(), maps@, 4096 * i, from as int, end as int, 4096 * i + 4096),
         },
@@ -671,8 +671,8 @@ impl Maps {
             let word = 64 * i + lowest as u64;
             proof { self.none_before(v, maps@, from as int, end as int, i as int, next, summary, word as int); }
             if let Some(block) = self.first_in_word(region, maps, word, from) {
-                assert(self.any(v, maps@, i as int, lowest as int));
-                return Some(block);
+                proof { self.found_in_word(v, maps@, from as int, end as int, i as int, lowest as int, block as int); }
+                return if block < end { Some(block) } else { None };
             }
             summary = others;
             proof { next = lowest + 1; }
@@ -711,7 +711,7 @@ impl Maps {
         {
             let summary = up_to(from_on(self.union(region, maps, i as usize), i, first_word), i, last_word);
             if let Some(block) = self.first_in_words(region, maps, i, summary, from, end) {
-                return if block < end { Some(block) } else { None };
+                return Some(block);
             }
             i += 1;
         }
