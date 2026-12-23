@@ -6,8 +6,10 @@ name: skyzfs-proved-beta
 # vstd is an exact pre-release, and everybody builds vstd. Weekly, by
 # dispatch, and on a pull request that changes this file. It runs no
 # proofs: ci.yml's job `verify` does, with the Rust that Verus brings.
-# A red run means that the pin (crates/skyzfs-proved/verus-pin.env) has
-# to move before that beta becomes stable.
+# On a red run, read the log first: the registry or the runner can fail,
+# and so can skyzfs-proved or another of its dependencies. If vstd does
+# not build, move the pin (crates/skyzfs-proved/verus-pin.env) before
+# that beta becomes stable, or see §8 of that document.
 
 on:
   schedule:
