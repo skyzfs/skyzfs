@@ -4,10 +4,18 @@
 
     verus_trusted.py [CRATE]
 
-Every line of the crate's src/ with a word of the families `assume`,
-`admit`, `axiom` or `external`, outside comments and strings, must have its
-row in the section "Words in the source" of TRUSTED.md, and every row its
-line. Exit 0 when they agree, 1 when they do not, 2 when the list cannot
+Every line of the crate's src/ that takes something on trust, outside
+comments and strings, must have its row in the section "Words in the
+source" of TRUSTED.md, and every row its line. Such a line has
+
+- a word of the families `assume`, `admit`, `axiom` or `external`; or
+- an attribute that lets a function run for ever, which would prove
+  anything of what comes after it (`exec_allows_no_decreases_clause`); or
+- a `cfg`, but for `#[cfg(verus_keep_ghost)]`: the verifier sees the code
+  under its own configuration alone, so a function that is compiled into
+  the product under another one is not proved.
+
+Exit 0 when they agree, 1 when they do not, 2 when the list cannot
 be read.
 """
 
@@ -17,7 +25,11 @@ import re
 import sys
 
 HEADING = "## Words in the source"
-WORD = re.compile(r"\b\w*(?:assume|admit|axiom|external)\w*", re.IGNORECASE)
+WORD = re.compile(
+    r"\b\w*(?:assume|admit|axiom|external|no_decreases|not_terminate)\w*|\bcfg(?:_\w+)?\b", re.IGNORECASE
+)
+# For the verifier alone, so no part of the product.
+GHOST = "#[cfg(verus_keep_ghost)]"
 # What is not code. A quote that begins no character literal is a
 # lifetime's, and stays.
 NOT_CODE = re.compile(
@@ -55,7 +67,7 @@ def words(text):
     lines = [" ".join(line.split()) for line in code(text).splitlines()]
     found = []
     for i, line in enumerate(lines):
-        if not WORD.search(line):
+        if not WORD.search(line.replace(GHOST, "")):
             continue
         if line.startswith("#"):
             rest = (later for later in lines[i + 1 :] if later and not later.startswith("#"))

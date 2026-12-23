@@ -33,6 +33,28 @@ class Words(unittest.TestCase):
         ]:
             self.assertEqual(trusted.words(f"fn a() {{}}\n    {line}\n"), [line])
 
+    def test_code_that_the_verifier_does_not_see_or_not_to_its_end_counts(self):
+        for attribute in [
+            "#[cfg(not(verus_keep_ghost))]",
+            "#[cfg( not( verus_keep_ghost ) )]",
+            "#[cfg(feature = )]",
+            "#[cfg(any(verus_keep_ghost, unix))]",
+            "#[cfg_attr(not(verus_keep_ghost), inline)]",
+            "#[verifier::exec_allows_no_decreases_clause]",
+            "#[verifier(exec_allows_no_decreases_clause)]",
+            "#[verifier::may_not_terminate]",
+        ]:
+            source = f"{attribute}\npub fn spin() {{\n    loop {{}}\n}}\n"
+            self.assertEqual(trusted.words(source), [f"{attribute} pub fn spin() {{"])
+        self.assertEqual(trusted.words("if cfg!(not(verus_keep_ghost)) {\n}\n"), ["if cfg!(not(verus_keep_ghost)) {"])
+        self.assertEqual(trusted.words("#[cfg(\n    not(verus_keep_ghost)\n)]\nfn a() {}\n"), ["#[cfg( not(verus_keep_ghost)"])
+
+    def test_what_only_the_verifier_sees_does_not_count(self):
+        source = "#[cfg(verus_keep_ghost)]\nuse super::spec::*;\n"
+        self.assertEqual(trusted.words(source), [])
+        both = "#[cfg(verus_keep_ghost)] #[cfg(not(verus_keep_ghost))] fn a() {}\n"
+        self.assertEqual(len(trusted.words(both)), 1)
+
     def test_an_attribute_is_named_with_what_it_is_on(self):
         for attribute in [
             "#[verifier::external]",

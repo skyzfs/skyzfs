@@ -51,6 +51,13 @@ class Judge(unittest.TestCase):
         wrong = verus_report.judge(report([("a", 1, True), ("b", 10.1, True)]), 10)
         self.assertEqual(wrong, ["b took 10.1 s, over 10 s"])
 
+    def test_a_report_without_times_does_not_keep_the_limit(self):
+        timed = report([("a", 11, True)])
+        self.assertEqual(verus_report.judge(timed, 10), ["a took 11.0 s, over 10 s"])
+        for module in timed["times-ms"]["smt"]["smt-run-module-times"]:
+            module.pop("function-breakdown", None)
+        self.assertEqual(verus_report.judge(timed, 10), ["the report has no time of any function"])
+
     def test_nothing_proved_or_not_all_of_the_crate(self):
         self.assertTrue(verus_report.judge(report([]), 10))
         self.assertTrue(verus_report.judge(report([("a", 1, True)], **{"is-verifying-entire-crate": False}), 10))

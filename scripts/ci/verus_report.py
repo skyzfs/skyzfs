@@ -65,6 +65,8 @@ def judge(report, max_seconds=None, must_fail=None):
         return wrong
     if failed or results.get("errors") or not results.get("success"):
         wrong.append(f"not proved: {failed or 'see the errors above'}")
+    if not times:
+        wrong.append("the report has no time of any function")
     for seconds, name, _ in times:
         if seconds > max_seconds:
             wrong.append(f"{name} took {seconds:.1f} s, over {max_seconds:g} s")
