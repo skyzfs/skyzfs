@@ -3183,6 +3183,87 @@ fn the_slices_of_a_sparse_volume_read_the_map_and_hole_set_once_over() {
     );
 }
 
+/// Maps of `blocks` blocks in a region of their own.
+fn maps_alone(blocks: u64) -> (Maps, MemRegion) {
+    (Maps::new(0, blocks), MemRegion::new(Maps::words(blocks)))
+}
+
+/// [`Maps::set_words`] gives the words that are not zero in any of the
+/// maps, in order and each once: one that a summary still names and that
+/// holds no block any more is not among them. No theorem speaks of the
+/// listings (design §5.2; M29 and M30 of FIP-0001's list of defects).
+#[test]
+fn the_words_set_in_several_maps_are_those_not_zero_in_order() {
+    const BLOCKS: u64 = 10_000;
+    let (maps, mut region) = maps_alone(BLOCKS);
+    for (map, block) in [(0, 5 * 64), (0, 9 * 64 + 1), (0, 130 * 64)] {
+        maps.insert(&mut region, map, block);
+    }
+    for (map, block) in [(1, 2 * 64 + 3), (1, 5 * 64 + 7), (1, 7 * 64)] {
+        maps.insert(&mut region, map, block);
+    }
+    maps.remove_range(&mut region, 0, 9 * 64, 64);
+    maps.remove_range(&mut region, 1, 7 * 64, 1);
+    assert_eq!(maps.noted_words(&region, 0), [5, 9, 130]);
+    assert_eq!(maps.noted_words(&region, 1), [2, 5, 7]);
+    assert_eq!(maps.set_words(&region, &[0, 1]), [2, 5, 130]);
+    assert_eq!(maps.set_words(&region, &[1, 0]), [2, 5, 130]);
+    assert_eq!(maps.set_words(&region, &[1]), [2, 5]);
+    assert!(maps.set_words(&region, &[2]).is_empty());
+}
+
+/// [`Maps::weight`] is the number of words that a pass over the map
+/// visits, so that a taking moves the cheaper part (design §5.2; M71 and
+/// M72 of FIP-0001's list of defects).
+#[test]
+fn the_weight_of_a_map_is_the_words_a_pass_visits() {
+    const BLOCKS: u64 = 10_000;
+    let (maps, mut region) = maps_alone(BLOCKS);
+    assert_eq!(maps.weight(&region, 0), 0);
+    // Three words that one word of the summary names, and one of the next.
+    for block in [0, 1, 64, 63 * 64, 64 * 64] {
+        maps.insert(&mut region, 0, block);
+    }
+    maps.insert(&mut region, 1, 0);
+    assert_eq!(maps.weight(&region, 0), 4);
+    assert_eq!(maps.weight(&region, 1), 1);
+    // A word that holds no block any more is visited while it is named.
+    maps.remove_range(&mut region, 0, 64, 1);
+    assert_eq!(maps.weight(&region, 0), 4);
+    assert_eq!(maps.noted_words(&region, 0).len(), 4);
+}
+
+/// [`Maps::blocks_from`] gives one block at least, or a caller that asks
+/// for none would never get on (design §5.3; M79 of FIP-0001's list of
+/// defects).
+#[test]
+fn a_slice_of_no_blocks_holds_one() {
+    let (maps, mut region) = maps_alone(200);
+    for block in [3, 130] {
+        maps.insert(&mut region, 0, block);
+    }
+    assert_eq!(maps.blocks_from(&region, &[0], 0, 0), (vec![3], Some(130)));
+    assert_eq!(maps.blocks_from(&region, &[0], 4, 0), (vec![130], None));
+    assert_eq!(maps.blocks_from(&region, &[0], 131, 0), (vec![], None));
+}
+
+/// A bit past the volume's last block is no block, in either listing: a
+/// word stored whole can have one (design §5.2; M80 and M89 of FIP-0001's
+/// list of defects).
+#[test]
+fn a_bit_past_the_end_of_the_volume_is_not_listed() {
+    let (maps, mut region) = maps_alone(130);
+    // Blocks 128 and 129 are the volume's last; 130 and 191 are none.
+    maps.put_word(&mut region, 0, 2, 0b111 | 1 << 63);
+    maps.insert(&mut region, 1, 5);
+    assert_eq!(maps.blocks(&region, &[0, 1]), [5, 128, 129]);
+    for limit in [2, 3, 64] {
+        let (listed, next) = maps.blocks_from(&region, &[0, 1], 6, limit);
+        assert_eq!((listed, next), (vec![128, 129], None), "limit {limit}");
+    }
+    assert_eq!(maps.blocks_from(&region, &[0], 130, 1), (vec![], None));
+}
+
 /// [`Maps::first_in`] gives the first block of the maps in a range, or
 /// none, over ranges that span several words of a map's summary. The
 /// state calls it on one stretch of [`RUN_LOOK`] blocks, which a single
