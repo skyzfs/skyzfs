@@ -1366,8 +1366,8 @@ is "open_txg: none in a header alone" "$(eval "$fn"; open_txg "$T/empty"; echo "
 # --sweep (docs/skyzfs-sweep-courses-plan.md §1: every existing course's
 # table was fixed on a daemon that never deletes).
 SWEEP=$KDIR/sweep-record.sh
-is "srestart, splain and skillput are the sweep courses by name, known where the daemon uploads" \
-    "$(grep -c '^SWEEP_NAMED="srestart splain skillput"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
+is "srestart, splain, skillput and senc are the sweep courses by name, known where the daemon uploads" \
+    "$(grep -c '^SWEEP_NAMED="srestart splain skillput senc"$' "$SCRIPT")$(grep -c 'KNOWN="\$ALL \$UPLOAD_NAMED \$PUBLISH_NAMED \$SWEEP_NAMED .*"; }$' "$SCRIPT")" 11
 is "cut-record.sh sources sweep-record.sh" "$(grep -c '^\. "\$HERE/sweep-record.sh"$' "$SCRIPT")" 1
 # Every line of the rig's scripts that names --sweep, by file and the
 # function it is in.
@@ -1405,6 +1405,81 @@ is "splain: load, t1 and t2 published, their rows, t1 retired, export, rest, the
     "$(sed -n '/^rec_splain() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (create_pool|load 1|pflow t[12] t[12] --sync --limit-s 300|sw_snap_row t[12]|pask t1-retire retire t1 "\$\(pcommit t1\)"|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs [a-z-]+\.txt|sw_stop 1|timeout 60 "\$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_fsck fsck( --exact)?|sw_fsck fsck-exact --exact)' \
         | sed 's/^ *//' | tr '\n' '|')" \
     'create_pool|load 1|pflow t1 t1 --sync --limit-s 300|pflow t2 t2 --sync --limit-s 300|sw_snap_row t1|sw_snap_row t2|pask t1-retire retire t1 "$(pcommit t1)"|export_pool|end_row|watcher_stop|sw_quiet_wait|sw_sweep 1|sw_refs refs-after-sweep.txt|sw_stop 1|timeout 60 "$SKYZFSD" detach|DAEMON_GONE=1|sweep_proxy_stop|nodeb objects|sw_refs refs-rest.txt|sw_fsck fsck|sw_fsck fsck-exact --exact|'
+is "splain takes senc's maps for senc alone, at rest and before the quiet wait" \
+    "$(sed -n '/^rec_splain() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (watcher_stop|\[ "\$NAME" != senc \] \|\| sw_senc_maps|: > "\$RDIR/sweep-tries.tsv"|sw_quiet_wait)$' | sed 's/^ *//' | tr '\n' '|')" \
+    'watcher_stop|[ "$NAME" != senc ] || sw_senc_maps|: > "$RDIR/sweep-tries.tsv"|sw_quiet_wait|'
+is "senc: its PRE_CREATE, and nothing else from record()" \
+    "$(grep -cx '        senc) PRE_CREATE=sw_pre_senc ;;' "$SCRIPT")" 1
+is "senc is splain's course" "$(grep -cx 'rec_senc() { rec_splain; }' "$SWEEP")" 1
+# sw_pre_senc run, with the proxy's start a stand-in that says what node B
+# would be given then.
+fn=$(sed -n '/^sw_pre_splain() {$/,/^}$/p; /^sw_pre_senc() {$/,/^}$/p' "$SWEEP")
+# shellcheck disable=SC2329  # called by the function under test
+sc_out=$(
+    WORK=$T; unset SKZ_NODEB_PASSPHRASE_FILE; CREATE_ARGS=(); SERVE_ARGS=(); umask 022
+    rig_error() { echo "rig error: $*"; exit 2; }
+    sweep_proxy_start() { echo "proxy ${SKZ_NODEB_PASSPHRASE_FILE:-plain}"; }
+    eval "$fn"; sw_pre_senc
+    echo "create ${CREATE_ARGS[*]}"; echo "serve ${SERVE_ARGS[*]}"
+    echo "node B $(bash -c 'echo "$SKZ_NODEB_PASSPHRASE_FILE"')"
+    echo "mode $(stat -c %a "$T/senc.pass") bytes $(wc -c < "$T/senc.pass") lines $(wc -l < "$T/senc.pass")"
+    cp "$T/senc.pass" "$T/senc.first"; sw_pre_senc > /dev/null
+    cmp -s "$T/senc.pass" "$T/senc.first" && echo same || echo anew
+)
+is "senc's PRE_CREATE: splain's with node B still plain (no volume yet), then one passphrase file of mode 0600, written anew, for the create, the serve and node B, and no floor slots" \
+    "$(printf '%s' "$sc_out" | tr '\n' '|')" \
+    "proxy plain|create --passphrase-file $T/senc.pass --no-recovery-key|serve --sweep --sweep-first-s 86400 --passphrase-file $T/senc.pass|node B $T/senc.pass|mode 600 bytes 44 lines 0|anew"
+is "cut-record.sh takes no passphrase file from its caller" \
+    "$(grep -cx 'unset SKZ_NODEB_PASSPHRASE_FILE' "$SCRIPT")" 1
+# nodeb() with a stand-in for node B: --plain unless the course set a
+# passphrase file, and then that and no --plain.
+cat > "$T/nb" <<'NB'
+#!/bin/sh
+echo "$*"
+NB
+chmod +x "$T/nb"
+nodeb_args() { (
+    NODEB=$T/nb; S3_ENDPOINT=E; S3_BUCKET=B; NAME=x; SKZ_NODEB_PASSPHRASE_FILE=$1
+    eval "$(sed -n '/^nodeb() {$/,/^}$/p' "$SCRIPT")"; nodeb refs --more
+); }
+is "nodeb: a plain volume" "$(nodeb_args "")" "refs --plain --endpoint E --bucket B --volume cut-x --more"
+is "nodeb: an encrypted volume" "$(nodeb_args /p)" "refs --passphrase-file /p --endpoint E --bucket B --volume cut-x --more"
+# sw_senc_maps with stand-ins for node B: map's exit, then the log's exit
+# and rows.
+# shellcheck disable=SC2034,SC2329  # read and called by the function under test
+senc_maps_of() { (
+    RDIR=$T/maps-$1; NAME=x; NODEB=$T/nbr; S3_ENDPOINT=E; S3_BUCKET=B
+    rm -rf "$RDIR"; mkdir -p "$RDIR"
+    printf '#!/bin/sh\necho "the volume is encrypted: $*" >&2; exit 2\n' > "$T/nbr"; chmod +x "$T/nbr"
+    rig_error() { echo "rig error: $*"; exit 2; }
+    nodeb() {
+        case $1 in
+            log) printf '%b' "$FAKE_ROWS"; return "$FAKE_LOG" ;;
+            map) echo "map of $3"; [ "$3" = c1 ] || return "$FAKE_MAP" ;;
+        esac
+    }
+    set -e
+    FAKE_MAP=$1; FAKE_LOG=${2:-0}; FAKE_ROWS=${3-'commit\tc2\tc1\t9\t1\ncommit\tc1\tnone\tnone\t1\n'}
+    sw_refs() { echo "refs" > "$RDIR/$1"; }
+    eval "$(sed -n '/^sw_senc_maps() {$/,/^}$/p' "$SWEEP")"; sw_senc_maps < /dev/null
+    [ "$(cat "$RDIR/refs-maps.txt")" = refs ] || echo "no refs-maps.txt"
+    [ "$FAKE_LOG" = 0 ] || { echo "log $(cat "$RDIR/maps-log.rc"), $(find "$RDIR/maps" -name '*.rc' | wc -l) maps"; exit 0; }
+    echo "$(cat "$RDIR/maps/c2.tsv") $(cat "$RDIR/maps/c2.rc"), $(cat "$RDIR/maps/c1.tsv") $(cat "$RDIR/maps/c1.rc"), plain $(cat "$RDIR/plain-read.rc") $(cat "$RDIR/plain-read.txt")"
+); }
+said='the volume is encrypted: clone-of --plain --endpoint E --bucket B --volume cut-x'
+is "sw_senc_maps: each commit of head's chain mapped, and node B's plain read refused" \
+    "$(senc_maps_of 0)" "map of c2 0, map of c1 0, plain 2 $said"
+is "sw_senc_maps: a map that ended 3 or 4 is the judge's to read" \
+    "$(senc_maps_of 4)" "map of c2 4, map of c1 0, plain 2 $said"
+is "sw_senc_maps: node B's own error at a map is the rig's" \
+    "$(senc_maps_of 2)" "rig error: node B map of c2 ended with 2: "
+is "sw_senc_maps: a log that ended 4 is the judge's to read, the commits before the break mapped" \
+    "$(senc_maps_of 0 4 'commit\tc2\tc1\t9\t1\n')" "log 4, 1 maps"
+is "sw_senc_maps: a log that ended 4 at head is the judge's too" "$(senc_maps_of 0 4 '')" "log 4, 0 maps"
+is "sw_senc_maps: node B's own error at the log is the rig's" \
+    "$(senc_maps_of 0 2)" "rig error: node B log ended with 2: "
+is "sw_senc_maps: a log that names no commit and ended 0 is the rig's error" \
+    "$(senc_maps_of 0 0 'commit\tnone\n')" "rig error: node B's log names no commit"
 is "sw_sweep: the reader rows, the status, the listing before, the ask, the status until a sweep ended, the listing after" \
     "$(sed -n '/^sw_sweep() {$/,/^}$/p' "$SWEEP" | grep -oE '^    (nodeb [a-z]+( --prefix [^ ]+)? > "\$RDIR/[^"]*"|ustatus "[^"]*"|ask=\$\(sw_now\))|^        ustatus "[^"]*"' \
         | sed 's/^ *//' | tr '\n' '|')" \

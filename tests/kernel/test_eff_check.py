@@ -59,6 +59,10 @@ class Fx:
                       'reserve': 5028970496, 'floor': 20 << 30, 'bucket': 1 << 30, 'cap': 32 << 30,
                       'limit': 32 << 30, 'n507': 0, 'put_lines': 0, 'proxy_notes': 0}
         self.backlog_file = True
+        # An encrypted volume: the status says `encryption 1` and each map `segment_bytes stored` (labelled: None,
+        # as the status says; else what every map does whatever the status).
+        self.encrypted = False
+        self.labelled = None
         # The window's opening: head's group past the aging's last (catchup.txt).
         self.catchup = {'state': 'opened', 'head_group': 100, 'aged_group': 99, 'seconds': 70, 'limit': 1800,
                         'put_lines': 0, 'proxy_notes': 0}
@@ -188,6 +192,8 @@ class Fx:
             lines.append(f"parent\t{chain[idx - 1] if idx else 'none'}")
             lines += [f'segment\t{s}\t{n}' for s, n in segs]
             lines += [f'segments\t{len(segs)}\t{sum(n for _, n in segs)}', f'map_data_bytes\t{max(data, 0)}']
+            if self.encrypted if self.labelled is None else self.labelled:
+                lines.append('segment_bytes\tstored')
             text = self.map_override.get(h, '\n'.join(lines) + '\n')
             rc = 4 if text is None else 0
             with open(os.path.join(d, 'map', f'{h}.tsv'), 'w') as f:
@@ -217,6 +223,7 @@ class Fx:
             f.write('cuts 10\ncuts_replaced 1\ncuts_abandoned 0\nuploaded 9\n')
         with open(os.path.join(d, 'status-close.txt'), 'w') as f:
             f.write(f'cuts {10 + k + 2}\ncuts_replaced 3\ncuts_abandoned 0\nuploaded {9 + k}\n')
+            f.write(f'encryption {int(self.encrypted)}\n')
         if self.lost_phase:
             open(os.path.join(d, 'lost-phase.txt'), 'w').close()
         with open(os.path.join(d, 'info.tsv'), 'w') as f:
@@ -1755,6 +1762,136 @@ class TestAttempts(unittest.TestCase):
         attempt_dir(self.root, 12, 'ubuntu-26.04', 'off', rows=opened('1.010'))
         code, _, _ = attempts(self.root)
         self.assertEqual(code, 2)
+
+
+class TestEncrypted(unittest.TestCase):
+    """A run on an encrypted volume: node B's map line `segment_bytes stored`, the stored bytes judged against the
+    plaintext L, and the plaintext-based figure beside them (S14)."""
+
+    def fx(self):
+        fx = base()
+        fx.encrypted = True
+        return fx
+
+    def fails(self, fx, pin):
+        rows, _, code, _ = run_fx(fx)
+        self.assertEqual(rows[pin][1], 'FAIL', rows[pin])
+        self.assertEqual(code, 1)
+        return rows[pin][3]
+
+    def rig_error(self, fx, words):
+        d = fx.write(3)
+        try:
+            with self.assertRaisesRegex(eff_check.RigError, words):
+                eff_check.load(d)
+        finally:
+            shutil.rmtree(d)
+
+    @staticmethod
+    def map_text(data, segs, map_data=None, label=True):
+        return (f'extent\t0\t{data}\tdata\nparent\t{hx(2)}\n'
+                + ''.join(f'segment\tS003{i}\t{n}\n' for i, n in enumerate(segs))
+                + f'segments\t{len(segs)}\t{sum(segs)}\nmap_data_bytes\t{data if map_data is None else map_data}\n'
+                + ('segment_bytes\tstored\n' if label else ''))
+
+    def test_an_encrypted_run_passes_every_pin_and_catches_every_control(self):
+        rows, _, code, run = run_fx(self.fx())
+        for p in PINS:
+            self.assertEqual(rows[p][1], 'PASS', rows[p])
+        for c in CONTROLS:
+            self.assertEqual(rows[c][1], 'CAUGHT', rows[c])
+        self.assertTrue(run['encrypted'])
+        self.assertTrue(all(m['stored'] for m in run['maps'].values()))
+        self.assertEqual(code, 0)
+
+    def test_the_stored_bytes_are_judged_and_the_plaintext_figure_is_info_beside_them(self):
+        keep = eff_check.RATIO_LIMIT
+        rows, _, _, _ = run_fx(self.fx())
+        u, lv, crypto = (int(rows[n][2]) for n in ('u_total', 'l_total', 'u_crypto'))
+        # Three commits: two segments each with one tag, and a refs swap's 48 bytes; nothing for nodes and commits.
+        self.assertEqual(crypto, 3 * (2 * 16 + 48))
+        self.assertEqual(rows['ratio_window'][2], f'{u / lv:.3f}')
+        self.assertEqual(rows['ratio_window_plain'][1:3], ('INFO', f'{(u - crypto) / lv:.3f}'))
+        try:
+            # Between the two: the stored bytes are over it and the plaintext ones under it.
+            eff_check.RATIO_LIMIT = (u - crypto / 2) / lv
+            rows, _, code, _ = run_fx(self.fx())
+        finally:
+            eff_check.RATIO_LIMIT = keep
+        self.assertEqual((rows['ratio_window'][1], rows['ratio_window_plain'][1], code), ('FAIL', 'INFO', 1))
+
+    def test_a_plain_run_has_no_plaintext_figure(self):
+        rows, _, _, run = run_fx(base())
+        self.assertFalse(run['encrypted'])
+        self.assertNotIn('ratio_window_plain', rows)
+        self.assertNotIn('u_crypto', rows)
+
+    def test_segment_bytes_under_the_maps_data_fail(self):
+        fx = self.fx()
+        fx.map_override[hx(3)] = self.map_text(3 * SEG_LEN, [SEG_LEN, SEG_LEN])
+        self.assertIn('> segments', self.fails(fx, 'map_within_segments'))
+
+    def test_segment_bytes_under_map_data_bytes_alone_fail(self):
+        for make in (self.fx, base):
+            fx = make()
+            fx.map_override[hx(3)] = self.map_text(SEG_LEN, [SEG_LEN, SEG_LEN], map_data=2 * SEG_LEN + 1,
+                                                   label=fx.encrypted)
+            self.assertIn('> segments', self.fails(fx, 'map_within_segments'))
+
+    def test_map_data_bytes_that_is_not_the_sum_of_the_data_runs_fails(self):
+        for make in (self.fx, base):
+            for n in (SEG_LEN - 1, SEG_LEN + 1):
+                fx = make()
+                fx.map_override[hx(3)] = self.map_text(SEG_LEN, [SEG_LEN, SEG_LEN], map_data=n, label=fx.encrypted)
+                self.assertIn(f'map_data_bytes {n}, its data runs {SEG_LEN}', self.fails(fx, 'map_within_segments'))
+
+    def test_data_within_the_stored_bytes_and_past_their_plaintext_fails(self):
+        fx = self.fx()
+        fx.map_override[hx(3)] = self.map_text(2 * (SEG_LEN - 16) + 1, [SEG_LEN, SEG_LEN])
+        self.assertIn('the plaintext 131040', self.fails(fx, 'map_within_segments'))
+        # The same map of a plain volume holds: its segments' bytes are plaintext.
+        fx = base()
+        fx.map_override[hx(3)] = self.map_text(2 * (SEG_LEN - 16) + 1, [SEG_LEN, SEG_LEN], label=False)
+        self.assertEqual(run_fx(fx)[0]['map_within_segments'][1], 'PASS')
+
+    def test_a_stored_length_no_plaintext_gives_fails(self):
+        fx = self.fx()
+        fx.map_override[hx(3)] = self.map_text(4096, [SEG_LEN + 16 + 16, SEG_LEN])
+        self.assertIn('no sealed plaintext', self.fails(fx, 'map_within_segments'))
+
+    def test_the_line_beside_a_plain_status_is_the_rigs_error(self):
+        fx = base()
+        fx.labelled = True
+        self.rig_error(fx, 'says the volume is plain')
+
+    def test_an_encrypted_status_with_a_map_without_the_line_is_the_rigs_error(self):
+        fx = self.fx()
+        fx.labelled = False
+        self.rig_error(fx, 'lacks the line segment_bytes stored')
+
+    def test_the_line_is_read_once_and_in_that_word_alone(self):
+        text = self.map_text(4096, [SEG_LEN])
+        self.assertTrue(eff_check.parse_map(text)['stored'])
+        self.assertFalse(eff_check.parse_map(self.map_text(4096, [SEG_LEN], label=False))['stored'])
+        for bad in (text + 'segment_bytes\tstored\n', text.replace('\tstored', '\tplain'),
+                    text.replace('\tstored', ''), text.replace('\tstored', '\tstored\t1')):
+            with self.assertRaises(eff_check.RigError):
+                eff_check.parse_map(bad)
+
+    def test_plain_len_is_the_formats(self):
+        # frames.rs: n + 16 x ceil(n / 64 KiB) stored.
+        for n in (0, 1, 4096, SEG_LEN - 1, SEG_LEN, SEG_LEN + 1, 8 << 20, (8 << 20) + 4096):
+            stored = n + 16 * -(-n // SEG_LEN)
+            self.assertEqual(eff_check.plain_len(stored), n)
+        for stored in (-1, 1, 16, SEG_LEN + 16 + 1, SEG_LEN + 16 + 16):
+            self.assertIsNone(eff_check.plain_len(stored), stored)
+
+    def test_crypto_bytes_by_kind(self):
+        for key, stored, want in (('seg/S', 2 * (SEG_LEN + 16), 32), ('seg/S', 16, 16), ('refs', 300, 48),
+                                  ('snap/S', 200, 48), ('skyzfs/manifest/S', 900, 56), ('node/n', 4096, 0),
+                                  ('commit/c', 500, 0), ('sb/0', 4096, 0)):
+            self.assertEqual(eff_check.crypto_bytes(P + key, P, stored), want, key)
+        self.assertEqual(eff_check.crypto_bytes('other/seg/S', P, 100), 0)
 
 
 if __name__ == '__main__':

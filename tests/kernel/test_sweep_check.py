@@ -1306,6 +1306,377 @@ class TheSkillputRules(unittest.TestCase):
         self.assertIsNone(sc.hook_key('skyzfsd: serving device 0 (added)\n'))
 
 
+# ------------------------------------------------------------------ senc
+# A right senc run: splain's on an encrypted volume. Each of its four
+# commits introduced one segment of two frames, 128 KiB of plaintext, all
+# but 4 KiB of it reached; its stored length has two tags more.
+SEG_PLAIN = 128 << 10
+SEG_STORED = SEG_PLAIN + 32
+SEG_LIVE = SEG_PLAIN - 4096
+WORDS = 'nodeb: sb/0: the volume is encrypted: --plain does not read it; give --passphrase-file'
+
+
+def sized(lines):
+    """E1's lines with each segment PUT offered at its stored length."""
+    out = []
+    for ln in lines:
+        f = ln.split('\t')
+        if f[3] == 'PUT' and '/seg/' in f[4]:
+            f[5] = str(SEG_STORED)
+        out.append('\t'.join(f))
+    return out
+
+
+def senc_listing(keys, sizes=None, ref_ms=REF_MS, age_ms=600_000):
+    sizes = sizes or {}
+    return ''.join(f"obj\t{k}\t{sizes.get(k, SEG_STORED if '/seg/' in k else 10)}\t{ref_ms - age_ms}\n" for k in keys)
+
+
+def senc_map(c, stored=SEG_STORED, data=SEG_LIVE, label=True):
+    return (f'extent\t{c << 20}\t{data}\tdata\nparent\t{C[c - 1] if c > 1 else "none"}\nsegment\tseg{c}\t{stored}\n'
+            f'segments\t1\t{stored}\nmap_data_bytes\t{data}\n' + ('segment_bytes\tstored\n' if label else ''))
+
+
+def senc_status(before=False, **kw):
+    kw = {'encryption': '1', 'key_id': '1', 'put_bytes_crypto': '900', 'refs_seq_high': '20' if before else '22',
+          'refs_seq_mark': '12' if before else '21', **{k: '0' for k in sc.SENC_ZERO}, **kw}
+    if before:
+        return status(sweeps='0', sweeps_done='0', sweep_last_why='none', sweep_last_ended='none', **kw)
+    return splain_status(**{'sweep_last_unsized_segments': '0', 'sweep_last_segment_bytes': str(4 * SEG_STORED),
+                            'sweep_last_live_slice_bytes': str(4 * SEG_LIVE),
+                            'sweep_last_dead_slice_bytes': str(4 * 4096), **kw})
+
+
+def right_senc(d):
+    right_splain(d)
+    files = {
+        'proxy/put-log.tsv': '\n'.join(sized(splain_e1())) + '\n',
+        'sweep-1-before.txt': senc_status(before=True), 'sweep-1-status.txt': senc_status(),
+        'sweep-1-objects-before.tsv': senc_listing(SPLAIN_BEFORE),
+        'sweep-1-objects.tsv': senc_listing(SPLAIN_AFTER), 'objects-rest.tsv': senc_listing(SPLAIN_AFTER),
+        'maps-log.tsv': ''.join(f"commit\t{C[c]}\t{C[c - 1] if c > 1 else 'none'}\t{10 * c}\t1\n"
+                                for c in (4, 3, 2, 1)),
+        'maps-log.rc': '0\n', 'maps-log.err': '', 'refs-maps.txt': f'head\t{C[4]}\t9\n',
+        'plain-read.txt': WORDS + '\n', 'plain-read.rc': '2\n',
+    }
+    for c in range(1, 5):
+        files[f'maps/{C[c]}.tsv'] = senc_map(c)
+        files[f'maps/{C[c]}.rc'], files[f'maps/{C[c]}.err'] = '0\n', ''
+    for fn, text in files.items():
+        p = os.path.join(d, fn)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'w') as f:
+            f.write(text)
+
+
+SENC_PINS = ('pin_encrypted', 'pin_auth', 'pin_mark', 'pin_maps', 'pin_stored_lengths', 'pin_slices', 'pin_uploaded')
+
+
+class Senc(Splain):
+    def setUp(self):
+        super().setUp()
+        right_senc(self.d)
+
+    def judge(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            lines, rc = sc.judge('senc', self.d)
+        return {ln.split('\t')[0]: ln.split('\t', 2)[1:] for ln in lines}, rc
+
+    def assert_failed(self, pin, *others):
+        """PIN failed, and of senc's own pins no other but OTHERS; every control still caught. With pin_maps failed there
+        are no live bytes: pin_uploaded and its control are not judged."""
+        got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        off = ('pin_uploaded', 'ctl_uploaded') if pin == 'pin_maps' else ()
+        for p in SENC_PINS + (pin,):
+            self.assertEqual(got[p][0], 'NOT JUDGED' if p in off else 'FAILED' if p == pin or p in others else 'ok',
+                             (p, got[p]))
+        for c in sc.SENC_CONTROLS:
+            self.assertEqual(got[c][0], 'NOT JUDGED' if c in off else 'ok', (c, got[c]))
+        return got[pin][1]
+
+
+class TheRightSenc(Senc):
+    def test_a_right_run_ends_0_every_line_holding(self):
+        got, rc = self.judge()
+        self.assertEqual(rc, 0, got)
+        for k, (v, _) in got.items():
+            self.assertIn(v, ('ok', 'INFO'), (k, v))
+        for k in SENC_PINS + ('pin_t1_collected', 'pin_t2_kept', 'pin_counts', 'pin_closure', 'pin_not_put_again',
+                              'pin_fsck', 'pin_nodeb_snap_t2', 'pin_nodeb_head', 'premise_chain', 'premise_carried',
+                              'premise_segments_old'):
+            self.assertEqual(got[k][0], 'ok', k)
+        self.assertEqual({c for c in got if c.startswith('ctl_')}, set(sc.SENC_CONTROLS))
+        for c in sc.SENC_CONTROLS:
+            self.assertIn('caught; EXPECTED caught', got[c][1])
+        self.assertEqual([c[0] for c in FakeNodeB.calls], ['cut-senc', 'cut-senc'])
+
+    def test_the_stored_figure_is_judged_and_the_plaintext_one_is_info(self):
+        got, _ = self.judge()
+        lines = [ln.split('\t') for ln in sized(splain_e1())]
+        u = sum(int(f[5]) for f in lines if f[3] == 'PUT' and int(f[1]) < ASK)
+        self.assertIn(f'{u} stored bytes uploaded', got['pin_uploaded'][1])
+        self.assertIn(f'{u / (4 * SEG_LIVE):.3f} times the {4 * SEG_LIVE} bytes of plaintext data the commits carry',
+                      got['pin_uploaded'][1])
+        self.assertIn('not criterion 1', got['pin_uploaded'][1])
+        self.assertEqual(got['senc_uploaded_plain'][0], 'INFO')
+        # The fixture's other objects are of 10 bytes, all taken as envelope where one is sealed: the refs, t1's and
+        # t2's two keys each.
+        refs = sum(1 for f in lines if f[3] == 'PUT' and f[4] == REFS and int(f[1]) < ASK)
+        crypto = 4 * 32 + 10 * (refs + 4)
+        self.assertIn(f"{u - crypto} bytes less the encryption's {crypto},", got['senc_uploaded_plain'][1])
+
+    def test_main_judges_senc(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sc.main(['senc', self.d, '-', '-', '1024']), 0)
+
+    def test_splain_reads_none_of_sencs_files_and_judges_none_of_its_lines(self):
+        shutil.rmtree(os.path.join(self.d, 'maps'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            lines, rc = sc.judge('splain', self.d)
+        self.assertEqual(rc, 0, lines)
+        self.assertFalse([ln for ln in lines if ln.split('\t')[0] in SENC_PINS])
+
+
+class TheSencPins(Senc):
+    def test_a_status_that_says_plain(self):
+        self.write('sweep-1-status.txt', senc_status(encryption='0', key_id='0'))
+        self.assertIn('encryption 0', self.assert_failed('pin_encrypted'))
+
+    def test_node_bs_plain_read_ended_otherwise_than_2_with_the_words(self):
+        for rc in ('0', '1', '4'):
+            self.write('plain-read.rc', rc + '\n')
+            self.assertIn(f'clone-of --plain ended {rc}', self.assert_failed('pin_encrypted'))
+
+    def test_a_status_that_says_plain_before_the_sweep_alone(self):
+        self.write('sweep-1-before.txt', senc_status(before=True, encryption='0'))
+        self.assert_failed('pin_encrypted')
+
+    def test_node_b_reads_the_volume_as_plain(self):
+        self.write('plain-read.rc', '0\n')
+        self.write('plain-read.txt', f'head\t{C[4]}\t9\n')
+        self.assertIn('clone-of --plain ended 0', self.assert_failed('pin_encrypted'))
+
+    def test_node_b_refused_the_plain_read_for_another_reason(self):
+        self.write('plain-read.txt', 'nodeb: connection refused\n')
+        self.assert_failed('pin_encrypted')
+
+    def test_each_failed_authentication_and_refused_version(self):
+        for k in sc.SENC_ZERO:
+            with self.subTest(k):
+                self.write('sweep-1-status.txt', senc_status(**{k: '1'}))
+                self.assertIn(f'{k} 1', self.assert_failed('pin_auth'))
+
+    def test_the_counters_not_in_the_status(self):
+        self.write('sweep-1-status.txt', ''.join(ln + '\n' for ln in senc_status().splitlines()
+                                                 if not ln.startswith('auth_failures_object ')))
+        self.assertIn('auth_failures_object absent', self.assert_failed('pin_auth'))
+
+    def test_no_mark_on_disk_after_the_sweep(self):
+        self.write('sweep-1-status.txt', senc_status(refs_seq_mark='0'))
+        self.assert_failed('pin_mark')
+
+    def test_a_mark_under_the_version_accepted_before_the_sweep(self):
+        self.write('sweep-1-status.txt', senc_status(refs_seq_mark='19'))
+        self.assertIn('refs_seq_mark 19', self.assert_failed('pin_mark'))
+
+    def test_a_commit_node_b_cannot_map(self):
+        for rc in ('3', '4'):
+            self.write(f'maps/{C[2]}.rc', rc + '\n')
+            self.assertIn(f'ended {rc}', self.assert_failed('pin_maps'))
+
+    def test_no_commit_node_b_can_map(self):
+        for c in range(1, 5):
+            self.write(f'maps/{C[c]}.rc', '4\n')
+        got, rc = self.judge()
+        self.assertEqual((rc, got['pin_maps'][0]), (1, 'FAILED'), got)
+        self.assertNotIn('rig_error', got)
+        for k in ('pin_stored_lengths', 'pin_uploaded', 'ctl_map_short', 'ctl_stored_length', 'ctl_uploaded'):
+            self.assertEqual(got[k][0], 'NOT JUDGED', (k, got[k]))
+        for k in ('pin_encrypted', 'pin_auth', 'pin_mark', 'pin_slices', 'pin_t1_collected', 'ctl_plain', 'ctl_auth',
+                  'ctl_mark', 'ctl_stored_sizes'):
+            self.assertEqual(got[k][0], 'ok', (k, got[k]))
+
+    def test_a_chain_node_b_cannot_read_to_its_end(self):
+        # C2 is not there: the log stops at C3 and ends 4.
+        self.write('maps-log.tsv', f'commit\t{C[4]}\t{C[3]}\t40\t1\ncommit\t{C[3]}\t{C[2]}\t30\t1\n')
+        self.write('maps-log.rc', '4\n')
+        self.write('maps-log.err', 'the commit is not there\n')
+        self.assertIn('log ended 4: the commit is not there', self.assert_failed('pin_maps'))
+
+    def test_heads_commit_not_there(self):
+        self.write('maps-log.tsv', '')
+        self.write('maps-log.rc', '4\n')
+        got, rc = self.judge()
+        self.assertEqual((rc, got['pin_maps'][0], got['pin_uploaded'][0]), (1, 'FAILED', 'NOT JUDGED'), got)
+
+    def test_a_count_of_data_its_runs_do_not_bear_out(self):
+        # A byte over 1.5 times the data carried, and a count of one commit's data that would take it under.
+        lines = sized(splain_e1())
+        u = sum(int(f[5]) for f in (ln.split('\t') for ln in lines) if f[3] == 'PUT' and int(f[1]) < ASK)
+        lines.append(req(950, 100 * S, 100 * S + 1, 'PUT', f'{P}seg/lost', outcome='refused', status='503').replace(
+            '\t10\t10\t10\t', f'\t{4 * SEG_LIVE * 3 // 2 - u + 1}\t0\t0\t'))
+        self.e1(lines)
+        self.assert_failed('pin_uploaded')
+        self.write(f'maps/{C[2]}.tsv', senc_map(2).replace(f'map_data_bytes\t{SEG_LIVE}', f'map_data_bytes\t{SEG_PLAIN}'))
+        self.assertIn(f'map_data_bytes {SEG_PLAIN}, its data runs {SEG_LIVE}', self.assert_failed('pin_maps'))
+
+    def test_a_map_whose_segments_hold_less_than_its_data(self):
+        self.write(f'maps/{C[2]}.tsv', senc_map(2, stored=SEG_LIVE - 1))
+        self.assertIn('> segments', self.assert_failed('pin_maps', 'pin_stored_lengths'))
+
+    def test_a_map_whose_data_is_past_its_segments_plaintext(self):
+        self.write(f'maps/{C[2]}.tsv', senc_map(2, data=SEG_PLAIN + 1))
+        self.assertIn('the plaintext', self.assert_failed('pin_maps'))
+
+    def test_a_segment_put_without_its_tags(self):
+        lines = sized(splain_e1())
+        i = next(i for i, ln in enumerate(lines) if '/seg/seg3\t' in ln)
+        lines[i] = lines[i].replace(f'\t{SEG_STORED}\t', f'\t{SEG_PLAIN}\t')
+        self.e1(lines)
+        self.assertIn('seg/seg3', self.assert_failed('pin_stored_lengths'))
+
+    def test_a_segment_listed_before_the_sweep_in_another_size(self):
+        self.write('sweep-1-objects-before.tsv', senc_listing(SPLAIN_BEFORE, {f'{P}seg/seg1': SEG_PLAIN}))
+        self.assertIn('E2', self.assert_failed('pin_stored_lengths'))
+
+    def test_the_dead_slices_taken_from_the_stored_sizes(self):
+        self.write('sweep-1-status.txt', senc_status(sweep_last_dead_slice_bytes=str(4 * (4096 + 32))))
+        self.assertIn('live', self.assert_failed('pin_slices'))
+
+    def test_the_segment_bytes_not_the_stored_ones(self):
+        self.write('sweep-1-status.txt', senc_status(sweep_last_segment_bytes=str(4 * SEG_PLAIN)))
+        self.assertIn('sweep_last_segment_bytes', self.assert_failed('pin_slices'))
+
+    def test_an_unsized_segment(self):
+        self.write('sweep-1-status.txt', senc_status(sweep_last_unsized_segments='1'))
+        self.assertIn('unsized', self.assert_failed('pin_slices'))
+
+    def test_a_segment_left_in_a_length_no_seal_gives(self):
+        # One frame and 16 bytes of the next.
+        self.write('sweep-1-objects.tsv', senc_listing(SPLAIN_AFTER, {f'{P}seg/seg1': (64 << 10) + 32}))
+        self.assertIn("no sealed segment's length", self.assert_failed('pin_slices'))
+
+    def test_the_uploaded_bytes_over_1_5_times_the_data_carried(self):
+        lines = sized(splain_e1())
+        # A segment no commit names, of the bytes that take U over: its PUT refused counts as well.
+        lines.append(req(950, 100 * S, 100 * S + 1, 'PUT', f'{P}seg/lost', outcome='refused', status='503').replace(
+            '\t10\t10\t10\t', f'\t{2 * SEG_STORED}\t0\t0\t'))
+        self.e1(lines)
+        self.assertRegex(self.assert_failed('pin_uploaded'), 'over 1.5; not criterion 1')
+
+    def test_the_encryptions_overhead_counts_against_the_1_5(self):
+        live = 4 * SEG_LIVE
+        self.assertEqual(sc.uploaded_over(live * 3 // 2, live), [])
+        self.assertTrue(sc.uploaded_over(live * 3 // 2 + 1, live))
+        # What the course offers at 1.5 times by its plaintext is over it by its stored bytes.
+        lines = sized(splain_e1())
+        u = sum(int(f[5]) for f in (ln.split('\t') for ln in lines) if f[3] == 'PUT' and int(f[1]) < ASK)
+        lines.append(req(950, 100 * S, 100 * S + 1, 'PUT', f'{P}node/more').replace(
+            '\t10\t10\t10\t', f'\t{live * 3 // 2 - u + 1}\t0\t0\t'))
+        self.e1(lines)
+        self.assert_failed('pin_uploaded')
+        got, _ = self.judge()
+        self.assertIn('1.498 times', got['senc_uploaded_plain'][1])
+
+    def test_a_put_after_the_ask_is_not_counted(self):
+        self.e1(sized(splain_e1()) + [req(950, ASK + S, ASK + S + 1, 'PUT', f'{P}node/more').replace(
+            '\t10\t10\t10\t', f'\t{100 * SEG_STORED}\t0\t0\t')])
+        self.assertEqual(self.judge()[1], 0)
+
+    def test_splains_pins_are_sencs_too(self):
+        self.write('sweep-1-objects.tsv', senc_listing(SPLAIN_AFTER + [T1_KEYS[1]]))
+        self.assert_failed('pin_t1_collected')
+
+    def test_node_b_cannot_read_head(self):
+        FakeNodeB.FAIL = {'head': 'files'}
+        self.assert_failed('pin_nodeb_head')
+
+
+class TheSencPremises(Senc):
+    def rows(self, *cs):
+        return ''.join(f"commit\t{C[c]}\t{C[c - 1] if c > 1 else 'none'}\t{10 * c}\t1\n" for c in cs)
+
+    def test_a_log_that_is_not_the_whole_chain(self):
+        for rows, words in ((self.rows(4, 2, 1), 'the next row'), (self.rows(3, 2, 1), 'the log begins at'),
+                            (self.rows(4, 3, 2), 'the next row none'), ('commit\tnone\n', 'no row'),
+                            (self.rows(4, 3, 3, 2, 1), 'twice')):
+            with self.subTest(words):
+                self.write('maps-log.tsv', rows)
+                self.assertIn(words, self.assert_premise('premise_chain')['premise_chain'][1])
+
+    def test_a_log_that_stopped_early_still_begins_at_head_without_a_gap(self):
+        self.write('maps-log.rc', '4\n')
+        self.write('maps-log.tsv', self.rows(3))
+        self.assertIn('begins at', self.assert_premise('premise_chain')['premise_chain'][1])
+
+    def test_a_map_of_another_parent_than_the_logs(self):
+        self.write(f'maps/{C[3]}.tsv', senc_map(3).replace(C[2], C[1]))
+        self.assertIn('the map of', self.assert_premise('premise_chain')['premise_chain'][1])
+
+    def test_no_data_carried(self):
+        for c in range(1, 5):
+            self.write(f'maps/{C[c]}.tsv', senc_map(c, data=0))
+        got, rc = self.judge()
+        self.assertEqual((rc, got['premise_carried'][0]), (2, 'ERROR'), got)
+
+    def test_a_segment_kept_for_its_age(self):
+        text = senc_listing([k for k in SPLAIN_AFTER if k != f'{P}seg/seg4']) \
+            + senc_listing([f'{P}seg/seg4'], age_ms=16_000)
+        self.write('sweep-1-objects.tsv', text)
+        self.assertIn('seg4', self.assert_premise('premise_segments_old')['premise_segments_old'][1])
+
+    def test_a_map_without_the_stored_line_is_the_rigs_error(self):
+        self.write(f'maps/{C[2]}.tsv', senc_map(2, label=False))
+        got, rc = self.judge()
+        self.assertEqual(rc, 2)
+        self.assertIn('lacks the line segment_bytes stored', got['rig_error'][1])
+
+    def test_a_file_missing_is_the_rigs_error(self):
+        for fn in ('maps-log.tsv', 'maps-log.rc', 'refs-maps.txt', f'maps/{C[3]}.rc', 'plain-read.txt'):
+            right_senc(self.d)
+            os.unlink(os.path.join(self.d, fn))
+            got, rc = self.judge()
+            self.assertEqual(rc, 2)
+            self.assertIn(f'no {fn}', got['rig_error'][1])
+
+
+class TheSencControls(Senc):
+    """Each control catches a judge whose rule is broken."""
+
+    def assert_missed(self, control, rule, broken):
+        with mock.patch.object(sc, rule, broken):
+            got, rc = self.judge()
+        self.assertEqual(rc, 1, got)
+        self.assertEqual(got[control][0], 'FAILED', got[control])
+        self.assertIn('same', got[control][1])
+
+    def test_a_rule_that_finds_nothing_misses_its_control(self):
+        for control, rule in (('ctl_plain', 'not_encrypted'), ('ctl_auth', 'auth_failed'),
+                              ('ctl_mark', 'mark_behind'), ('ctl_map_short', 'maps_wrong'),
+                              ('ctl_stored_length', 'lengths_differ'), ('ctl_stored_sizes', 'slices_differ'),
+                              ('ctl_uploaded', 'uploaded_over')):
+            with self.subTest(control):
+                self.assert_missed(control, rule, lambda *a: [])
+
+    def test_an_auth_rule_that_reads_the_frames_alone(self):
+        self.assert_missed('ctl_auth', 'auth_failed',
+                           lambda st: [] if st.get('auth_failures_frame') == '0' else ['frame'])
+
+    def test_a_length_rule_that_reads_the_listing_alone(self):
+        real = sc.lengths_differ
+        self.assert_missed('ctl_stored_length', 'lengths_differ', lambda maps, p, e1, listed: real(
+            maps, p, [{'method': 'PUT', 'outcome': 'ok', 'key': k, 'offered': v[0]} for k, v in listed.items()],
+            listed))
+
+    def test_a_slices_rule_that_sums_the_stored_sizes(self):
+        with mock.patch.object(sc.eff_check, 'plain_len', lambda n: n):
+            got, rc = self.judge()
+        self.assertEqual(rc, 1)
+        self.assertEqual(got['ctl_stored_sizes'][0], 'FAILED')
+        self.assertEqual(got['pin_slices'][0], 'FAILED')
+
+
 class TheCourseCommands(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
