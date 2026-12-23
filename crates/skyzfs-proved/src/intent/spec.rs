@@ -345,6 +345,9 @@ impl State {
 
 // The disk.
 
+/// For each bit page, how many of its writes.
+pub type Counts = spec_fn(int) -> int;
+
 /// The file of a map as the disk has it: the writes of its bit pages, and
 /// what the syncs of it cover. What the map believes of them has no part
 /// in it.
@@ -362,12 +365,12 @@ pub ghost struct Disk {
     pub log: spec_fn(int) -> Seq<ISet<int>>,
     /// For each bit page, how many of its writes a power cut can no longer
     /// take back: the last of them, or a later write, is there.
-    pub sure: spec_fn(int) -> int,
+    pub sure: Counts,
     /// Whether each bit page was written since the last sync began.
     pub fresh: spec_fn(int) -> bool,
     /// For each sync of the file that has begun, by the two parts of its
     /// token: what `sure` is at least, once that sync has ended well.
-    pub syncs: spec_fn(Seq<u8>, int) -> Option<spec_fn(int) -> int>,
+    pub syncs: spec_fn(Seq<u8>, int) -> Option<Counts>,
 }
 
 impl Disk {
