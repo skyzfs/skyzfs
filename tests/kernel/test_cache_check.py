@@ -395,6 +395,8 @@ class FindingsOf211(unittest.TestCase):
                          {k: 'ERROR' if k == 'head_at_kill' else 'INFO' for k in cc.RESTS_ON_HANDOVER})
         # A log with no cut of serve 1's cannot show it: the rig's too.
         self.assertEqual(cc.judge_handover(PRE, None)[1], 'ERROR')
+        # Nor can one whose last cut is older than the one the status counts.
+        self.assertEqual(cc.judge_handover(PRE, 31)[1], 'ERROR')
 
     def test_lines_that_rest_on_a_failed_handover_are_info(self):
         bad = cc.judge_handover(dict(PRE, cuts_held='1'), 33)
@@ -654,6 +656,20 @@ class Main(unittest.TestCase):
             fh.write('42\t9\tcut\t10\tflush\trewind\t4\t36\n')
         rc, v = self.run_main()
         self.assertEqual((rc, v['handover'], v['killed_at_point']), (2, 'ERROR', 'INFO'))
+
+    def test_a_log_that_ends_before_the_cut_the_status_counts_is_the_rigs(self):
+        # The daemon ends a handle's record at a write error (record.rs,
+        # Lines::line) and serves on: a cut after that is in no line.
+        p = os.path.join(self.rdir, 'requests.tsv')
+        with open(p) as fh:
+            log = fh.read()
+        short = log.replace('\trewind\t3\t33\n', '\trewind\t2\t31\n')
+        self.assertNotEqual(short, log)
+        with open(p, 'w') as fh:
+            fh.write(short)
+        rc, v = self.run_main()
+        self.assertEqual((rc, v['handover']), (2, 'ERROR'))
+        self.assertEqual({k: v[k] for k in cc.RESTS_ON_HANDOVER}, {k: 'INFO' for k in cc.RESTS_ON_HANDOVER})
 
     def test_a_torn_request_log_is_the_rigs(self):
         torn = '553839323300\t15645\tcommit\t7\twrite\t0\t553861056026\t15894\tstart\t0\n'

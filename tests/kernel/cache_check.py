@@ -80,7 +80,9 @@ The lines, each `KEY VERDICT DETAIL` in DIR/results.tsv:
   more likely the daemon than the rig (the review of #211, N1). ERROR
   where the request log has a cut of serve 1's of a later group: the
   status was from before it, so serve 2 may have found it held, and
-  its hook fires on it as serve 2 starts (run 51317144922). The
+  its hook fires on it as serve 2 starts (run 51317144922). ERROR too
+  where the log's last cut of serve 1's is older than cut_group, or
+  there is none: such a log cannot rule out a later one. The
   lines that rest on it (RESTS_ON_HANDOVER) then read INFO, so that no
   verdict rests on a kill that may not have landed where the course
   believes.
@@ -644,6 +646,9 @@ def judge_handover(pre, last_cut):
     if last_cut > cut:
         return 'handover', 'ERROR', (f'{seen}: the request log has a cut of serve 1\'s of group {last_cut} after that, '
                                      f'which serve 2 may have found held{rests}')
+    if last_cut < cut:
+        return 'handover', 'ERROR', (f'{seen}: the request log\'s last cut of serve 1\'s is of group {last_cut}, so it '
+                                     f'stops too early to show whether a later one was held{rests}')
     return 'handover', 'ok', seen
 
 
