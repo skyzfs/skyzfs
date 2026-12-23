@@ -332,9 +332,11 @@ class Tree(unittest.TestCase):
                     sites += 1
                     with self.subTest(f=f, at=text[:m.start()].count('\n') + 1):
                         self.assertNotEqual(found(f, planted), [])
-        # 27 creates, 7 node B runs and 6 agent runs (M4.5f10-rigs): a
-        # site lost or added is a change to this count, made on purpose.
-        self.assertEqual(sites, 40)
+        # 27 creates, 7 node B runs and 6 agent runs (M4.5f10-rigs), and
+        # senc's read of its encrypted volume with --plain, which must be
+        # refused (S14): a site lost or added is a change to this count,
+        # made on purpose.
+        self.assertEqual(sites, 41)
 
 
 if __name__ == '__main__':

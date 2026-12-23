@@ -6,7 +6,9 @@ Usage: nodeb_check.py NAME DIR LOG BASE DEV_BYTES [LOG_DEVICE_IMAGE]
 Called by tests/kernel/cut-record.sh as its CUT_CHECK, after each
 recording. Environment: SKZ_NODEB (the skyzfs-nodeb binary),
 SKZ_S3_ENDPOINT and SKZ_S3_BUCKET (an object store and a bucket of this
-run's own), AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+run's own), AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, and, for an
+encrypted volume, SKZ_NODEB_PASSPHRASE_FILE, the passphrase file node B
+reads it with (unset: node B is given --plain).
 
 The snapshot t is one the recording took (snaps.tsv): the middle of
 those whose session has a cut before their group and one at or after
@@ -307,8 +309,11 @@ class NodeB:
                 raise RigError(f'copying the log device failed: {out.strip()}')
 
     def tool_run(self, args, timeout=600):
-        rc, out, _ = run([self.tool] + args[:1] + ['--plain', '--endpoint', self.endpoint, '--bucket', self.bucket]
-                         + args[1:], timeout)
+        argv = [self.tool] + args[:1] + ['--plain', '--endpoint', self.endpoint, '--bucket', self.bucket] + args[1:]
+        passphrase = os.environ.get('SKZ_NODEB_PASSPHRASE_FILE', '')
+        if passphrase:
+            argv[2:3] = ['--passphrase-file', passphrase]
+        rc, out, _ = run(argv, timeout)
         if rc in replay_check.RIG_RC:
             raise RigError(f'skyzfs-nodeb {args[0]}: {replay_check.stage(args[0], rc)}')
         return rc, out
