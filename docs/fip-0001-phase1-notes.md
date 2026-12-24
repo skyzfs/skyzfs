@@ -77,3 +77,6 @@ sandbox can continue from it.
   the benchmark's files unchanged): after/before 0.992, 0.992, 1.006, 0.998,
   1.000. Over all ten the median is 0.999 and the median difference of the
   "before" rows 1.8%, within 3%.
+- 2026-12-24: the owner approved two defaults. The lead assembles the gate
+  table and proposes the upkeep change. A test stands in for the proof only
+  for a listed defect outside the theorems, as §4.6 says.
