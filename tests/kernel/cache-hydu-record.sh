@@ -74,8 +74,10 @@ hu_import() {
             got=$(lim 60 sha256sum 2>/dev/null < "$alt$MNT/$name") || got=unreadable
             printf '%s\t%s\t%s\n' "$name" "$want" "${got%% *}" >> "$CDIR/$u-digests.tsv"
         done < "$CDIR/${u%-*}-nudges.tsv"
-        lim 120 zpool export "$POOL" > "$CDIR/$u-import-export.out" 2>&1 \
-            || rig_error "exporting node B's pool ($u) failed: $(tail -n 2 "$CDIR/$u-import-export.out")"
+        # Refused as busy, tried again and what held the pool recorded
+        # (export-busy.tsv), as every other export: run 51808650175 had
+        # one such refusal, right after the nudges were read back.
+        export_retry "$CDIR/$u-import-export.out" "exporting node B's pool ($u)"
     fi
     losetup -d "$loop" || rig_error "letting go of the loop device of node B's image ($u) failed"
 }

@@ -6,7 +6,8 @@
 # imported read-only and removed, its read's status kept), the nudge (its
 # file's digest kept), the read-only import (each nudge so far read back,
 # a refused import kept for the check, one that hangs the course's verdict
-# and the rig's error), and the round's (the walk to promoted in serve 1,
+# and the rig's error, an export refused as busy tried again by
+# cut-record.sh's export_retry), and the round's (the walk to promoted in serve 1,
 # its reads, the upload in that serve, the restart, the second upload).
 # No kernel, no daemon.
 # Run: bash tests/kernel/test_cache_hydu_record.sh
@@ -80,6 +81,10 @@ is "... each file's digest kept in the round's nudges.tsv" \
     "nudge-ext4-u-u1 nudge-ext4-u-u2  u1 u2"
 is "... the bytes left behind removed" "$([ -e "$T/work/chydu-nudge" ] && echo kept || echo removed)" removed
 
+# The export's retry is cut-record.sh's own, its waits too. BUSY is how
+# many exports are refused as busy, NOT_BUSY what one says that fails
+# otherwise.
+retryfn=$(sed -n '/^EXPORT_WAITS=/p; /^export_retry() {$/,/^}$/p' "$HERE/cut-record.sh")
 import_with() { # rc of the import, then names of nudge files to leave out
     local irc=$1
     shift
@@ -89,10 +94,20 @@ import_with() { # rc of the import, then names of nudge files to leave out
     printf one > "$T/work/chydu-alt/m/nudge-ext4-u-u1"
     printf owt > "$T/work/chydu-alt/m/nudge-ext4-u-u2"
     for n in "$@"; do rm -f "$T/work/chydu-alt/m/$n"; done
-    ( src; RDIR=$T/r; CDIR=$T/r/h; MNT=/m; POOL=p
+    ( exec 2> "$T/import.err"; src; RDIR=$T/r; CDIR=$T/r/h; MNT=/m; POOL=p
       c() { echo "$*" >> "$T/r/calls"; }
       losetup() { c "losetup $*"; [ "$1" = -d ] || echo /dev/loop9; }
-      zpool() { c "zpool $*"; [ "$1" = export ] && return 0; echo "said $1"; return "$irc"; }
+      eval "$retryfn"
+      # export_retry runs zpool through env, which cannot run a function.
+      lim() { shift; [ "$1 $2" != "env LC_ALL=C" ] || shift 2; "$@"; }
+      sleep() { c "sleep $1"; }
+      export_held() { c "held $1 $2"; }
+      zpool() {
+          c "zpool $*"
+          if [ "$1" != export ]; then echo "said $1"; return "$irc"; fi
+          [ -z "${NOT_BUSY:-}" ] || { echo "$NOT_BUSY" >&2; return 1; }
+          [ "$(grep -c '^zpool export' "$T/r/calls")" -gt "${BUSY:-0}" ] || { echo "cannot export 'p': pool is busy" >&2; return 1; }
+      }
       wrong() { c "verdict $1: $2"; }
       ON_DAEMON_WRONG=wrong
       hu_import ext4-u-u1 /img )
@@ -109,6 +124,19 @@ is "... a file that cannot be read: unreadable" \
 is "an import refused: its status and words kept for the check, nothing read, the loop device let go" \
     "$(import_with 1)$(cat "$T/r/h/ext4-u-u1-import.rc") $(cat "$T/r/h/ext4-u-u1-import.out") $(wc -c < "$T/r/h/ext4-u-u1-digests.tsv")" \
     "losetup -r --find --show /img|zpool import -d /dev/loop9 -o readonly=on -o cachefile=none -f -R $T/work/chydu-alt p|losetup -d /dev/loop9|1 said import 0"
+rm -f "$T/rig-error.txt"
+# Run 51808650175: the export right after the nudges were read back was
+# refused as busy, once, and ended the course.
+is "an export refused as busy: what held the pool recorded, tried again, then the loop device let go" \
+    "$(BUSY=2 import_with 0 | cut -d '|' -f 3-)$(cat "$T/rig-error.txt" 2>/dev/null)" \
+    "zpool export p|held 1 1|sleep 1|zpool export p|held 2 2|sleep 2|zpool export p|losetup -d /dev/loop9|"
+is "... busy at every try: the rig's error, the last refusal recorded too, zpool's words kept" \
+    "$(BUSY=9 import_with 0 | tr '|' '\n' | grep -E '^(held|losetup -d)' | tr '\n' '|')$(cat "$T/rig-error.txt")|$(cat "$T/r/h/ext4-u-u1-import-export.out")" \
+    "held 1 1|held 2 2|held 3 4|held 4 8|held 5 -|rig_error: exporting node B's pool (ext4-u-u1) failed (status 1, still busy after 5 refusals)|cannot export 'p': pool is busy"
+rm -f "$T/rig-error.txt"
+is "... another failure: the rig's error at once" \
+    "$(NOT_BUSY="cannot export 'p': I/O error" import_with 0 | cut -d '|' -f 3-)$(cat "$T/rig-error.txt")" \
+    "zpool export p|rig_error: exporting node B's pool (ext4-u-u1) failed (status 1)"
 rm -f "$T/rig-error.txt"
 is "an import that hangs: the course's verdict u1_import, then the rig's error" \
     "$(import_with 124 | cut -d '|' -f 3)|$(cat "$T/rig-error.txt")" \

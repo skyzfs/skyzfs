@@ -437,8 +437,14 @@ session_begin() { SESSION=$((SESSION + 1)); mark "session-$SESSION-begin"; }
 # RDIR/export-busy.tsv.
 EXPORT_WAITS="1 2 4 8"
 export_pool() {
-    local w rc err=$RDIR/export.err n=0
     session_end
+    export_retry "$RDIR/export.err"
+}
+# ERR [WHAT]: the export and its tries, zpool's words in the file ERR.
+# WHAT names the export in the rig's error. Without a session's end: node
+# B's read-only pool (cache-hydu-record.sh's hu_import) is of no session.
+export_retry() {
+    local w rc err=$1 what=${2:-zpool export $POOL} n=0
     for w in $EXPORT_WAITS ""; do
         rc=0
         # When this try began, for an ON_RIG_ERROR hook that must know
@@ -470,7 +476,7 @@ export_pool() {
                 *) rc="$rc, after $n busy refusals and then another failure" ;;
                 esac
             fi
-            rig_error "zpool export $POOL failed (status $rc)"
+            rig_error "$what failed (status $rc)"
         fi
         n=$((n + 1))
         export_held "$n" "$w"
