@@ -7,13 +7,13 @@ Written for §4.6, measure 2, by a reviewer agent who wrote none of the specific
 - Tests run: `inplace::state`, and for a defect that passed them all other `inplace::` tests of `skyzfs-local`, without the conformance suite and the tests that are themselves controls. For the 70 that nothing there caught, the tests of `skyzfs-upload` too: they caught CS103 and CS132, which no test of `skyzfs-local` does.
 - Not run: the ignored forty-program test, the rigs, the conformance suite.
 - "+n" is how many further tests failed in that step; later steps were not run. CS256 and CS268 also make tests hang.
-- **none (A)**: the shipped code can reach it, and a cut, a mark, or what the state says of a cut comes out wrong. 16. **Each, and CS061, CS103 and CS132, is shown by a test** in `stage2-defects-tests.rs`, which passes on the shipped code and fails under the defect. What follows from the wrong state is by reading.
+- **none (A)**: the shipped code can reach it, and a cut, a mark, or what the state says of a cut comes out wrong. 17. **Each but CS088, and CS061, CS103 and CS132, is shown by a test** in `stage2-defects-tests.rs`, which passes on the shipped code and fails under the defect. What follows from the wrong state is by reading. CS088 was first counted in class C; the review of the design note found it harmful, and its test is `a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right` (skyzfs/skyzfs#397).
 - **none (B)**: reachable, but only room, cost, a figure or a report suffers. 12. By reading.
-- **none (C)**: this code or its callers never get there, or another rule covers it. 40. By reading. The proof should still reject those the contracts can state; where two rules cover each other the proof may accept either alone, and has to reject both together (CS252).
+- **none (C)**: this code or its callers never get there, or another rule covers it. 39. By reading. The proof should still reject those the contracts can state; where two rules cover each other the proof may accept either alone, and has to reject both together (CS252).
 
 ## What to look at first
 
-1. **The 16 defects of class A.** No test notices them today. (CS103 and CS132 are in the table too: only `skyzfs-upload`'s tests notice them.)
+1. **The 17 defects of class A.** No test notices them today. (CS103 and CS132 are in the table too: only `skyzfs-upload`'s tests notice them.)
 
 | Id | Function | Change | Why it matters |
 |---|---|---|---|
@@ -27,6 +27,7 @@ Written for §4.6, measure 2, by a reviewer agent who wrote none of the specific
 | CS063 | `freeze` | the newest cut's state is recorded before the count's store | a death before the count, with the cut before already released: `settle` finds the mark equal to the newest and clears it, and the group is never cut |
 | CS066 | `freeze` | the mark is cleared whatever state it holds | a newer uberblock marked while the flush waited; after a death its group is not cut |
 | CS067 | `freeze` | the mark is cleared when its group is the cut's (the root not compared) | as CS066, where the newer uberblock is of the same group (a rewind) |
+| CS088 | `give` | a taking found at a start is begun again | a second death in that start, just after the move: the donor is still held with an empty map, and reads as if its blocks had not changed. First counted in class C |
 | CS101 | `freeze` | whether the cut opens as itself is stored after the count | a death between the two stores: the cut has the flag of the slot's last cut, and says it opens as itself when it does not |
 | CS103 | `freeze` | whether the cut opens as itself is not stored: no held cut says it does | no death needed: every held cut says it does not open as itself, so `publish.rs` publishes none |
 | CS126 | `release` | the open map's `lo` becomes the count, not the cut's number | a newer cut let go at a failed copy, then the last cut released: the next cut's `lo` leaves out epochs its map holds |
@@ -185,7 +186,7 @@ Neither is a defect of the content. Both matter to a contract that states what t
 | CS085 | `finish` | the discards do not move (`self.take_discards(parts.first, also, small, large);` → removed) | P26 +3 | P: `D_heir or (D_donor and not C_heir)` |
 | CS086 | `give` | a taking of the donor's own is not finished first (`self.finish(Heir::Cut(donor.cut.number));` → removed) | **none** (C) | M: no part is lost when a taking meets one under way |
 | CS087 | `give` | a taking the heir has under way is not finished first, and its second part would be lost | **none** (C) | M: no part is lost when a taking meets one under way |
-| CS088 | `give` | `taken` is always false: a taking found at a start is begun again (`parts.also == Some(donor.parts.first)` → `parts.also == Some(MAPS)`) | **none** (C) | M: no part is lost when a taking meets one under way |
+| CS088 | `give` | `taken` is always false: a taking found at a start is begun again (`parts.also == Some(donor.parts.first)` → `parts.also == Some(MAPS)`) | **none** (A) | M: no part is lost when a taking meets one under way |
 | CS089 | `give` | the heir keeps its own `lo` (`held.cut.lo.min(donor.cut.lo)` → `held.cut.lo`) | P12 +7 | M: `lo` and the map change in one store |
 | CS090 | `give` | the heir's `lo` is lowered in a store of its own, before the map is named | P46 | M: `lo` and the map change in one store |
 | CS091 | `give` | the map is named first, the heir's `lo` lowered in a store after it | P13 +2 | M: `lo` and the map change in one store |
@@ -474,7 +475,6 @@ Neither is a defect of the content. Both matter to a contract that states what t
 | CS083 | C | `move_into` returns when both are one map |
 | CS086 | C | one taking at a time, and `give` ends it |
 | CS087 | C | as CS086 |
-| CS088 | C | taken again, a map comes out the same: named twice, then once |
 | CS111 | C | the store completes a cut's flush once |
 | CS120 | C | a freeze lets the flushing cut go first, so no newer cut is held |
 | CS123 | C | `release_cut` checks the phase too |
