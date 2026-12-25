@@ -7,7 +7,8 @@ among them. Stage 1: `fip-0001-phase1-notes.md`.
 ## Dates
 
 Stage 2 started 2026-12-25. The FIP leaves its time limits to be set now.
-These are the lead's proposal, used until the owner says otherwise.
+These are the lead's proposal, used until the owner says otherwise. A date
+missed with its work open goes to the owner; it does not by itself fail gate 2.
 
 | By | What |
 |---|---|
