@@ -775,6 +775,10 @@ impl MoreMutants {
     /// the cut then counts every block. Planted by
     /// [`Opened::plant_more`].
     pub(crate) const UNVOUCHED_WHOLE_TAKEN: u32 = 1 << 20;
+    /// A slice of a cut that reads holes as zeros does not count the
+    /// discarded blocks in its limit: one slice walks a discarded range
+    /// of any length, in one turn of the queue's thread.
+    pub(crate) const SLICE_DISCARDS_UNCOUNTED: u32 = 1 << 21;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -3186,7 +3190,8 @@ impl<D: Dir> InPlace<D> {
     /// next holds the whole volume, as after a mismatch. A volume that
     /// never was `cache`, whose state an older daemon kept without a hole
     /// set, loses its uncommitted whole cut the same way, once: the state
-    /// is vouched for from here on. A death in between leaves a state the
+    /// is vouched for from here on. A state of the region's version 2 has
+    /// no word to vouch with, and loses one at every start of the boot. A death in between leaves a state the
     /// next start does the same with.
     fn let_go_unvouched(&mut self, state: &mut CutState<state::StoreRegion>) {
         if state.whole_cuts_vouched() || self.more.has(MoreMutants::UNVOUCHED_WHOLE_TAKEN) {
