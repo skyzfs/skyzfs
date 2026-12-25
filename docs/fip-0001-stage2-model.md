@@ -32,9 +32,9 @@
   cut that counts the whole volume was held, and after the next start that cut
   could read content written after its instant. The rules here are those of the
   repaired code (P66 to P69, A17 and A18).
-- **One listed rule is false today too**, P60: the discarded blocks in a slice
-  are not bounded where the cut reads holes. It costs time and no content
-  (§3.5). skyzfs/skyzfs#396 is open to repair it.
+- **One listed rule was false and is repaired**, P60: the discarded blocks in a
+  slice were not bounded where the cut reads holes. It cost time and no content
+  (§3.5; skyzfs/skyzfs#396, merged).
 - **Ten rules were broken on purpose and no test failed** (§3.4). Three more
   have no test: A5, A12 and C9. The tests are to be added before the module
   moves.
@@ -498,7 +498,7 @@ that it belongs to.
 | P33 | The words named as changed after a cut miss none, and the answer is "anything" where the whole volume counts as changed since | `changed_after`, `set_words` | The words: the intent map's tests (T). "Anything": **None** (planted) |
 | P41 | A cut is called whole, one that needs no base in object storage, only if it lacks no block: a block that no list names had the base's content at the instant, on a `cache` volume, and there is none on a `complete` one | `is_whole_cut`, `is_whole` | The tests of the mismatch in S, `a_new_states_first_cut_holds_the_whole_volume` |
 | P43 | What the cut being uploaded holds, block by block, does not change while it is held, whatever is written, frozen or abandoned in between. So slices read in different turns add up to that cut | `slice_from`, `read`, with `give`, `freeze`, `drop_unneeded_holes` | T `a_cut_read_in_slices_holds_each_block_as_it_reads_alone`; the cut rig on the daemon, `held_content` |
-| P60 | A slice names at most `limit` blocks to read and to discard together, one where `limit` is 0, and at most 256 runs of zeros. If it is not the last, it names a block at least, and the next begins at a later block than it did. **The discards are not counted today where the cut reads holes (§3.5)** | `slice_from`, `map_from`, `with_discarded` | `a_slice_names_at_most_its_runs_of_zeros`, `every_held_cut_reads_as_the_volume_at_its_instant`. A limit of 0: **None** (CS305) |
+| P60 | A slice names at most `limit` blocks to read and to discard together, one where `limit` is 0, and at most 256 runs of zeros. If it is not the last, it names a block at least, and the next begins at a later block than it did. | `slice_from`, `map_from`, `with_discarded` | `a_slice_names_at_most_its_runs_of_zeros`, `every_held_cut_reads_as_the_volume_at_its_instant`. A limit of 0: **None** (CS305) |
 | P61 | The blocks and the runs of a slice are in rising order. A run of zeros ends only at a block that the cut's map holds, at one that is in no chunk of the hole set, or at the volume's end. A discarded block inside such a run is named there and not among the discards | `slice_from`, `zero_run_end`, `hole_run_end`, `with_discarded`, `take_discarded` | `a_run_of_zeros_goes_on_over_the_looks_to_the_next_block_of_the_map`, `every_held_cut_reads_as_the_volume_at_its_instant` |
 | P62 | `changed_after` answers "anything" exactly if the epoch of P49 is after the cut's number. Else it names, in order, exactly the words of 64 blocks in which the open map or a newer held cut's map has a block | `changed_after`, `set_words` | `a_map_is_not_taken_up_after_a_start_that_did_not_keep_it` and `after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block` in `inplace/intent/model.rs`. "Anything" where it is due: **None** (CS269) |
 | **Discards** | | | |
@@ -518,7 +518,7 @@ because the verifier can state them with little beside the code, and §6 leaves
 no rule off for the cost of its proof.
 
 Each rule from P46 on was read against the code before it was written here. All
-but P60 hold. P66 to P69 rest on reading and on their tests; six defects were
+hold; P60 since skyzfs/skyzfs#396. P66 to P69 rest on reading and on their tests; six defects were
 planted in their functions, each alone, and the unit tests of `skyzfs-local` at
 b4153854 with those of skyzfs/skyzfs#397 were run. Three passed every test, and
 are the gaps in their rows. P49, P54, P56 and P62 were also checked on the
@@ -619,10 +619,10 @@ and the recorded region of C1, are to be added to the code as it is now**,
 before anything moves: the rules hold today, and the tests then show that the
 move kept them.
 
-### 3.5 Where the theorem or a rule is false today
+### 3.5 Where the theorem or a rule is, or was, false
 
-The 32 bits are about the theorem, and a slice's discards about P60 alone. The
-promotion was a third place, and is repaired. The 32 bits and the promotion
+The 32 bits are about the theorem and are open. A slice's discards, about P60
+alone, and the promotion are repaired. The 32 bits and the promotion
 were run on the code as it was at ee614f00, in a scratch copy.
 
 **The 32 bits.** `record_plan` stores a record's two cut numbers in one word,
@@ -632,14 +632,13 @@ reads the overwritten content of a block instead of its copy. One state
 lives until the next boot at the longest, so no volume will get there soon.
 But the theorem is false without a check (question 1).
 
-**A slice's discards.** `slice_from` counts a discarded block against `limit`
-where the cut reads no holes, and does not where it does. So one slice of a
-first cut can name any number of discarded blocks, although the comment on the
-function says that each counts. The reviewer ran it: with a limit of 1, one
+**A slice's discards (repaired).** `slice_from` counted a discarded block against `limit`
+where the cut reads no holes, and did not where it did. So one slice of a
+first cut could name any number of discarded blocks, although the comment on the
+function said that each counts. The reviewer ran it: with a limit of 1, one
 slice named 200,000 blocks and took 14 ms in the test build. In the store that
-is time on the queue's thread, and it grows with the range. What is named is
-right. skyzfs/skyzfs#396 repairs it and is not merged. P60 is written as it has
-to be, and is false until then.
+was time on the queue's thread, and it grew with the range. What was named was
+right. skyzfs/skyzfs#396 repaired it, and P60 holds since.
 
 **The promotion (repaired).** On a `cache` volume, a cut that counts the whole
 volume names only the blocks that were present. The others are the base's, and a
@@ -889,9 +888,7 @@ Two more came with the reviewer's list of defects:
 10. **The 20 defects of §3.6.** I propose to accept all 20 by name. One that is
     refused needs a change of the code, so that the step it breaks is not there
     or matters, or a contract that speaks of states the code does not reach.
-11. **P60 and skyzfs/skyzfs#396.** I propose to merge the repair before the
-    module moves. The alternative is a rule that leaves out the discards of a cut
-    that reads holes, and that would state the fault as the rule.
+11. **P60.** Settled: skyzfs/skyzfs#396 repaired the code and is merged.
 
 One came with the rules for the promotion:
 
