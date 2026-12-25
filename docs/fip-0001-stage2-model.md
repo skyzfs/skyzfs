@@ -332,17 +332,20 @@ write could leave. Nothing else is needed to cover a death at any point.
 | `change`: plan, copy, record, bit, a run of up to 256 blocks at a time | Its blocks leave the image, and are no longer free |
 | `discard` | Its blocks become free. The content stays |
 | `freeze` | `at[number]` is made, from the image and the base; the image is whole again |
+| The promotion of a `cache` volume to `complete`. **Precondition** (the change of §3.5): no held cut counts the whole volume, and the open epoch does not | From the next start on every block is present. No content changes |
 | `flushed`, `flush_failed`, `release`, `abandon_uploading`, `abandon_all`, `abandon_all_present` | None. Cuts go, or change phase |
 | The bound is reached, or a copy cannot be made, inside `change` | None. Cuts go |
 | `set_mark`, `clear_discards` | None |
 | A death | The bits of the discards are gone; the image is whole again, with any content where it was not |
 | The next start: `view`, then `take_up` | None |
 
-The four steps of a `cache` volume are not operations of the cut state. They
+The five steps of a `cache` volume are not operations of the cut state. They
 are steps of the store beside it, and the rule has to survive them. It does
 under A8, A13 and A14: a fill and a move of the base change no content, an
 eviction takes no block that a map names, and a write is marked only after
-`change`. No other step of the store touches the image.
+`change`. The promotion changes no file but the volume's, and it needs its
+precondition, which the code does not keep today (§3.5). No other step of the
+store touches the image.
 
 `view` takes any region at all and must be total: it refuses, or gives a
 state. That the state is sound is shown for a region left by a death (the
@@ -498,7 +501,7 @@ or of the machine.
 | A11 | `discard` is called only for whole blocks that the guest discarded, and does not change the image. A write received after the discard calls `change` after it | `note_discard` rounds inwards. A discard waits only behind a flush, so it can pass an older write that waits. That is safe: the older write's `change` then clears the bit | `a_discard_behind_a_waiting_flush_belongs_to_the_next_cut`, `a_discard_is_a_hole_in_the_next_cut_and_a_write_after_it_wins` in `inplace/tests/discard.rs` |
 | A12 | A volume has fewer than 2^56 blocks and 2^32 records, and one serve makes fewer than 2^31 cuts | Sizes are far below. At ten cuts a second, one serve would need more than six years. The check of question 1 refuses a state past 2^31 at a start, so that the sum stays below 2^32 | **No test** for the assumption. The check gets one |
 | A13 | An eviction takes only blocks whose content the base holds and that neither a held cut's map nor the open map names. A move of the base changes the content of no absent block | It takes no chunk with a region that the intent map names, and that map names every region with a block in one of those maps. An unnamed region is as in the newest committed cut. That cut is the base, or eviction is off (`driver.rs` of the uploader) | `the_uplink_test_notices_a_held_cut_evicted`, `the_candidate_test_notices_each_defect_of_the_rule`, `a_chunk_under_a_request_busy_on_a_thread_is_evicted_only_once_it_ends` in `inplace/tests/evict.rs` |
-| A14 | The present map tells the truth, after a `kill -9` too: a block is marked present only when its write or fill has ended well, and a mark that is lost or was not made leaves the block absent with the base's content | `mark_present` runs when the write has returned and before it is answered, on the queue's thread. The map is the first module of stage 3 | `a_death_between_the_write_and_its_mark_leaves_the_block_absent`, `a_cache_volume_keeps_what_was_promised_after_a_death_or_a_power_cut` in `inplace/tests/cache.rs` |
+| A14 | The present map tells the truth, after a `kill -9` too: a block is marked present only when its write or fill has ended well. Once `mark_present` has returned, the mark is there for the next start. A block whose mark was not made is absent, with the base's content | `mark_present` runs when the write has returned and before it is answered, on the queue's thread. The map is the first module of stage 3 | `a_death_between_the_write_and_its_mark_leaves_the_block_absent`, `a_cache_volume_keeps_what_was_promised_after_a_death_or_a_power_cut` in `inplace/tests/cache.rs` |
 | A15 | `read_image` gives an error for a run with an absent block, and else the image's content | The check in `Copies::read_image` (`inplace.rs`) | `no_cut_is_abandoned_over_an_absent_block` in `inplace/tests/cache.rs`, with its defect `CACHE_COPIES_READ_ABSENT` |
 | A16 | Whoever reads a cut uses an answer in the turn in which it was given, and leaves out a block that was answered `Image` and is absent then | `InPlace::read_cut_from` does both in one call. `read_cut` has no such filter, and is built for tests alone | `a_cut_read_for_an_upload_leaves_out_an_absent_block` in `inplace/tests/cache.rs`, with its defect `CACHE_CUT_SLICE_READS_ABSENT`; the cut rig on the daemon, `held_content`. A block that a held write put into the map: **no test**, only the scratch test of §1.4 |
 
@@ -562,8 +565,9 @@ and `read` answers `Image`: the content written after the instant.
 
 The scratch test, through the store: a new `cache` volume, a cut (whole, held
 for upload), hydration to the end, a write of block 130, a start. The slice
-that the upload reads then has block 130 with the new write. That an uploader
-would commit it is *(inference)*; nothing in the store stops it. It needs a
+that the upload reads then has block 130 with the new write. The review ran the
+same case through the upload driver on `main`: the cut is committed as a whole
+cut with the content written after its instant. It needs a
 first cut, or the first after a mismatch, that is not yet committed when the
 hydration ends, and a restart in the same boot.
 
