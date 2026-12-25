@@ -4,33 +4,34 @@
 |---|---|
 | Status | Proposed. For review, then the owner's approval, before any proof is written ([`fip-0001-verus.md`](fip-0001-verus.md) §6) |
 | Covers | The cut state: `crates/skyzfs-local/src/inplace/state.rs` with `state/discard.rs` and `state/maps.rs`, read at ee614f00 |
-| Later additions | P46 to P65, C10, C11, §3.6 and §3.7 were checked against `main` at b4153854. They come from the reviewer's list of defects ([`fip-0001-stage2-defects.md`](https://github.com/skyzfs/skyzfs/blob/main/docs/fip-0001-stage2-defects.md)), made without sight of this note |
+| Later additions | P46 to P69, A17, A18, C10, C11, §3.6 and §3.7 were checked against `main` at b4153854. P66 to P69, A17 and A18 are for the repair of the promotion (skyzfs/skyzfs#392). The others come from the reviewer's list of defects ([`fip-0001-stage2-defects.md`](https://github.com/skyzfs/skyzfs/blob/main/docs/fip-0001-stage2-defects.md)), made without sight of this note |
 | Contains | §1 the model of the writes, §2 the theorem, §3 the lists, §4 what moves, §5 size, §6 risks, §7 questions |
 
 **In short**
 
 - **The theorem.** After a death at any store, and in the middle of any
   write, every held cut reads as the volume was at its instant.
-- **The lists.** 65 rules proved, 16 assumed, 11 checked.
+- **The lists.** 69 rules proved, 18 assumed, 11 checked.
 - **The reviewer's 311 defects** (§3.7): a rule rejects 290, a test alone one,
   and nothing rejects 20. **The 20 are listed by name in §3.6, for the owner to
   accept or refuse one by one.** This is by reading, since no proof exists.
 - **Nothing that the theorem needs inside the module was found that cannot
   be proved.** So the stop rule of §6 does not apply today. The theorem
-  also needs 16 things from callers and from the machine. They cannot be
+  also needs 18 things from callers and from the machine. They cannot be
   proved here, and §6 leaves them to §4.3 and §4.4: they are the assumed
   list, and the owner approves them with it.
 - **It covers both kinds of volume**, `complete` and `cache`. On a `cache`
   volume a block can be absent, and its content is then the base's and not
   the image's (§1.4).
-- **The theorem is false on today's code in two places**, and each needs a
-  small change of the code before the proof (§3.5):
-  - A `cache` volume is promoted to `complete` while a cut that counts the
-    whole volume is held. After the next start that cut can read content
-    written after its instant. **This can happen in practice.**
-  - A record of a copy keeps its cut numbers in 32 bits. From cut
-    4,294,967,295 of one state on, a held cut can read wrong content. This is
-    too far away to meet.
+- **The theorem is false on today's code in one place**, which needs a small
+  change of the code before the proof (§3.5). A record of a copy keeps its cut
+  numbers in 32 bits. From cut 4,294,967,295 of one state on, a held cut can
+  read wrong content. This is too far away to meet.
+- **A second place, which could happen in practice, is repaired** on `main`
+  (skyzfs/skyzfs#392). A `cache` volume could be promoted to `complete` while a
+  cut that counts the whole volume was held, and after the next start that cut
+  could read content written after its instant. The rules here are those of the
+  repaired code (P66 to P69, A17 and A18).
 - **One listed rule is false today too**, P60: the discarded blocks in a slice
   are not bounded where the cut reads holes. It costs time and no content
   (§3.5). skyzfs/skyzfs#396 is open to repair it.
@@ -174,8 +175,11 @@ there, so that answer alone is wrong. Three things together make it right:
 The case above was run on today's code, in a scratch test: the cut's map
 names the block, the answer is `Image`, the slice leaves the block out, and
 the retry abandons the cut. Nothing wrong is uploaded. A cut is lost that
-need not be (question 8). The promotion of a `cache` volume is another matter
-(§3.5).
+need not be (question 8).
+
+The promotion of a `cache` volume to `complete` ends all this: from then on every
+block is present, and a cut that counts the whole volume holds every block and
+not only those of its map. It has rules of its own (P66 to P69 and A17).
 
 ### 1.5 What is assumed of the kernel
 
@@ -349,7 +353,7 @@ write could leave. Nothing else is needed to cover a death at any point.
 | `change`: plan, copy, record, bit, a run of up to 256 blocks at a time | Its blocks leave the image, and are no longer free |
 | `discard` | Its blocks become free. The content stays |
 | `freeze` | `at[number]` is made, from the image and the base; the image is whole again |
-| The promotion of a `cache` volume to `complete`. **Precondition** (the change of §3.5): no held cut counts the whole volume, and the open epoch does not | From the next start on every block is present. No content changes |
+| The promotion of a `cache` volume to `complete` (A17). **Precondition:** every block is present; no held cut is whole; and the open epoch is not whole, or no cut is held and the open map has every block. The step begins by filling the open map in the second case, and by setting the word that vouches for the whole cuts (P67, P69) | From here on every block is present, and the state is a `complete` volume's from the next start on. No content changes, and no answer for a held cut (P68) |
 | `flushed`, `flush_failed`, `release`, `abandon_uploading`, `abandon_all`, `abandon_all_present` | None. Cuts go, or change phase |
 | The bound is reached, or a copy cannot be made, inside `change` | None. Cuts go |
 | `set_mark`, `clear_discards` | None |
@@ -360,9 +364,12 @@ The five steps of a `cache` volume are not operations of the cut state. They
 are steps of the store beside it, and the rule has to survive them. It does
 under A8, A13 and A14: a fill and a move of the base change no content, an
 eviction takes no block that a map names, and a write is marked only after
-`change`. The promotion changes no file but the volume's, and it needs its
-precondition, which the code does not keep today (§3.5). No other step of the
-store touches the image.
+`change`. The promotion changes the open map, one word of the region and the
+volume's file, and neither the image nor the copies. Its precondition is what
+`whole_held` answers (P66), with every block present. The other direction, a
+demotion, is no step here: it is done offline and writes a new start token, so
+the next start begins a new state (A9). No other step of the store touches the
+image.
 
 `view` takes any region at all and must be total: it refuses, or gives a
 state. That the state is sound is shown for a region left by a death (the
@@ -414,14 +421,15 @@ Sorted by the definitions of FIP-0001 §6. The functions are in `state.rs`
 unless another file is named; tests are in `inplace/state/tests.rs` (S),
 `inplace/tests/cuts.rs` (T), or as named.
 
-The column "breaks today" says what fails now when the rule is broken.
-"Program tests" are `every_held_cut_reads_as_the_volume_at_its_instant` and
+The column "breaks today" says what fails now when the rule is broken. "Program
+tests" are `every_held_cut_reads_as_the_volume_at_its_instant` and
 `a_death_at_any_store_leaves_every_held_cut_whole` (S) with their fixed
-programs. "Planted" means that the rule was broken for this note, in a
-scratch copy, and the tests were run (§3.4). **None** is a gap. A test marked (#397) is
+programs. "Planted" means that the rule was broken for this note, in a scratch
+copy, and the tests were run (§3.4). **None** is a gap. A test marked (#397) is
 on the branch of skyzfs/skyzfs#397, which was not merged when this was written.
-P46 to P65 were added after the reviewer's list of defects (§3.7), and stand
-under the heading that they belong to.
+P46 to P65 were added after the reviewer's list of defects (§3.7), and P66 to
+P69 after the repair of the promotion (§3.5). Each stands under the heading
+that it belongs to.
 
 ### 3.1 Proved
 
@@ -458,10 +466,15 @@ under the heading that they belong to.
 | **Cuts and maps** | | | |
 | P16 | One store makes a cut, the count, and gives the open epoch a clean map. A cut that is recorded and not counted is none | `freeze`, `held_at` | `a_cut_recorded_and_not_counted_is_none`; defect `FREEZE_SPLIT` |
 | P17 | The chain of `lo` (§2.1) | `next_lo`, `give`, `release`, `freeze` | Program tests (planted, three ways) |
-| P18 | A map changes hands without a moment in which no cut has it: the heir names it first, then the donor goes, then the bits move, then the emptied part is dropped | `give`, `finish`, `set_parts` | Program tests (planted, three ways) |
+| P18 | A map changes hands without a moment in which no cut has it: the heir names it first, then the donor goes, then the bits move, then the emptied part is dropped | `give`, `finish`, `set_parts` | Program tests (planted, three ways). In a start that dies as well: `a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right` (#397, CS088) |
 | P19 | A map is cleared only when nothing names it, with every word its summary names, and an unnamed map is clean before it is used | `let_go`, `free_map`, `settle` | Defect `MAP_NOT_CLEARED`; planted |
 | P49 | **Which cut is whole, both ways.** The region names one epoch as the one in which the whole volume changed: the first, of a state begun with nothing known, on either kind of volume; none, of one begun from an intent map; and after `abandon_all` the open one. Nothing else changes it. A cut is whole, and `is_whole_cut` says so, exactly when that epoch lies in `(lo, number]`. So the first cut of a state begun with nothing known is whole, and the first after a mismatch, and one that took such a cut's map, and no other | `begin_marked`, `abandon_all_with`, `is_whole`, `is_whole_cut` | `a_new_states_first_cut_holds_the_whole_volume`, `a_mismatch_with_no_cut_held_makes_the_next_cut_whole`; T `a_write_whose_bit_a_clear_takes_while_it_waits_sets_it_again` for the one begun from an intent map |
 | P59 | When a taking is finished, the part that is kept is the one whose summary names more words, and the heir's own where both name as many. So a move costs what the lighter map costs | `finish`, `weight` | `a_refused_copy_gives_the_discards_of_the_cuts_it_lets_go` in part. That the donor's map is kept when it is the heavier: **None** (CS311) |
+| **The promotion** | | | |
+| P66 | `whole_held` names a cut exactly if a held cut is whole (P49), or a cut is held and the open epoch is whole. It names the oldest whole one, or in the second case the newest held. It changes nothing. So where it names none, no held cut is whole, and the open epoch is whole only if no cut is held | `whole_held` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, `a_cut_after_the_whole_one_does_not_hold_the_promotion` in `inplace/tests/hydrate.rs`. The second case: **None** (planted), and I believe that it cannot be reached *(inference)*: a mismatch marks the epoch once no cut is held (P25), and the next freeze makes a cut of it |
+| P67 | `hold_every_block_if_whole` puts every block of the volume in the open map if no cut is held and the open epoch is whole, and else stores nothing. It changes no other map, no record and no cut. After each of its stores the open map has what it had, and more | `hold_every_block_if_whole` | `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look` in `inplace/tests/hydrate.rs`, defect `OPEN_WHOLE_LEFT`. That it does nothing while a cut is held: **None** (planted), and the store does not call it then with the open epoch whole |
+| P68 | **The policy may change here.** Take a `cache` volume's state in which every block is present, `whole_held` names none, and `hold_every_block_if_whole` has run. Then each answer for a held cut, and which cuts need a copy of a block, are the same whether the state is told that the volume is a `cache` one or a `complete` one. This stays so through every operation, a death and a start, as long as every block stays present and `abandon_all_present` is given them all | `counts_every_block`, `read`, `reads_content`, with `hold_every_block_if_whole`, `freeze`, `give`, `abandon_all_with` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, with a kill at each step of the promotion, and the defects `PROMOTES_OVER_WHOLE_CUT` and `OPEN_WHOLE_LEFT` in `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`. A mismatch between the promotion and the next start: **None** |
+| P69 | **The vouched word.** `whole_cuts_vouched` is true exactly if the state is of version 3 and the first word of its hole set is not 0. `vouch_whole_cuts` changes the word from 0 to 3 (vouched, no set) or from 3 to 0, as it is told, and leaves it as it is where a set is held or was dropped, and in a state of version 2. That is one store at most, and it changes nothing else: `holes`, and every answer, are the same for 0 and 3. A begin leaves 0, or the word of a set. After that only `vouch_whole_cuts` and the drop of the set (P63) store the word, and the drop leaves it vouched. So a state is vouched only if its begin was given holes, or its store last said so | `vouch_whole_cuts`, `whole_cuts_vouched`, `holes`, `begin_marked`, `drop_unneeded_holes` | `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`, defect `UNVOUCHED`; `a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start`. A hole set vouches: `a_take_over_before_the_first_commit_keeps_the_hole_set` (T) and others (planted). A state of version 2: **None** (planted). That the word leaves a set as it is: the same test, and `the_holes_are_whole_blocks_and_an_answer_that_goes_back_gives_none` (T, planted) |
 | **Which cuts are held (D7)** | | | |
 | P20 | At most three cuts are held, and the third only while its flush is under way; at the next freeze such a cut gives way | `freeze` | `the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs` |
 | P21 | A cut whose flush completed replaces the one that waits, or is uploaded | `flushed` | The same; defects `REPLACED_*` |
@@ -505,12 +518,15 @@ because the verifier can state them with little beside the code, and §6 leaves
 no rule off for the cost of its proof.
 
 Each rule from P46 on was read against the code before it was written here. All
-but P60 hold. P49, P54, P56 and P62 were also checked on the running code, by
-assertions added to the program tests in a scratch copy, with a death at every
-store and a second one at every store of the start that follows. The checks of
-P54 and P56 fail under CS107, CS114, CS116, CS122 and CS182, which no test
-rejects today, so they are worth adding as tests. Those programs run on a
-`complete` volume; for a `cache` volume P56 rests on reading.
+but P60 hold. P66 to P69 rest on reading and on their tests; six defects were
+planted in their functions, each alone, and the unit tests of `skyzfs-local` at
+b4153854 with those of skyzfs/skyzfs#397 were run. Three passed every test, and
+are the gaps in their rows. P49, P54, P56 and P62 were also checked on the
+running code, by assertions added to the program tests in a scratch copy, with
+a death at every store and a second one at every store of the start that
+follows. The checks of P54 and P56 fail under CS107, CS114, CS116, CS122 and
+CS182, which no test rejects today, so they are worth adding as tests. Those
+programs run on a `complete` volume; for a `cache` volume P56 rests on reading.
 
 Some things in the code can be broken alone without harm *(inference: nine
 plants survived, and I found no state where they matter)*. They are kept, and
@@ -546,13 +562,15 @@ or of the machine.
 | A7 | A write or a write of zeros begins only after `change` has returned for all its blocks, and in the same epoch: after a freeze it asks again | `InPlace::write` and `write_zeroes` call `note_change` first; a write that was held for space comes through the same functions | T `a_held_cut_reads_as_the_volume_at_its_instant_after_an_overwrite` with its defect `COPY_AFTER_OVERWRITE`. That a write held for space asks again: **No test** (planted) |
 | A8 | A `cache` volume's store changes the image, other than by a guest's write, only at absent blocks: a fill writes the base's content there and marks them after; an eviction punches after it has cleared the marks | `fill` takes the runs that are absent and that no thread is writing; N1's order in `evict` | `the_fill_test_notices_a_fill_over_a_present_block` in `inplace/tests/cache.rs`; `the_plant_punch_first_loses_a_block_at_a_kill_after_its_first_punch` in `inplace/tests/evict.rs` |
 | A9 | A region that passes `check` is the one the last instance left, and nobody has changed the image or the copies since | The boot id differs at each boot. Every open of the volume writes a new random token first | T `a_held_cut_is_taken_up_only_where_its_state_is_trusted`, `a_start_that_holds_no_cuts_between_two_that_do`; defects `BOOT_UNCHECKED`, `IDENTITY_UNCHECKED`, `START_UNCHECKED` |
-| A10 | What a state is begun with is true: the blocks not in `changed` are as in the newest committed cut, `holes` read as zeros, `present` are the blocks present, and the state is told whether the volume is a `cache` one. That may not change while a cut that counts the whole volume is held. **Today it can (§3.5)** | The intent map's proof for the first; the file system's answer for the second; the present map for the rest | T `after_a_reboot_the_next_cut_holds_the_regions_the_map_names`; `a_whole_cut_slices_its_holes_as_runs_of_zeros` (S); `no_cut_is_abandoned_over_an_absent_block` and, planted, `a_cache_state_taken_up_cuts_only_present_blocks_after_a_mismatch` in `inplace/tests/cache.rs` |
+| A10 | What a state is begun with is true: the blocks not in `changed` are as in the newest committed cut, `holes` read as zeros, `present` are the blocks present, and the state is told whether the volume is a `cache` one. That may not change while a cut that counts the whole volume is held. It changes only at the promotion, which waits for such a cut (A17) | The intent map's proof for the first; the file system's answer for the second; the present map for the rest | T `after_a_reboot_the_next_cut_holds_the_regions_the_map_names`; `a_whole_cut_slices_its_holes_as_runs_of_zeros` (S); `no_cut_is_abandoned_over_an_absent_block` and, planted, `a_cache_state_taken_up_cuts_only_present_blocks_after_a_mismatch` in `inplace/tests/cache.rs` |
 | A11 | `discard` is called only for whole blocks that the guest discarded, and does not change the image. A write received after the discard calls `change` after it | `note_discard` rounds inwards. A discard waits only behind a flush, so it can pass an older write that waits. That is safe: the older write's `change` then clears the bit | `a_discard_behind_a_waiting_flush_belongs_to_the_next_cut`, `a_discard_is_a_hole_in_the_next_cut_and_a_write_after_it_wins` in `inplace/tests/discard.rs` |
 | A12 | A volume has fewer than 2^56 blocks and 2^32 records, and one serve makes fewer than 2^31 cuts | Sizes are far below. At ten cuts a second, one serve would need more than six years. The check of question 1 refuses a state past 2^31 at a start, so that the sum stays below 2^32 | **No test** for the assumption. The check gets one |
 | A13 | An eviction takes only blocks whose content the base holds and that neither a held cut's map nor the open map names. A move of the base changes the content of no absent block | It takes no chunk with a region that the intent map names, and that map names every region with a block in one of those maps. An unnamed region is as in the newest committed cut. That cut is the base, or eviction is off (`driver.rs` of the uploader) | `the_uplink_test_notices_a_held_cut_evicted`, `the_candidate_test_notices_each_defect_of_the_rule`, `a_chunk_under_a_request_busy_on_a_thread_is_evicted_only_once_it_ends` in `inplace/tests/evict.rs` |
 | A14 | The present map tells the truth, after a `kill -9` too: a block is marked present only when its write or fill has ended well. Once `mark_present` has returned, the mark is there for the next start. A block whose mark was not made is absent, with the base's content | `mark_present` runs when the write has returned and before it is answered, on the queue's thread. The map is the first module of stage 3 | `a_death_between_the_write_and_its_mark_leaves_the_block_absent`, `a_cache_volume_keeps_what_was_promised_after_a_death_or_a_power_cut` in `inplace/tests/cache.rs` |
 | A15 | `read_image` gives an error for a run with an absent block, and else the image's content | The check in `Copies::read_image` (`inplace.rs`) | `no_cut_is_abandoned_over_an_absent_block` in `inplace/tests/cache.rs`, with its defect `CACHE_COPIES_READ_ABSENT` |
 | A16 | Whoever reads a cut uses an answer in the turn in which it was given, and leaves out a block that was answered `Image` and is absent then | `InPlace::read_cut_from` does both in one call. `read_cut` has no such filter, and is built for tests alone | `a_cut_read_for_an_upload_leaves_out_an_absent_block` in `inplace/tests/cache.rs`, with its defect `CACHE_CUT_SLICE_READS_ABSENT`; the cut rig on the daemon, `held_content`. A block that a held write put into the map: **no test**, only the scratch test of §1.4 |
+| A17 | A `cache` volume's file is made to say `complete` only when every block is present, and only after, in the same turn, `whole_held` named no cut, `hold_every_block_if_whole` ran and the word was set, in this order. From then to the end of the serve no block goes absent, also if the rewriting of the file fails, and a mismatch lists every block as present | `promote_when_synced` does all of it in one call on the queue's thread, so no cut is frozen in between. Eviction is off for the whole of a serve that hydrates (`holds_eviction`). A start that finds the file still at `cache` takes the word back before it serves | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, and with the defects `PROMOTES_OVER_WHOLE_CUT`, `OPEN_WHOLE_LEFT`, `UNVOUCHED` and `PROMOTES_AS_BEFORE`: `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`; both in `inplace/tests/hydrate.rs` |
+| A18 | A start of a `complete` volume that takes up a state which is not vouched (P69) and in which `whole_held` names a cut lets every held cut go before anything reads one. After that each start says in the word which kind of volume it is, before it serves. **The theorem needs this only for a state that a daemon from before skyzfs/skyzfs#392 left**, which may have promoted over such a cut. In a state of version 2 there is no such word, so there right cuts go too | `let_go_unvouched` and `vouch_whole_cuts` in `take_up_cut_state`. If the start dies in between, the word is as before, and the next start does the same | `a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start`; the start without it, defect `UNVOUCHED_WHOLE_TAKEN`, reads wrong bytes in `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`. A state of version 2: **no test** |
 
 ### 3.3 Checked
 
@@ -603,41 +621,9 @@ move kept them.
 
 ### 3.5 Where the theorem or a rule is false today
 
-The first two were run on the code as it was at ee614f00, in a scratch copy.
-They are about the theorem, the third is about P60 alone.
-
-**The promotion.** On a `cache` volume, a cut that counts the whole volume
-names only the blocks that were present. The others are the base's, and it is
-built on the base. So a write to a block outside its map makes no copy.
-`serve --hydrate` then fills every block and rewrites the volume as
-`complete`, and nothing there looks at the held cuts. The next start in the
-same boot takes the state up and tells it that the volume is `complete`
-(`take_up_cut_state`, `hold_present_only`). From then on the same cut counts
-every block. For a block that was filled and then written, there is no copy,
-and `read` answers `Image`: the content written after the instant.
-
-The scratch test, through the store: a new `cache` volume, a cut (whole, held
-for upload), hydration to the end, a write of block 130, a start. The slice
-that the upload reads then has block 130 with the new write. The review ran the
-same case through the upload driver on `main`: the cut is committed as a whole
-cut with the content written after its instant. It needs a
-first cut, or the first after a mismatch, that is not yet committed when the
-hydration ends, and a restart in the same boot.
-
-The code has to change, and the proof then shows that it holds. The simplest
-rule I see is that the promotion waits until no held cut counts the whole
-volume and the open epoch does not either, which is so once such a cut is
-committed (question 9). The model of §1.4 covers it as it stands: the
-promotion is the step that makes A10 false.
-
-Since then the promotion has been repaired on `main` (skyzfs/skyzfs#392). It
-waits while a cut is held that counts the whole volume, as question 9 proposes.
-Where no cut is held and the open epoch counts the whole volume, it does not
-wait: it puts every block in the open map and goes on. So the precondition that
-§2.3 gives the promotion is stricter than the code now, and it has to be written
-again. The functions that the repair added to `state.rs` (`whole_held`,
-`hold_every_block_if_whole`, `whole_cuts_vouched`, `vouch_whole_cuts`) have no
-rule in this note yet, and the list of defects has none of them.
+The 32 bits are about the theorem, and a slice's discards about P60 alone. The
+promotion was a third place, and is repaired. The 32 bits and the promotion
+were run on the code as it was at ee614f00, in a scratch copy.
 
 **The 32 bits.** `record_plan` stores a record's two cut numbers in one word,
 32 bits each. Nothing checks that they fit. A scratch test that starts the
@@ -654,6 +640,37 @@ slice named 200,000 blocks and took 14 ms in the test build. In the store that
 is time on the queue's thread, and it grows with the range. What is named is
 right. skyzfs/skyzfs#396 repairs it and is not merged. P60 is written as it has
 to be, and is false until then.
+
+**The promotion (repaired).** On a `cache` volume, a cut that counts the whole
+volume names only the blocks that were present. The others are the base's, and a
+write to one makes no copy. `serve --hydrate` then filled every block and
+rewrote the volume as `complete`, and nothing there looked at the held cuts. The
+next start in the same boot took the state up as a `complete` volume's, where
+the same cut counts every block. For a block that was filled and then written
+there was no copy, and `read` answered `Image`: the content written after the
+instant. The scratch test showed it through the store, and the review through
+the upload driver, where such a cut was committed.
+
+skyzfs/skyzfs#392 repaired it, and is on `main`:
+
+- While a whole cut is held, the promotion waits (P66).
+- If no cut is held and the open epoch is whole, it does not wait. It puts every
+  block in the open map first, so the next cut holds each block by its map
+  (P67).
+- It says so in the region, in the first word of the hole set (P69). A start of a
+  `complete` volume that finds a whole cut without that word lets the held cuts
+  go (A18).
+
+With these the policy changes only where it makes no difference to a held cut
+(P68), so the theorem holds across the promotion *(by reading; the tests in the
+rows of P66 to P69 agree)*.
+
+**One gap is left, and it is outside the theorem.** An older daemon may have
+committed the wrong whole cut already, with a later cut held when the repaired
+daemon starts. That later cut is right as a difference, and goes up onto a wrong
+one. The next cut repairs the head. A snapshot published from the later cut
+stays wrong. The model has no object store and no older daemon, so no rule here
+speaks of it. The branch of skyzfs/skyzfs#396 records it in the M3 notes.
 
 ### 3.6 Defects that nothing rejects: for the owner to accept by name
 
@@ -703,8 +720,10 @@ is one taking at a time.
 taking under way moves the donor's map before it lets the donor go. If the
 daemon dies again in that start, just after the move, the donor is still held
 and its map is empty: the cut reads as if its blocks had not changed. The
-scratch tests with a second death show it, and P18 rejects it. No test on `main`
-or in #397 has a second death there, so one is to be added with those of §3.4.
+scratch tests with a second death show it, and P18 rejects it. A test rejects it
+too: `a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right`, on
+the branch of skyzfs/skyzfs#397, fails with the defect and passes without it. No
+other test of the cut state fails with it.
 **CS290** was among them too. What it leaves is seen only if `clear_discards` is
 called while a cut is held, which the store does not do; P64 states the function
 for that case as well, and so rejects it.
@@ -754,6 +773,12 @@ of them.
 The reviewer's list also names 16 defects in the callers. No proof rejects
 those, and each has a test. Their rules are A6, A7, A9, A10, A11, C4, C6, C7 and
 C10.
+
+**The list has no defect of the promotion.** `whole_held`,
+`hold_every_block_if_whole`, `whole_cuts_vouched` and `vouch_whole_cuts` are not
+in it. The five defects that skyzfs/skyzfs#392 brought are all in the callers,
+and tests reject them (A17, A18). So P66 to P69 stand in no row above, and the
+list needs defects for these four functions before gate 2 (question 12).
 
 ## 4. What moves into the crate, and what stays
 
@@ -814,7 +839,7 @@ too, as loops replace iterator chains.
 | The states inside a taking, an abandoning and a repair are many, and one rule has to allow them all | Prove in this order: records and `change` with one cut; then `freeze` and `give`; then the bound; then `settle`; holes and discards last. A stop in the middle leaves the module where it is, tested |
 | The verifier is slow on a rule that speaks of cuts, blocks and slots at once | Keep the parts of the rule apart, one function each; the time limit in CI |
 | Rewriting the module for the verifier changes what it does | Move first with all tests, prove after. All of today's tests run on the moved code, and none is deleted before gate 2 |
-| The assumptions about the callers are where a bug would now be: A6, A7, A8, A11 and A13 to A16 | Each has a test, most with a planted defect; the gaps are named in the rows. The rigs run the whole. A14 becomes a theorem if stage 3 proves the present map |
+| The assumptions about the callers are where a bug would now be: A6, A7, A8, A11 and A13 to A18 | Each has a test, most with a planted defect; the gaps are named in the rows. The rigs run the whole. A14 becomes a theorem if stage 3 proves the present map |
 | The change to stage 1's trait touches proved code | One clause for each function. Its proofs are run again |
 
 ## 7. Questions, with the answers proposed
@@ -845,7 +870,7 @@ answers as proposals. They are approved with the note.
    compiler refuses a write without it: later. The test for A7, a write held
    for space, is among those of question 2.
 
-Two questions came after that review, and are open:
+Two questions came after that review. The first is open:
 
 8. **A cut that is lost without need** (§1.4). A write into an absent block
    finds the disk full, a cut is frozen, and the retry abandons the cut,
@@ -854,12 +879,10 @@ Two questions came after that review, and are open:
    a `cache` volume. I recommend to leave it as it is and prove it so: the
    other way, the cut state would have to know of absent blocks. If it should
    change, it should change before the proof.
-9. **The promotion** (§3.5; repaired since). It should be repaired and tested
-   now, as a change of its own and apart from this stage. I recommend that the
-   promotion waits. The other way is to record in the region how a cut was
-   made, which is a new version of the format. Until then, a volume with cuts
-   to upload should not be served with `--hydrate` before its first cut is
-   committed.
+9. **The promotion: settled** (§3.5). It waits while a whole cut is held, as I
+   recommended. It does not wait for a cut that is not frozen yet, and it
+   records in the region that the whole cuts hold every block. The version of
+   the format stays 3 (skyzfs/skyzfs#392).
 
 Two more came with the reviewer's list of defects:
 
@@ -869,3 +892,9 @@ Two more came with the reviewer's list of defects:
 11. **P60 and skyzfs/skyzfs#396.** I propose to merge the repair before the
     module moves. The alternative is a rule that leaves out the discards of a cut
     that reads holes, and that would state the fault as the rule.
+
+One came with the rules for the promotion:
+
+12. **Defects for the four functions of skyzfs/skyzfs#392** (§3.7). I propose that
+    the reviewer adds them to the list, since the list is to be made without
+    the author of the rules.
