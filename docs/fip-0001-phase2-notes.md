@@ -22,8 +22,8 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 |---|---|---|---|
 | 1 | CI check for T17 and the `TRUSTED.md` row | testing | in review, #389 |
 | 2 | Upkeep change and pin upgrade | testing | not started |
-| 3 | `verify` made a required check on `main` | owner (ruleset, admin only) | waiting |
-| 4 | Delete the seven tests of §6, with the table of §5.1; after tasks 1 to 3 | coding | waiting |
+| 3 | `verify` made a required check on `main` | owner (ruleset, admin only) | done 2026-12-25 |
+| 4 | Delete the seven tests of §6, with the table of §5.1; after task 3 | coding | in review |
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | asked for |
 | 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | |
 | 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | |
@@ -43,3 +43,10 @@ group of §5.3 needs a refactoring and a proposal of its own.
 
 - 2026-12-25: gate 1 approved by the owner, who asked that the next stages
   be planned knowing that some rules cannot be easily proved.
+- 2026-12-25: the owner made `verify` a required check on `main` (task 3).
+- 2026-12-25: task 4 waits for task 3 alone, no longer for 1 and 2 (the
+  lead's decision).
+- 2026-12-25: task 4 in review. What stays of
+  `a_bit_covers_a_write_only_once_its_write_is_synced` is now two tests:
+  `a_file_written_again_names_what_the_map_named_last` and
+  `the_defect_lets_a_write_begin_that_no_bit_covers`.
