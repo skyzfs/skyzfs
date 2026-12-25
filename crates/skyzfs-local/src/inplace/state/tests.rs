@@ -3264,51 +3264,17 @@ fn a_bit_past_the_end_of_the_volume_is_not_listed() {
     assert_eq!(maps.blocks_from(&region, &[0], 130, 1), (vec![], None));
 }
 
-/// [`Maps::first_in`] gives the first block of the maps in a range, or
-/// none, over ranges that span several words of a map's summary. The
-/// state calls it on one stretch of [`RUN_LOOK`] blocks, which a single
-/// word of the summary covers, so no other test reaches past the first
-/// word (F4g, a plant for F4 of the review of #125).
+/// [`Maps::first_in`] passes on every map that it is given: the first
+/// block may lie in any of them. That the proved function finds it is
+/// proved; that this one asks it about all of them is not.
 #[test]
-fn the_first_block_in_a_range_is_found_over_several_words_of_the_summary() {
-    const BLOCKS: u64 = 5 * RUN_LOOK + 100;
-    let mut region = MemRegion::new(Maps::words(BLOCKS));
-    let maps = Maps::new(0, BLOCKS);
-    let in_first = [5, RUN_LOOK + 70, 3 * RUN_LOOK + 1];
-    let in_second = [2 * RUN_LOOK + 9, BLOCKS - 1];
-    for block in in_first {
-        maps.insert(&mut region, 0, block);
-    }
-    for block in in_second {
-        maps.insert(&mut region, 1, block);
-    }
-    let first: BTreeSet<u64> = in_first.into_iter().collect();
-    let both: BTreeSet<u64> = in_first.into_iter().chain(in_second).collect();
-    let froms = [
-        0,
-        5,
-        6,
-        RUN_LOOK,
-        RUN_LOOK + 71,
-        2 * RUN_LOOK + 9,
-        2 * RUN_LOOK + 10,
-        3 * RUN_LOOK + 2,
-        BLOCKS - 1,
-        BLOCKS,
-    ];
-    for from in froms {
-        for length in [0, 1, 64, RUN_LOOK, 3 * RUN_LOOK, BLOCKS, BLOCKS + 10] {
-            let until = from + length;
-            let end = until.min(BLOCKS).max(from);
-            for (named, set) in [(&[0][..], &first), (&[0, 1][..], &both)] {
-                assert_eq!(
-                    maps.first_in(&region, named, from, until),
-                    set.range(from..end).next().copied(),
-                    "maps {named:?}, {from}..{until}"
-                );
-            }
-        }
-    }
+fn the_first_block_of_two_maps_is_found_in_either() {
+    let (maps, mut region) = maps_alone(200);
+    maps.insert(&mut region, 0, 130);
+    maps.insert(&mut region, 1, 5);
+    assert_eq!(maps.first_in(&region, &[0, 1], 0, 200), Some(5));
+    assert_eq!(maps.first_in(&region, &[1, 0], 0, 200), Some(5));
+    assert_eq!(maps.first_in(&region, &[0, 1], 6, 200), Some(130));
 }
 
 /// A run of zeros is not cut where a look for its end stops, every
@@ -3733,6 +3699,60 @@ fn a_slice_names_at_most_its_runs_of_zeros() {
         CHUNKS / 2 - SLICE_ZERO_RUNS as u64
     );
     assert_eq!(second.next, None);
+}
+
+/// Cut 1 of a new state, over blocks 2 to 149 discarded and blocks 0 and
+/// 60 written, is read in slices of `limit`: in a world with holes the
+/// cut reads them as zeros, in one without it does not. No slice names
+/// more than `limit` blocks to read and to discard together, and the
+/// slices hold every block once. With `more` planted.
+fn slices_over_a_long_discard(holes: bool, limit: usize, more: u32) -> Result<(), String> {
+    let steps = [
+        Step::Discard(2, 148),
+        Step::Write(0, 1),
+        Step::Write(60, 1),
+        Step::Cut,
+        Step::Flushed,
+    ];
+    let world = run_with(holes, &steps, 0, more, 64, None)?;
+    let (mut from, mut covered) = (Some(0), Vec::new());
+    while let Some(at) = from {
+        let slice = world.state.slice_from(1, at, limit).expect("held");
+        let discards: u64 = slice.discards.iter().map(|&(_, n)| n).sum();
+        let named = slice.blocks.len() as u64 + discards;
+        if named > limit as u64 {
+            return Err(format!(
+                "holes {holes}, limit {limit}: the slice from {at} names {named} blocks"
+            ));
+        }
+        covered.extend(slice.blocks);
+        for (first, n) in slice.zeroes.into_iter().chain(slice.discards) {
+            covered.extend(first..first + n);
+        }
+        from = slice.next;
+    }
+    covered.sort_unstable();
+    assert_eq!(covered, (0..BLOCKS).collect::<Vec<u64>>());
+    Ok(())
+}
+
+/// A discarded block counts in a slice's limit as a block to read does,
+/// whether or not the cut reads holes as zeros: a slice is one turn of
+/// the queue's thread, and must not grow with the range discarded.
+#[test]
+fn a_slice_counts_the_discarded_blocks_in_its_limit() {
+    for holes in [false, true] {
+        for limit in [1, 7, 64] {
+            if let Err(e) = slices_over_a_long_discard(holes, limit, 0) {
+                panic!("{e}");
+            }
+        }
+    }
+    let uncounted = MoreMutants::SLICE_DISCARDS_UNCOUNTED;
+    assert!(
+        slices_over_a_long_discard(true, 64, uncounted).is_err(),
+        "a slice that does not count them: not noticed"
+    );
 }
 
 /// The hole set holds while a cut with `lo` 0 is held, is still held

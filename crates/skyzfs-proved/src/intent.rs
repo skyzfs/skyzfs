@@ -320,6 +320,9 @@ pub struct IntentMap {
     base: Option<Base>,
     /// The bits as they are to be, one `WORDS_PER_PAGE` run a page.
     bits: Vec<u64>,
+    /// How many regions of the volume `bits` names
+    /// ([`IntentMap::named_count`]): kept, so that nobody has to count.
+    tallied: u64,
     /// The bits the disk holds set for certain.
     durable: Vec<u64>,
     /// Whether each page is to be written: the header (0), and the bit
@@ -471,6 +474,38 @@ fn any_named(words: &[u64]) -> (any: bool)
     false
 }
 
+/// How many of the volume's regions `bits` names, counted a word at a
+/// time. Bits past the last region, which a file can hold, are none.
+fn count_named(bits: &[u64], shape: &Shape) -> (count: u64)
+    requires usize::BITS == 64, shape.region_blocks > 0, bits.len() == shape.page_count() * WORDS_PER_PAGE,
+    ensures count == tally(regions_in(bits@), 0, shape.region_count()),
+{
+    let regions = shape.regions();
+    let mut count: u64 = 0;
+    let mut region: u64 = 0;
+    while region < regions
+        invariant
+            usize::BITS == 64, shape.region_blocks > 0, bits.len() == shape.page_count() * WORDS_PER_PAGE,
+            regions == shape.region_count(), region <= regions,
+            count == tally(regions_in(bits@), 0, region as int), count <= region,
+        decreases regions - region,
+    {
+        let (word, bit) = place(region);
+        proof { shape.has_place(region as int); }
+        if (region % PER_PAGE).is_multiple_of(64) && region % PER_PAGE + 64 <= PER_PAGE && regions - region >= 64 {
+            proof { tally_word(bits@, region as int); }
+            count += bits[word].count_ones() as u64;
+            region += 64;
+        } else {
+            if bits[word] & bit != 0 {
+                count += 1;
+            }
+            region += 1;
+        }
+    }
+    count
+}
+
 /// Mark page `page` as one to be written.
 fn mark(dirty: &mut [bool], page: usize)
     requires page < old(dirty).len(),
@@ -527,6 +562,7 @@ impl IntentMap {
             base: None,
             durable: vec![0; bits.len()],
             bits,
+            tallied: regions,
             dirty: vec![true; pages + 1],
             unsynced: no_records(pages),
             syncing: no_records(pages),
@@ -535,6 +571,7 @@ impl IntentMap {
         };
         proof {
             none_set(map.durable@);
+            tally_all(map@.bits, 0, regions as int);
             assert(map@ =~~= State::new(shape, token));
         }
         map
@@ -557,6 +594,7 @@ impl IntentMap {
             shape,
             token,
             base,
+            tallied: count_named(&bits, &shape),
             durable: bits.clone(),
             bits,
             dirty: vec![false; pages + 1],
@@ -654,37 +692,15 @@ impl IntentMap {
         named
     }
 
-    /// How many regions the map names: [`IntentMap::named`]'s length,
-    /// counted a word at a time and without listing them, for the
-    /// status, which asks at every write of its file (S2 of the review
-    /// of #106).
+    /// How many regions the map names: [`IntentMap::named`]'s length, for
+    /// the status, which asks at every write of its file (S2 of the
+    /// review of #106), and for the room that a write asks for. The map
+    /// keeps the number, so it is not counted here.
     pub fn named_count(&self) -> (count: u64)
         requires self.wf(),
         ensures count == tally(self@.bits, 0, self@.shape.region_count()),
     {
-        let regions = self.shape.regions();
-        let mut count: u64 = 0;
-        let mut region: u64 = 0;
-        while region < regions
-            invariant
-                self.wf(), regions == self.shape.region_count(), region <= regions,
-                count == tally(self@.bits, 0, region as int), count <= region,
-            decreases regions - region,
-        {
-            let (word, bit) = place(region);
-            proof { self.shape.has_place(region as int); }
-            if (region % PER_PAGE).is_multiple_of(64) && region % PER_PAGE + 64 <= PER_PAGE && regions - region >= 64 {
-                proof { tally_word(self.bits@, region as int); }
-                count += self.bits[word].count_ones() as u64;
-                region += 64;
-            } else {
-                if self.bits[word] & bit != 0 {
-                    count += 1;
-                }
-                region += 1;
-            }
-        }
-        count
+        self.tallied
     }
 
     /// Whether every region that blocks `first..first + count` touch is
@@ -762,6 +778,13 @@ impl IntentMap {
             decreases regions.end - region,
         {
             let ghost earlier = self@.durable.complement().intersect(between(regions.start as int, region as int));
+            proof {
+                rounded_up(self.shape.blocks as int, self.shape.region_blocks as int);
+                tally_insert(self@.bits, region as int, self.shape.region_count());
+            }
+            if !is_set(&self.bits, region) {
+                self.tallied += 1;
+            }
             put(&mut self.bits, region);
             if !is_set(&self.durable, region) {
                 mark(&mut self.dirty, (region / PER_PAGE + 1) as usize);
@@ -965,7 +988,13 @@ impl IntentMap {
                 let (first, count) = self.shape.blocks_of(region);
                 proof { assert(changed.requires(self@.shape.region_at(region as int))); }
                 if !changed(first, count) {
+                    proof {
+                        let left = self@.bits.remove(region as int);
+                        tally_insert(left, region as int, regions as int);
+                        assert(left.insert(region as int) =~= self@.bits);
+                    }
                     take(&mut self.bits, region);
+                    self.tallied -= 1;
                     mark(&mut self.dirty, (region / PER_PAGE + 1) as usize);
                     cleared += 1;
                     proof { pages_insert(gone, region as int); }
