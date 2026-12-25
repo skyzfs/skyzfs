@@ -172,6 +172,32 @@ pub(super) proof fn tally_past(regions: ISet<int>, from: int, to: int, end: int)
     }
 }
 
+/// Where every region is named, all are counted.
+pub(super) proof fn tally_all(regions: ISet<int>, from: int, to: int)
+    requires from <= to, forall|r: int| from <= r < to ==> regions.contains(r),
+    ensures tally(regions, from, to) == to - from,
+    decreases to - from,
+{
+    if from < to {
+        tally_all(regions, from, to - 1);
+    }
+}
+
+/// One more region counts once, and not at all if it is named already.
+pub(super) proof fn tally_insert(regions: ISet<int>, r: int, to: int)
+    requires 0 <= r < to,
+    ensures
+        tally(regions.insert(r), 0, to) == tally(regions, 0, to) + if regions.contains(r) { 0nat } else { 1 },
+        tally(regions.insert(r), 0, to) <= to,
+{
+    let more = regions.insert(r);
+    tally_same(regions, more, 0, r);
+    tally_same(regions, more, r + 1, to);
+    tally_join(regions, 0, r + 1, to);
+    tally_join(more, 0, r + 1, to);
+    tally_most(more, 0, to);
+}
+
 /// Regions `from..to`.
 pub open spec fn between(from: int, to: int) -> ISet<int> {
     ISet::new(|r: int| from <= r < to)
@@ -240,6 +266,18 @@ proof fn ones_from(w: u64, regions: ISet<int>, first: int, k: int)
     }
 }
 
+/// The 64 regions from `r` on, whose bit is a word's first, lie in that
+/// word. By itself, since the solver sometimes gives up on it among the
+/// facts that `tally_word` has.
+proof fn same_word(r: int, i: int)
+    requires 0 <= r, r % (PER_PAGE as int) % 64 == 0, r % (PER_PAGE as int) + 64 <= PER_PAGE, 0 <= i < 64,
+    ensures word_of(r + i) == word_of(r), bit_of(r + i) == i,
+{
+    let of = PER_PAGE as int;
+    lemma_fundamental_div_mod(r, of);
+    lemma_fundamental_div_mod_converse(r + i, of, r / of, r % of + i);
+}
+
 /// A whole word's regions are counted by its set bits.
 pub(super) proof fn tally_word(bits: Seq<u64>, r: int)
     requires 0 <= r, r % (PER_PAGE as int) % 64 == 0, r % (PER_PAGE as int) + 64 <= PER_PAGE, word_of(r) < bits.len(),
@@ -249,7 +287,7 @@ pub(super) proof fn tally_word(bits: Seq<u64>, r: int)
 {
     let w = bits[word_of(r)];
     assert forall|i: int| 0 <= i < 64 implies #[trigger] regions_in(bits).contains(r + i) == bit(w, i) by {
-        assert(word_of(r + i) == word_of(r) && bit_of(r + i) == i);
+        same_word(r, i);
     }
     ones_from(w, regions_in(bits), r, 0);
     assert(w >> 0u64 == w) by (bit_vector);

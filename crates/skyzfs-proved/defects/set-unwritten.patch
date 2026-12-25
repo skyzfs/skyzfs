@@ -14,12 +14,12 @@ Package: skyzfs-local
 Test: inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block
 
 diff --git a/crates/skyzfs-proved/src/intent.rs b/crates/skyzfs-proved/src/intent.rs
-index 2ab8da66..e5cb5798 100644
+index 9cb7b581..fcf8f39f 100644
 --- a/crates/skyzfs-proved/src/intent.rs
 +++ b/crates/skyzfs-proved/src/intent.rs
-@@ -734,9 +734,6 @@ impl IntentMap {
-         {
-             let ghost earlier = self@.durable.complement().intersect(between(regions.start as int, region as int));
+@@ -786,9 +786,6 @@ impl IntentMap {
+                 self.tallied += 1;
+             }
              put(&mut self.bits, region);
 -            if !is_set(&self.durable, region) {
 -                mark(&mut self.dirty, (region / PER_PAGE + 1) as usize);
