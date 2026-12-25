@@ -1,0 +1,30 @@
+The defect is in an assumption and not in a step: the base may move to
+another content at any block that is present. That is A13 as the note has
+it (docs/fip-0001-stage2-model.md, §3.2), and it is too weak. A cut that
+counts the whole volume leaves the blocks outside its map to the base,
+and one of them can have been filled since (`src/cuts.rs`, "What the note
+does not say").
+
+This is of the model of the cut state, which no test runs. The patch
+takes the two added conditions away; with them in the other order the step
+is proved.
+
+Proof: skyzfs_proved::cuts::proof::doing_keeps
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..9a8ea65d 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -921,10 +921,6 @@ impl State {
+             // still open (`cuts.rs`, "What the note does not say").
+             Op::BaseMoved(base) => self.cache && forall|b: int| (#[trigger] base(b)) != (self.files.base)(b) ==> {
+                 &&& self.files.present.contains(b)
+-                &&& forall|i: int| #[trigger] self.region.held(i) && self.region.is_whole(i)
+-                    ==> self.region.in_cut(i, b)
+-                &&& self.region.none_held() && self.region.whole > self.region.open_lo
+-                    ==> self.region.in_open(b)
+             },
+             // A17: every block is present, and `whole_held` names no cut.
+             Op::Promoted => {
