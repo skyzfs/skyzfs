@@ -52,7 +52,7 @@ field as product.
 | Time, by an agent | |
 |---|---|
 | From the start to the first version proved, tests included | 3 min |
-| To the version that is merged, proved with twelve solver seeds | 37 min |
+| To the version proposed for merging, proved with twelve solver seeds | 37 min |
 
 - **One failure on the way:** the new sum in `set` needed the fact that a
   volume has no more regions than blocks.
