@@ -63,6 +63,9 @@ struct Rig {
     model: BTreeMap<u64, u8>,
     io: IoMode,
     cuts: Option<state::MemRegion>,
+    /// The file its held cuts' region is mapped from, in the place of the
+    /// memory of `cuts`.
+    named: Option<std::path::PathBuf>,
     /// The defects of [`MoreMutants`] its starts have.
     more: u32,
 }
@@ -86,6 +89,7 @@ impl Rig {
             model: BTreeMap::new(),
             io,
             cuts: None,
+            named: None,
             more: 0,
         }
     }
@@ -139,7 +143,10 @@ impl Rig {
             io: self.io,
             read_ahead: Some(BLOCK),
             hold_cuts: self.cuts.as_ref().map(|region| HoldCuts {
-                region: CutRegion::Memory(region.clone()),
+                region: match &self.named {
+                    Some(path) => CutRegion::Named(path.clone()),
+                    None => CutRegion::Memory(region.clone()),
+                },
                 boot,
                 bound: Some(super::cuts::TEST_BOUND),
                 intent_region: Some(super::cuts::TEST_INTENT_REGION),
@@ -1380,6 +1387,58 @@ fn a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start() {
         assert!(store.cut_is_whole(2), "{what}");
         cut_reads(&mut store, 2, &at_instant, &what).unwrap_or_else(|e| panic!("{e}"));
     }
+}
+
+/// The same where the cut state is of the region's version 2, which has
+/// no word to vouch with: a start that kept the cut would read a write
+/// from after its instant, and this one lets it go. The state stays of
+/// version 2, and the next cut holds every block as at its instant.
+///
+/// Defect: a state of version 2 counts as vouched, and the cut is kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_whole_cut_in_a_state_of_version_2_is_let_go_at_the_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("cuts");
+    let length = || std::fs::metadata(&path).expect("the region").len();
+    let mut rig = Rig::with_cuts(340);
+    rig.named = Some(path.clone());
+    let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+    rig.write(&mut store, 300, 1, 0x30);
+    super::cuts::group(&mut store, 100, 7, 70);
+    let at_instant = rig.model.clone();
+    drop(store);
+    rig.disk.kill();
+    state::tests::make_version_2(&path, BLOCKS, super::cuts::TEST_BOUND);
+    let version_2 = length();
+
+    // The older daemon, which promotes over the cut, and one like it
+    // that takes over and keeps the cut.
+    rig.more = TAKES_ALL;
+    let (mut store, _control, _) = rig.start(BOOT, 0).expect("the older start");
+    assert!(store.cut_is_whole(1), "taken up");
+    store.plant_hydration(HydrateMutants::PROMOTES_AS_BEFORE);
+    assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+    hydrate_out(&mut store, &mut Instant::now()).expect("no wait");
+    assert!(promoted(&store));
+    rig.write(&mut store, 400, 1, 0x40);
+    let (mut store, _control, _) = rig.taken_over(store).expect("the older start");
+    assert!(store.cache_figures().is_none());
+    let read = cut_reads(&mut store, 1, &at_instant, "kept").expect_err("a later write");
+    assert!(read.contains("reads block 400 as 0x40"), "{read}");
+
+    rig.more = 0;
+    let (mut store, _control, _) = rig.taken_over(store).expect("this start");
+    assert!(store.held_cuts().is_empty(), "{:?}", store.held_cuts());
+    assert_eq!(store.cut_figures().abandoned, 1);
+    let said = store.take_hold_said().expect("a line");
+    assert!(said.contains("Cuts [1] are abandoned"), "{said}");
+    assert_eq!(length(), version_2, "still of version 2");
+    super::cuts::group(&mut store, 200, 8, 80);
+    let at_instant = rig.model.clone();
+    rig.write(&mut store, 401, 1, 0x41);
+    assert!(store.cut_is_whole(2));
+    cut_reads(&mut store, 2, &at_instant, "the next cut").unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Once a whole cut is let go the state still holds the epoch that

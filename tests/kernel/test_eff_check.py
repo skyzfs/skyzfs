@@ -155,7 +155,7 @@ class Fx:
         puts = [r for r in self.lines if r['method'] == 'PUT']
         with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
             for i, r in enumerate(self.lines):
-                r = dict(r, ns_begin=i * 10, ns_end=i * 10 + 5)
+                r = {'ns_begin': i * 10, 'ns_end': i * 10 + 5, **r}
                 f.write('\t'.join(str(r[c]) for c in cols) + '\n')
             f.write('total\t%d\t%d\t%d\t%d\n' % (len(puts), sum(r['offered'] for r in puts) + self.total_delta,
                                                  sum(r['received'] for r in puts), sum(r['wire'] for r in puts)))
@@ -254,9 +254,10 @@ def state_lines(s):
     return out
 
 
-def lost_phase(fx, i, retry_late=False):
+def lost_phase(fx, i, retry_late=False, swap=None):
     """After cK: the proxy aborts one segment PUT at half and refuses another; both are retried ok.
-    retry_late: the aborted one's retry comes after its cut's swap (a plant)."""
+    retry_late: the aborted one's retry comes after its cut's swap (a plant). swap: f(fx, h) in place of
+    the cut's plain swap."""
     fx.lost_phase = True
     parent = fx.state['head']
     h = hx(i)
@@ -270,12 +271,12 @@ def lost_phase(fx, i, retry_late=False):
     fx.commit_object(h, parent)
     fx.segs[h] = list(fx.pending)
     fx.pending = []
-    fx.swap(h)
+    (swap or Fx.swap)(fx, h)
     if retry_late:
         fx.req('PUT', f'{P}seg/{a}', SEG_LEN)
 
 
-def base(k=3, between=None, lost=True, retry_late=False):
+def base(k=3, between=None, lost=True, retry_late=False, swap=None):
     """c0, then K commits with a renewal after each swap, then the lost phase. between: f(fx, i) before
     commit i."""
     fx = Fx()
@@ -288,8 +289,25 @@ def base(k=3, between=None, lost=True, retry_late=False):
         fx.renew()
         fx.get(REFS)
     if lost:
-        lost_phase(fx, k + 2, retry_late=retry_late)
+        lost_phase(fx, k + 2, retry_late=retry_late, swap=swap)
     return fx
+
+
+def refused_swap(fx, h, if_match, status='412'):
+    """The swap to h, built on the state before the last change and refused -> its line."""
+    fx.refs_put(fx.new_state(head=h), outcome='refused', if_match=if_match)
+    fx.lines[-1]['status'] = status
+    return fx.lines[-1]
+
+
+def raced_swap(fx, h, times=1):
+    """run 51789966933: a renewal takes the version the swap was built on, the swap is refused 412, and the
+    uploader reads again and swaps."""
+    for _ in range(times):
+        before = fx.etag
+        fx.renew()
+        refused_swap(fx, h, before)
+    fx.swap(h)
 
 
 def run_fx(fx, k=3):
@@ -311,7 +329,7 @@ PINS = ('u_segments_match', 'u_listing_match', 'u_total_match', 'map_rules_agree
         'l_from_bucket', 'zdb_leak_check', 'u_lost_attributed', 'window_after_catchup', 'catchup_bound_hit',
         'window_clear_of_catchup', 'store_room')
 CONTROLS = ('ctl_miscount', 'ctl_oldmap', 'ctl_whole', 'ctl_shift', 'ctl_renewal_in_cut', 'ctl_offset',
-            'ctl_logvdev')
+            'ctl_logvdev', 'ctl_lost_figure')
 
 
 class TestBase(unittest.TestCase):
@@ -874,9 +892,10 @@ class TestSeed(unittest.TestCase):
 class TestPlantedPins(unittest.TestCase):
     """A planted fault per pin: each must FAIL it."""
 
-    def fails(self, fx, pin, k=3):
+    def fails(self, fx, pin, words='', k=3):
         rows, _, code, _ = run_fx(fx, k)
         self.assertEqual(rows[pin][1], 'FAIL', rows[pin])
+        self.assertIn(words, rows[pin][3])
         self.assertEqual(code, 1)
         return rows
 
@@ -983,6 +1002,194 @@ class TestPlantedPins(unittest.TestCase):
     def test_u_lost_attributed_the_retry_is_before_its_cuts_swap(self):
         # The review of #303: a retry after the cut was published passed.
         self.fails(base(retry_late=True), 'u_lost_attributed')
+
+    # ---- the swaps refused 412 behind a renewal (run 51789966933, plan §8)
+    def test_u_lost_attributed_a_swap_refused_behind_a_renewal_is_expected(self):
+        for times in (1, 2):
+            rows, _, code, _ = run_fx(base(swap=lambda fx, h: raced_swap(fx, h, times)))
+            r = rows['u_lost_attributed']
+            self.assertEqual(r[1], 'PASS', r)
+            self.assertIn(f'swaps refused 412 behind a lease renewal: {times}, {times * 300} bytes', r[3])
+            self.assertEqual(rows['lost_swaps_refused'][1:3], ('INFO', f'{times} {times * 300}'))
+            self.assertEqual(rows['ctl_lost_figure'][1], 'CAUGHT', rows['ctl_lost_figure'])
+            self.assertEqual(code, 0)
+
+    def test_u_lost_attributed_no_refused_swap_is_printed_as_none(self):
+        rows, _, _, _ = run_fx(base())
+        self.assertIn('swaps refused 412 behind a lease renewal: 0, 0 bytes', rows['u_lost_attributed'][3])
+        self.assertEqual(rows['lost_swaps_refused'][2], '0 0')
+
+    def test_u_lost_attributed_the_renewal_may_arrive_after_the_swap_it_beats(self):
+        # seq is given when a request's head is read: the two overlap, and the later one can win.
+        def swap(fx, h, overlap):
+            before = fx.etag
+            r = refused_swap(fx, h, before)
+            fx.renew(if_match=before)
+            if overlap:
+                r['ns_end'] = r['seq'] * 10 + 7
+            fx.swap(h)
+        rows, _, code, _ = run_fx(base(swap=lambda fx, h: swap(fx, h, True)))
+        self.assertEqual((rows['u_lost_attributed'][1], code), ('PASS', 0), rows['u_lost_attributed'])
+        # A renewal that began once the refusal had been answered did not cause it.
+        self.fails(base(swap=lambda fx, h: swap(fx, h, False)), 'u_lost_attributed', 'no ok renewal')
+
+    def test_u_lost_attributed_a_412_with_no_renewal_fails(self):
+        def swap(fx, h):
+            refused_swap(fx, h, fx.etag)
+            fx.swap(h)
+        self.fails(base(swap=swap), 'u_lost_attributed', 'no ok renewal')
+
+    def test_u_lost_attributed_a_412_behind_a_swap_fails(self):
+        # The same swap sent twice at once: what took the version is the swap itself, not a renewal.
+        def swap(fx, h):
+            r = refused_swap(fx, h, fx.etag)
+            r['ns_end'] = r['seq'] * 10 + 7
+            fx.swap(h)
+        self.fails(base(swap=swap), 'u_lost_attributed', 'no ok renewal')
+
+    def test_u_lost_attributed_a_412_beside_a_refused_renewal_fails(self):
+        # The renewal took nothing: it was refused as the swap was.
+        def swap(fx, h):
+            fx.renew(outcome='refused')
+            refused_swap(fx, h, fx.etag)
+            fx.swap(h)
+        self.fails(base(swap=swap), 'u_lost_attributed', 'no ok renewal')
+
+    def test_u_lost_attributed_one_renewal_accounts_for_one_refusal(self):
+        def swap(fx, h):
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, h, before)
+            refused_swap(fx, h, before)
+            fx.swap(h)
+        self.fails(base(swap=swap), 'u_lost_attributed', 'no ok renewal')
+
+    def test_u_lost_attributed_a_412_with_no_retry_fails(self):
+        # The refused swap's commit never lands: the cut commits under another hash.
+        def swap(fx, h):
+            a = hx(0xaa)
+            fx.commit_object(a, fx.state['head'])
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, a, before)
+            fx.swap(h)
+        self.fails(base(swap=swap), 'u_lost_attributed', 'no ok retry')
+
+    def test_u_lost_attributed_a_retry_of_another_row_fails(self):
+        def swap(fx, h):
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, h, before)
+            fx.refs_put(fx.new_state(head=h, row=hx(0xbb)))
+            fx.order.append(h)
+        self.fails(base(swap=swap), 'u_lost_attributed', 'no ok retry')
+
+    def test_u_lost_attributed_a_swap_refused_with_another_status_fails(self):
+        for status in ('503', '500', '409'):
+            def swap(fx, h):
+                before = fx.etag
+                fx.renew()
+                refused_swap(fx, h, before, status=status)
+                fx.swap(h)
+            self.fails(base(swap=swap), 'u_lost_attributed', f'refused {status}')
+
+    def test_u_lost_attributed_an_aborted_swap_fails(self):
+        def swap(fx, h):
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, h, before, status='-')['outcome'] = 'aborted'
+            fx.swap(h)
+        self.fails(base(swap=swap), 'u_lost_attributed', 'aborted')
+
+    def test_u_lost_attributed_a_412_of_another_class_fails(self):
+        def other(put):
+            def swap(fx, h):
+                before = fx.etag
+                fx.renew()
+                put(fx, h, before)
+                fx.swap(h)
+            return swap
+        # A commit object refused 412, a swap to a commit never PUT (unclassified), a body cut short.
+        self.fails(base(swap=other(lambda fx, h, b: fx.req('PUT', f'{P}commit/{h}', 500, outcome='refused'))),
+                   'u_lost_attributed', 'not a swap')
+        self.fails(base(swap=other(lambda fx, h, b: refused_swap(fx, hx(0xcc), b))), 'u_lost_attributed', 'not a swap')
+        self.fails(base(swap=other(lambda fx, h, b: fx.refs_put(fx.new_state(head=h), outcome='refused', if_match=b,
+                                                                incomplete=True))),
+                   'u_lost_attributed', 'not a swap')
+
+    def test_u_lost_attributed_a_refused_renewal_is_the_leases(self):
+        def swap(fx, h):
+            before, state = fx.etag, fx.state
+            fx.swap(h)
+            fx.refs_put(fx.new_state(base=state), outcome='refused', if_match=before)
+        rows, _, code, _ = run_fx(base(swap=swap))
+        self.assertEqual((rows['u_lost_attributed'][1], rows['lost_swaps_refused'][2], code), ('PASS', '0 0', 0))
+
+    def two_cuts(self, late):
+        """The abort in cut 5, the 503 in cut 6; late: a swap to 5 refused behind a renewal, and arriving
+        again after 5 had landed, so in cut 6."""
+        fx = base(lost=False)
+        fx.lost_phase = True
+        for i, outcome, received in ((5, 'aborted', SEG_LEN // 2), (6, 'refused', None)):
+            h = hx(i)
+            sid = fx.segment(i * 10, outcome=outcome, received=received)
+            fx.req('PUT', f'{P}seg/{sid}', SEG_LEN)
+            fx.segs[h] = [(sid, SEG_LEN)]
+            fx.commit_object(h, fx.state['head'])
+            before = fx.etag
+            fx.renew()
+            if i == 6 and late:
+                refused_swap(fx, hx(5), late_before)
+            fx.swap(h)
+            late_before = before
+        return fx
+
+    def test_u_lost_attributed_a_swap_of_another_cut_fails(self):
+        rows, _, code, _ = run_fx(self.two_cuts(False))
+        self.assertEqual((rows['u_lost_attributed'][1], code), ('PASS', 0), rows['u_lost_attributed'])
+        self.fails(self.two_cuts(True), 'u_lost_attributed', 'no ok retry')
+
+    def test_u_lost_attributed_a_wrong_figure_fails(self):
+        d = base(swap=raced_swap).write(3)
+        try:
+            run = eff_check.load(d)
+            cls = eff_check.classify(run)
+            swaps, window = eff_check.swaps_of(run, cls), eff_check.window_of(run)
+            ok, _, seen = eff_check.pin_lost(run, cls, swaps, window)
+            self.assertTrue(ok)
+            self.assertEqual(seen['figures'], {hx(5): 2 * SEG_LEN + 300})
+            # The refused swap left out, a figure too high, one byte off.
+            for d_ in (-300, 300, -1, 1):
+                ok, detail, _ = eff_check.pin_lost(run, cls, swaps, window, {hx(5): 2 * SEG_LEN + 300 + d_})
+                self.assertFalse(ok, d_)
+                self.assertIn(f'is charged {2 * SEG_LEN + 300 + d_} lost bytes', detail)
+        finally:
+            shutil.rmtree(d)
+
+    def test_ctl_lost_figure_is_missed_by_a_pin_that_takes_any_figure(self):
+        keep = eff_check.pin_lost
+        try:
+            def blind(run, cls, swaps, window, figure=None):
+                return (True,) + keep(run, cls, swaps, window)[1:]
+            eff_check.pin_lost = blind
+            rows, _, code, _ = run_fx(base(swap=raced_swap))
+        finally:
+            eff_check.pin_lost = keep
+        self.assertEqual((rows['ctl_lost_figure'][1], code), ('MISSED', 1))
+
+    def test_ctl_lost_figure_is_missed_by_a_pin_that_takes_any_refused_put(self):
+        # A pin that takes every 412 as expected catches a wrong figure, and not the refused commit object.
+        keep = eff_check.refused_swaps
+        try:
+            eff_check.refused_swaps = lambda run, cls, swaps, h, bad: ([r for r in bad if r['status'] == '412'], [])
+            rows, _, code, _ = run_fx(base(swap=raced_swap))
+        finally:
+            eff_check.refused_swaps = keep
+        self.assertEqual((rows['ctl_lost_figure'][1], code), ('MISSED', 1))
+
+    def test_ctl_lost_figure_says_nothing_where_the_pin_fails(self):
+        rows, _, code, _ = run_fx(base(retry_late=True))
+        self.assertEqual((rows['ctl_lost_figure'][1], code), ('NOT APPLICABLE', 1))
 
     def test_no_lost_phase_is_the_rigs_error(self):
         fx = base(lost=False)
