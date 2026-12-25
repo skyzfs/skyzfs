@@ -70,7 +70,7 @@ pub(super) fn slot_write(offset: u64, mut data: Buf) -> Op {
 }
 
 /// A ring's 4 KiB slots.
-const RING_SLOTS: u64 = skyzfs_uberblock::RING_SIZE / SLOT;
+pub(super) const RING_SLOTS: u64 = skyzfs_uberblock::RING_SIZE / SLOT;
 
 /// A write that reaches no ring: label 0's configuration.
 fn other_write() -> Op {
@@ -3172,6 +3172,41 @@ fn a_held_cut_reads_as_the_volume_at_its_instant_after_a_write_zeroes() {
             vec![0x66; BLOCK_USIZE],
             "{io:?}"
         );
+    }
+}
+
+/// A cut whose flush failed is held no more: it was not synced, so it
+/// must not count as ready for upload, neither as the cut to upload nor
+/// as the one that waits behind another. The cut before it stays as it
+/// was. The defect (C2 of `docs/fip-0001-stage2-model.md`, §3.4): the
+/// failed flush is told to the cut state as one that ended well.
+#[test]
+fn a_cut_whose_flush_failed_is_not_ready_for_upload() {
+    for io in [IoMode::default()].into_iter().chain(OTHER_IO) {
+        for before in [vec![], vec![(1, CutPhase::Uploading)]] {
+            let case = format!("{io:?}, held before: {before:?}");
+            let disk = created(37, 0);
+            let region = region();
+            let mut store = start_on(&disk, 0, &region, io);
+            group(&mut store, 100, 7, 70);
+            if before.is_empty() {
+                assert!(store.release_cut(1), "{case}");
+            }
+            assert_eq!(phases(&store), before);
+            for label in 0..LABELS {
+                let done = run(
+                    &mut store,
+                    200 + label as u64,
+                    uberblock_write(label, 8, 80),
+                );
+                assert!(done.result.is_ok(), "{case}");
+            }
+            disk.fail_sync_of(HOME_NAME);
+            let flushed = run(&mut store, 210, Op::Flush);
+            assert_eq!(flushed.result, Err(BlkError::Failed), "{case}");
+            assert_eq!(store.cuts().count, 2, "{case}: the flush carried a cut");
+            assert_eq!(phases(&store), before, "{case}");
+        }
     }
 }
 
