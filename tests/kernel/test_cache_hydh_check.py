@@ -381,6 +381,8 @@ class Pins(Base):
     def test_a_chunk_filled_wrong_fails(self):
         self.c.w(f'{L}-u1-dev.tsv', read_tsv({**U1, **LABELS, T: 'e' * 64}))
         self.assertPin('filled', 'FAILED', 1)
+        for p in ('u1_nodeb', 'commits'):
+            self.assertIn('ext4_h_filled', self.assertPin(p, 'ERROR', 1))
 
     def test_a_write_refused_fails(self):
         self.c.w(f'{L}-writes.tsv', f'{B}\tfilled\t124\n')
