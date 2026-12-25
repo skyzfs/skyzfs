@@ -3264,6 +3264,19 @@ fn a_bit_past_the_end_of_the_volume_is_not_listed() {
     assert_eq!(maps.blocks_from(&region, &[0], 130, 1), (vec![], None));
 }
 
+/// [`Maps::first_in`] passes on every map that it is given: the first
+/// block may lie in any of them. That the proved function finds it is
+/// proved; that this one asks it about all of them is not.
+#[test]
+fn the_first_block_of_two_maps_is_found_in_either() {
+    let (maps, mut region) = maps_alone(200);
+    maps.insert(&mut region, 0, 130);
+    maps.insert(&mut region, 1, 5);
+    assert_eq!(maps.first_in(&region, &[0, 1], 0, 200), Some(5));
+    assert_eq!(maps.first_in(&region, &[1, 0], 0, 200), Some(5));
+    assert_eq!(maps.first_in(&region, &[0, 1], 6, 200), Some(130));
+}
+
 /// A run of zeros is not cut where a look for its end stops, every
 /// [`RUN_LOOK`] blocks, and it ends at the next block of the cut's map
 /// however many stretches away that lies: at the first block of one,

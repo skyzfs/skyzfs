@@ -221,3 +221,25 @@ fn a_token_that_differs_in_its_last_byte_is_another_starts() {
     assert_eq!(map.trust(Some(other)), Err(Distrust::Token));
     assert_eq!(map.trust(Some(T1)), Ok(()));
 }
+
+/// The functions here pass on to the proved map what they are given, and
+/// give back what it answers: no theorem speaks of them. A sync that
+/// failed is told as one that failed, and the regions of a second page
+/// are listed and counted.
+#[test]
+fn a_failed_sync_and_a_second_page_get_through_to_the_proved_map() {
+    let shape = Shape {
+        identity: ID,
+        region_blocks: 64,
+        blocks: 64 * (PER_PAGE + 1),
+    };
+    let mut map = IntentMap::new(shape, T1, Mutants::default());
+    assert_eq!(map.named_count(), PER_PAGE + 1);
+    let last = |first: u64, _: u64| first == PER_PAGE * 64;
+    map.clear(last);
+    assert_eq!(map.named(), [PER_PAGE]);
+    assert_eq!(map.named_count(), 1);
+    map.write_begin();
+    sync(&mut map, false);
+    assert!(!map.covers(PER_PAGE * 64, 1), "the sync failed");
+}
