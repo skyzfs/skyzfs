@@ -3,7 +3,7 @@
 daemon whose write sleeps in the kernel on a suspended disk.
 
     suspended_write.py write PID PATH OFFSET LEN   the threads of PID that are inside pwrite64 on the file PATH,
-                                                   within the range: `tid T state S: pwrite64 of N bytes at O`,
+                                                   on any byte of the range: `tid T state S: pwrite64 of N bytes at O`,
                                                    one after another, or `none`
     suspended_write.py state PID                   the state letter of the process's leader and how many of its
                                                    threads are not dead: `Z, 1 thread alive`; `gone` without PID
@@ -66,7 +66,7 @@ def write(pid, path, off, n, machine=None):
             if len(words) < 7 or int(words[0]) != PWRITE64[machine]:
                 continue
             fd, _, count, at = (int(w, 16) for w in words[1:5])
-            if os.readlink(f'{task}/fd/{fd}') != path or not off <= at < off + n:
+            if os.readlink(f'{task}/fd/{fd}') != path or at >= off + n or at + count <= off:
                 continue
         except (FileNotFoundError, ProcessLookupError):
             continue   # the thread ended, or was past its files, while it was looked at

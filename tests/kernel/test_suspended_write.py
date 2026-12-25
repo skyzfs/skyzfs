@@ -70,11 +70,19 @@ class Tree(unittest.TestCase):
         self.thread(41, 'D', self.call(17), self.img)                  # pread64
         self.thread(42, 'D', self.call(), self.other)                  # another file
         self.thread(43, 'D', self.call(at=AT + LEN), self.img)         # past the range
-        self.thread(44, 'D', self.call(at=AT - 4096), self.img)        # before it
+        self.thread(44, 'D', self.call(at=AT - LEN), self.img)         # before it, up to its first byte
         self.thread(45, 'R', 'running', self.img)
         self.thread(46, 'S', '-1 0x7ffe 0x7f74', self.img)
         self.assertEqual(self.look(), 'none')
         self.assertEqual(sw.state(40), 'S, 6 threads alive')
+
+    def test_a_write_that_only_overlaps_the_range(self):
+        # Begun before the range and into it; begun in it and past its end.
+        self.leader('Z')
+        self.thread(43, 'D', self.call(at=AT - 4096), self.img)
+        self.thread(44, 'D', self.call(at=AT + LEN - 4096), self.img)
+        self.assertEqual(self.look(), f'tid 43 state D: pwrite64 of {LEN} bytes at {AT - 4096}; '
+                                      f'tid 44 state D: pwrite64 of {LEN} bytes at {AT + LEN - 4096}')
 
     def test_the_path_may_be_a_link(self):
         self.leader('S')
