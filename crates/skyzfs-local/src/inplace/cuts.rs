@@ -708,6 +708,16 @@ impl CutRule {
         self.rewinding
     }
 
+    /// Whether `mark`, an uberblock an instance before this one applied
+    /// and did not cut, may begin a rewind, once the rings are read: where
+    /// the trigger would fire at a cut of it now; and where the state has
+    /// made no cut to compare it with, always, since after `-F` the rings
+    /// hold that group's new state alone, as after any other uberblock.
+    pub(crate) fn mark_may_begin_a_rewind(&self, mark: &State) -> bool {
+        let (first_of_fall, below_newest) = self.fires(mark);
+        first_of_fall || below_newest || self.newest.is_none()
+    }
+
     /// Whether an applied uberblock naming `state` marks: whether it is
     /// not a repeat.
     fn marks(&self, state: &State) -> bool {

@@ -14,7 +14,9 @@
 mod common;
 
 use common::*;
+use skynbd_store::{FaultOp, FaultWhen};
 use skyzfs_local::inplace::CutsTakenUp;
+use skyzfs_upload::Step;
 
 /// The volume: 512 blocks, eight regions of the intent map. The labels
 /// are in the first two and the last two.
@@ -52,13 +54,9 @@ enum Loss {
     Failure,
 }
 
-/// The volume with block [`DATA`] committed by group 7's cut and a hole
-/// in group 9's, the pool rewound by `rewind`, the state lost by `loss`,
-/// and the next group's cut uploaded by the start after: it must hold
-/// the volume as it was at its instant, the block's bytes with it. What
-/// object storage holds in the block's first byte instead, where not.
-async fn rewound_then_lost(rewind: Rewind, loss: Loss) -> Option<u8> {
-    let case = format!("{rewind:?}, {loss:?}");
+/// The volume with block [`DATA`] committed by group 7's cut, and a hole
+/// in group 9's, the newest committed.
+async fn trimmed(case: &str) -> (Fixture, Up) {
     let mut fx = Fixture::sized(90, MIB).await;
     let store = fx.start();
     let mut up = fx.driver(store, 16);
@@ -69,8 +67,24 @@ async fn rewound_then_lost(rewind: Rewind, loss: Loss) -> Option<u8> {
         }
         fx.group(up.local(), txg);
         up.run().await.expect("an upload before the rewind");
-        fx.assert_uploaded(txg, &case).await;
+        fx.assert_uploaded(txg, case).await;
     }
+    (fx, up)
+}
+
+/// The first byte of block [`DATA`] in object storage.
+async fn data_uploaded(fx: &Fixture) -> u8 {
+    fx.uploaded().await.content[(DATA * BLOCK) as usize]
+}
+
+/// The volume with block [`DATA`] committed by group 7's cut and a hole
+/// in group 9's, the pool rewound by `rewind`, the state lost by `loss`,
+/// and the next group's cut uploaded by the start after: it must hold
+/// the volume as it was at its instant, the block's bytes with it. What
+/// object storage holds in the block's first byte instead, where not.
+async fn rewound_then_lost(rewind: Rewind, loss: Loss) -> Option<u8> {
+    let case = format!("{rewind:?}, {loss:?}");
+    let (mut fx, mut up) = trimmed(&case).await;
 
     // The pool is rewound: it reaches the block again, and the image
     // holds its bytes.
@@ -121,7 +135,7 @@ async fn rewound_then_lost(rewind: Rewind, loss: Loss) -> Option<u8> {
     let mut up = fx.driver(store, 16);
     fx.group_anew(up.local(), next);
     up.run().await.expect("the upload after the loss");
-    let block = fx.uploaded().await.content[(DATA * BLOCK) as usize];
+    let block = data_uploaded(&fx).await;
     if block != BYTE {
         return Some(block);
     }
@@ -167,4 +181,123 @@ async fn a_power_cut_after_a_rewind_uploads_every_block_the_rewound_pool_reaches
 #[tokio::test]
 async fn a_failure_after_a_rewind_uploads_every_block_the_rewound_pool_reaches() {
     assert_eq!(wrong(Loss::Failure).await, []);
+}
+
+/// A kill between a rewind's first uberblock and its first cut, with a
+/// cut from before the rewind held: the daemon that takes over uploads
+/// and releases that cut, which must clear no region of the map, as in
+/// the daemon that saw the rewind begin. The pool goes on past the
+/// abandoned top, and a reboot takes the state before the whole cut is
+/// committed.
+#[tokio::test]
+async fn a_kill_before_a_rewinds_first_cut_does_not_forget_the_rewind() {
+    let case = "killed, then a release";
+    let (mut fx, mut up) = trimmed(case).await;
+    fx.group(up.local(), 10);
+    fx.wrote(DATA, BYTE);
+    fx.labels_anew(up.local(), 8);
+    fx.died(up);
+
+    let mut up = fx.driver(fx.start(), 16);
+    assert_eq!(
+        up.local().cuts_at_start(),
+        Some(&CutsTakenUp::TakenUp),
+        "{case}"
+    );
+    up.run().await.expect("the cut from before the rewind");
+    assert_eq!(fx.uploaded().await.group, Some(10), "{case}");
+    fx.flush(up.local(), 8);
+    for txg in 9..12 {
+        fx.group_anew(up.local(), txg);
+    }
+    fx.state_lost(up);
+
+    let mut up = fx.driver(fx.start(), 16);
+    fx.group_anew(up.local(), 12);
+    up.run().await.expect("the upload after the reboot");
+    assert_eq!(data_uploaded(&fx).await, BYTE, "{case}");
+    fx.assert_uploaded(12, case).await;
+}
+
+/// A rewind by `-F` in a cut state that has made no cut yet (the machine
+/// was restarted, then the pool imported), and a kill before its first
+/// flush: the state has no newest cut to compare the rings with, and
+/// counts little as changed. The first cut the next daemon makes must
+/// hold every block all the same. Both ways the pool can go on: with the
+/// flush, and with the next group, by a device taken over.
+#[tokio::test]
+async fn a_kill_before_the_first_cut_of_a_state_does_not_forget_the_rewind() {
+    for flush in [true, false] {
+        let case = format!("no cut yet, the flush {flush}");
+        let (mut fx, up) = trimmed(&case).await;
+        fx.state_lost(up);
+        let mut up = fx.driver(fx.start(), 16);
+        fx.wrote(DATA, BYTE);
+        fx.labels_anew(up.local(), 9);
+        fx.died(up);
+
+        let mut up = fx.driver(fx.start(), 16);
+        let next = if flush {
+            fx.flush(up.local(), 9);
+            9
+        } else {
+            fx.group_anew(up.local(), 10);
+            10
+        };
+        up.run().await.expect("the upload after the kill");
+        assert_eq!(data_uploaded(&fx).await, BYTE, "{case}");
+        fx.assert_uploaded(next, &case).await;
+    }
+}
+
+/// What an operator does to have the next cut hold the whole volume, on
+/// one whose object storage may be wrong already: stop the daemon, move
+/// `intent.map` away, start it. It can do nothing: where the cut held had
+/// been committed and not let go when the daemon stopped, the start finds
+/// it committed, no mismatch is counted, and the next cut is a delta. The
+/// figure that says it worked is `uploaded_whole`; the same steps again,
+/// with that cut gone, work.
+#[tokio::test]
+async fn moving_the_intent_map_away_is_repeated_until_a_whole_cut_is_uploaded() {
+    let case = "the operator's steps";
+    let (mut fx, mut up) = trimmed(case).await;
+    fx.group(up.local(), 10);
+    // The commit's swap lands, and its reply is lost with the daemon.
+    fx.store
+        .arm_when(FaultOp::Put, "refs", 0, FaultWhen::After)
+        .await;
+    let _ = up.run().await;
+    fx.store.disarm().await;
+    assert_eq!(fx.uploaded().await.group, Some(10), "{case}: it landed");
+    fx.map_moved_away(up);
+
+    let mut up = fx.driver(fx.start(), 16);
+    let steps = up.run().await.expect("the first try");
+    assert_eq!(steps, [Step::FoundCommitted { number: 4 }], "{case}");
+    fx.group(up.local(), 11);
+    up.run().await.expect("the next cut");
+    let figures = up.figures();
+    assert_eq!(
+        (
+            figures.found_committed,
+            figures.mismatches,
+            figures.uploaded,
+            figures.uploaded_whole
+        ),
+        (1, 0, 1, 0),
+        "{case}: the first try did nothing"
+    );
+    fx.map_moved_away(up);
+
+    let mut up = fx.driver(fx.start(), 16);
+    for txg in 12..14 {
+        fx.group(up.local(), txg);
+        up.run().await.expect("the second try");
+    }
+    let figures = up.figures();
+    assert_eq!(
+        (figures.mismatches, figures.uploaded_whole),
+        (1, 1),
+        "{case}: the second try"
+    );
 }

@@ -299,6 +299,38 @@ fn a_rewind_on_a_pool_made_anew_fires() {
     assert_eq!(rewinds, [0, 0, 0, 1, 1, 1, 2]);
 }
 
+/// The start after a daemon was lost, on the device taken over where
+/// `taken_over`, else on a device created anew, with `more` planted for
+/// it.
+fn start_planted(
+    disk: &SimDisk,
+    region: &state::MemRegion,
+    more: u32,
+    taken_over: bool,
+) -> InPlace<SimDisk> {
+    let options = OpenOptions {
+        io: ON_CALLER,
+        hold_cuts: Some(HoldCuts {
+            region: CutRegion::Memory(region.clone()),
+            boot: state::tests::BOOT,
+            bound: Some(TEST_BOUND),
+            intent_region: Some(TEST_INTENT_REGION),
+            intent_header_sync: false,
+        }),
+        ..OpenOptions::default()
+    };
+    let mut opened = Opened::open(disk.clone(), lock(disk).expect("the lock"), options)
+        .map_err(|(e, _)| e)
+        .expect("opens");
+    if taken_over {
+        opened.device_taken_over();
+    }
+    opened.plant_more(more);
+    opened
+        .start_with(None, Mutants(0))
+        .expect("the in-place store")
+}
+
 /// How a store started after a death in a rewind's step comes up:
 /// `before` writes groups to the store, `kill` arms the kill point where
 /// the rewind's trigger fires, before its whole mark and its cut's
@@ -340,27 +372,7 @@ fn start_after_on(
     }
     drop(store);
     disk.kill();
-    let options = OpenOptions {
-        io: ON_CALLER,
-        hold_cuts: Some(HoldCuts {
-            region: CutRegion::Memory(region.clone()),
-            boot: state::tests::BOOT,
-            bound: Some(TEST_BOUND),
-            intent_region: Some(TEST_INTENT_REGION),
-            intent_header_sync: false,
-        }),
-        ..OpenOptions::default()
-    };
-    let mut opened = Opened::open(disk.clone(), lock(&disk).expect("the lock"), options)
-        .map_err(|(e, _)| e)
-        .expect("opens");
-    if taken_over {
-        opened.device_taken_over();
-    }
-    opened.plant_more(more);
-    let mut store = opened
-        .start_with(None, Mutants(0))
-        .expect("the in-place store");
+    let mut store = start_planted(&disk, &region, more, taken_over);
     let start_whole = store.discard_figures().start_whole;
     let held: Vec<u64> = store.held_cuts().iter().map(|c| c.number).collect();
     group(&mut store, 9000, next, next * 10);
@@ -651,6 +663,58 @@ fn a_start_that_takes_up_a_whole_cut_names_every_region() {
     };
     assert_eq!(names(true), 4);
     assert_eq!(names(false), 1);
+}
+
+/// A daemon lost between a `-T`'s first uberblock and its flush: the next
+/// goes on with the rewind, on the device taken over or on one created
+/// anew. Every region is named, durably, before it serves; the release of
+/// a cut held from before the rewind clears none; and the next cut is
+/// whole. The same after a daemon from before the fix, which named label
+/// 0's region alone: the mark it held says so. A start that forgets the
+/// rewind is noticed.
+#[test]
+fn a_start_goes_on_with_a_rewind_that_has_no_cut_yet() {
+    let names = |old: bool, more: u32, taken_over: bool| {
+        let disk = created(74, 0);
+        let region = region();
+        let old = if old {
+            MoreMutants::REWIND_NOT_NAMED
+        } else {
+            0
+        };
+        let mut store = committed_two(&disk, &region, old);
+        assert!(run(&mut store, 300, label_0_anew(13, 3)).result.is_ok());
+        assert!(run(&mut store, 301, Op::Flush).result.is_ok());
+        assert!(run(&mut store, 302, label_0_anew(11, 9)).result.is_ok());
+        drop(store);
+        disk.kill();
+        let mut store = start_planted(&disk, &region, more, taken_over);
+        assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp));
+        assert_eq!(store.discard_figures().start_whole, 0);
+        let named_at_start = named(&store);
+        assert!(store.release_cut(3), "the cut from before the rewind");
+        let released = named(&store);
+        // The pool goes on past the abandoned top before its next flush.
+        assert!(run(&mut store, 400, label_0_anew(14, 9)).result.is_ok());
+        assert!(run(&mut store, 401, Op::Flush).result.is_ok());
+        let whole = store.cut_is_whole(4);
+        drop(store);
+        disk.power_cut(crate::sim::LoseAll);
+        let after = named(&start_on(&disk, 0, &super::cuts::region(), ON_CALLER));
+        (named_at_start, released, whole, after)
+    };
+    let forgotten = MoreMutants::REWIND_FORGOTTEN_AT_START;
+    for taken_over in [true, false] {
+        for old in [false, true] {
+            let case = format!("old {old}, taken over {taken_over}");
+            assert_eq!(names(old, 0, taken_over), (4, 4, true, 4), "{case}");
+            let (_, released, whole, _) = names(old, forgotten, taken_over);
+            assert!(
+                released < 4 && !whole,
+                "{case}: forgotten at the start: not noticed"
+            );
+        }
+    }
 }
 
 /// A discard across a word of the map (blocks 60 to 67, around 64) and

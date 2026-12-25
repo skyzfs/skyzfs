@@ -789,6 +789,10 @@ impl MoreMutants {
     /// A release between a rewind's first uberblock and its first cut
     /// clears the regions as any other does.
     pub(crate) const REWIND_NAMES_CLEARED: u32 = 1 << 24;
+    /// A start does not take up a rewind that began before it and has no
+    /// cut yet: a release clears regions again, and the next cut may not
+    /// be whole. Planted before the start.
+    pub(crate) const REWIND_FORGOTTEN_AT_START: u32 = 1 << 25;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -998,6 +1002,10 @@ pub struct InPlace<D: Dir> {
     marks_after: Vec<(RequestId, State)>,
     /// What the start did with the cut state the region held.
     cuts_at_start: Option<CutsTakenUp>,
+    /// The mark of the cut state the start took up, before the start
+    /// dropped it (on a device created anew): for the start's check of a
+    /// rewind that has no cut yet ([`InPlace::check_rewind_at_start`]).
+    mark_found: Option<State>,
     /// The rings the start could not read: each one's offset on the
     /// volume and the error ([`InPlace::rings_unread`]).
     rings_unread: Vec<(u64, String)>,
@@ -1470,6 +1478,15 @@ fn blocks_of(offset: u64, len: u64) -> (u64, u64) {
     (first, count)
 }
 
+/// The regions of `region_blocks` blocks that hold one of `words`, words
+/// of 64 blocks of the cut state's maps.
+fn regions_of(words: &[usize], region_blocks: u64) -> BTreeSet<u64> {
+    words
+        .iter()
+        .map(|&word| word as u64 * 64 / region_blocks)
+        .collect()
+}
+
 /// The intent map's figures, for the status.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IntentFigures {
@@ -1607,6 +1624,7 @@ impl<D: Dir> InPlace<D> {
             flushing: BTreeMap::new(),
             marks_after: Vec::new(),
             cuts_at_start: None,
+            mark_found: None,
             rings_unread: Vec::new(),
             cache: None,
             space: space::Space::default(),
@@ -3136,6 +3154,7 @@ impl<D: Dir> InPlace<D> {
                     self.cache.is_some()
                         && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
                 );
+                self.mark_found = cut_state.mark();
                 if !taken_over
                     && cut_state.mark().is_some()
                     && !self.mutants.has(Mutants::MARK_KEPT_ON_CREATED)
@@ -3207,12 +3226,7 @@ impl<D: Dir> InPlace<D> {
         let (Some(state), Some(intent)) = (&self.state, &self.intent) else {
             return Ok(());
         };
-        let committed = intent
-            .map
-            .base()
-            .filter(|base| base.state == state.id())
-            .map_or(0, |base| base.number);
-        let whole = state.changed_after(committed).is_none();
+        let whole = state.changed_after(self.committed_here()).is_none();
         if !whole
             || intent.map.named_count() == intent.map.shape().regions()
             || self.more.has(MoreMutants::REWIND_NOT_NAMED)
@@ -3871,17 +3885,83 @@ impl<D: Dir> InPlace<D> {
     /// counted ([`DiscardFigures::start_whole`]). The rewound pool may be
     /// on the disk already, so the intent map's names are synced here,
     /// before the start serves.
+    ///
+    /// Otherwise a rewind may have begun and have no cut yet
+    /// ([`InPlace::rewind_begun_before`]). Then this instance goes on as
+    /// the one that saw it begin would: every region is named, durably, a
+    /// release clears none, and the next cut fires the trigger.
     fn check_rewind_at_start(&mut self) -> io::Result<()> {
         if self.state.is_none() {
             return Ok(());
         }
-        if self.cuts.start_follows_a_rewind() && !self.more.has(MoreMutants::NO_REWIND_START_CHECK)
-        {
+        let follows = self.cuts.start_follows_a_rewind();
+        if self.more.has(MoreMutants::NO_REWIND_START_CHECK) {
+            return Ok(());
+        }
+        if follows {
             self.discard_figures.start_whole += 1;
             self.rewind_whole();
             self.write_intent(true)?;
+        } else if self.rewind_begun_before()
+            && !self.more.has(MoreMutants::REWIND_FORGOTTEN_AT_START)
+        {
+            self.cuts.rewind_begins();
+            self.name_every_region();
+            self.write_intent(true)?;
         }
         Ok(())
+    }
+
+    /// Whether an instance before this one may have begun a rewind
+    /// ([`InPlace::blocks_to_name`]) that has no cut yet, which the cut
+    /// state taken up does not say. Two signs, either of which will do:
+    ///
+    /// - the intent map names every region, and one of them holds nothing
+    ///   (nothing present, on a `cache` volume) that the state counts as
+    ///   changed since the committed cut. Only a rewind names a region
+    ///   with no change to it, but for a write that its daemon did not
+    ///   live to begin. This one needs no mark: the daemon may have died
+    ///   before it recorded one;
+    /// - the mark taken up may begin a rewind
+    ///   ([`cuts::CutRule::mark_may_begin_a_rewind`]). This one is for a
+    ///   daemon from before the map was named at a rewind.
+    ///
+    /// Either can be wrong where no pool was rewound: a daemon lost
+    /// between the first uberblock of a state and its flush looks the
+    /// same. The price is one whole cut.
+    fn rewind_begun_before(&self) -> bool {
+        if self.cuts_at_start != Some(CutsTakenUp::TakenUp) {
+            return false;
+        }
+        let (Some(state), Some(intent)) = (&self.state, &self.intent) else {
+            return false;
+        };
+        let Some(words) = state.changed_after(self.committed_here()) else {
+            // The next cut is whole, and every region is named.
+            return false;
+        };
+        let shape = intent.map.shape();
+        let changed = regions_of(&words, shape.region_blocks);
+        let named_unchanged = intent.map.named_count() == shape.regions()
+            && (0..shape.regions()).any(|region| {
+                let (first, count) = shape.blocks_of(region);
+                !changed.contains(&region)
+                    && (self.cache.is_none() || !self.present_runs(first, count).is_empty())
+            });
+        named_unchanged
+            || self
+                .mark_found
+                .is_some_and(|mark| self.cuts.mark_may_begin_a_rewind(&mark))
+    }
+
+    /// The number of the newest committed cut, as the intent map names it,
+    /// where it is one of the cut state's; 0 where it is another state's,
+    /// or none.
+    fn committed_here(&self) -> u64 {
+        let id = self.cut_state_id();
+        self.committed_cut()
+            .filter(|base| Some(base.state) == id)
+            .map_or(0, |base| base.number)
     }
 
     /// Discard tracking's figures since the start (M4.2).
@@ -4554,12 +4634,7 @@ impl<D: Dir> InPlace<D> {
             return true;
         };
         let region_blocks = intent.map.shape().region_blocks;
-        let changed: Option<BTreeSet<u64>> = changed.map(|words| {
-            words
-                .iter()
-                .map(|&word| word as u64 * 64 / region_blocks)
-                .collect()
-        });
+        let changed = changed.map(|words| regions_of(&words, region_blocks));
         intent.map.commit(intent::Base {
             state: id,
             number,

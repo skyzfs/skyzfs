@@ -340,6 +340,16 @@ impl Fixture {
         self.region = MemRegion::new(words_for(self.size / BLOCK, records_for(BOUND)));
     }
 
+    /// The daemon was stopped, and an operator moved the intent map out
+    /// of the volume's directory; the cut state is as the daemon left it.
+    pub fn map_moved_away(&mut self, driver: Up) {
+        drop(driver);
+        self.disk.kill();
+        self.disk
+            .remove("intent.map")
+            .expect("the intent map removed");
+    }
+
     /// The host lost power as the disk had taken every write but those
     /// to the intent map that no sync covered: the worst a power cut can
     /// leave for what the map is to say of the image.
@@ -452,6 +462,13 @@ impl Fixture {
     /// cut opens as itself at once.
     pub fn group_anew(&mut self, store: &mut InPlace<SimDisk>, txg: u64) {
         self.labels_anew(store, txg);
+        self.run(store, Op::Flush);
+        self.at.insert(txg, self.now.clone());
+    }
+
+    /// A flush with no uberblock before it: it cuts the mark held, group
+    /// `txg`'s.
+    pub fn flush(&mut self, store: &mut InPlace<SimDisk>, txg: u64) {
         self.run(store, Op::Flush);
         self.at.insert(txg, self.now.clone());
     }
