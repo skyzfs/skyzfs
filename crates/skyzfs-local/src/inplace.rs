@@ -3921,7 +3921,8 @@ impl<D: Dir> InPlace<D> {
     ///   changed since the committed cut. Only a rewind names a region
     ///   with no change to it, but for a write that its daemon did not
     ///   live to begin. This one needs no mark: the daemon may have died
-    ///   before it recorded one;
+    ///   before it recorded one. While a whole cut is held the state
+    ///   counts a change in every region, and this one is silent;
     /// - the mark taken up may begin a rewind
     ///   ([`cuts::CutRule::mark_may_begin_a_rewind`]). This one is for a
     ///   daemon from before the map was named at a rewind.
@@ -3936,19 +3937,24 @@ impl<D: Dir> InPlace<D> {
         let (Some(state), Some(intent)) = (&self.state, &self.intent) else {
             return false;
         };
-        let Some(words) = state.changed_after(self.committed_here()) else {
-            // The next cut is whole, and every region is named.
+        if state.next_is_whole() {
+            // The rewind's cut is whole as it is, and until it is
+            // released no release clears a region.
             return false;
-        };
+        }
         let shape = intent.map.shape();
-        let changed = regions_of(&words, shape.region_blocks);
-        let named_unchanged = intent.map.named_count() == shape.regions()
-            && (0..shape.regions()).any(|region| {
-                let (first, count) = shape.blocks_of(region);
-                !changed.contains(&region)
-                    && (self.cache.is_none() || !self.present_runs(first, count).is_empty())
-            });
-        named_unchanged
+        let named_unchanged = |words: Vec<usize>| {
+            let changed = regions_of(&words, shape.region_blocks);
+            intent.map.named_count() == shape.regions()
+                && (0..shape.regions()).any(|region| {
+                    let (first, count) = shape.blocks_of(region);
+                    !changed.contains(&region)
+                        && (self.cache.is_none() || !self.present_runs(first, count).is_empty())
+                })
+        };
+        state
+            .changed_after(self.committed_here())
+            .is_some_and(named_unchanged)
             || self
                 .mark_found
                 .is_some_and(|mark| self.cuts.mark_may_begin_a_rewind(&mark))

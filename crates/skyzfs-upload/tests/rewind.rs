@@ -219,6 +219,48 @@ async fn a_kill_before_a_rewinds_first_cut_does_not_forget_the_rewind() {
     fx.assert_uploaded(12, case).await;
 }
 
+/// The same where the cut held from before the rewind is a whole one: it
+/// holds the block's trim, and its commit had landed when the daemon was
+/// killed. While it is held the state counts the whole volume as changed
+/// since the committed cut, which says nothing of the next cut: the
+/// release that finds it committed must clear no region either.
+#[tokio::test]
+async fn a_whole_cut_held_from_before_a_rewind_does_not_hide_it() {
+    let case = "a whole cut held";
+    let (mut fx, up) = trimmed(case).await;
+    // A state with nothing known: its first cut is whole. The pool trims
+    // the block again, so that cut holds it as a hole.
+    fx.rebooted(up);
+    let mut up = fx.driver(fx.start(), 16);
+    fx.discard(up.local(), DATA, 1);
+    fx.group(up.local(), 10);
+    assert!(up.local().cut_is_whole(1), "{case}");
+    fx.store
+        .arm_when(FaultOp::Put, "refs", 0, FaultWhen::After)
+        .await;
+    let _ = up.run().await;
+    fx.store.disarm().await;
+    assert_eq!(fx.uploaded().await.group, Some(10), "{case}: it landed");
+    fx.wrote(DATA, BYTE);
+    fx.labels_anew(up.local(), 8);
+    fx.died(up);
+
+    let mut up = fx.driver(fx.start(), 16);
+    let steps = up.run().await.expect("the cut from before the rewind");
+    assert_eq!(steps, [Step::FoundCommitted { number: 1 }], "{case}");
+    fx.flush(up.local(), 8);
+    for txg in 9..12 {
+        fx.group_anew(up.local(), txg);
+    }
+    fx.state_lost(up);
+
+    let mut up = fx.driver(fx.start(), 16);
+    fx.group_anew(up.local(), 12);
+    up.run().await.expect("the upload after the reboot");
+    assert_eq!(data_uploaded(&fx).await, BYTE, "{case}");
+    fx.assert_uploaded(12, case).await;
+}
+
 /// A rewind by `-F` in a cut state that has made no cut yet (the machine
 /// was restarted, then the pool imported), and a kill before its first
 /// flush: the state has no newest cut to compare the rings with, and
