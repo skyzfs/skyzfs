@@ -5,22 +5,24 @@ counts the whole volume leaves the blocks outside its map to the base,
 and one of them can have been filled since (`src/cuts.rs`, "What the note
 does not say").
 
-This is of the model of the cut state, which no test runs. The patch
-takes the two added conditions away; with them in the other order the step
-is proved.
+This is of what the theorem takes for granted (`State::allowed` in
+`src/cuts/spec.rs`), which no test runs. The patch takes the two added
+conditions away; with them in the other order the step is proved.
 
 Proof: skyzfs_proved::cuts::proof::doing_keeps
 Package: skyzfs-proved
 Test: none
 
-diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
-index 7ef44e0c..9a8ea65d 100644
---- a/crates/skyzfs-proved/src/cuts/model.rs
-+++ b/crates/skyzfs-proved/src/cuts/model.rs
-@@ -921,10 +921,6 @@ impl State {
-             // still open (`cuts.rs`, "What the note does not say").
+diff --git a/crates/skyzfs-proved/src/cuts/spec.rs b/crates/skyzfs-proved/src/cuts/spec.rs
+index 09d714d..a85e9fd 100644
+--- a/crates/skyzfs-proved/src/cuts/spec.rs
++++ b/crates/skyzfs-proved/src/cuts/spec.rs
+@@ -446,12 +446,6 @@ impl State {
              Op::BaseMoved(base) => self.cache && forall|b: int| (#[trigger] base(b)) != (self.files.base)(b) ==> {
+                 // no absent block,
                  &&& self.files.present.contains(b)
+-                // **and of none that a whole cut leaves to the base**: a held
+-                // one, or the one that the next freeze makes.
 -                &&& forall|i: int| #[trigger] self.region.held(i) && self.region.is_whole(i)
 -                    ==> self.region.in_cut(i, b)
 -                &&& self.region.none_held() && self.region.whole > self.region.open_lo

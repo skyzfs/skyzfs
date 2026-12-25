@@ -28,7 +28,7 @@
 
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
-use super::spec::{Content, Region, State};
+use super::spec::{Content, Op, Region, State};
 use vstd::prelude::*;
 
 verus! {
@@ -865,77 +865,7 @@ impl World {
     }
 }
 
-// ---- what can happen, in any order ----
-
-/// An operation of the cut state, or a step of the store beside it.
-pub ghost enum Op {
-    /// A write or a write of zeros is about to begin.
-    Change { from: int, end: int },
-    Discard { from: int, end: int },
-    Freeze,
-    Flushed(int),
-    FlushFailed(int),
-    Release,
-    /// The one being uploaded is abandoned, or the oldest at the bound.
-    Abandon,
-    AbandonAll,
-    /// `cache` volumes: writes have ended, and their blocks are marked
-    /// present.
-    Marked(ISet<int>),
-    /// Absent blocks are filled from the base, and marked.
-    Filled(ISet<int>),
-    /// Blocks are marked absent, and then their place is a hole.
-    Evicted(ISet<int>),
-    /// The base is another committed cut.
-    BaseMoved(spec_fn(int) -> Content),
-    /// The volume is `complete` from here on.
-    Promoted,
-    /// The pool was rewound (C6).
-    DiscardsCleared,
-    /// Nothing, but the process may die.
-    Idle,
-}
-
-impl State {
-    /// What the store sees to before a step beside the cut state: the
-    /// assumptions of the note, §3.2. A step that breaks its own does not
-    /// happen in the model.
-    pub open spec fn allowed(self, op: Op) -> bool {
-        match op {
-            // A7, A14: a write that ended was allowed by `change`, in this
-            // epoch.
-            Op::Marked(blocks) => self.cache
-                && forall|b: int| #[trigger] blocks.contains(b) ==> !self.files.image.dom().contains(b),
-            // A8. A block that a write may be changing stays without a
-            // content (`doing`).
-            Op::Filled(blocks) => self.cache
-                && forall|b: int| #[trigger] blocks.contains(b) ==> !self.files.present.contains(b),
-            // A13: the base holds the block, and no map that counts names it.
-            Op::Evicted(blocks) => self.cache && forall|b: int| #[trigger] blocks.contains(b) ==> {
-                &&& self.files.now(b) == Some((self.files.base)(b))
-                &&& !self.region.in_open(b)
-                &&& forall|i: int| #[trigger] self.region.held(i) ==> !self.region.in_cut(i, b)
-            },
-            // A13, and one thing more: a move of the base changes no absent
-            // block, **nor one that a whole cut leaves to the base**, held or
-            // still open (`cuts.rs`, "What the note does not say").
-            Op::BaseMoved(base) => self.cache && forall|b: int| (#[trigger] base(b)) != (self.files.base)(b) ==> {
-                &&& self.files.present.contains(b)
-                &&& forall|i: int| #[trigger] self.region.held(i) && self.region.is_whole(i)
-                    ==> self.region.in_cut(i, b)
-                &&& self.region.none_held() && self.region.whole > self.region.open_lo
-                    ==> self.region.in_open(b)
-            },
-            // A17: every block is present, and `whole_held` names no cut.
-            Op::Promoted => {
-                &&& self.cache && self.files.present == ISet::<int>::full()
-                &&& forall|i: int| #[trigger] self.region.held(i)
-                    ==> !self.region.is_whole(i) && self.region.whole <= self.region.cuts[i].number
-            },
-            _ => true,
-        }
-    }
-}
+// ---- the operations (`Op`, and `State::allowed`, in `spec.rs`) ----
 
 impl World {
     /// `hold_every_block_if_whole`, and then the volume's file says
@@ -983,43 +913,6 @@ impl World {
                 Op::Idle => self,
             }
         }
-    }
-}
-
-/// What a state may begin as (`begin_with` and `begin_present`, the note's
-/// §2.3), once its last store is made.
-pub open spec fn begun(s: State) -> bool {
-    let r = s.region;
-    // No cut, no record, and no map but the open one has a block.
-    &&& r.count == 0 && r.also == None::<int> && r.open_lo == 0 && r.open == 0
-    &&& r.cuts.len() == most_held() && r.maps.len() == map_count() && s.discards.len() == map_count()
-    &&& forall|i: int| 0 <= i < most_held() ==> (#[trigger] r.cuts[i]).number == 0
-    &&& forall|m: int, b: int| 0 < m < map_count() ==> !#[trigger] r.has(m, b)
-    &&& forall|m: int| 0 <= m < map_count() ==> #[trigger] s.discards[m] == ISet::<int>::empty()
-    &&& forall|k: int| 0 <= k < r.records.len() ==> (#[trigger] r.records[k]).block == None::<int>
-    &&& s.past.released == 0 && s.past.free == ISet::<int>::empty()
-    // The files hold what they hold, and nothing is being written.
-    &&& s.files.image.dom() == ISet::<int>::full()
-    &&& !s.cache ==> s.files.present == ISet::<int>::full()
-    // What it is given is true (A10):
-    &&& if r.whole == 0 {
-        // the blocks that may differ from the newest committed cut, which is
-        // then instant 0;
-        &&& r.holes == Holes::None
-        &&& s.past.at.dom() == ISet::new(|m: nat| m == 0)
-        &&& s.past.at[0].free == ISet::<int>::empty()
-        &&& forall|b: int| !#[trigger] r.in_open(b) ==> s.files.now(b) == Some((s.past.at[0].content)(b))
-        &&& forall|b: int| #[trigger] r.in_open(b) ==> s.files.present.contains(b)
-    } else {
-        // or nothing is known, and the whole volume counts as changed: on a
-        // `complete` volume with its holes, on a `cache` one with its
-        // present blocks in the open map.
-        &&& r.whole == 1
-        &&& s.past.at.dom() == ISet::<nat>::empty()
-        &&& s.cache ==> r.holes == Holes::None
-            && forall|b: int| #[trigger] r.in_open(b) == s.files.present.contains(b)
-        &&& !s.cache ==> forall|b: int| !#[trigger] r.in_open(b)
-        &&& forall|b: int| #[trigger] r.in_hole(b) ==> s.files.now(b) == Some(zeros())
     }
 }
 

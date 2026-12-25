@@ -20,9 +20,10 @@
 # `Package: `, and a line `Test: ` for each test. `Proof: none` is for a
 # defect in code that has no theorem, and for nothing else: the patch may
 # touch only the files in $unproved, and its tests alone must fail.
-# `Test: none` is for a defect in the model of the cut state, which has no
-# code that runs, so no test can notice it: the patch may touch only
-# $model, and the proof alone must fail.
+# `Test: none` is for a defect in the model of the cut state or in what
+# its theorem takes for granted. Neither has code that runs, so no test can
+# notice it: the patch may touch only one of $models, and the proof alone
+# must fail.
 #
 # A patch is a control only if the same edit in the right order, or with
 # the right value, is still proved. Otherwise the proof fails because the
@@ -45,8 +46,9 @@ tmp=$(mktemp -d)
 applied=""
 # The files of the crate that the verifier does not look at.
 unproved="crates/skyzfs-proved/src/intent/format.rs"
-# The file that is a model and no code.
-model="crates/skyzfs-proved/src/cuts/model.rs"
+# The files that are a model, or what is stated of it, and no code.
+models="crates/skyzfs-proved/src/cuts/model.rs
+crates/skyzfs-proved/src/cuts/spec.rs"
 
 clean_up() {
     if [ -n "$applied" ]; then
@@ -142,8 +144,11 @@ defect() {
     if [ "$proof" = none ] && [ "$touched" != "$unproved" ]; then
         error "$patch asks for no proof, and touches more than $unproved"
     fi
-    if grep -qx none <<<"$tests" && [ "$tests $touched" != "none $model" ]; then
-        error "$patch asks for no test, and touches more than $model"
+    if grep -qx none <<<"$tests" \
+        && { [ "$tests" != none ] || [ "$(wc -l <<<"$touched")" -ne 1 ] \
+            || ! grep -qxF "$touched" <<<"$models"; }; then
+        error "$patch asks for no test, and touches more than one of:
+$models"
     fi
     if [ "$proof $tests" = "none none" ]; then
         error "$patch asks for no proof and for no test"
@@ -157,7 +162,7 @@ defect() {
     proof_fails "$proof" || ok=1
     while read -r test; do
         if [ "$test" = none ]; then
-            echo "no test is asked: $model has no code that runs"
+            echo "no test is asked: $touched has no code that runs"
             continue
         fi
         (cd "$root" && cargo test --locked -p "$package" --lib "$test" -- --exact) >"$tmp/test" 2>&1 </dev/null || true

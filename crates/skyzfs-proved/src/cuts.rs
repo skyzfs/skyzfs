@@ -10,7 +10,7 @@
 //!
 //! | File | What it has | To be read by |
 //! |---|---|---|
-//! | [`spec`] | What a held cut reads, and what is right: the statement | Whoever approves the theorem |
+//! | [`spec`] | What a held cut reads, and what is right: the statement. And what it takes for granted: what a state begins as, and what the store sees to | Whoever approves the theorem |
 //! | [`model`] | What the code does, store by store, and a death | Whoever knows `state.rs`: the two are compared by reading alone |
 //! | [`rule`] | The rule of the region that every store keeps | Whoever moves `state.rs` |
 //! | [`proof`] | The theorem, `held_cuts_always_read_right`, and each operation | The verifier |
@@ -59,8 +59,23 @@
 //!   (`rule`, the shape), and so is that no newer cut than one in its flush
 //!   is held, so `flush_failed`'s other heir is not there.
 //!
-//! What the store has to see to is in `State::allowed` (A7, A8, A13, A14,
-//! A17) and at `freeze` (A6), `part` (A15) and `begun` (A10).
+//! # What the store has to see to
+//!
+//! The assumptions of the note, §3.2, are preconditions where one can be
+//! stated: `State::allowed` (A7, A8, A13, A14, A17) and `spec::begun`
+//! (A10). The others are in how the model is made:
+//!
+//! - A3: a write of the copies is whole up to the first that fails, a torn
+//!   one changes its own slots alone (`World::write_copies`), and the
+//!   threads change no block outside a change's range (`World::change`);
+//! - A4: a slot holds what was last written to it, after a death too: no
+//!   step but `write_copies` changes `Files::copies`;
+//! - A6: `World::freeze` finds no write under way;
+//! - A11: `World::discard` changes no content, only what is noted, and a
+//!   write after it is a `change` of its own;
+//! - A15: the copy of an absent block fails (`World::part`);
+//! - A16: the reader leaves out an absent block that was answered `Image`,
+//!   and uses an answer in the state in which it was given (`State::right`).
 //!
 //! # What the note does not say
 //!
@@ -70,17 +85,24 @@
 //!    number of the held cut before it". `give` stores the donor's `lo` in
 //!    the heir before the donor goes. After a death between these two stores
 //!    both are held, and the heir's `lo` is the donor's. `State::chained`
-//!    says so, and the chain is as in the note once nothing is half done.
-//!    What the heir reads is right in both.
+//!    says so. Between two operations of a living process nothing is half
+//!    done (`State::at_rest`, which the theorem has as well), and the chain
+//!    is as in the note. What the heir reads is right in both.
 //! 2. **A13 is too weak.** It lets a move of the base change a block that is
 //!    present. Take a `cache` volume and a held cut 1 that counts the whole
 //!    volume, with block *b* absent and not in its map; *b* is filled, and
 //!    then the base moves to a cut that has another content at *b*. Cut 1
 //!    answers `Unchanged` for *b*, which means "as the base". That was right
 //!    and is wrong now. So a move may not change a block that a whole cut
-//!    leaves to the base either, held or still open. The store seems to keep
-//!    to that *(by reading)*: the base moves only to a cut of this state, or
-//!    to one whose commit was under way.
+//!    leaves to the base either, held or still open. `State::allowed` has
+//!    A13 so. The store seems to keep to that *(by reading)*. The base moves
+//!    to a committed cut of this state, or to one of an earlier state whose
+//!    commit was under way when that state ended, and which a later start
+//!    finds in object storage (`descends` in the uploader's `driver.rs`).
+//!    Such a cut differs from the base only at blocks that were present when
+//!    it was frozen. The intent map names them until the cut is let go, so
+//!    none was evicted, and all of them are present when a whole epoch
+//!    begins. That epoch begins with every present block in the open map.
 //! 3. **A `cache` volume's state must note no discard** (P51) for the
 //!    theorem and not only for the upload: an absent block that was free,
 //!    and is not any more once a write to it is allowed, did not stay as it

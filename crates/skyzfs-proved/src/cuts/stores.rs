@@ -1998,7 +1998,6 @@ pub(super) proof fn begun_right(s: State)
         if 0 <= i < most_held() { assert(r.cuts[i].number == 0); }
     }
     assert forall|b: int| r.in_open(b) == #[trigger] r.has(0, b) by {}
-    assert(s.past.free == ISet::<int>::empty());
     assert forall|b: int| #[trigger] s.open_right(b) by {
         if r.whole == 0 {
             assert(r.in_open(b) ==> s.files.present.contains(b));

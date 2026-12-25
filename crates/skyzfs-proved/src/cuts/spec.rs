@@ -15,10 +15,21 @@
 //! files, the discards in memory, and the past. The past is there for the
 //! statement alone: what the volume was at each instant.
 //!
-//! The theorem is `State::held_cuts_read_right`, at the end. It has
-//! four parts, and the last one is made of two things: which answers
+//! The theorem's conclusion is `State::held_cuts_read_right`, at the end,
+//! and between two operations `State::at_rest` too. The first has four
+//! parts, and the last of them is made of two things: which answers
 //! `CutState::read` may give (`State::answers`, the code's rule) and
 //! what an answer has to mean (`State::right`, the table of the note).
+//!
+//! **What it takes for granted is here as well**: what a state may begin
+//! as (`begun`), and what the store sees to before a step beside the cut
+//! state (`State::allowed`). Whoever approves the theorem approves those.
+//! The theorem itself, `held_cuts_always_read_right` at the end of
+//! `proof.rs`, puts them together with the model:
+//!
+//! > for each state that is `begun`, and after any operations, each cut
+//! > off by a death at any step or not: `held_cuts_read_right`; and
+//! > `at_rest`, while a process lives.
 //!
 //! Every whole number is a block. A block past the end of a volume is one
 //! that nothing changes.
@@ -323,6 +334,136 @@ impl State {
     }
 }
 
+// ---- what the theorem takes for granted: what a state begins as ----
+
+/// **What a state may begin as** (`begin_with` and `begin_present`, the
+/// note's §2.3), once its last store is made. A start begins one where it
+/// does not trust the last: after a reboot, for one.
+///
+/// Blocks may be free then. A cut of a `complete` volume is uploaded with
+/// zeros for a block that was discarded, and the image keeps the block's
+/// old bytes, after a reboot too. Instant 0 is the volume at that cut, with
+/// those bytes, and has the block as free: that is how the cut may hold
+/// something else there. The start does not know which blocks are free, and
+/// nothing here says that it does.
+///
+/// On a `cache` volume none is free: its state notes no discard. Where a
+/// demotion left a block with bytes that the newest committed cut does not
+/// have, the block is in the open map.
+pub open spec fn begun(s: State) -> bool {
+    let r = s.region;
+    // No cut, no record, and no map but the open one has a block.
+    &&& r.count == 0 && r.also == None::<int> && r.open_lo == 0 && r.open == 0
+    &&& r.cuts.len() == most_held() && r.maps.len() == map_count() && s.discards.len() == map_count()
+    &&& forall|i: int| 0 <= i < most_held() ==> (#[trigger] r.cuts[i]).number == 0
+    &&& forall|m: int, b: int| 0 < m < map_count() ==> !#[trigger] r.has(m, b)
+    &&& forall|m: int| 0 <= m < map_count() ==> #[trigger] s.discards[m] == ISet::<int>::empty()
+    &&& forall|k: int| 0 <= k < r.records.len() ==> (#[trigger] r.records[k]).block == None::<int>
+    &&& s.past.released == 0
+    &&& s.cache ==> s.past.free == ISet::<int>::empty()
+    // The files hold what they hold, and nothing is being written.
+    &&& s.files.image.dom() == ISet::<int>::full()
+    &&& !s.cache ==> s.files.present == ISet::<int>::full()
+    // What it is given is true (A10):
+    &&& if r.whole == 0 {
+        // the open map has the blocks that may differ from the newest
+        // committed cut, which is then instant 0. Another block was not
+        // written since: it holds the same, and is still free if it was;
+        &&& r.holes == Holes::None
+        &&& s.past.at.dom() == ISet::new(|m: nat| m == 0)
+        &&& s.cache ==> s.past.at[0].free == ISet::<int>::empty()
+        &&& forall|b: int| !#[trigger] r.in_open(b) ==> {
+            &&& s.files.now(b) == Some((s.past.at[0].content)(b))
+            &&& s.past.at[0].free.contains(b) ==> s.past.free.contains(b)
+        }
+        &&& forall|b: int| #[trigger] r.in_open(b) ==> s.files.present.contains(b)
+    } else {
+        // or nothing is known, and the whole volume counts as changed: on a
+        // `complete` volume with its holes, on a `cache` one with its
+        // present blocks in the open map.
+        &&& r.whole == 1
+        &&& s.past.at.dom() == ISet::<nat>::empty()
+        &&& s.cache ==> r.holes == Holes::None
+            && forall|b: int| #[trigger] r.in_open(b) == s.files.present.contains(b)
+        &&& !s.cache ==> forall|b: int| !#[trigger] r.in_open(b)
+        &&& forall|b: int| #[trigger] r.in_hole(b) ==> s.files.now(b) == Some(zeros())
+    }
+}
+
+// ---- what the theorem takes for granted: what can happen, in any order ----
+
+/// An operation of the cut state, or a step of the store beside it.
+pub ghost enum Op {
+    /// A write or a write of zeros is about to begin.
+    Change { from: int, end: int },
+    Discard { from: int, end: int },
+    Freeze,
+    Flushed(int),
+    FlushFailed(int),
+    Release,
+    /// The one being uploaded is abandoned, or the oldest at the bound.
+    Abandon,
+    AbandonAll,
+    /// `cache` volumes: writes have ended, and their blocks are marked
+    /// present.
+    Marked(ISet<int>),
+    /// Absent blocks are filled from the base, and marked.
+    Filled(ISet<int>),
+    /// Blocks are marked absent, and then their place is a hole.
+    Evicted(ISet<int>),
+    /// The base is another committed cut.
+    BaseMoved(spec_fn(int) -> Content),
+    /// The volume is `complete` from here on.
+    Promoted,
+    /// The pool was rewound (C6).
+    DiscardsCleared,
+    /// Nothing, but the process may die.
+    Idle,
+}
+
+impl State {
+    /// **What the store sees to before a step beside the cut state**: the
+    /// assumptions of the note, §3.2. The theorem says nothing of a store
+    /// that breaks one: in the model such a step does not happen.
+    pub open spec fn allowed(self, op: Op) -> bool {
+        match op {
+            // A7, A14: a write that ended was allowed by `change`, in this
+            // epoch.
+            Op::Marked(blocks) => self.cache
+                && forall|b: int| #[trigger] blocks.contains(b) ==> !self.files.image.dom().contains(b),
+            // A8. A block that a write may be changing stays without a
+            // content (`World::doing`).
+            Op::Filled(blocks) => self.cache
+                && forall|b: int| #[trigger] blocks.contains(b) ==> !self.files.present.contains(b),
+            // A13, of an eviction: the base holds the block, and no map that
+            // counts names it.
+            Op::Evicted(blocks) => self.cache && forall|b: int| #[trigger] blocks.contains(b) ==> {
+                &&& self.files.now(b) == Some((self.files.base)(b))
+                &&& !self.region.in_open(b)
+                &&& forall|i: int| #[trigger] self.region.held(i) ==> !self.region.in_cut(i, b)
+            },
+            // A13, of a move of the base. It changes the content of
+            Op::BaseMoved(base) => self.cache && forall|b: int| (#[trigger] base(b)) != (self.files.base)(b) ==> {
+                // no absent block,
+                &&& self.files.present.contains(b)
+                // **and of none that a whole cut leaves to the base**: a held
+                // one, or the one that the next freeze makes.
+                &&& forall|i: int| #[trigger] self.region.held(i) && self.region.is_whole(i)
+                    ==> self.region.in_cut(i, b)
+                &&& self.region.none_held() && self.region.whole > self.region.open_lo
+                    ==> self.region.in_open(b)
+            },
+            // A17: every block is present, and `whole_held` names no cut.
+            Op::Promoted => {
+                &&& self.cache && self.files.present == ISet::<int>::full()
+                &&& forall|i: int| #[trigger] self.region.held(i)
+                    ==> !self.region.is_whole(i) && self.region.whole <= self.region.cuts[i].number
+            },
+            _ => true,
+        }
+    }
+}
+
 // ---- the theorem ----
 
 impl State {
@@ -343,7 +484,8 @@ impl State {
     /// before it, and the oldest one's is the last cut that was released,
     /// or 0. While a cut takes over the map of the one before, it has that
     /// one's `lo` already: it is a difference from there, and the other cut
-    /// is about to go.
+    /// is about to go. **Only a death leaves that to be seen**, and only
+    /// until the next start is done: `at_rest` rules it out.
     pub open spec fn chained(self) -> bool {
         &&& forall|i: int, j: int| #[trigger] self.region.held(i) && #[trigger] self.is_before(j, i) ==>
             self.region.cuts[i].lo == if self.takes(i, j) {
@@ -356,8 +498,9 @@ impl State {
         &&& (forall|i: int| !#[trigger] self.region.held(i)) ==> self.region.open_lo == self.past.released
     }
 
-    /// The chain, with no taking under way: between two operations, and
-    /// after a start.
+    /// No taking is under way, so the chain is without its exception
+    /// (`takes` names nothing). The theorem has it between two operations,
+    /// and after a start.
     pub open spec fn at_rest(self) -> bool {
         &&& self.region.also == None::<int>
         &&& forall|i: int| #[trigger] self.region.held(i) ==> self.region.cuts[i].also == None::<int>

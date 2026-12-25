@@ -205,6 +205,34 @@ proof fn first_is_begun()
     }
 }
 
+/// The same volume after a reboot, where block 1 had been discarded: the
+/// newest committed cut has it as free, and so it is still, and the image
+/// has its old bytes.
+spec fn first_state_with_a_discard() -> State {
+    let s = first_state();
+    let free = ISet::new(|b: int| b == 1);
+    State {
+        past: Past { at: IMap::new(|m: nat| m == 0, |m: nat| Instant { content: |b: int| 7, free }), free,
+            ..s.past },
+        ..s
+    }
+}
+
+proof fn a_discard_before_a_reboot_is_begun_with()
+    ensures ({
+        let s = first_state_with_a_discard();
+        begun(s) && !s.region.in_open(1) && s.past.at[0].free.contains(1) && s.files.now(1) == Some(7int)
+    }),
+{
+    first_is_begun();
+    let s = first_state_with_a_discard();
+    assert(s.past.at.dom() =~= ISet::new(|m: nat| m == 0));
+    assert forall|b: int| !#[trigger] s.region.in_open(b) implies
+        s.files.now(b) == Some((s.past.at[0].content)(b)) by {
+        assert(!first_state().region.in_open(b));
+    }
+}
+
 /// The process dies between two operations.
 proof fn dead_then(m: Moment)
     requires m.alive, reads_the_copy(m.state),

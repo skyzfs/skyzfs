@@ -2456,10 +2456,14 @@ proof fn after_keeps(state: State, events: Seq<Event>)
 
 /// **The theorem.** Whatever state it begins as, whatever happens in
 /// whatever order, and wherever the process dies, in a start too: every
-/// held cut reads as the volume was at its instant.
+/// held cut reads as the volume was at its instant. And while a process
+/// lives, no cut is half taken over between two operations: the chain's
+/// exception is only what a death can leave.
 pub proof fn held_cuts_always_read_right(state: State, events: Seq<Event>)
     requires begun(state),
-    ensures after(state, events).state.held_cuts_read_right(),
+    ensures
+        after(state, events).state.held_cuts_read_right(),
+        after(state, events).alive ==> after(state, events).state.at_rest(),
 {
     let m = after(state, events);
     after_keeps(state, events);
