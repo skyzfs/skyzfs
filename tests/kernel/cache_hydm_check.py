@@ -155,7 +155,7 @@ EXPECTED = {
 }
 
 
-# --- Shared by chydm, chydl and chydu. ---
+# --- Shared by chydm, chydl, chydu and chydh. ---
 
 def course_head(f, kind, rep):
     """kind.txt and hooks.txt: whether the course's rounds are judged."""

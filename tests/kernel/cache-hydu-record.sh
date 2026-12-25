@@ -31,6 +31,8 @@
 # (R-vfile-restart.txt), and upload U2 the same way (R-u2-*). Node B has
 # only the bucket: what it reads is what was uploaded.
 #
+# chydh (cache-hydh-record.sh) uses the helpers here too (hu_*).
+#
 # The names this file uses that cut-record.sh and the files it sources set
 # are not visible to the linter here.
 # shellcheck disable=SC2034,SC2153,SC2329
@@ -77,17 +79,21 @@ hu_import() {
     fi
     losetup -d "$loop" || rig_error "letting go of the loop device of node B's image ($u) failed"
 }
-# LABEL: an upload: the status before, the nudge, the drain, the device
-# read whole and its label chunks, node B's row, its image of head read
-# whole, its label chunks, and the image imported read-only.
-hu_upload() {
+# LABEL: the uploader drained (LABEL-drain.txt: idle, no cut held).
+hu_drained() {
+    drain "$1-drain.txt" idle 1
+    mv "$RDIR/$1-drain.txt" "$CDIR/"
+}
+# LABEL: the device read whole, and its label chunks.
+hu_device() {
+    local n
+    hy_read "$1-dev"
+    for n in $(hu_labels); do hb_chunk "$1-dev-chunk-$n" "$n"; done
+}
+# LABEL: node B's row, its image of head read whole, its label chunks, and
+# the image imported read-only.
+hu_nodeb() {
     local u=$1 img=$WORK/chydu-head.img rc=0 n
-    hy_status "$u-before.txt"
-    hu_nudge "$u"
-    drain "$u-drain.txt" idle 1
-    mv "$RDIR/$u-drain.txt" "$CDIR/"
-    hy_read "$u-dev"
-    for n in $(hu_labels); do hb_chunk "$u-dev-chunk-$n" "$n"; done
     nodeb row > "$CDIR/$u-row.txt" 2> "$CDIR/$u-row.err" || rig_error "node B's row ($u) failed: $(tail -n 2 "$CDIR/$u-row.err")"
     rm -f "$img"
     nodeb get --ref head --out "$img" > "$CDIR/$u-nodeb.get" 2>&1 \
@@ -101,6 +107,16 @@ hu_upload() {
     done
     hu_import "$u" "$img"
     rm -f "$img"
+}
+# LABEL: an upload: the status before, the nudge, the drain, the device
+# read whole and its label chunks, node B's row, its image of head read
+# whole, its label chunks, and the image imported read-only.
+hu_upload() {
+    hy_status "$1-before.txt"
+    hu_nudge "$1"
+    hu_drained "$1"
+    hu_device "$1"
+    hu_nodeb "$1"
 }
 hu_course() {
     local l=ext4-u

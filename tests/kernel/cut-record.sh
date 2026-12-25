@@ -264,10 +264,10 @@ CKEEP_NAMED="kkeep kkeep-blocks kkeep-kills kkeep-refuse kkeep-rule kkeep-cost"
 # name only: not in the cache rig's default list until they have run stable.
 CHYD_NAMED="chyd chydk chydc"
 # Hydration with object storage out of reach mid-walk, the foreground
-# during the walk, and an upload across the promotion (cache-hydm-record.sh,
-# cache-hydl-record.sh, cache-hydu-record.sh, the cache rig, M3.7), by name
-# only, as chyd's.
-CHYDB_NAMED="chydm chydl chydu"
+# during the walk, an upload across the promotion, and a cut held across it
+# (cache-hydm-record.sh, cache-hydl-record.sh, cache-hydu-record.sh,
+# cache-hydh-record.sh, the cache rig, M3.7), by name only, as chyd's.
+CHYDB_NAMED="chydm chydl chydu chydh"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 # The sweep rig's courses (skyzfs-sweep-rig.yml; sweep-record.sh), by
@@ -336,6 +336,8 @@ fi
 . "$HERE/cache-hydl-record.sh"
 # shellcheck source=tests/kernel/cache-hydu-record.sh
 . "$HERE/cache-hydu-record.sh"
+# shellcheck source=tests/kernel/cache-hydh-record.sh
+. "$HERE/cache-hydh-record.sh"
 # shellcheck source=tests/kernel/sweep-record.sh
 . "$HERE/sweep-record.sh"
 

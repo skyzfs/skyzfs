@@ -4,8 +4,8 @@
 # ...)", its paragraph "Object storage out of reach", and the list "What
 # testing's rigs must build for M3.7", "A MinIO-down course"; the module
 # docs of crates/skyzfs-local/src/inplace/hydrate.rs), and the helpers
-# that chydl (cache-hydl-record.sh) and chydu (cache-hydu-record.sh)
-# share with it (hb_*). cache_hydm_check.py (handed the course by
+# that chydl (cache-hydl-record.sh), chydu (cache-hydu-record.sh) and
+# chydh (cache-hydh-record.sh) share with it (hb_*). cache_hydm_check.py (handed the course by
 # cache_check.py, the rig's CUT_CHECK) judges what it leaves. Sourced by
 # cut-record.sh after cache-hyd-record.sh, whose helpers it uses (hy_*:
 # the hooks' look at the help, the loop file systems, create, serve, stop,
@@ -87,7 +87,7 @@ HM_LEAD_S=${CUT_HM_LEAD_S:-120}
 HM_WAIT_S=${CUT_HM_WAIT_S:-90}
 HM_OUTAGE_READ_S=${CUT_HM_OUTAGE_READ_S:-120}
 HM_HOLD_S=${CUT_HM_HOLD_S:-15}
-CHYDB_NAMED=${CHYDB_NAMED:-chydm chydl chydu}
+CHYDB_NAMED=${CHYDB_NAMED:-chydm chydl chydu chydh}
 for r in $RECS; do
     [[ " $CHYDB_NAMED " == *" $r "* ]] || continue
     [ "$UPLOAD" = 1 ] || { echo "$r needs CUT_UPLOAD=1" >&2; exit 64; }
@@ -95,7 +95,7 @@ for r in $RECS; do
     command -v mkfs.xfs > /dev/null || { echo "$r needs mkfs.xfs (xfsprogs)" >&2; exit 64; }
 done
 
-# --- Shared by chydm, chydl and chydu. ---
+# --- Shared by chydm, chydl, chydu and chydh. ---
 
 # COURSE -> its kind.
 hb_kind() {
@@ -103,6 +103,7 @@ hb_kind() {
         chydm) echo outage ;;
         chydl) echo latency ;;
         chydu) echo upload ;;
+        chydh) echo held ;;
         *) return 1 ;;
     esac
 }
@@ -213,6 +214,7 @@ hb_course() {
         hb_head_drop ;;
     latency) hl_course ;;
     upload) hu_course ;;
+    held) hh_course ;;
     esac
     log "$NAME: every round's volume is stopped and detached"
     DAEMON_GONE=1

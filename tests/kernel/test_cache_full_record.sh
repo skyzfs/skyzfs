@@ -292,18 +292,18 @@ unnamed() { # WORKFLOW CUT -> the cache rig's courses its description does not n
         case $desc in *" $c "*) ;; *) printf '%s ' "$c" ;; esac
     done
 }
-is "the cache rig's courses: every list of them read" "$(cache_courses "$CUT" | wc -l)" 40
+is "the cache rig's courses: every list of them read" "$(cache_courses "$CUT" | wc -l)" 41
 is "the description names every course of the cache rig" "$(unnamed "$WF" "$CUT")" ""
 is "no sweep course is a cache course" \
     "$(sed -n 's/^SWEEP_NAMED="\(.*\)"$/\1/p' "$CUT" | tr ' ' '\n' | grep -cxF -f <(cache_courses "$CUT"))" 0
 # Planted: a sweep course put into a cache rig's list is caught, by the
 # count and by the description.
 sed 's/^CACHE_NAMED="\(.*\)"$/CACHE_NAMED="\1 srestart"/' "$CUT" > "$T/cut-sweep.sh"
-is "planted: srestart in CACHE_NAMED is counted" "$(cache_courses "$T/cut-sweep.sh" | wc -l)" 41
+is "planted: srestart in CACHE_NAMED is counted" "$(cache_courses "$T/cut-sweep.sh" | wc -l)" 42
 is "planted: srestart in CACHE_NAMED is not named by the description" "$(unnamed "$WF" "$T/cut-sweep.sh")" "srestart "
 is "planted: srestart in CACHE_NAMED is caught as a sweep course" \
     "$(sed -n 's/^SWEEP_NAMED="\(.*\)"$/\1/p' "$T/cut-sweep.sh" | tr ' ' '\n' | grep -cxF -f <(cache_courses "$T/cut-sweep.sh"))" 1
-for c in kkeep-blocks chold cfloornf chtagsc chydu; do
+for c in kkeep-blocks chold cfloornf chtagsc chydu chydh; do
     sed "/description: \"courses separated by spaces/s/ $c\([ \".]\)/\1/" "$WF" > "$T/wf-no-$c.yml"
     is "planted: $c dropped from the description is caught" "$(unnamed "$T/wf-no-$c.yml" "$CUT")" "$c "
 done
