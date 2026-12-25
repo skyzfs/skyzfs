@@ -2801,10 +2801,12 @@ gs_try() { # dir n [serve arguments]
 # name how: `kept` (the lock as the daemon left it) or `replaced` (the
 # control). Sets GS_V/GS_WHY for the starts while the disk is suspended
 # and, with `kept`, GS_V2/GS_WHY2 for the start after it: PASS, FAIL or
-# ERROR.
+# ERROR. GS_OTHER is 1 when the control is an ERROR only because its
+# start failed the test for another reason than its own.
 gs_course() {
     local name=$1 how=$2 dir old client="" watch="" stop fired ext x n tries=2 hold=() bdev
     local before after leader holder disk landed served image later kept=""
+    GS_OTHER=""
     GS_V=ERROR; GS_WHY="did not come to its end"; GS_V2=ERROR; GS_WHY2="the course ended before the disk was resumed"
     stop=$WORK/$name.watchdog-stop; fired=$WORK/$name.watchdog-fired
     rm -f "${stop:?}" "${fired:?}"
@@ -2887,7 +2889,7 @@ gs_course() {
         else
             GS_WHY+=": not refused as locked by the dead daemon"
             # The control is to fail for its own reason alone.
-            [ "$how" = kept ] || { GS_V=ERROR; GS_WHY+=", and the control's start does not hold the new lock file"; }
+            [ "$how" = kept ] || { GS_V=ERROR; GS_OTHER=1; GS_WHY+=", and the control's start does not hold the new lock file"; }
         fi
         [ "$GS_RC" != none ] || cat "/proc/$GS_PID/task"/*/stack > "$OUT/$name-try$n-stacks.txt" 2>&1
         break
@@ -2908,7 +2910,15 @@ gs_course() {
     if [ "$x" != 0 ]; then GS_V=ERROR; GS_WHY+="; the disk was not resumed: '$x'"; GS_WHY2="the disk was not resumed: '$x'"; gs_end; return; fi
     [ -z "${SERVE_PID:-}" ] || serve_wait 30
     if [ "$how" = replaced ] || [ "$GS_V" != PASS ]; then
-        GS_WHY2="not judged: the starts before it were not refused as they must be ($GS_V)"
+        # A start that was not held off is the daemon's failure, and this
+        # line shares it: an ERROR here would make the judge call a break
+        # of A5 the rig's own error. A premise that did not happen stays
+        # an ERROR, of both.
+        if [ "$GS_V" = FAIL ]; then
+            GS_V2=FAIL; GS_WHY2="no start was held off until the disk was resumed (the line start_locked_while_dead_write_in_flight), so none was made after it"
+        else
+            GS_WHY2="not judged: the starts before it were not judged either ($GS_V)"
+        fi
         gs_end; return
     fi
     # The dead daemon's last thread leaves the kernel, its write done.
@@ -2941,12 +2951,19 @@ gs_course() {
     gs_end
 }
 check_g_suspended() {
+    local kept
     step "g.5: the daemon killed inside a write, its disk suspended"
     gs_course g5 kept
     pin start_locked_while_dead_write_in_flight "$GS_V" "$GS_WHY"
     pin start_serves_once_disk_resumed "$GS_V2" "$GS_WHY2"
+    kept=$GS_V
     step "g.5, control: the lock's name given to another file"
     gs_course g50 replaced
+    # A daemon that fails the pin fails the control's test in its own way
+    # too: that is no error of the rig, and must not hide the pin's FAIL.
+    if [ "$kept" = FAIL ] && [ "$GS_V" = ERROR ] && [ -n "$GS_OTHER" ]; then
+        GS_V=FAIL; GS_WHY+="; the pin failed as well, so this is the daemon's and not the rig's error"
+    fi
     ctl g_lock_name_replaced "$GS_V" "$GS_WHY"
 }
 

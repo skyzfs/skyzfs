@@ -46,6 +46,7 @@ echo $$ >> "$T/tries"
 case $SCEN in
     exit1) echo "skyzfsd: opening the store: an error" >&2; exit 1 ;;
     other5) echo "skyzfsd: device 9 is live" >&2; exit 5 ;;
+    unlocked) : > "$dir/lock" ;;   # the lock did not outlive the kill
     second) [ "$(grep -c . "$T/tries")" = 1 ] || : > "$dir/lock" ;;   # the lock is let go between the starts
     early) mv "$T/inflight" "$T/reissue" ;;
     diskwritten) echo 0x22 > "$T/disk" ;;
@@ -136,11 +137,14 @@ vol_detach() { touch "$T/deleted"; }
 eval "$(declare -f job_end | sed 's/^job_end/rig_job_end/')"
 job_end() { rig_job_end "$1" 2; }
 
-run() { # scenario [how]
+reset_state() {
     local f
-    SCEN=$1; export SCEN
     for f in suspended inflight reissue answer deleted tries disk; do [ ! -e "$T/$f" ] || unlink "$T/$f"; done
     DIR=$WORK/vol-t
+}
+run() { # scenario [how]
+    SCEN=$1; export SCEN
+    reset_state
     gs_course t "${2:-kept}" > "$T/run.log" 2>&1
     [ ! -e "$T/suspended" ] || { echo "FAIL $1: the disk was left suspended"; fails=$((fails + 1)); }
 }
@@ -157,7 +161,7 @@ has "  the client was answered" "$GS_WHY2" "the client's write: filled; the devi
 # Planted: what the daemon could do wrong is a FAIL.
 run second;  is "the lock let go while the write is in flight, seen at the second start" "$GS_V" FAIL
 has "  named" "$GS_WHY" "has the lock while the dead daemon's write is in the kernel"
-is "  the start after is then not judged" "$GS_V2" ERROR
+is "  the start after shares the FAIL" "$GS_V2" FAIL
 run exit1;   is "a start that ends with another error" "$GS_V" FAIL
 run other5;  is "exit 5 for another reason" "$GS_V" FAIL
 run nolock;  is "exit 5 with no word" "$GS_V" FAIL
@@ -188,7 +192,46 @@ run refuseall replaced; is "control: a daemon that refuses without a lock" "$GS_
 run exit1 replaced;     is "control: a start that fails before the lock" "$GS_V" ERROR
 run nowrite replaced;   is "control: no write in flight" "$GS_V" ERROR
 
+# What the judge makes of the three lines, the rest of the run as the
+# table has it: its exit status, 1 for a break of A5 and 2 for a premise
+# that did not happen.
+judged() { # scenario -> the judge's exit status and the three words
+    SCEN=$1; export SCEN
+    : > "$R"
+    eval "$(declare -f gs_course | sed 's/^gs_course ()/real_gs_course ()/')"
+    gs_course() { reset_state; real_gs_course "$@"; }
+    check_g_suspended > "$T/run.log" 2>&1
+    eval "$(declare -f real_gs_course | sed 's/^real_gs_course ()/gs_course ()/')"
+    python3 -I - "$HERE" "$R" > "$T/judge.log" 2>&1 <<'PY'
+import os, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import daemon_check as dc
+import test_daemon_check as t
+r = t.as_expected('daemon')
+r['impl'] = 'daemon: x'
+r.update(dc.read_results(sys.argv[2])[0])
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, 'results.tsv'), 'w') as f:
+        f.writelines(f'{k}\t{v}\n' for k, v in r.items())
+    sys.exit(dc.main([d]))
+PY
+    echo "exit $? $(cut -f2 "$R" | cut -d: -f1 | tr '\n' ' ')"
+}
+is "judged: as A5 says" "$(judged ok)" "exit 0 PASS PASS FAIL "
+is "judged: the lock let go beside the write is a verdict" "$(judged unlocked)" "exit 1 FAIL FAIL FAIL "
+is "judged: so is a start that ends with another error" "$(judged exit1)" "exit 1 FAIL FAIL FAIL "
+is "judged: and one that hangs with no lock" "$(judged hangs)" "exit 1 FAIL FAIL FAIL "
+is "judged: no write in flight is the rig's error" "$(judged nowrite)" "exit 2 ERROR ERROR ERROR "
+# The rule planted as it was, the second line an ERROR beside the first
+# one's FAIL: the judge calls the break the rig's error, which the test
+# above must see.
+was=$(declare -f gs_course)
+eval "$(declare -f gs_course | sed 's/^\( *\)GS_V2=FAIL;$/\1GS_V2=ERROR;/')"
+is "planted: the second line an ERROR hides the break" "$(judged unlocked)" "exit 2 FAIL ERROR FAIL "
+eval "$was"
+
 # The lines, each once.
+: > "$R"
 gs_course() { case $2 in kept) GS_V=PASS; GS_WHY=a; GS_V2=PASS; GS_WHY2=b ;; *) GS_V=FAIL; GS_WHY=c ;; esac; }
 check_g_suspended > /dev/null
 is "the lines" "$(tr '\t\n' '=;' < "$R")" "pin_start_locked_while_dead_write_in_flight=PASS: a;pin_start_serves_once_disk_resumed=PASS: b;ctl_g_lock_name_replaced=FAIL: c;"
