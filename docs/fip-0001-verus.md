@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | FIP | 0001 (SkyZFS Improvement Proposal) |
-| Status | **Trial (stage 1) started 2026-12-22**, on the owner's instruction to drive the plan. Day 11 (the owner picks an upkeep change if none has come up): 2027-01-02. Day 18 (upkeep done): 2027-01-09. Day 25 (gate 1): 2027-01-16. State and tasks: [`fip-0001-phase1-notes.md`](fip-0001-phase1-notes.md) |
-| Asks for | Nothing more for stage 1: the trial was started (§10.1, D9) |
+| Status | **Gate 1 passed 2026-12-25**, approved by the owner (§6, The result of gate 1). Stage 2 started the same day. State and tasks: [`fip-0001-phase2-notes.md`](fip-0001-phase2-notes.md); stage 1: [`fip-0001-phase1-notes.md`](fip-0001-phase1-notes.md) |
+| Asks for | The owner's approval of stage 2's write model and specification, and gate 2 (§6) |
 | Touches | `skyzfs-local` first. `CONTRIBUTING.md`, one CI job, one new crate |
 | Figures | Taken at `main` 875a30c. Rust counts are lines of code, without comments and blank lines |
 
@@ -378,6 +378,14 @@ flowchart LR
 - The maps' other candidate, `a_map_is_listed_from_any_block_over_several_words_of_summary`, drives `CutState`, so it stays until stage 2.
 - The intent map's model test, 465 lines, also exercises the cut state. It stays until stage 2, with its controls.
 - The trial is a test of the method and not of the savings.
+
+**The result of gate 1 (2026-12-25).** The owner approved it. The measured table is in the phase 1 notes. Two criteria were not closed when it was approved: one variant of defect T17 (a new function that forges a sync token) is rejected by no proof and no test, and the upkeep change and pin upgrade had not been made. A CI check is being added for the first (skyzfs/skyzfs#389). The upkeep is still done, as the first work of stage 2, because it is the only measure of what a proof costs to keep.
+
+**What is not proved.** Stage 1 showed that some rules cannot be proved, or not at a reasonable cost: that no function exists which should not, what an unverified caller does, the order of calls across threads, a file format, and that something happens in the end. From stage 2 on:
+
+- Before the proof of a module starts, its rules are sorted into three lists: **proved** (a theorem), **checked** (a test, a rig or a CI check, named) and **assumed** (a row of `TRUSTED.md`, with its test or "No test").
+- A rule goes to the second or third list, with a reason in one line, when the verifier cannot state it, when stating it needs a model larger than the code it speaks of, or when the proof would go over gate 1's 5 lines for a line. The lists are reviewed with the specification.
+- A listed defect of a rule that is not on the first list is rejected by the named check, or the list says that nothing rejects it. This extends §4.6.2: a CI check may stand in where neither a proof nor a test can fail, as for T17.
 
 **Stage 2, the cut state.** `state.rs` is where a wrong rule makes a corrupt snapshot, and it has the most tests to retire. It is also the hardest proof: three held cuts, the records of copies, holes, and discards that are kept in memory only. The theorem is the one its first test is named after: every held cut reads as the volume was at its instant, after a death at any store.
 

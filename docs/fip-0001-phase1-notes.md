@@ -113,3 +113,7 @@ outcome is in `fip-0001-phase1-gate-results.tsv`; the planting script is
 - 2026-12-25: the gate table filled, at the owner's request. Testing is to
   add a CI check that fails on an unlisted function returning a token or a
   map (T17), and the missing `TRUSTED.md` row.
+- 2026-12-25: **the owner approved gate 1**, with the T17 check still in
+  review (#389) and the upkeep not done. Stage 1 is closed. The upkeep
+  and the seven test deletions are carried to
+  `fip-0001-phase2-notes.md`.
