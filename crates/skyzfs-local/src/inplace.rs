@@ -770,6 +770,11 @@ impl MoreMutants {
     /// one whose group is not above the cut before it: a second rewind
     /// inside a marked run is missed.
     pub(crate) const REWIND_BY_TOP_ONLY: u32 = 1 << 19;
+    /// A start of a `complete` volume takes up a whole cut that the
+    /// region does not vouch for, as before the fix of the promotion:
+    /// the cut then counts every block. Planted by
+    /// [`Opened::plant_more`].
+    pub(crate) const UNVOUCHED_WHOLE_TAKEN: u32 = 1 << 20;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -3116,6 +3121,9 @@ impl<D: Dir> InPlace<D> {
                 {
                     cut_state.set_mark(None);
                 }
+                if self.cache.is_none() {
+                    self.let_go_unvouched(&mut cut_state);
+                }
                 self.cuts_at_start = Some(CutsTakenUp::TakenUp);
                 cut_state
             }
@@ -3160,9 +3168,40 @@ impl<D: Dir> InPlace<D> {
             .restore(cut_state.count(), cut_state.newest_cut(), cut_state.mark());
         let mut cut_state = cut_state;
         cut_state.plant_more(self.more);
+        cut_state.vouch_whole_cuts(self.cache.is_none());
         self.state = Some(cut_state);
         self.keep_intent(shape, start, found_map, map_file, intent_header_sync)
             .map_err(|e| StartError::Intent(e.to_string()))
+    }
+
+    /// A `complete` volume's start took up `state` with a cut held that
+    /// counts the whole volume, and the region does not vouch that it
+    /// holds every block ([`CutState::whole_cuts_vouched`]). The volume
+    /// may be one that a daemon from before that word promoted while the
+    /// cut was held, and installing this one is itself a start in the
+    /// same boot: the cut left the blocks absent at its instant to its
+    /// base, no copy of them was made, and it would read them from the
+    /// image, writes after its instant included. What it held of them is
+    /// lost to it, so every held cut goes, counted as abandoned, and the
+    /// next holds the whole volume, as after a mismatch. A volume that
+    /// never was `cache`, whose state an older daemon kept without a hole
+    /// set, loses its uncommitted whole cut the same way, once: the state
+    /// is vouched for from here on. A death in between leaves a state the
+    /// next start does the same with.
+    fn let_go_unvouched(&mut self, state: &mut CutState<state::StoreRegion>) {
+        if state.whole_cuts_vouched() || self.more.has(MoreMutants::UNVOUCHED_WHOLE_TAKEN) {
+            return;
+        }
+        let Some(number) = state.whole_held() else {
+            return;
+        };
+        let gone = state.abandon_all();
+        self.space.say(format!(
+            "held cut {number} counts the whole volume, and the cut state does not say that it \
+             was made with every block local: an older daemon may have promoted this volume from \
+             cache to complete while the cut was held, and the cut would then read writes made \
+             after it. Cuts {gone:?} are abandoned, and the next cut holds the whole volume"
+        ));
     }
 
     /// A `cache` volume's cut state, begun at a start: an absent block
