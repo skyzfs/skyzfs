@@ -868,8 +868,45 @@ def backlog_rows(run, cls, swaps):
             ('backlog_map', 'INFO', mapb, "map_data_bytes of the backlog's commits")]
 
 
-def pin_lost(run, cls, swaps, window):
-    """u_lost_attributed: the two faults of the ctl_lost phase, after cK's swap."""
+def refused_swaps(run, cls, swaps, h, bad):
+    """Which of BAD, the PUTs charged to cut H that are not ok and no planned fault, are H's swap refused 412
+    behind a lease renewal: the renewal took the refs version the swap was built on, the store refused the
+    swap, and the uploader read the refs again and swapped -> (those, [(put, why not)]). A renewal accounts
+    for one refusal: the uploader reads the refs again after each."""
+    renewals = [r for r in refs_puts(run) if r['outcome'] == 'ok' and cls[r['seq']]['kind'] == 'lease']
+    landed = run['decoded'].get(swaps[h])
+    matched, rest, used = [], [], set()
+    for r in bad:
+        c = cls.get(r['seq'], {'kind': kind_of(r['key'], run['prefix'], run['refs_key'])})
+        if c['kind'] != 'swap':
+            rest.append((r, f"not a swap ({c['kind']})"))
+            continue
+        if r['outcome'] != 'refused' or r['status'] != '412':
+            rest.append((r, f"a swap {r['outcome']} {r['status']}, not refused 412"))
+            continue
+        # seq is given when a request's head is read, so the renewal may be the later of the two; it must
+        # have begun before the refusal was answered.
+        won = next((w for w in renewals if w['seq'] not in used and w['ns_begin'] < r['ns_end']
+                    and cls[w['seq']]['base_seq'] == c['base_seq']), None)
+        if won is None:
+            rest.append((r, 'a swap refused 412, and no ok renewal of its own took its refs version'))
+            continue
+        # The retry is H's own swap: the same head and rows, the owner's expiry apart.
+        body = run['decoded'][r['seq']]
+        if any(body[k] != landed[k] for k in ('refs', 'pins', 'meta')):
+            rest.append((r, f"a swap to {(c['new_head'] or 'none')[:16]} refused 412, and no ok retry of it in "
+                            'its cut'))
+            continue
+        used.add(won['seq'])
+        matched.append(r)
+    return matched, rest
+
+
+def pin_lost(run, cls, swaps, window, figure=None):
+    """u_lost_attributed: the two faults of the ctl_lost phase, after cK's swap. The bytes charged as lost to
+    each cut that met one equal the faults' plus those of its swaps refused 412 behind a lease renewal.
+    figure: {hex: bytes} in place of a cut's charged bytes (ctl_lost_figure) -> (ok, detail, None or
+    {'figures': {hex: the bytes charged}, 'swaps': the refused swaps})."""
     if not run['lost_phase']:
         raise RigError('the ctl_lost phase did not run (no lost-phase.txt)')
     hi = swaps[window[-1]]
@@ -879,39 +916,65 @@ def pin_lost(run, cls, swaps, window):
     ab = [r for r in bad if r['outcome'] == 'aborted']
     rf = [r for r in bad if r['outcome'] == 'refused']
     if len(ab) != 1 or len(rf) != 1 or len(bad) != 2:
-        return False, f'{len(ab)} aborted and {len(rf)} refused segment PUTs after cK, not one each', 0
+        return False, f'{len(ab)} aborted and {len(rf)} refused segment PUTs after cK, not one each', None
     a, f = ab[0], rf[0]
     # put_count.py stops an aborted PUT at half its object (1 byte when it
     # declares none).
     half = a['offered'] // 2 if a['offered'] > 0 else 1
     if a['received'] != half:
-        return False, f"the aborted PUT received {a['received']} of {a['offered']}, not half", 0
+        return False, f"the aborted PUT received {a['received']} of {a['offered']}, not half", None
     if f['received'] != f['offered'] or f['status'] != '503':
-        return False, f"the refused PUT received {f['received']} of {f['offered']}, status {f['status']}", 0
+        return False, f"the refused PUT received {f['received']} of {f['offered']}, status {f['status']}", None
     oks = sorted((s, h) for h, s in swaps.items() if s > hi)
     per = {}
     for x in (a, f):
         after = [h for s, h in oks if s > x['seq']]
         if not after:
-            return False, f"no swap after the faulted PUT seq {x['seq']}: its cut never committed", 0
+            return False, f"no swap after the faulted PUT seq {x['seq']}: its cut never committed", None
         per.setdefault(after[0], []).append(x)
         # The retry must be ok before the swap that published the cut.
         retry = [r for r in run['puts'] if r['method'] == 'PUT' and r['key'] == x['key']
                  and x['seq'] < r['seq'] < swaps[after[0]] and r['outcome'] == 'ok' and r['received'] == x['offered']]
         if not retry:
-            return False, f"the SDK's retry of {x['key']} is not ok in the log before its cut's swap", 0
-    total = 0
+            return False, f"the SDK's retry of {x['key']} is not ok in the log before its cut's swap", None
+    figures, raced = {}, []
     for h, xs in per.items():
         prev = max(s for s in swaps.values() if s < swaps[h])
-        puts = [r for r in run['puts'] if r['method'] == 'PUT' and prev < r['seq'] <= swaps[h]
-                and not (r['key'] == run['refs_key'] and cls[r['seq']]['kind'] in ('lease', 'publish'))]
-        lost = sum(r['offered'] for r in puts if r['outcome'] != 'ok')
-        want = sum(x['offered'] for x in xs)
-        if lost != want:
-            return False, f'the cut {h[:16]} is charged {lost} lost bytes, the faults offered {want}', 0
-        total += lost
+        bad = [r for r in run['puts'] if r['method'] == 'PUT' and prev < r['seq'] <= swaps[h] and r['outcome'] != 'ok'
+               and not (r['key'] == run['refs_key'] and cls[r['seq']]['kind'] in ('lease', 'publish'))]
+        figures[h] = sum(r['offered'] for r in bad)
+        matched, rest = refused_swaps(run, cls, swaps, h, [r for r in bad if all(r is not x for x in xs)])
+        raced += matched
+        lost = (figure or figures)[h]
+        faults, behind = sum(x['offered'] for x in xs), sum(r['offered'] for r in matched)
+        if rest or lost != faults + behind:
+            return False, (f'the cut {h[:16]} is charged {lost} lost bytes, the faults offered {faults} and '
+                           f'{swaps_said(matched)}'
+                           + ''.join(f"; seq {r['seq']}, {r['offered']} bytes: {why}" for r, why in rest[:3])), None
     return True, (f"aborted {a['received']}/{a['offered']}, refused {f['received']}/{f['offered']}, both charged "
-                  f"to the cut in progress, both retried ok"), total
+                  f"to the cut in progress, both retried ok; {swaps_said(raced)}"), {'figures': figures, 'swaps': raced}
+
+
+def swaps_said(matched):
+    return f"swaps refused 412 behind a lease renewal: {len(matched)}, {sum(r['offered'] for r in matched)} bytes"
+
+
+def lost_figure_control(run, cls, swaps, window, seen):
+    """ctl_lost_figure: each cut's lost bytes off by one refs PUT either way, then its commit object's PUT
+    refused 412, a loss that nothing planned -> (caught, detail)."""
+    missed = []
+    for h, v in seen['figures'].items():
+        n = next(r['offered'] for r in run['puts'] if r['seq'] == swaps[h])
+        for d in (n, -n):
+            if pin_lost(run, cls, swaps, window, {**seen['figures'], h: v + d})[0]:
+                missed.append(f'{h[:16]} charged {d:+d}')
+        key = f"{run['prefix']}commit/{h}"
+        puts = [dict(r, outcome='refused', status='412') if r['key'] == key and r['method'] == 'PUT' else r
+                for r in run['puts']]
+        if pin_lost({**run, 'puts': puts}, cls, swaps, window)[0]:
+            missed.append(f'{h[:16]} with its commit object refused 412')
+    return not missed, ('the lost bytes off by one refs PUT either way, and a commit object refused 412: '
+                        'u_lost_attributed ' + ('FAIL' if not missed else 'PASS on ' + ', '.join(missed)))
 
 
 # ------------------------------------------------- one commit's facts
@@ -1229,7 +1292,7 @@ def judge(run):
     pin('window_same_cuts', pin_same_cuts(run, window, swaps, l_list))
     pin('l_from_bucket', pin_from_bucket(run, window) if have_facts else (False, 'a commit has no facts'))
     pin('zdb_leak_check', pin_zdb(run, window) if have_facts else (False, 'a commit has no facts'))
-    ok, detail, _ = pin_lost(run, cls, swaps, window)
+    ok, detail, seen = pin_lost(run, cls, swaps, window)
     pin('u_lost_attributed', (ok, detail))
     pin('window_after_catchup', pin_after_catchup(run, window))
     pin('window_clear_of_catchup', pin_clear_of_catchup(run))
@@ -1302,6 +1365,11 @@ def judge(run):
         rows.append(('ctl_seq_base', 'NOT APPLICABLE', '',
                      'no renewal was refused after a swap won in this run (the fixtures judge it)'))
 
+    if seen:
+        control('ctl_lost_figure', *lost_figure_control(run, cls, swaps, window, seen))
+    else:
+        rows.append(('ctl_lost_figure', 'NOT APPLICABLE', '', "u_lost_attributed fails on the run's own figure"))
+
     if have_facts:
         ver = [h for h in window if run['facts'][h]['verified']]
         caught = bool(ver) and all(run['facts'][h]['ctl_offset']['bad'] > 0 for h in ver)
@@ -1332,6 +1400,9 @@ def judge(run):
              ('orphan_commits', sum(cuts[h]['orphan_commits'] for h in window), 'commit objects of a lost swap'),
              ('refs_unclassifiable', f"{sum(cuts[h]['unclass'][0] for h in window)} "
               f"{sum(cuts[h]['unclass'][1] for h in window)}", 'count, bytes (in U as lost: an upper bound)'),
+             ('lost_swaps_refused', f"{len(seen['swaps'])} {sum(r['offered'] for r in seen['swaps'])}" if seen
+              else 'n/a', 'count, bytes: swaps refused 412 behind a lease renewal in the cuts of the ctl_lost phase '
+              '(outside the window, not in U)'),
              ('u_dead_in_commit', sum(dead_in(run['maps'][h]) for h in window),
               "segment bytes of the window's commits that their maps do not reach"),
              ('u_received_total', sum(r['received'] for h in window for r in per[h]), ''),
