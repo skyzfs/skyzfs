@@ -296,6 +296,11 @@ pub struct Write {
     pub holds: Holds,
 }
 
+// To a reviewer: no new function may return one, or change one. Whoever
+// has a forged token can report the sync under way as ended well while it
+// still runs, and the map then marks bits durable that no completed sync
+// covers: after a power cut, a changed region may not be named. The proof
+// accepts such a function, so CI checks for it (`verus_tokens.py`).
 /// One sync of a map under way: see the [module documentation](self).
 #[must_use = "a sync ends only when its token comes back: pass it to `IntentMap::synced`"]
 #[derive(Debug)]
