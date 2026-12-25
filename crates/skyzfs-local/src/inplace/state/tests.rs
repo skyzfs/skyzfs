@@ -4480,3 +4480,87 @@ fn a_death_while_the_cuts_that_need_a_failed_copy_go_leaves_the_others_right() {
         },
     );
 }
+
+/// The cuts that `state` holds are as `instants` has them: a cut's map is
+/// the blocks written in its epochs, and each reads the content of the
+/// cut's instant. `instants` has the blocks of each epoch, and the image
+/// at the cut that ended it.
+fn held_cuts_read_right(
+    state: &CutState<MemRegion>,
+    io: &Refusing,
+    instants: &BTreeMap<u64, (Vec<u64>, Vec<u64>)>,
+    case: &str,
+) {
+    for cut in state.held() {
+        let blocks: BTreeSet<u64> = instants
+            .range(cut.lo + 1..=cut.number)
+            .flat_map(|(_, (blocks, _))| blocks.iter().copied())
+            .collect();
+        let what = format!("{case}: cut {} of lo {}", cut.number, cut.lo);
+        assert!(
+            state.map(cut.number).into_iter().eq(blocks.clone()),
+            "{what}"
+        );
+        for block in blocks {
+            assert_eq!(
+                content_of(state, io, cut.number, block),
+                instants[&cut.number].1[block as usize],
+                "{what}, block {block}"
+            );
+        }
+    }
+}
+
+/// The daemon is lost in the abandoning of the cut being uploaded, and
+/// once more at each store of the start that follows: each held cut has
+/// the blocks of its epochs and reads as at its instant, at the second
+/// death and after a third start. CS088: a start that finds a taking
+/// under way moves the map before it lets the donor go, so that a second
+/// death leaves the donor held with its map moved away.
+#[test]
+fn a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right() {
+    let mut instants = BTreeMap::new();
+    let mut second_deaths = 0;
+    for first in 0u64.. {
+        let region = refusing_region();
+        let (mut state, mut io) = first_uploaded(&region);
+        // Cut 2 is being uploaded and cut 3 waits; block 20 is in both.
+        for (number, blocks) in [(2, vec![20]), (3, vec![20, 30, 100, 170])] {
+            for &block in &blocks {
+                write_block(&mut state, &mut io, block, number * 1000 + block);
+            }
+            assert_eq!(state.freeze(&marked(number), true), number);
+            state.flushed(number);
+            instants.insert(number, (blocks, io.disk.image.clone()));
+        }
+        for block in [20, 30, 100, 170] {
+            write_block(&mut state, &mut io, block, 9000 + block);
+        }
+        held_cuts_read_right(&state, &io, &instants, "before the abandoning");
+        if !lost_at(&region, first, || assert!(state.abandon_uploading(2))) {
+            assert!(first > 0 && second_deaths > 0);
+            return;
+        }
+        drop(state);
+        let left = region.snapshot();
+        for second in 0u64.. {
+            let region = left.snapshot();
+            let start = || {
+                CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+                    .map_err(|(e, _)| e)
+                    .expect("the state")
+            };
+            let lost = lost_at(&region, second, || drop(start()));
+            let case = format!("deaths at store {first} and at store {second} of the start");
+            let view = CutState::view(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+                .map_err(|(e, _)| e)
+                .expect("the state");
+            held_cuts_read_right(&view, &io, &instants, &case);
+            held_cuts_read_right(&start(), &io, &instants, &format!("{case}, started again"));
+            if !lost {
+                break;
+            }
+            second_deaths += 1;
+        }
+    }
+}
