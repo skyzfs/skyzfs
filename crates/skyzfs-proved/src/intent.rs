@@ -134,12 +134,14 @@
 //!
 //! # What a caller must see to
 //!
-//! One precondition: **a region has blocks**
-//! ([`Shape::region_blocks`] is not 0). [`IntentMap::new`] and the
-//! functions of [`Shape`] ask for it, and so a map that exists has it.
-//! The functions of a map ask besides that it is one that this module
-//! made (`IntentMap::wf`). Its fields are private and each function
-//! keeps that, so no caller outside the crate can break it.
+//! Two preconditions. **A region has blocks** ([`Shape::region_blocks`]
+//! is not 0): [`IntentMap::new`] and the functions of [`Shape`] ask for
+//! it, and so a map that exists has it. **What [`IntentMap::clear`] is
+//! given to ask can be asked** about the blocks of every region: it does
+//! not panic, and comes back. The functions of a map ask besides that it
+//! is one that this module made (`IntentMap::wf`). Its fields are private
+//! and each function keeps that, so no caller outside the crate can break
+//! it.
 //!
 //! The rest are not preconditions, and no proof covers them
 //! (`TRUSTED.md`): that the pages are written, and that their writes have
