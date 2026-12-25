@@ -10,7 +10,7 @@
 
 - **The theorem.** After a death at any store, and in the middle of any
   write, every held cut reads as the volume was at its instant.
-- **The lists.** 36 rules proved, 12 assumed, 14 checked.
+- **The lists.** 40 rules proved, 12 assumed, 10 checked.
 - **Nothing that the theorem needs inside the module was found that cannot
   be proved.** So the stop rule of §6 does not apply today. The theorem
   also needs 12 things from callers and from the machine. They cannot be
@@ -20,7 +20,7 @@
   practice: a record of a copy keeps its cut numbers in 32 bits. From cut
   4,294,967,295 of one state on, a held cut can read wrong content (§3.4).
 - **Nine rules were broken on purpose and no test failed** (§3.4). Three more
-  have no test: A5, A12 and C13.
+  have no test: A5, A12 and C9.
 
 Words marked *(inference)* were reasoned out and not checked by a run.
 
@@ -326,6 +326,15 @@ scratch copy, and the tests were run (§3.4). **None** is a gap.
 | P34 | A discard is a bit of the open map alone, a write clears it, and it stays with its cut at a freeze | `discard`, `clear_written`, `discarded_in` | `the_tests_notice_each_defect_of_discard_tracking` |
 | P35 | When a cut takes another's map, its own writes win over the older discards | `take_discards`, `finish` | The same (planted, two ways) |
 | P36 | A map that is let go loses its discards, by the summary of the discards and not of the changes | `let_go_discards`, `move_discards`, `discard_words` | The same, and the rigs' plant `d-by-c-summary` |
+| **Figures and cost** | | | |
+| P37 | The words a state needs for a size and a bound, and the default bound | `words_for`, `default_bound` | `the_state_of_a_tebibyte_takes_148_mib` |
+| P38 | A run of blocks is one read and one write | `Plan::runs`, with a count of the calls beside the content | `a_change_copies_each_run_in_one_read_and_one_write` |
+| P39 | The slices of one stretch go over the map and the hole set once | `slice_from`, `zero_run_end`, with a count of the words read | `the_slices_of_a_large_hole_read_the_hole_set_once_over`, `the_slices_of_a_sparse_volume_read_the_map_and_hole_set_once_over` |
+| P40 | The figures for the status count what was replaced and copied | `figures` | `the_cuts_replaced_before_their_upload_are_counted` |
+
+The theorem does not need P37 to P40. They are here because the verifier can
+state them with little beside the code, and §6 leaves no rule off for the
+cost of its proof.
 
 Some things in the code can be broken alone without harm *(inference: ten
 plants survived, and I found no state where they matter)*. They are kept, and
@@ -369,19 +378,15 @@ or of the machine.
 | # | Rule | Where | Why not proved | Covered by |
 |---|---|---|---|---|
 | C1 | The bytes of the region are those of version 3, and version 2 is still read | `at`, `VERSION`, `OLDEST_READ` | The verifier cannot state what an older daemon wrote | `a_region_of_version_2_is_read_as_it_was_written` with a recorded region |
-| C2 | The state of a tebibyte takes 148 MiB; the default bound | `words_for`, `default_bound` | A choice of figures, not a rule | `the_state_of_a_tebibyte_takes_148_mib` |
-| C3 | A run is one read and one write | `Plan::runs` | A cost. Stating it needs a count of calls beside the content | `a_change_copies_each_run_in_one_read_and_one_write` |
-| C4 | Slices read the map and the hole set once over | `slice_from`, `zero_run_end` | The same | `the_slices_of_a_large_hole_read_the_hole_set_once_over`, `the_slices_of_a_sparse_volume_read_the_map_and_hole_set_once_over` |
-| C5 | The figures for the status: replaced, copied | `figures` | They live in memory for people to read, and no rule uses them | `the_cuts_replaced_before_their_upload_are_counted` |
-| C6 | `flushed` is called only when the flush ended well | `InPlace::complete` | It is a caller. The theorem holds either way; what is lost is that an uploaded cut was synced first | **None** (planted) |
-| C7 | A cut is released only when it is committed, and the intent map names it first | `InPlace::release_cut` | A caller, and the object store is not in the model | T `a_death_after_the_commit_leaves_the_cut_to_release_or_named_as_committed`; planted: the other order fails many |
-| C8 | The copies are synced before a commit that used them, and at each start | `InPlace::sync_cut_copies`, `take_up_cut_state` | A caller, and `fsync` is not in the model (§1.4) | T `a_failed_sync_of_the_copies_abandons_the_cut_being_uploaded`, `a_start_that_heard_a_failed_sync_of_the_copies_lost_at_any_store` |
-| C9 | A block is read in the same turn as the state said where it is | `InPlace::read_cut_from` | A caller's order of calls | The cut rig on the daemon, `held_content` |
-| C10 | After a rewind of the pool every cut goes before the next is frozen | `InPlace::rewound`, `check_rewind_at_start` | A caller, and a rule about ZFS | `a_rewind_abandons_every_cut_and_makes_the_next_whole` in `inplace/tests/discard.rs` |
-| C11 | The mark is stored when the uberblock's write has ended and before it is answered | `InPlace` with `inplace/cuts.rs` | A caller, across two threads | T `a_death_at_any_store_of_a_mark_leaves_the_group_cut_whole`, with both defects |
-| C12 | Requests that overlap run one after the other | `InPlace::must_wait` | It is the image's rule and not the cut's: the theorem does not need it (§1.3) | `an_overlapping_request_waits_for_the_one_on_the_threads` in `inplace/tests.rs` |
-| C13 | No public function hands out the region, or a cut state made another way | The crate's public items; `into_region` | The verifier cannot state that a function does not exist (T17) | **None yet.** The CI check of skyzfs/skyzfs#389, extended to this module |
-| C14 | In the end cuts are uploaded and slots come free | The store and the uploader | That something happens in the end is out of stage 1's reach, and of this model's | The cut rig on the daemon, `bound` |
+| C2 | `flushed` is called only when the flush ended well | `InPlace::complete` | It is a caller. The theorem holds either way; what is lost is that an uploaded cut was synced first | **None** (planted) |
+| C3 | A cut is released only when it is committed, and the intent map names it first | `InPlace::release_cut` | A caller, and the object store is not in the model | T `a_death_after_the_commit_leaves_the_cut_to_release_or_named_as_committed`; planted: the other order fails many |
+| C4 | The copies are synced before a commit that used them, and at each start | `InPlace::sync_cut_copies`, `take_up_cut_state` | A caller, and `fsync` is not in the model (§1.4) | T `a_failed_sync_of_the_copies_abandons_the_cut_being_uploaded`, `a_start_that_heard_a_failed_sync_of_the_copies_lost_at_any_store` |
+| C5 | A block is read in the same turn as the state said where it is | `InPlace::read_cut_from` | A caller's order of calls | The cut rig on the daemon, `held_content` |
+| C6 | After a rewind of the pool every cut goes before the next is frozen | `InPlace::rewound`, `check_rewind_at_start` | A caller, and a rule about ZFS | `a_rewind_abandons_every_cut_and_makes_the_next_whole` in `inplace/tests/discard.rs` |
+| C7 | The mark is stored when the uberblock's write has ended and before it is answered | `InPlace` with `inplace/cuts.rs` | A caller, across two threads | T `a_death_at_any_store_of_a_mark_leaves_the_group_cut_whole`, with both defects |
+| C8 | Requests that overlap run one after the other | `InPlace::must_wait` | It is the image's rule and not the cut's: the theorem does not need it (§1.3) | `an_overlapping_request_waits_for_the_one_on_the_threads` in `inplace/tests.rs` |
+| C9 | No public function hands out the region, or a cut state made another way | The crate's public items; `into_region` | The verifier cannot state that a function does not exist (T17) | **None yet.** The CI check of skyzfs/skyzfs#389, extended to this module |
+| C10 | In the end cuts are uploaded and slots come free | The store and the uploader | That something happens in the end is out of stage 1's reach, and of this model's | The cut rig on the daemon, `bound` |
 
 ### 3.4 What was planted, and what no test sees
 
@@ -403,7 +408,7 @@ repository. It is not the reviewer's list of defects (§4.6.2).
 | P23 | `release` lets go a cut that is not the one being uploaded | A cut that was never uploaded goes *(inference)*. The store does not ask for it |
 | P28 | A start does not free the records that no cut needs | Slots stay in use until the next cut goes *(inference)*. No wrong content |
 | A7 | A write held for a full disk is tried again without asking `change` again | If a cut was frozen while it was held, that cut can read the new content *(inference)* |
-| C6 | A failed flush is reported to the cut state as a good one | The cut counts as ready for upload though it was not synced *(inference)* |
+| C2 | A failed flush is reported to the cut state as a good one | The cut counts as ready for upload though it was not synced *(inference)* |
 
 For the first four rows a small scratch test, a few lines each, fails with
 the plant and passes without it. So these four are gaps in the tests and not
@@ -494,9 +499,9 @@ too, as loops replace iterator chains.
 5. **A5** has no test that aims at it. Is the reasoning about the kernel
    enough, or should the daemon rig get a check: a kill during a write that
    is held in the device, then the next start?
-6. **C6 and C13** have nothing that fails today. A defect in either would
+6. **C2 and C9** have nothing that fails today. A defect in either would
    fail gate 2 unless a test or the owner's word comes first. I recommend a
-   test for C6 and the CI check for C13.
+   test for C2 and the CI check for C9.
 7. **A stronger rule for A7** would be a value that `change` gives and the
    write must hand over, so that the compiler refuses a write without it. It
    would change `InPlace` and its pool. I would leave it for later.
