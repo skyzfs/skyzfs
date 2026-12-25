@@ -57,6 +57,8 @@ of the proofs. Throughput is from the log below and was not run again.
 | Throughput loss | at most 3% | 0.1% (median of ten jobs) | met |
 | Upkeep | by day 18 | not started | open |
 
+T17 and the missing `TRUSTED.md` row were closed after this by #389 (2026-12-25); the rows stand as measured.
+
 **How it was counted.** Blank lines, comments and `intent/format.rs` are
 left out. Product is the signature and body of each exec function with a
 theorem. Spec and proof is `spec.rs`, `proof.rs` and the inline contracts,
