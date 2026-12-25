@@ -12,8 +12,8 @@
 - **The theorem.** After a death at any store, and in the middle of any
   write, every held cut reads as the volume was at its instant.
 - **The lists.** 69 rules proved, 18 assumed, 11 checked.
-- **The reviewer's 311 defects** (§3.7): a rule rejects 290, a test alone one,
-  and nothing rejects 20. **The 20 are listed by name in §3.6, for the owner to
+- **The reviewer's 311 defects** (§3.7): a rule rejects 291, a test alone one,
+  and nothing rejects 19. **The 19 are listed by name in §3.6, for the owner to
   accept or refuse one by one.** This is by reading, since no proof exists.
 - **Nothing that the theorem needs inside the module was found that cannot
   be proved.** So the stop rule of §6 does not apply today. The theorem
@@ -473,7 +473,7 @@ that it belongs to.
 | **The promotion** | | | |
 | P66 | `whole_held` names a cut exactly if a held cut is whole (P49), or a cut is held and the open epoch is whole. It names the oldest whole one, or in the second case the newest held. It changes nothing. So where it names none, no held cut is whole, and the open epoch is whole only if no cut is held | `whole_held` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, `a_cut_after_the_whole_one_does_not_hold_the_promotion` in `inplace/tests/hydrate.rs`. The second case: **None** (planted), and I believe that it cannot be reached *(inference)*: a mismatch marks the epoch once no cut is held (P25), and the next freeze makes a cut of it |
 | P67 | `hold_every_block_if_whole` puts every block of the volume in the open map if no cut is held and the open epoch is whole, and else stores nothing. It changes no other map, no record and no cut. After each of its stores the open map has what it had, and more | `hold_every_block_if_whole` | `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look` in `inplace/tests/hydrate.rs`, defect `OPEN_WHOLE_LEFT`. That it does nothing while a cut is held: **None** (planted), and the store does not call it then with the open epoch whole |
-| P68 | **The policy may change here.** Take a `cache` volume's state in which every block is present, `whole_held` names none, and `hold_every_block_if_whole` has run. Then each answer for a held cut, and which cuts need a copy of a block, are the same whether the state is told that the volume is a `cache` one or a `complete` one. This stays so through every operation, a death and a start, as long as every block stays present and `abandon_all_present` is given them all | `counts_every_block`, `read`, `reads_content`, with `hold_every_block_if_whole`, `freeze`, `give`, `abandon_all_with` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, with a kill at each step of the promotion, and the defects `PROMOTES_OVER_WHOLE_CUT` and `OPEN_WHOLE_LEFT` in `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`. A mismatch between the promotion and the next start: **None** |
+| P68 | **The policy may change here.** Take a `cache` volume's state in which every block is present, `whole_held` names none, and `hold_every_block_if_whole` has run. Then each answer for a held cut, and which cuts need a copy of a block, are the same whether the state is told that the volume is a `cache` one or a `complete` one, but for the blocks discarded after that, which a `complete` state may answer `Zero` (P51: a `cache` state notes no discard). This stays so through every operation, a death and a start, as long as every block stays present and `abandon_all_present` is given them all | `counts_every_block`, `read`, `reads_content`, with `hold_every_block_if_whole`, `freeze`, `give`, `abandon_all_with` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, with a kill at each step of the promotion, and the defects `PROMOTES_OVER_WHOLE_CUT` and `OPEN_WHOLE_LEFT` in `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`. A mismatch between the promotion and the next start: **None** |
 | P69 | **The vouched word.** `whole_cuts_vouched` is true exactly if the state is of version 3 and the first word of its hole set is not 0. `vouch_whole_cuts` changes the word from 0 to 3 (vouched, no set) or from 3 to 0, as it is told, and leaves it as it is where a set is held or was dropped, and in a state of version 2. That is one store at most, and it changes nothing else: `holes`, and every answer, are the same for 0 and 3. A begin leaves 0, or the word of a set. After that only `vouch_whole_cuts` and the drop of the set (P63) store the word, and the drop leaves it vouched. So a state is vouched only if its begin was given holes, or its store last said so | `vouch_whole_cuts`, `whole_cuts_vouched`, `holes`, `begin_marked`, `drop_unneeded_holes` | `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`, defect `UNVOUCHED`; `a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start`. A hole set vouches: `a_take_over_before_the_first_commit_keeps_the_hole_set` (T) and others (planted). A state of version 2: **None** (planted). That the word leaves a set as it is: the same test, and `the_holes_are_whole_blocks_and_an_answer_that_goes_back_gives_none` (T, planted) |
 | **Which cuts are held (D7)** | | | |
 | P20 | At most three cuts are held, and the third only while its flush is under way; at the next freeze such a cut gives way | `freeze` | `the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs` |
@@ -500,7 +500,7 @@ that it belongs to.
 | P43 | What the cut being uploaded holds, block by block, does not change while it is held, whatever is written, frozen or abandoned in between. So slices read in different turns add up to that cut | `slice_from`, `read`, with `give`, `freeze`, `drop_unneeded_holes` | T `a_cut_read_in_slices_holds_each_block_as_it_reads_alone`; the cut rig on the daemon, `held_content` |
 | P60 | A slice names at most `limit` blocks to read and to discard together, one where `limit` is 0, and at most 256 runs of zeros. If it is not the last, it names a block at least, and the next begins at a later block than it did. | `slice_from`, `map_from`, `with_discarded` | `a_slice_names_at_most_its_runs_of_zeros`, `every_held_cut_reads_as_the_volume_at_its_instant`. A limit of 0: **None** (CS305) |
 | P61 | The blocks and the runs of a slice are in rising order. A run of zeros ends only at a block that the cut's map holds, at one that is in no chunk of the hole set, or at the volume's end. A discarded block inside such a run is named there and not among the discards | `slice_from`, `zero_run_end`, `hole_run_end`, `with_discarded`, `take_discarded` | `a_run_of_zeros_goes_on_over_the_looks_to_the_next_block_of_the_map`, `every_held_cut_reads_as_the_volume_at_its_instant` |
-| P62 | `changed_after` answers "anything" exactly if the epoch of P49 is after the cut's number. Else it names, in order, exactly the words of 64 blocks in which the open map or a newer held cut's map has a block | `changed_after`, `set_words` | `a_map_is_not_taken_up_after_a_start_that_did_not_keep_it` and `after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block` in `inplace/intent/model.rs`. "Anything" where it is due: **None** (CS269) |
+| P62 | `changed_after` answers "anything" exactly if the epoch of P49 is after the cut's number. Else it names, in order, exactly the words of 64 blocks in which the open map or a newer held cut's map has a block. This is of every state that `view` gives, one with a map in two parts included | `changed_after`, `set_words` | `a_map_is_not_taken_up_after_a_start_that_did_not_keep_it` and `after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block` in `inplace/intent/model.rs`. "Anything" where it is due: **None** (CS269) |
 | **Discards** | | | |
 | P34 | A discard is a bit of the open map alone, a write clears it, and it stays with its cut at a freeze | `discard`, `clear_written`, `discarded_in` | `the_tests_notice_each_defect_of_discard_tracking` |
 | P35 | When a cut takes another's map, its own writes win over the older discards | `take_discards`, `finish` | The same (planted, two ways) |
@@ -669,22 +669,22 @@ committed the wrong whole cut already, with a later cut held when the repaired
 daemon starts. That later cut is right as a difference, and goes up onto a wrong
 one. The next cut repairs the head. A snapshot published from the later cut
 stays wrong. The model has no object store and no older daemon, so no rule here
-speaks of it. The branch of skyzfs/skyzfs#396 records it in the M3 notes.
+speaks of it. skyzfs/skyzfs#396 recorded it in the M3 notes.
 
 ### 3.6 Defects that nothing rejects: for the owner to accept by name
 
 Gate 2 fails on a listed defect that nothing rejects, unless the owner accepts
-it by name (FIP §6). These are the 20 of the reviewer's 311. Each changes the
-code, and none changes what a held cut reads, which cuts are held, or what is
+it by name (FIP §6). These are the 19 of the reviewer's 311. Each changes the
+code, and none changes the content that a held cut reads, which cuts are held, or what is
 recorded of them, in any state that the code can reach. So a right proof
-accepts the first 18, and no test can fail on them for a good reason. The last
+accepts the first 17, and no test can fail on them for a good reason. The last
 two are in `Taken::open`, which stays outside the crate, so no proof speaks of
 them.
 
-Each reason was read again in the code, on `main` at b4153854. For the first 18
+Each reason was read again in the code, on `main` at b4153854. For the first 17
 the tests were run once more too: the program tests of the cut state, with a
 death at every store, a second death at every store of the start that follows,
-and the checks of P49, P54, P56 and P62. All 18 pass. That none of them does
+and the checks of P49, P54, P56 and P62. All 17 pass. That none of them does
 harm in **any** state is by reading.
 
 What most of them rest on: **a map has two parts only inside an operation**, or
@@ -705,10 +705,9 @@ is one taking at a time.
 | CS173 | A start leaves two cuts that wait as two | No store leaves two cuts waiting (P54). CS114 would, and P54 rejects it. With both planted, a start would keep two |
 | CS197 | `change` does not clear the discards of its whole range before it begins | It clears them again after each part, and the parts cover the range. In between no one reads the open map's discards. A copy is decided without them, and a death loses them all |
 | CS210 | `plan` does not read the open map's number again after the bound took a cut | `abandon` changes the open map only if it let the last cut go. Then no cut is held and no block needs a copy, whichever map is asked |
-| CS246 | `read` counts the cut's own map among those of the changes after it | The block is then looked for in the records. If it did not change after the cut, there is none for this cut, and the answer is `Image` as before. The one exception is a death between a copy's record and the block's bit: then the answer is the copy, and it is the same content, since the write has not begun |
+| CS246 | `read` counts the cut's own map among those of the changes after it | The block is then looked for in the records. If it did not change after the cut, there is none for this cut, and the answer is `Image` as before. The one exception is a death between a copy's record and the block's bit: then the answer is the copy, and it is the same content, since the write has not begun. The content is the same, the answer is not: the upload then reads the copies file and not the image |
 | CS250 | A hole set that was dropped is still read | Only a cut with `lo` 0 reads by the set, and it is dropped only when no such cut is held or can come (P63). Together with CS251 it does harm; that is CS252, and P32 rejects it |
 | CS251 | A whole cut whose `lo` is not 0 reads holes as zeros | While the set is there, a whole cut has `lo` 0: the oldest held cut has it, and a newer cut's `lo` is not before the whole epoch. Together with CS250, as above |
-| CS272 | `changed_after` leaves out second parts | The store asks between two operations (at a release and before an eviction), when no map has one |
 | CS279 | A write clears its discards in the first part of the open map only | The open map has no second part where `change` does this. After a death in a taking there are no discards |
 | CS282 | `discarded_in` does not look at the second part | It is asked by `read` and by the slices, between two operations. Beside a death, as CS279 |
 | CS309 | `discarded` leaves out the second part | As CS282. Only test builds call it, through the store |
@@ -733,13 +732,13 @@ By reading: the rules are as worded here, and nothing is proved.
 
 | | Defects |
 |---|---|
-| A rule of §3.1 rejects it | 290 |
+| A rule of §3.1 rejects it | 291 |
 | Only a test rejects it: CS298 (C11), in code that stays outside the crate | 1 |
-| Nothing rejects it: listed in §3.6 | 20 |
+| Nothing rejects it: listed in §3.6 | 19 |
 | **All** | **311** |
 
-Of the 290, P1 to P45 reject 227 as they are worded, CS088 among them. The
-other 63 they do not reject, or only under a condition that was not written
+Of the 291, P1 to P45 reject 227 as they are worded, CS088 among them. The
+other 64 they do not reject, or only under a condition that was not written
 down. The rules from P46 on reject these:
 
 | Rule | Defects |
@@ -760,7 +759,7 @@ down. The rules from P46 on reject these:
 | P59 | CS082, CS311 |
 | P60 | CS266, CS294, CS305, CS306 |
 | P61 | CS258, CS292 |
-| P62 | CS268 |
+| P62 | CS268, CS272 |
 | P63 | CS026, CS031, CS134, CS154, CS179, CS254 |
 | P64 | CS155, CS240, CS275, CS290 |
 | P65 | CS028, CS295 |
@@ -885,7 +884,7 @@ Two questions came after that review. The first is open:
 
 Two more came with the reviewer's list of defects:
 
-10. **The 20 defects of §3.6.** I propose to accept all 20 by name. One that is
+10. **The 19 defects of §3.6.** I propose to accept all 19 by name. One that is
     refused needs a change of the code, so that the step it breaks is not there
     or matters, or a contract that speaks of states the code does not reach.
 11. **P60.** Settled: skyzfs/skyzfs#396 repaired the code and is merged.
