@@ -3735,6 +3735,60 @@ fn a_slice_names_at_most_its_runs_of_zeros() {
     assert_eq!(second.next, None);
 }
 
+/// Cut 1 of a new state, over blocks 2 to 149 discarded and blocks 0 and
+/// 60 written, is read in slices of `limit`: in a world with holes the
+/// cut reads them as zeros, in one without it does not. No slice names
+/// more than `limit` blocks to read and to discard together, and the
+/// slices hold every block once. With `more` planted.
+fn slices_over_a_long_discard(holes: bool, limit: usize, more: u32) -> Result<(), String> {
+    let steps = [
+        Step::Discard(2, 148),
+        Step::Write(0, 1),
+        Step::Write(60, 1),
+        Step::Cut,
+        Step::Flushed,
+    ];
+    let world = run_with(holes, &steps, 0, more, 64, None)?;
+    let (mut from, mut covered) = (Some(0), Vec::new());
+    while let Some(at) = from {
+        let slice = world.state.slice_from(1, at, limit).expect("held");
+        let discards: u64 = slice.discards.iter().map(|&(_, n)| n).sum();
+        let named = slice.blocks.len() as u64 + discards;
+        if named > limit as u64 {
+            return Err(format!(
+                "holes {holes}, limit {limit}: the slice from {at} names {named} blocks"
+            ));
+        }
+        covered.extend(slice.blocks);
+        for (first, n) in slice.zeroes.into_iter().chain(slice.discards) {
+            covered.extend(first..first + n);
+        }
+        from = slice.next;
+    }
+    covered.sort_unstable();
+    assert_eq!(covered, (0..BLOCKS).collect::<Vec<u64>>());
+    Ok(())
+}
+
+/// A discarded block counts in a slice's limit as a block to read does,
+/// whether or not the cut reads holes as zeros: a slice is one turn of
+/// the queue's thread, and must not grow with the range discarded.
+#[test]
+fn a_slice_counts_the_discarded_blocks_in_its_limit() {
+    for holes in [false, true] {
+        for limit in [1, 7, 64] {
+            if let Err(e) = slices_over_a_long_discard(holes, limit, 0) {
+                panic!("{e}");
+            }
+        }
+    }
+    let uncounted = MoreMutants::SLICE_DISCARDS_UNCOUNTED;
+    assert!(
+        slices_over_a_long_discard(true, 64, uncounted).is_err(),
+        "a slice that does not count them: not noticed"
+    );
+}
+
 /// The hole set holds while a cut with `lo` 0 is held, is still held
 /// when such a cut is abandoned at the bound and its map goes to the
 /// cut that waits, and is dropped once the first cut is uploaded; the

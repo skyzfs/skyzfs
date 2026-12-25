@@ -775,6 +775,10 @@ impl MoreMutants {
     /// the cut then counts every block. Planted by
     /// [`Opened::plant_more`].
     pub(crate) const UNVOUCHED_WHOLE_TAKEN: u32 = 1 << 20;
+    /// A slice of a cut that reads holes as zeros does not count the
+    /// discarded blocks in its limit: one slice walks a discarded range
+    /// of any length, in one turn of the queue's thread.
+    pub(crate) const SLICE_DISCARDS_UNCOUNTED: u32 = 1 << 21;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
