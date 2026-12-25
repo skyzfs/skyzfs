@@ -32,7 +32,10 @@
 //! original's sync.
 //!
 //! Neither a map nor a token is `Clone` or `Copy`, and nothing outside
-//! this module makes a token. What the compiler has to refuse, it is
+//! this module makes a token. A function here that hands one out, or can
+//! change one, is listed in `TRUSTED.md`, and CI holds the list against
+//! the source (`scripts/ci/verus_tokens.py`): a new one would verify, and
+//! no example below could name it. What the compiler has to refuse, it is
 //! asked to refuse here. Each case beside one that differs from it in
 //! that step alone, and compiles:
 //!
@@ -134,12 +137,14 @@
 //!
 //! # What a caller must see to
 //!
-//! One precondition: **a region has blocks**
-//! ([`Shape::region_blocks`] is not 0). [`IntentMap::new`] and the
-//! functions of [`Shape`] ask for it, and so a map that exists has it.
-//! The functions of a map ask besides that it is one that this module
-//! made (`IntentMap::wf`). Its fields are private and each function
-//! keeps that, so no caller outside the crate can break it.
+//! Two preconditions. **A region has blocks** ([`Shape::region_blocks`]
+//! is not 0): [`IntentMap::new`] and the functions of [`Shape`] ask for
+//! it, and so a map that exists has it. **What [`IntentMap::clear`] is
+//! given to ask can be asked** about the blocks of every region: it does
+//! not panic, and comes back. The functions of a map ask besides that it
+//! is one that this module made (`IntentMap::wf`). Its fields are private
+//! and each function keeps that, so no caller outside the crate can break
+//! it.
 //!
 //! The rest are not preconditions, and no proof covers them
 //! (`TRUSTED.md`): that the pages are written, and that their writes have
@@ -291,6 +296,11 @@ pub struct Write {
     pub holds: Holds,
 }
 
+// To a reviewer: no new function may return one, or change one. Whoever
+// has a forged token can report the sync under way as ended well while it
+// still runs, and the map then marks bits durable that no completed sync
+// covers: after a power cut, a changed region may not be named. The proof
+// accepts such a function, so CI checks for it (`verus_tokens.py`).
 /// One sync of a map under way: see the [module documentation](self).
 #[must_use = "a sync ends only when its token comes back: pass it to `IntentMap::synced`"]
 #[derive(Debug)]

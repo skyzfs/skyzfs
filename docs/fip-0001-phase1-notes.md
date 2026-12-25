@@ -118,3 +118,5 @@ outcome is in `fip-0001-phase1-gate-results.tsv`; the planting script is
   missing `TRUSTED.md` row (both in review, #389) and the upkeep. Stage 1
   is closed. These and the seven test deletions are carried to
   `fip-0001-phase2-notes.md`.
+- 2026-12-25: the owner decided to keep the CI check for T17
+  (`scripts/ci/verus_tokens.py`, #389).
