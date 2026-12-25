@@ -1,0 +1,242 @@
+id	outcome	detail
+M01	proof	shape | postcondition not satisfied
+M02	proof	shape | postcondition not satisfied
+M03	proof	summary_base | possible arithmetic underflow/overflow; postcondition not satisfied
+M04	proof	words | postcondition not satisfied
+M05	proof	contains,first_in_word | function body check: resource limit (rlimit) exceeded; consider rerunn; postcondition not satisfied
+M06	proof	contains | postcondition not satisfied
+M07	proof	note_word | postcondition not satisfied
+M08	proof	note_word | postcondition not satisfied; precondition not satisfied
+M09	proof	add_d | assertion failed; precondition not satisfied
+M10	proof	add_d | postcondition not satisfied; precondition not satisfied
+M11	proof	first_in_word,insert | function body check: resource limit (rlimit) exceeded; consider rerunn; postcondition not satisfied
+M12	proof	add_d | postcondition not satisfied; precondition not satisfied
+M13	proof	add_d | postcondition not satisfied; precondition not satisfied
+M14	proof	insert | assertion failed; postcondition not satisfied
+M15	proof	add_d | postcondition not satisfied; precondition not satisfied
+M16	proof	insert | postcondition not satisfied; precondition not satisfied
+M17	proof	add_d | assertion failed; postcondition not satisfied
+M18	proof	range_step_d | postcondition not satisfied
+M19	proof	range_step_d | postcondition not satisfied
+M20	proof	insert_range | precondition not satisfied
+M21	proof	insert_range | invariant not satisfied before loop
+M22	proof	end_of_d | postcondition not satisfied
+M23	proof	add_d | postcondition not satisfied; precondition not satisfied
+M24	proof	add_d | postcondition not satisfied; precondition not satisfied
+M25	proof	add_d | postcondition not satisfied
+M26	proof	add_d | assertion failed; precondition not satisfied
+M27	test-only (allowed)	inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block; inplace::state::tests::the_words_set_in_several_maps_are_those_not_zero_in_order; inplace::tests::cuts::after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit; inplace::tests::cuts::with_the_header_synced_random_programs_keep_the_newest_released_cut_as_the_base
+M28	test-only (allowed)	inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block; inplace::state::tests::the_words_set_in_several_maps_are_those_not_zero_in_order; inplace::tests::cuts::after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit; inplace::tests::cuts::with_the_header_synced_random_programs_keep_the_newest_released_cut_as_the_base; HUNG inplace::tests::cache::a_cache_volume_passes_the_conformance_suite; HUNG inplace::tests::cache::the_start_test_notices_each_defect_of_the_start; HUNG inplace::tests::cuts::a_header_due_while_a_write_waits_is_covered_by_the_writes_sync
+M29	test-only (allowed)	inplace::state::tests::the_words_set_in_several_maps_are_those_not_zero_in_order
+M30	test-only (allowed)	inplace::state::tests::the_words_set_in_several_maps_are_those_not_zero_in_order
+M31	proof	noted_words | invariant not satisfied at end of loop body
+M32	proof	noted_words | postcondition not satisfied
+M33	proof	noted_words | invariant not satisfied at end of loop body
+M34	proof	move_words | invariant not satisfied at end of loop body; precondition not satisfied
+M35	proof	move_words | invariant not satisfied at end of loop body
+M36	proof	move_words | postcondition not satisfied
+M37	proof	add_d | assertion failed; postcondition not satisfied
+M38	proof	add_d | assertion failed; precondition not satisfied
+M39	proof	add_d | postcondition not satisfied; precondition not satisfied
+M40	proof	add_d | postcondition not satisfied; precondition not satisfied
+M41	proof	add_d | postcondition not satisfied
+M42	proof	move_words | invariant not satisfied at end of loop body; precondition not satisfied
+M43	proof	move_words | invariant not satisfied before loop; precondition not satisfied
+M44	proof	add_d | postcondition not satisfied; precondition not satisfied
+M45	proof	add_d | postcondition not satisfied; precondition not satisfied
+M46	proof	clear_words | invariant not satisfied before loop; precondition not satisfied
+M47	proof	clear_words_d | invariant not satisfied at end of loop body
+M48	proof	clear_words_d | postcondition not satisfied
+M49	proof	clear_summary | postcondition not satisfied
+M50	proof	clear_words_d | invariant not satisfied before loop
+M51	proof	clear | postcondition not satisfied; precondition not satisfied
+M52	proof	put_word | assertion failed; precondition not satisfied
+M53	proof	put_word | assertion failed; postcondition not satisfied
+M54	proof	put_word | postcondition not satisfied; precondition not satisfied
+M55	proof	put_word | postcondition not satisfied
+M56	proof	remove_range | invariant not satisfied at end of loop body; precondition not satisfied
+M57	proof	remove_range | precondition not satisfied
+M58	proof	remove_range | invariant not satisfied at end of loop body
+M59	proof	remove_range | invariant not satisfied at end of loop body; precondition not satisfied
+M60	proof	remove_range | invariant not satisfied before loop
+M61	proof	remove_range | invariant not satisfied at end of loop body; precondition not satisfied
+M62	proof	add_d | assertion failed; postcondition not satisfied
+M63	proof	add_d | postcondition not satisfied; precondition not satisfied
+M64	proof	move_words | invariant not satisfied at end of loop body
+M65	proof	move_words | postcondition not satisfied
+M66	proof	move_words | invariant not satisfied before loop; postcondition not satisfied
+M67	proof	move_words | assertion failed
+M68	proof	clear_words | invariant not satisfied at end of loop body
+M69	proof	clear_words | invariant not satisfied before loop; postcondition not satisfied
+M70	proof	clear_words | postcondition not satisfied
+M71	test-only (allowed)	inplace::state::tests::the_weight_of_a_map_is_the_words_a_pass_visits; inplace::tests::the_cut_judge_notices_each_defect_of_discard_tracking
+M72	test-only (allowed)	inplace::state::tests::the_weight_of_a_map_is_the_words_a_pass_visits; inplace::tests::the_cut_judge_notices_each_defect_of_discard_tracking
+M73	test-only (allowed)	inplace::state::tests::a_map_is_listed_from_any_block_over_several_words_of_summary
+M74	test-only (allowed)	inplace::state::tests::a_bit_past_the_end_of_the_volume_is_not_listed; inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts; inplace::state::tests::a_map_is_listed_from_any_block_over_several_words_of_summary; inplace::state::tests::a_slice_of_no_blocks_holds_one; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant_through_mismatches; inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole; inplace::tests::cuts::a_copy_never_follows_a_block_of_the_image; inplace::tests::cuts::a_cut_read_in_slices_holds_each_block_as_it_reads_alone; inplace::tests::cuts::blocks_of_the_image_are_one_read_only_where_their_numbers_follow; inplace::tests::cuts::copies_are_one_read_only_where_their_slots_follow
+M75	test-only (allowed)	inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts; inplace::state::tests::a_map_is_listed_from_any_block_over_several_words_of_summary; inplace::state::tests::a_slice_of_no_blocks_holds_one; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant_through_mismatches; inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole; inplace::tests::cuts::a_copy_never_follows_a_block_of_the_image; inplace::tests::cuts::a_cut_read_in_slices_holds_each_block_as_it_reads_alone; inplace::tests::cuts::blocks_of_the_image_are_one_read_only_where_their_numbers_follow; inplace::tests::cuts::copies_are_one_read_only_where_their_slots_follow
+M76	test-only (allowed)	inplace::state::tests::a_map_is_listed_from_any_block_over_several_words_of_summary; inplace::state::tests::a_slice_of_no_blocks_holds_one; inplace::tests::cuts::a_copy_never_follows_a_block_of_the_image; inplace::tests::cuts::a_cut_read_in_slices_holds_each_block_as_it_reads_alone; inplace::tests::cuts::blocks_of_the_image_are_one_read_only_where_their_numbers_follow; inplace::tests::cuts::copies_are_one_read_only_where_their_slots_follow; inplace::tests::discard::a_discard_is_a_hole_in_the_next_cut_and_a_write_after_it_wins
+M77	test-only (allowed)	inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts; inplace::state::tests::a_map_is_listed_from_any_block_over_several_words_of_summary; inplace::state::tests::a_slice_of_no_blocks_holds_one; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant_through_mismatches; inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+M78	test-only (allowed)	inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts; inplace::state::tests::a_map_is_listed_from_any_block_over_several_words_of_summary; inplace::state::tests::a_slice_of_no_blocks_holds_one; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant_through_mismatches; inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole; inplace::tests::cuts::a_copy_never_follows_a_block_of_the_image; inplace::tests::cuts::a_cut_read_in_slices_holds_each_block_as_it_reads_alone; inplace::tests::cuts::blocks_of_the_image_are_one_read_only_where_their_numbers_follow; inplace::tests::cuts::copies_are_one_read_only_where_their_slots_follow; inplace::tests::discard::a_discard_across_a_word_and_of_the_last_block_is_noted_whole
+M79	test-only (allowed)	inplace::state::tests::a_slice_of_no_blocks_holds_one
+M80	test-only (allowed)	inplace::state::tests::a_bit_past_the_end_of_the_volume_is_not_listed
+M81	test-only (allowed)	inplace::state::tests::a_bit_past_the_end_of_the_volume_is_not_listed; inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts; inplace::state::tests::a_map_is_listed_from_any_block_over_several_words_of_summary; inplace::state::tests::a_slice_of_no_blocks_holds_one; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant; inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant_through_mismatches; inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole; inplace::tests::cuts::a_copy_never_follows_a_block_of_the_image; inplace::tests::cuts::a_cut_read_in_slices_holds_each_block_as_it_reads_alone; inplace::tests::cuts::copies_are_one_read_only_where_their_slots_follow; inplace::tests::discard::a_discard_across_a_word_and_of_the_last_block_is_noted_whole
+M82	test-only (allowed)	inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts
+M83	proof	first_in_words | postcondition not satisfied
+M84	proof	first_in | postcondition not satisfied
+M85	proof	first_in_word | postcondition not satisfied; precondition not satisfied
+M86	proof	first_in_word | postcondition not satisfied; precondition not satisfied
+M87	proof	first_in | invariant not satisfied before loop
+M89	test-only (allowed)	inplace::state::tests::a_bit_past_the_end_of_the_volume_is_not_listed
+M90	test-only (allowed)	inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts; inplace::state::tests::a_death_at_any_store_through_mismatches_leaves_every_held_cut_whole; inplace::state::tests::the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs; inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+M91	test-only (allowed)	inplace::state::tests::a_bit_past_the_end_of_the_volume_is_not_listed; inplace::state::tests::a_death_while_a_mismatch_abandons_the_held_cuts; inplace::state::tests::a_death_at_any_store_through_mismatches_leaves_every_held_cut_whole; inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+M92	proof	word | postcondition not satisfied
+M93	proof	bits_base,first_in_word,summary_base | function body check: resource limit (rlimit) exceeded; consider rerunn; possible arithmetic underflow/overflow; postcondition not satisfied
+M94	proof	move_words | invariant not satisfied before loop
+M95	proof	move_words | invariant not satisfied before loop
+M96a	proof	move_words | possible arithmetic underflow/overflow; precondition not satisfied
+M96b	proof	clear_words | possible arithmetic underflow/overflow; precondition not satisfied
+M96c	proof	put_word | possible arithmetic underflow/overflow; postcondition not satisfied; precondition not satisfied
+M97a	proof	insert | assertion failed; postcondition not satisfied; precondition not satisfied
+M97b	proof	contains | possible arithmetic underflow/overflow; postcondition not satisfied; precondition not satisfied
+M98a	proof	contains | postcondition not satisfied; precondition not satisfied
+M98b	proof	word | postcondition not satisfied; precondition not satisfied
+M98c	proof	summary_word | postcondition not satisfied; precondition not satisfied
+M98d	proof	insert | assertion failed; postcondition not satisfied; precondition not satisfied
+M98e	proof	insert_range | invariant not satisfied before loop
+M98f	proof	remove_range | invariant not satisfied before loop
+M98g	proof	noted_words | invariant not satisfied before loop; precondition not satisfied
+M98h	proof	EQUIVALENT MUTANT (callee guards too); clear | assertion failed
+M98i	proof	clear_words | invariant not satisfied before loop; precondition not satisfied
+M98j	proof	union | precondition not satisfied
+M98k	proof	put_word | postcondition not satisfied; precondition not satisfied
+M98l	proof	EQUIVALENT MUTANT (callee guards too); move_into | assertion failed
+M98m	proof	move_words | invariant not satisfied before loop; precondition not satisfied
+I01	proof	regions_of | postcondition not satisfied
+I02	proof	regions_of | possible arithmetic underflow/overflow; postcondition not satisfied
+I03	proof	regions_of | precondition not satisfied
+I04	proof	regions_of | precondition not satisfied
+I05	proof	blocks_of | postcondition not satisfied
+I06	proof	regions | postcondition not satisfied
+I07	proof	new | assertion failed
+I08	proof	new | assertion failed; possible arithmetic underflow/overflow
+I09	proof	new | assertion failed
+I10	proof	new | precondition not satisfied
+I11	proof	new | assertion failed
+I96	proof	new | assertion failed
+I12	proof	covers | postcondition not satisfied
+I13	proof	covers | invariant not satisfied at end of loop body
+I14	proof	covers | invariant not satisfied at end of loop body
+I15	proof	covers | invariant not satisfied at end of loop body; postcondition not satisfied
+I16	proof	covers | postcondition not satisfied
+I17	proof	covers | postcondition not satisfied
+I95	proof	covers | postcondition not satisfied
+I18	proof	unnamed_of | invariant not satisfied at end of loop body
+I19	proof	unnamed_of | invariant not satisfied at end of loop body
+I20	proof	named | postcondition not satisfied
+I21	proof	named_count | precondition not satisfied
+I22	proof	named_count | while loop: resource limit (rlimit) exceeded; consider rerunning with 
+I23	proof	set | invariant not satisfied at end of loop body
+I24	proof	set | assertion failed
+I25	proof	put_d | postcondition not satisfied
+I26	proof	set | loop invariant not satisfied
+I27	proof	set | invariant not satisfied at end of loop body
+I28	proof	set | invariant not satisfied at end of loop body
+I29	proof	set | invariant not satisfied at end of loop body
+I30	proof	put_d | postcondition not satisfied
+I31	proof	write_begin | invariant not satisfied at end of loop body
+I32	proof	write_begin | invariant not satisfied at end of loop body
+I33	proof	write_begin | invariant not satisfied at end of loop body
+I34	proof	write_begin | invariant not satisfied at end of loop body
+I35	proof	write_begin | invariant not satisfied at end of loop body
+I36	proof	write_begin | invariant not satisfied at end of loop body
+I37	proof	write_begin | invariant not satisfied at end of loop body
+I38	proof	write_begin | invariant not satisfied at end of loop body
+I39	proof	write_begin | invariant not satisfied at end of loop body
+I40	test-only (allowed)	a_regions_bit_lies_where_the_format_says; a_map_of_several_pages_reads_back_to_the_last_bit_of_each
+I41	test-only (allowed)	a_regions_bit_lies_where_the_format_says; a_map_of_several_pages_reads_back_to_the_last_bit_of_each
+I42	proof	write_begin | precondition not satisfied
+I43	test-only (allowed)	a_bit_past_the_last_region_is_not_counted; a_regions_bit_lies_where_the_format_says; a_map_of_several_pages_reads_back_to_the_last_bit_of_each; inplace::intent::model::a_map_is_not_taken_up_after_a_start_that_did_not_keep_it; inplace::intent::tests::a_bit_covers_a_write_only_once_its_write_is_synced; inplace::intent::tests::a_map_is_trusted_only_under_its_token_and_with_a_base; inplace::intent::tests::a_map_kept_by_a_start_has_its_header_written_with_the_new_token; inplace::intent::tests::a_map_reads_back_as_written; inplace::intent::tests::a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up; inplace::intent::model::the_model_test_notices_each_defect_of_the_map; inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block; inplace::tests::cache::a_cache_state_begun_with_an_intent_map_cuts_only_present_blocks_after_a_mismatch; inplace::tests::cuts::a_committed_cut_the_bound_took_is_named_as_committed; inplace::tests::cuts::a_cut_kept_at_a_failed_write_of_the_map_is_held_again_only_where_no_marker_was_written; inplace::tests::cuts::a_death_after_the_commit_leaves_the_cut_to_release_or_named_as_committed; inplace::tests::cuts::a_header_due_while_a_write_waits_is_covered_by_the_writes_sync; inplace::tests::cuts::a_header_sync_with_no_helper_is_made_at_the_release; inplace::tests::cuts::a_header_written_while_the_map_syncs_is_synced_after_it; inplace::tests::cuts::a_map_is_not_taken_up_after_a_start_that_did_not_keep_it; inplace::tests::cuts::a_release_made_again_after_a_death_counts_for_a_write_that_waits; inplace::tests::cuts::a_release_on_a_failed_store_is_named_by_the_acknowledging_start_after_a_power_cut; inplace::tests::cuts::a_release_syncs_the_header_only_when_told_to; inplace::tests::cuts::a_start_syncs_the_map_before_it_relies_on_a_bit_it_found; inplace::tests::cuts::a_start_that_acknowledges_a_failure_takes_the_map_up; inplace::tests::cuts::a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own; inplace::tests::cuts::a_write_whose_bit_a_clear_takes_while_it_waits_sets_it_again; inplace::tests::cuts::after_a_reboot_the_next_cut_holds_the_regions_the_map_names; inplace::tests::cuts::naming_a_committed_cut_syncs_the_header_only_when_told_to; inplace::tests::cuts::the_store_level_test_notices_each_defect_of_the_intent_map; inplace::tests::cuts::with_the_header_synced_random_programs_keep_the_newest_released_cut_as_the_base; inplace::tests::demote::a_death_inside_the_token_step_leaves_demote_refused_until_a_cut_commits; inplace::tests::demote::a_demoted_volume_is_promoted_again_by_hydration_with_no_fetch; inplace::tests::demote::a_demoted_volume_starts_as_cache_with_every_block_present; inplace::tests::demote::a_demoted_volume_with_a_bound_evicts_and_reads_back_from_head; inplace::tests::demote::a_demotion_stopped_after_each_step_leaves_a_volume_that_starts; inplace::tests::demote::a_volume_not_known_to_be_a_committed_cut_is_refused_and_left_as_it_was; inplace::tests::demote::the_first_start_of_a_bounded_demotion_is_counted_as_the_store_counts_it; inplace::tests::cuts::after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit; inplace::tests::keep::r3_leaves_the_intent_map_to_a_new_state
+I44	proof	write_begin | invariant not satisfied before loop
+I45	proof	write_begin | invariant not satisfied at end of loop body
+I46	proof	write_begin | assertion failed; invariant not satisfied at end of loop body
+I92	proof	write_begin | invariant not satisfied at end of loop body
+I47	proof	sync_begin | postcondition not satisfied
+I48	proof	sync_begin | assertion failed
+I49	proof	sync_begin | assertion failed; possible arithmetic underflow/overflow; postcondition not satisfied; precondition not satisfied
+I50	proof	sync_begin | assertion failed
+I51	proof	synced | invariant not satisfied at end of loop body
+I52	proof	synced | invariant not satisfied at end of loop body
+I53	proof	synced | invariant not satisfied at end of loop body
+I54	proof	widen_d | invariant not satisfied at end of loop body
+I55	proof	synced | invariant not satisfied at end of loop body
+I56	proof	synced | invariant not satisfied at end of loop body
+I57	proof	synced | invariant not satisfied at end of loop body
+I58	proof	synced | assertion failed; invariant not satisfied at end of loop body
+I59	proof	synced | assertion failed
+I60	proof	synced | assertion failed
+I61	proof	synced | assertion failed
+I93	proof	synced | invariant not satisfied at end of loop body
+I62	proof	commit | assertion failed
+I63	proof	commit | assertion failed
+I64	proof	commit | assertion failed
+I65	proof	clear | invariant not satisfied at end of loop body
+I66	proof	clear | invariant not satisfied at end of loop body
+I67	proof	clear | assertion failed
+I68	proof	clear | while loop: resource limit (rlimit) exceeded; consider rerunning with 
+I69	proof	clear | Call to non-static function fails to satisfy `callee.requires(args)`; invariant not satisfied at end of loop body
+I70	proof	clear | Call to non-static function fails to satisfy `callee.requires(args)`; invariant not satisfied at end of loop body; possible arithmetic underflow/overflow
+I71	proof	clear | invariant not satisfied at end of loop body
+I72	proof	clear | assertion failed; invariant not satisfied at end of loop body
+I73	proof	clear | assertion failed
+I74	proof	clear | invariant not satisfied at end of loop body
+I75	proof	take_d | postcondition not satisfied
+I76	proof	clear | assertion failed; invariant not satisfied at end of loop body
+I77	proof	kept_by | assertion failed
+I78	proof	kept_by | assertion failed
+I80	test-only (allowed)	inplace::intent::model::a_map_is_not_taken_up_after_a_start_that_did_not_keep_it; inplace::intent::tests::a_map_is_trusted_only_under_its_token_and_with_a_base; inplace::intent::tests::a_map_kept_by_a_start_has_its_header_written_with_the_new_token; inplace::intent::tests::a_token_that_differs_in_its_last_byte_is_another_starts; inplace::tests::cuts::a_map_is_not_taken_up_after_a_start_that_did_not_keep_it; inplace::tests::demote::a_death_inside_the_token_step_leaves_demote_refused_until_a_cut_commits; inplace::tests::demote::a_volume_not_known_to_be_a_committed_cut_is_refused_and_left_as_it_was
+I81	test-only (allowed)	inplace::intent::tests::a_map_is_trusted_only_under_its_token_and_with_a_base; inplace::tests::cuts::a_release_syncs_the_header_only_when_told_to; inplace::tests::cuts::after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit
+I82	test-only (allowed)	inplace::intent::tests::a_map_is_trusted_only_under_its_token_and_with_a_base
+I83	test-only (allowed)	inplace::intent::tests::a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up; inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block
+I84	test-only (allowed)	inplace::intent::tests::a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up
+I85	proof	found | assertion failed
+I86	test-only (allowed)	a_map_of_several_pages_reads_back_to_the_last_bit_of_each
+I87	test-only (allowed)	inplace::intent::tests::a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up
+I88	test-only (allowed)	inplace::intent::tests::a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up
+I89	test-only (allowed)	a_map_of_several_pages_reads_back_to_the_last_bit_of_each
+I90	proof	place | postcondition not satisfied
+I91	proof	place | postcondition not satisfied
+I94	proof	write_begin | assertion failed; invariant not satisfied at end of loop body
+I97	test-only (allowed)	a_map_of_several_pages_reads_back_to_the_last_bit_of_each; inplace::intent::tests::a_map_is_trusted_only_under_its_token_and_with_a_base; inplace::intent::tests::a_map_kept_by_a_start_has_its_header_written_with_the_new_token; inplace::intent::tests::a_map_reads_back_as_written; inplace::intent::model::the_model_test_notices_each_defect_of_the_map; inplace::intent::model::after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block; inplace::tests::cache::a_cache_state_begun_with_an_intent_map_cuts_only_present_blocks_after_a_mismatch; inplace::tests::cuts::a_committed_cut_the_bound_took_is_named_as_committed; inplace::tests::cuts::a_cut_kept_at_a_failed_write_of_the_map_is_held_again_only_where_no_marker_was_written; inplace::tests::cuts::a_death_after_the_commit_leaves_the_cut_to_release_or_named_as_committed; inplace::tests::cuts::a_header_due_while_a_write_waits_is_covered_by_the_writes_sync; inplace::tests::cuts::a_header_sync_with_no_helper_is_made_at_the_release; inplace::tests::cuts::a_header_written_while_the_map_syncs_is_synced_after_it; inplace::tests::cuts::a_release_made_again_after_a_death_counts_for_a_write_that_waits; inplace::tests::cuts::a_release_on_a_failed_store_is_named_by_the_acknowledging_start_after_a_power_cut; inplace::tests::cuts::a_release_syncs_the_header_only_when_told_to; inplace::tests::cuts::a_start_syncs_the_map_before_it_relies_on_a_bit_it_found; inplace::tests::cuts::a_start_that_acknowledges_a_failure_takes_the_map_up; inplace::tests::cuts::a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own; inplace::tests::cuts::a_write_whose_bit_a_clear_takes_while_it_waits_sets_it_again; inplace::tests::cuts::after_a_power_cut_the_next_cut_holds_every_block_changed_since_the_newest_commit; inplace::tests::cuts::after_a_reboot_the_next_cut_holds_the_regions_the_map_names; inplace::tests::cuts::naming_a_committed_cut_syncs_the_header_only_when_told_to; inplace::tests::cuts::with_the_header_synced_random_programs_keep_the_newest_released_cut_as_the_base; inplace::tests::demote::a_death_inside_the_token_step_leaves_demote_refused_until_a_cut_commits; inplace::tests::demote::a_demoted_volume_is_promoted_again_by_hydration_with_no_fetch; inplace::tests::demote::a_demoted_volume_starts_as_cache_with_every_block_present; inplace::tests::demote::a_demoted_volume_with_a_bound_evicts_and_reads_back_from_head; inplace::tests::demote::a_demotion_stopped_after_each_step_leaves_a_volume_that_starts; inplace::tests::demote::a_volume_not_known_to_be_a_committed_cut_is_refused_and_left_as_it_was; inplace::tests::demote::the_first_start_of_a_bounded_demotion_is_counted_as_the_store_counts_it; inplace::tests::cuts::the_store_level_test_notices_each_defect_of_the_intent_map
+I98	test-only (allowed)	a_map_of_several_pages_reads_back_to_the_last_bit_of_each; inplace::intent::tests::a_map_reads_back_as_written; inplace::tests::cuts::a_committed_cut_the_bound_took_is_named_as_committed; inplace::tests::cuts::a_cut_kept_at_a_failed_write_of_the_map_is_held_again_only_where_no_marker_was_written; inplace::tests::cuts::a_death_after_the_commit_leaves_the_cut_to_release_or_named_as_committed; inplace::tests::cuts::a_header_due_while_a_write_waits_is_covered_by_the_writes_sync; inplace::tests::cuts::a_header_sync_with_no_helper_is_made_at_the_release; inplace::tests::cuts::a_header_written_while_the_map_syncs_is_synced_after_it; inplace::tests::cuts::a_release_made_again_after_a_death_counts_for_a_write_that_waits; inplace::tests::cuts::a_release_on_a_failed_store_is_named_by_the_acknowledging_start_after_a_power_cut; inplace::tests::cuts::a_release_syncs_the_header_only_when_told_to; inplace::tests::cuts::a_write_behind_a_header_sync_waits_for_it_then_for_a_sync_of_its_own; inplace::tests::cuts::naming_a_committed_cut_syncs_the_header_only_when_told_to; inplace::tests::cuts::with_the_header_synced_random_programs_keep_the_newest_released_cut_as_the_base
+T01	proof	sync_begin | assertion failed; postcondition not satisfied; precondition not satisfied
+T02	proof	sync_begin | postcondition not satisfied
+T03	proof	sync_begin | postcondition not satisfied
+T04	proof	sync_begin | postcondition not satisfied
+T05	proof	sync_begin | assertion failed
+T06	proof	sync_begin | assertion failed
+T07	proof	sync_begin | postcondition not satisfied
+T08	proof	sync_begin | assertion failed
+T09	proof	synced | assertion failed
+T10	proof	synced | assertion failed
+T10b	proof	same_d | assertion failed
+T11	proof	synced | postcondition not satisfied
+T12	proof	synced | assertion failed
+T13	proof	write_begin | invariant not satisfied before loop
+T14a-counter	proof	set | invariant not satisfied before loop
+T14a-ends	proof	set | invariant not satisfied before loop
+T14b-counter	proof	clear | invariant not satisfied before loop
+T14b-ends	proof	clear | invariant not satisfied before loop
+T14c-counter	proof	commit | assertion failed
+T14c-ends	proof	commit | assertion failed
+T15a	proof	kept_by | invariant not satisfied at end of loop body
+T15b	proof	kept_by | invariant not satisfied at end of loop body
+T16	test-only (allowed)	crates/skyzfs-proved/src/intent.rs - intent (line 64) - compile fail
+T17a	test-only (allowed)	crates/skyzfs-proved/src/intent.rs - intent (line 103) - compile fail
+T17b	test-only (allowed)	crates/skyzfs-proved/src/intent.rs - intent (line 98) - compile fail
+T17c	test-only (allowed)	crates/skyzfs-proved/src/intent.rs - intent (line 78) - compile fail
+T17d	NEITHER	
+T18	test-only (allowed)	doctest intent line 39 fails; tests/intent.rs does not compile
+T19	test-only (allowed)	crates/skyzfs-proved/src/intent.rs - intent (line 70) - compile fail
+T20a	test-only (allowed)	crates/skyzfs-proved/src/intent.rs - intent (line 119) - compile fail
+T20b	test-only (allowed)	crates/skyzfs-proved/src/intent.rs - intent (line 127) - compile fail
+T21	proof	kept_by | assertion failed

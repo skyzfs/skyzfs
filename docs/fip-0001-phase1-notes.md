@@ -37,22 +37,52 @@ sandbox can continue from it.
 | 6 | Weekly beta-Rust build of the crate (§4.5) | done: #385 merged 2026-12-23. The lead checks the weekly run: nothing alerts anyone reliably when it fails |
 | 7 | Throughput measurement, `--hold-cuts`, five jobs (§6) | done: passes over ten jobs (loss 0.1%), see the log |
 | 8 | Upkeep change and pin upgrade | not started |
-| 9 | Gate 1 table for the owner | not started |
+| 9 | Gate 1 table for the owner | filled 2026-12-25; open: T17, one `TRUSTED.md` row, upkeep |
 | 10 | After a pass: the owner makes `verify` a required check, then the test deletions (§6, the table of seven tests) | not started |
 
 (Task 5, the patches, is part of 3 and 4.)
 
 ## Gate 1 criteria (measured values go here)
 
-| Criterion (§6) | Limit | Measured |
-|---|---|---|
-| Lines of spec and proof per product line | at most 5 | |
-| Time of `verify` | at most 5 min | 47 s on #382 (one run) |
-| Defects rejected | every one on the list | |
-| Assumptions beyond §4.4 | none unaccepted | |
-| Tests §4.4 promises | all on `main` | |
-| Throughput loss | at most 3% | 0.1% (median of ten jobs) |
-| Upkeep | by day 18 | |
+Measured on `main` at `8f83739c` (2026-12-25) by an agent that wrote none
+of the proofs. Throughput is from the log below and was not run again.
+
+| Criterion (§6) | Limit | Measured | Verdict |
+|---|---|---|---|
+| Lines of spec and proof per product line | at most 5 | 3.19 (2049 / 642); 2.78 if types and constants count as product | met |
+| Time of `verify` | at most 5 min | job: 40 to 65 s, median 50, 15 runs. Local: 63 s with the download, then 40 and 34 s | met |
+| Defects rejected | every one on the list | of 215: 177 by the proof, 37 by a test alone in §4.6's classes, 1 (T17) in part by neither | **not met** |
+| Assumptions beyond §4.4 | none unaccepted | `TRUSTED.md` has rows beyond §4.4's table, merged under review; one precondition is not named (below) | open, one row |
+| Tests §4.4 promises | all on `main` | all present; the start's sync test fails when that sync is removed | met |
+| Throughput loss | at most 3% | 0.1% (median of ten jobs) | met |
+| Upkeep | by day 18 | not started | open |
+
+**How it was counted.** Blank lines, comments and `intent/format.rs` are
+left out. Product is the signature and body of each exec function with a
+theorem. Spec and proof is `spec.rs`, `proof.rs` and the inline contracts,
+invariants, assertions, ghost code and proof blocks. `use`, `mod`,
+`struct` and `const` lines are in neither. §6 does not say this much; the
+script is `fip-0001-phase1-gate-lines.py`.
+
+**Defects.** The 215 are M01 to M98 without M88, I01 to I98 without I79,
+and T01 to T21, planted as 241 variants one at a time. Each variant's
+outcome is in `fip-0001-phase1-gate-results.tsv`; the planting script is
+`fip-0001-phase1-gate-defects.py`.
+
+- **T17 is not rejected in one of its four variants.** A new public
+  function that forges a `SyncToken` verifies, and every test passes. The
+  public-field and `Default` variants each fail a `compile_fail` example. A
+  `compile_fail` example cannot name a function that does not exist yet.
+- **The precondition not in `TRUSTED.md`:** `IntentMap::clear` requires
+  `changed.requires` for every region, a closure the caller passes.
+- **Weaker than the count shows.** I22 and I68 fail only with "resource
+  limit exceeded". T18 is accepted by the proof and is caught by the
+  example that must compile and by `tests/intent.rs`, not by its
+  `compile_fail` example. Many defects fail on a loop invariant or an
+  inline assertion, and the harmless form of each edit was not checked to
+  still verify.
+- M93, which the list says the proof accepts, is now rejected by it.
+- Not run: the rigs, `skyzfsd`'s tests and the feature builds.
 
 ## Log
 
@@ -80,3 +110,6 @@ sandbox can continue from it.
 - 2026-12-24: the owner approved two defaults. The lead assembles the gate
   table and proposes the upkeep change. A test stands in for the proof only
   for a listed defect outside the theorems, as §4.6 says.
+- 2026-12-25: the gate table filled, at the owner's request. Testing is to
+  add a CI check that fails on an unlisted function returning a token or a
+  map (T17), and the missing `TRUSTED.md` row.
