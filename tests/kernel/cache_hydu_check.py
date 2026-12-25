@@ -145,14 +145,16 @@ def outside(data, ranges):
     return b''.join(keep)
 
 
-def judge_nodeb(f, label, u, size):
+def judge_nodeb(f, label, u, size, when='after the drain'):
+    """Node B's image of U's head against U's read of the device, which
+    the course made WHEN (chydh's u1: before a later write)."""
     what = f'{label}-{u}'
     nb = f.read(f'{what}-nodeb')
     if not nb.whole(size):
         raise Missing(f'node B\'s image of head was not read whole: {nb.bytes} of {size} bytes, {nb.status}')
     dev, why = hc.whole(f, f'{what}-dev', size)
     if dev is None:
-        return 'FAILED', f'the device after the drain: {why}'
+        return 'FAILED', f'the device {when}: {why}'
     labels = [i for i in sorted(nb.chunks) if kc.holds_a_label(i, size)]
     differ = [i for i in sorted(nb.chunks) if i not in labels and nb.chunks[i][0] != dev.chunks[i][0]]
     wrong, notes = [], []
@@ -162,10 +164,10 @@ def judge_nodeb(f, label, u, size):
             raise Missing(f'{what}-nodeb-chunk-{i}.bin is not chunk {i} of node B\'s image as read')
         dvc, why = mc.device_chunk(f, f'{what}-dev-chunk-{i}.bin')
         if dvc is None:
-            wrong.append(f'the device\'s label chunk {i} after the drain: {why}')
+            wrong.append(f'the device\'s label chunk {i} {when}: {why}')
             continue
         if hashlib.sha256(dvc).hexdigest() != dev.chunks[i][0]:
-            wrong.append(f'the device\'s label chunk {i} read twice after the drain, two ways')
+            wrong.append(f'the device\'s label chunk {i} read twice {when}, two ways')
             continue
         ranges = label_ranges(i, size)
         if outside(nbc, ranges) != outside(dvc, ranges):

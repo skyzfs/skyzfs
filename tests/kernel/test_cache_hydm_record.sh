@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests of the course chydm and the helpers chydl and chydu share with it
+# Tests of the course chydm and the helpers chydl, chydu and chydh share with it
 # (cache-hydm-record.sh): the kinds, the refusals at the start, what the
 # help offers (hooks.txt and plant.txt), the wait for a count, a write's
 # record, round m's steps in order against fakes (the store down after the
@@ -24,7 +24,7 @@ T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
 
 # The scripts sourced as cut-record.sh would: chyd's first, whose helpers
-# these use, then the three.
+# these use, then the four.
 src() {
     RECS=""; UPLOAD=1; CHYD_NAMED="chyd chydk chydc"; S3_DOWN=d; S3_UP=u; WORK=$T/work
     # shellcheck source=tests/kernel/cache-hyd-record.sh
@@ -35,20 +35,22 @@ src() {
     . "$HERE/cache-hydl-record.sh"
     # shellcheck source=tests/kernel/cache-hydu-record.sh
     . "$HERE/cache-hydu-record.sh"
+    # shellcheck source=tests/kernel/cache-hydh-record.sh
+    . "$HERE/cache-hydh-record.sh"
     log() { :; }
     rig_error() { echo "rig_error: $*" >> "$T/rig-error.txt"; exit 2; }
     lim() { shift; "$@"; }
 }
 started() { # RECS UPLOAD S3_DOWN
-    (RECS=$1; UPLOAD=$2; CHYDB_NAMED="chydm chydl chydu"; S3_DOWN=$3; S3_UP=$3; WORK=$T/work
+    (RECS=$1; UPLOAD=$2; CHYDB_NAMED="chydm chydl chydu chydh"; S3_DOWN=$3; S3_UP=$3; WORK=$T/work
      # shellcheck source=tests/kernel/cache-hydm-record.sh
      . "$SCRIPT" 2>/dev/null; echo ran); echo "rc $?"
 }
 
-is "the kinds" "$( (src; for c in chydm chydl chydu chyd; do hb_kind "$c" || echo none; done | tr '\n' ' ') )" \
-    "outage latency upload none "
+is "the kinds" "$( (src; for c in chydm chydl chydu chydh chyd; do hb_kind "$c" || echo none; done | tr '\n' ' ') )" \
+    "outage latency upload held none "
 is "a course with no uploads is refused at the start" "$(started chydm 0 d)" "rc 64"
-is "... chydl and chydu too" "$(started chydl 0 d) $(started chydu 0 d)" "rc 64 rc 64"
+is "... chydl, chydu and chydh too" "$(started chydl 0 d) $(started chydu 0 d) $(started chydh 0 d)" "rc 64 rc 64 rc 64"
 is "... one with no store commands" "$(started chydu 1 "")" "rc 64"
 is "another course is not refused" "$(started cstart 0 "")" "ran
 rc 0"
@@ -63,7 +65,8 @@ help_with() { # kind help-text -> rc|hooks|plants
 }
 H271="'  skyzfsd serve  ... [--hydrate[=MIB]] [--kernel-has-async-delete]' '  [--plant hold-error|no-evict|punch-first]...' '  [--plant promote-map-first|hydrate-evicts|hydrate-overwrites]... (with --hydrate)'"
 is "the help of #271: chydm runs, its plant offered" "$(help_with outage "$H271")" "0|ok|offered hydrate-overwrites"
-is "... chydl and chydu run, no plant read" "$(help_with latency "$H271") $(help_with upload "$H271")" "0|ok| 0|ok|"
+is "... chydl, chydu and chydh run, no plant read" \
+    "$(help_with latency "$H271") $(help_with upload "$H271") $(help_with held "$H271")" "0|ok| 0|ok| 0|ok|"
 is "a help with --hydrate and no plant: chydm runs, the control recorded missing" \
     "$(help_with outage "'  [--hydrate[=MIB]]'")" "0|ok|missing hydrate-overwrites"
 is "a help with no --hydrate: nothing runs" "$(help_with upload "'  [--read-ahead-kib N]'")" "1|missing --hydrate|"
@@ -157,6 +160,7 @@ course_with() { # course help-file
       hm_round() { c "m $*"; }
       hl_course() { c latency; }
       hu_course() { c upload; }
+      hh_course() { c held; }
       "rec_$1"; echo "gone ${DAEMON_GONE:-no} P ${HM_P:-}" >> "$T/c/calls" )
 }
 printf '%s\n' 'usage: skyzfsd serve [--hydrate[=MIB]]' '  [--plant promote-map-first|hydrate-evicts|hydrate-overwrites]...' > "$T/help-271"
@@ -175,25 +179,28 @@ course_with chydl "$T/help-271"
 is "chydl: its course after the seed" "$(tr '\n' '|' < "$T/c/calls" | cut -d'|' -f4-)" "latency|gone 1 P 256|"
 course_with chydu "$T/help-271"
 is "chydu: its course after the seed" "$(tr '\n' '|' < "$T/c/calls" | cut -d'|' -f4-)" "upload|gone 1 P 256|"
+course_with chydh "$T/help-271"
+is "chydh: its course after the seed" "$(tr '\n' '|' < "$T/c/calls" | cut -d'|' -f4-)" "held|gone 1 P 256|"
 course_with chydm "$T/help-old"
 is "a daemon with no --hydrate: recorded, nothing run, the seed's serve left for end()" \
     "$(cat "$T/c/h/hooks.txt")|$(tr '\n' '|' < "$T/c/calls")" "missing --hydrate|gone no P 256|"
 is "the courses by name" \
-    "$(grep -cE '^rec_chydm\(\) \{ hb_course chydm; \}$' "$SCRIPT") $(grep -cE '^rec_chydl\(\) \{ hb_course chydl; \}$' "$HERE/cache-hydl-record.sh") $(grep -cE '^rec_chydu\(\) \{ hb_course chydu; \}$' "$HERE/cache-hydu-record.sh")" \
-    "1 1 1"
+    "$(grep -cE '^rec_chydm\(\) \{ hb_course chydm; \}$' "$SCRIPT") $(grep -cE '^rec_chydl\(\) \{ hb_course chydl; \}$' "$HERE/cache-hydl-record.sh") $(grep -cE '^rec_chydu\(\) \{ hb_course chydu; \}$' "$HERE/cache-hydu-record.sh") $(grep -cE '^rec_chydh\(\) \{ hb_course chydh; \}$' "$HERE/cache-hydh-record.sh")" \
+    "1 1 1 1"
 
 # The wiring.
 is "cut-record.sh names them by name only, knows them with the uploads and sources them after chyd's, in order" \
-    "$(grep -c '^CHYDB_NAMED="chydm chydl chydu"$' "$CUT") $(grep -c 'KNOWN="\$ALL .* \$CHYDB_NAMED[ \"]' "$CUT") $(grep -cE '^ALL=.*chyd[mlu]' "$CUT") $(grep -E '^\. "\$HERE/cache-hyd[mlu]?-record.sh"$' "$CUT" | tr '\n' ' ')" \
-    '1 1 0 . "$HERE/cache-hyd-record.sh" . "$HERE/cache-hydm-record.sh" . "$HERE/cache-hydl-record.sh" . "$HERE/cache-hydu-record.sh" '
+    "$(grep -c '^CHYDB_NAMED="chydm chydl chydu chydh"$' "$CUT") $(grep -c 'KNOWN="\$ALL .* \$CHYDB_NAMED[ \"]' "$CUT") $(grep -cE '^ALL=.*chyd[mluh]' "$CUT") $(grep -E '^\. "\$HERE/cache-hyd[mluh]?-record.sh"$' "$CUT" | tr '\n' ' ')" \
+    '1 1 0 . "$HERE/cache-hyd-record.sh" . "$HERE/cache-hydm-record.sh" . "$HERE/cache-hydl-record.sh" . "$HERE/cache-hydu-record.sh" . "$HERE/cache-hydh-record.sh" '
 is "cache_check.py hands each to its check" \
-    "$(grep -c "^HYDB_CHECKS = {'chydm': 'cache_hydm_check', 'chydl': 'cache_hydl_check', 'chydu': 'cache_hydu_check'}$" "$HERE/cache_check.py")" 1
+    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cache_check as c; print(c.HYDB_CHECKS)' "$HERE")" \
+    "{'chydm': 'cache_hydm_check', 'chydl': 'cache_hydl_check', 'chydu': 'cache_hydu_check', 'chydh': 'cache_hydh_check'}"
 is "... and the check runs" \
     "$(mkdir -p "$T/k/h"; cd "$T/k" && python3 -I "$HERE/cache_check.py" chydl "$T/k" - - 1048576 > /dev/null; cut -f 1,2 "$T/k/results.tsv" | head -n 1)" \
     "rig_error	ERROR"
 is "the workflow runs the tests, says them by name only, not in its default list" \
-    "$(for t in hydm hydl hydu; do grep -c "run: python3 tests/kernel/test_cache_${t}_check.py -v$" "$WF"; grep -c "run: bash tests/kernel/test_cache_${t}_record.sh$" "$WF"; done | tr '\n' ' ')$(grep -c 'By name: [a-z -]*chyd chydk chydc chydm chydl chydu [a-z -]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c chyd)" \
-    "1 1 1 1 1 1 1 0"
+    "$(for t in hydm hydl hydu hydh; do grep -c "run: python3 tests/kernel/test_cache_${t}_check.py -v$" "$WF"; grep -c "run: bash tests/kernel/test_cache_${t}_record.sh$" "$WF"; done | tr '\n' ' ')$(grep -c 'By name: [a-z -]*chyd chydk chydc chydm chydl chydu chydh [a-z -]*"$' "$WF") $(grep -E 'RECORDINGS:-' "$WF" | grep -c chyd)" \
+    "1 1 1 1 1 1 1 1 1 0"
 
 echo
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi

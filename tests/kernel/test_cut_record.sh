@@ -825,10 +825,10 @@ is "watcher_stop: 2 is the rig's error" "$(wstops 2 'ERROR the last look')" \
 # of EXPORT_WAITS, with what held the pool recorded each time; any other
 # failure, or busy after the last wait, is the rig's error at once. A
 # stand-in lim fails the first K exports with SAID.
-expfn=$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT")
+expfn=$(sed -n '/^export_pool() {$/,/^}$/p; /^export_retry() {$/,/^}$/p' "$SCRIPT")
 heldfn=$(sed -n '/^export_held() {$/,/^}$/p' "$SCRIPT")
 mountsfn=$(sed -n '/^pool_mounts() {$/,/^}$/p' "$SCRIPT")
-is "export_pool is in the script" "$([ -n "$expfn" ] && [ -n "$heldfn" ] && echo yes)" yes
+is "export_pool is in the script" "$(grep -c '^export_\(pool\|retry\)() {$' <<< "$expfn") $([ -n "$heldfn" ] && echo yes)" "2 yes"
 is "export_pool: the waits" "$(grep -c '^EXPORT_WAITS="1 2 4 8"$' "$SCRIPT")" 1
 exports() { # STATUS:SAID... (one per failed try, the last try exports) -> the calls, then the error or "done"
     # The names are the function's, which eval brings in.
@@ -1209,10 +1209,10 @@ busy_hook_x() {
 is "busy_failed: a clear's time that is not a number: the rig's error" \
     "$(busy_hook_x "zpool export skzcut failed (status 1, still busy after 5 refusals)")" 2
 is "export_pool: each try's start before the try, and its return right after it" \
-    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -oE '^        (EXPORT_(TRY|RETURNED)_AT=\$\(date \+%s\.%N\)|lim 120 env LC_ALL=C zpool export)' | sed 's/^ *//; s/[=( ].*//' | tr '\n' ' ')" \
+    "$(sed -n '/^export_retry() {$/,/^}$/p' "$SCRIPT" | grep -oE '^        (EXPORT_(TRY|RETURNED)_AT=\$\(date \+%s\.%N\)|lim 120 env LC_ALL=C zpool export)' | sed 's/^ *//; s/[=( ].*//' | tr '\n' ' ')" \
     "EXPORT_TRY_AT lim EXPORT_RETURNED_AT "
 is "export_pool: nothing between the try and its return's time" \
-    "$(sed -n '/^export_pool() {$/,/^}$/p' "$SCRIPT" | grep -v '^ *#' | grep -A1 'lim 120 env LC_ALL=C zpool export' | tail -n 1 | sed 's/^ *//; s/=.*//')" \
+    "$(sed -n '/^export_retry() {$/,/^}$/p' "$SCRIPT" | grep -v '^ *#' | grep -A1 'lim 120 env LC_ALL=C zpool export' | tail -n 1 | sed 's/^ *//; s/=.*//')" \
     "EXPORT_RETURNED_AT"
 # D3: a refusal and then another failure is not the retry's verdict.
 is "busy_failed: refused and then another failure is the rig's error" \
