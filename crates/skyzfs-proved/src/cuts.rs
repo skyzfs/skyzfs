@@ -88,5 +88,10 @@
 //! 4. A start frees records before it is told that the volume is a `cache`
 //!    one. Then it frees fewer, which does no harm.
 
+mod example;
 pub mod model;
+pub mod proof;
+pub mod rule;
 pub mod spec;
+mod stores;
+mod takings;
