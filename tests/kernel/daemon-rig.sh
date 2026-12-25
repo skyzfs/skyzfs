@@ -2805,7 +2805,7 @@ gs_try() { # dir n [serve arguments]
 # start failed the test for another reason than its own.
 gs_course() {
     local name=$1 how=$2 dir old client="" watch="" stop fired ext x n tries=2 hold=() bdev
-    local before after leader holder disk landed served image later kept=""
+    local before after leader holder disk landed served image later kept="" gone=1
     GS_OTHER=""
     GS_V=ERROR; GS_WHY="did not come to its end"; GS_V2=ERROR; GS_WHY2="the course ended before the disk was resumed"
     stop=$WORK/$name.watchdog-stop; fired=$WORK/$name.watchdog-fired
@@ -2817,6 +2817,12 @@ gs_course() {
         lim 60 dmsetup resume "$G_DM" > /dev/null 2>&1
         [ -z "$watch" ] || job_end "$watch" 10
         [ -z "${SERVE_PID:-}" ] || { kill -TERM "$SERVE_PID" 2>/dev/null; serve_wait 30 || kill -9 "$SERVE_PID" 2>/dev/null; }
+        # And the daemon under test, where a later start took its place in
+        # SERVE_PID: killed long ago, it ends once its write has. Until
+        # then it has its files and the device's queue open.
+        if [ -n "${old:-}" ] && [ "$old" != "${SERVE_PID:-}" ]; then
+            job_end "$old" 30 || echo "the killed daemon $old was not gone 30 s after the resume: $(sw state "$old")" >> "$OUT/$name-dm.log"
+        fi
         vol_detach "$SKYZFSD" "$dir"
         [ -z "$client" ] || job_end "$client" 10
         SERVE_PID=""
@@ -2923,7 +2929,7 @@ gs_course() {
     fi
     # The dead daemon's last thread leaves the kernel, its write done.
     SERVE_PID=$old
-    if serve_wait 30; then kept="the dead daemon was gone"; else kept="the dead daemon was NOT gone after 30 s ($(sw state "$old"))"; SERVE_PID=""; fi
+    if serve_wait 30; then kept="the dead daemon was gone"; else kept="the dead daemon was NOT gone after 30 s ($(sw state "$old"))"; gone=""; SERVE_PID=""; fi
     landed=$(fw direct "$dir/home.img" "$GS_AT" "$GS_LEN")
     GS_WHY+="; the disk resumed, with no server the image read $landed"
     GS_WHY2="disk resumed: $kept, the image read $landed"
@@ -2936,7 +2942,9 @@ gs_course() {
         GS_V2=FAIL; GS_WHY2+="; the next start did NOT serve: exit ${SERVE_RC:-none} ($(tail -n 1 "$dir.serve.log" | cut -c1-200))"
         gs_end; return
     fi
-    GS_V2=PASS
+    # The write is in the image and its daemon still not gone: whatever the
+    # next start does, "the daemon gone before any other served" is not so.
+    if [ -n "$gone" ]; then GS_V2=PASS; else GS_V2=FAIL; fi
     if job_end "$client" 60; then x=$(tail -n 1 "$OUT/$name-client.out" | cut -c1-120); else x="not answered in 60 s"; fi
     client=""
     served=$(fw direct "$BDEV" "$GS_AT" "$GS_LEN"); image=$(fw direct "$dir/home.img" "$GS_AT" "$GS_LEN")

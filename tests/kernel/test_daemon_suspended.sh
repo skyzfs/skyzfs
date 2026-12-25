@@ -87,7 +87,7 @@ cat > "$SW" <<'EOS'
 import os, sys
 T, SCEN = os.environ['T'], os.environ['SCEN']
 cmd = sys.argv[1]
-killed = cmd != 'lock' and not os.path.exists(f'/proc/{sys.argv[2]}')
+killed = os.path.exists(f'{T}/killed')
 if cmd == 'lock':
     holder = open(sys.argv[2]).read().strip()
     print(f'pid {holder}' if holder else 'none')
@@ -107,8 +107,22 @@ dmsetup() {
             [ -e "$T/inflight" ] || return 0
             [ "$SCEN" = lost ] || cp "$T/inflight" "$T/disk"
             mv "$T/inflight" "$T/reissue"
+            case $SCEN in
+                stuck) ;;                                               # never leaves the kernel
+                lingers|unlocked) ( sleep 1; builtin kill -9 "$OLD" ) & ;;   # a while after its write
+                *) builtin kill -9 "$OLD" ;;
+            esac
             [ "$SCEN" = keeps ] || : > "$DIR/lock" ;;
     esac
+}
+# The daemon under test does not die of a kill -9 while its write sleeps
+# on the disk: it ends once the disk goes on (dmsetup resume, above).
+kill() {
+    if [ "$1" = -9 ] && [ "$2" = "$OLD" ] && [ ! -e "$T/killed" ]; then
+        touch "$T/killed"
+        [ ! -e "$T/inflight" ] || return 0
+    elif [ "$1" = -9 ] && [ "$2" = "$OLD" ] && [ -e "$T/inflight" ]; then return 0; fi
+    builtin kill "$@"
 }
 gs_dm_suspended() { if [ -e "$T/suspended" ]; then echo 1; else echo 0; fi; }
 sync() { :; }
@@ -130,16 +144,26 @@ serve_start() {
 vol_up() {
     [ "$SCEN" != novolume ] || return 1
     : > "$2/lock"; serve_start "$@"
+    OLD=$SERVE_PID
 }
-vol_detach() { touch "$T/deleted"; }
+# What the detach met: the daemon under test gone, or still there.
+vol_detach() {
+    touch "$T/deleted"
+    if [ -n "$OLD" ] && builtin kill -0 "$OLD" 2>/dev/null; then DETACH="the old daemon still there"; else DETACH="the old daemon gone"; fi
+}
 # The limits on the client and on the dead daemon are the rig's own; the
 # made-up ones answer at once or never.
 eval "$(declare -f job_end | sed 's/^job_end/rig_job_end/')"
 job_end() { rig_job_end "$1" 2; }
+eval "$(declare -f serve_wait | sed 's/^serve_wait/rig_serve_wait/')"
+serve_wait() { rig_serve_wait $(( $1 > 5 ? 5 : $1 )); }
+OLD=""; DETACH=""
 
 reset_state() {
     local f
-    for f in suspended inflight reissue answer deleted tries disk; do [ ! -e "$T/$f" ] || unlink "$T/$f"; done
+    for f in suspended inflight reissue answer deleted tries disk killed; do [ ! -e "$T/$f" ] || unlink "$T/$f"; done
+    [ -z "$OLD" ] || builtin kill -9 "$OLD" 2>/dev/null
+    OLD=""; DETACH=""
     DIR=$WORK/vol-t
 }
 run() { # scenario [how]
@@ -173,6 +197,16 @@ run unanswered; is "the client's write never answered" "$GS_V2" FAIL
 run dropped; is "the client's write answered and not there" "$GS_V2" FAIL
 run late;    is "a late write over the new instance's" "$GS_V2" FAIL
 has "  named" "$GS_WHY2" "read byte 0x22 and byte 0x22"
+
+run stuck;   is "a dead daemon that never goes, though its lock is let go" "$GS_V/$GS_V2" PASS/FAIL
+has "  named" "$GS_WHY2" "the dead daemon was NOT gone after 30 s"
+has "  and the start after it still told" "$GS_WHY2" "the next start served"
+
+# The daemon under test ends a moment after the resume: the detach waits
+# for it, also where a later start took its place in SERVE_PID.
+run lingers;          is "the detach after a PASS" "$DETACH" "the old daemon gone"
+run lingers replaced; is "the detach after the control" "$DETACH" "the old daemon gone"
+run unlocked;         is "the detach after a FAIL" "$GS_V, $DETACH" "FAIL, the old daemon gone"
 
 # Planted: a premise that did not happen is the rig's error, never a pass.
 for s in novolume nosuspend nowrite killable gone early diskwritten; do
