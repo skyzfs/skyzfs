@@ -4,11 +4,13 @@ Every assumption under the proofs of this crate, and what tests it
 (FIP-0001 §4.4, `docs/fip-0001-verus.md`). A proof says that the code
 does what its `spec.rs` states **if** the rows below hold.
 
-The last section names each place where the source assumes a statement in
-so many words, or calls one that does. `scripts/ci/verus_trusted.py`
-compares it with the source in CI, in both directions.
+The section "Words in the source" names each place where the source
+assumes a statement in so many words, or calls one that does, and the
+last section each that can hand out a token or an intent map.
+`scripts/ci/verus_trusted.py` and `scripts/ci/verus_tokens.py` compare
+them with the source in CI, in both directions.
 
-**That comparison does not see everything.** A trait that is implemented
+**Those comparisons do not see everything.** A trait that is implemented
 outside the crate, and a rule about the order of calls, are assumptions
 with no such word in them, and `--no-cheating` accepts them. The rows of
 the first table are kept by hand: a change to the crate that adds a public
@@ -37,7 +39,7 @@ documentation adds its row here, and the review checks that.
 | A completed sync makes the covered writes durable, and a write changes no page but its own | The device and the file system keep their word | The power-cut and replay rigs |
 | A torn page fails its CRC-32C | True but for a collision, about 1 in 4 billion for a random tear | `a_map_that_is_not_whole_or_not_this_volumes_is_not_taken_up`, and the power cuts of the model test `after_a_power_cut_at_any_point_the_next_cut_holds_every_changed_block` |
 | The intent map's page format and its rules of trust (`src/intent/format.rs`) do what they say: the bytes written hold what `Write::holds` says, `read` gives `found` what the bytes hold, and a map is trusted only under its own token and with a base | They have no theorem (FIP-0001 §6), and the verifier does not look at that file. The module lies inside `intent`, so it can see and change the private fields of a map and of a token, and neither the verifier nor the compiler would notice. It does not: it makes no token, makes a map through `IntentMap::found` alone, and changes no field. **The review of a change to the file has to keep it so** | The tests of the intent map in `skyzfs-local` (`inplace/intent/tests.rs`), `tests/intent.rs` here for a map of several pages, and the patches `torn-page-trusted` and `token-unchecked` in `defects/`, which those tests catch |
-| No code outside the module `intent` makes or changes a `SyncToken`, copies one or drops one unseen, or copies an `IntentMap` | The fields are private to the module, so the compiler refuses it, or warns, in the rest of this crate as in others. Inside the module are `spec.rs` and `proof.rs`, which have no code that runs, and `format.rs`, for which the row above speaks. No proof covers it | The `compile_fail` examples in `src/intent.rs`, one for each field of a token among them, each beside one that compiles. They are compiled as another crate is, so what holds inside this crate they do not show |
+| No code outside the module `intent` makes or changes a `SyncToken`, copies one or drops one unseen, or copies an `IntentMap` | The fields are private to the module, so the compiler refuses it, or warns, in the rest of this crate as in others. Inside the module are `spec.rs` and `proof.rs`, which have no code that runs, and `format.rs`, for which the row above speaks. No proof covers it | The `compile_fail` examples in `src/intent.rs`, one for each field of a token among them, each beside one that compiles. They are compiled as another crate is, so what holds inside this crate they do not show. That no function hands one out unseen: the last section, and `test_each_way_out_fails` in `scripts/ci/test_verus_tokens.py` |
 | `usize` is 64 bits | We ship amd64 and arm64 only | A compile-time assertion in `src/lib.rs` |
 | Verus, Z3, `rustc` and `vstd` are right, with what `vstd` assumes of the standard library (here `Vec`, slices, `Option`, `Range`, `mem::swap`, `trailing_zeros`, `count_ones`, `saturating_add`, `is_multiple_of`) | Widely used, but not themselves proved | The planted defects (`defects/`), and the tests we keep |
 
@@ -59,3 +61,35 @@ line that it is on), and why it is there.
 |---|---|---|
 | `src/maps/proof.rs` | `axiom_u64_trailing_zeros(x);` | Which bit `trailing_zeros` finds. An axiom by its name alone: `vstd` proves it |
 | `src/intent.rs` | `#[cfg_attr(verus_keep_ghost, verifier::external)] pub mod format;` | The page format and the rules of trust, which have no theorem (the row above). The proved code calls nothing in it |
+
+## What hands out a token or a map
+
+A `SyncToken` says that a sync has begun, and an `IntentMap` is one that
+`intent` made. A new function that gives one out is proved like any other,
+and no test can name it before it exists (the defect T17 of
+`docs/fip-0001-phase1-defects.md`). So each place that can is here: a
+function that is not private and has one of the two in its signature or
+body, or takes a map or a token by `&mut self`; a constant or static that
+holds one; a trait implemented for one; a field that is not private; an
+attribute that could make one. `scripts/ci/verus_tokens.py` says at its
+head what counts, and what it cannot see.
+
+**A row is a review.** It says why the function gives out no token
+without a sync, and no map but one that keeps the invariant
+(`IntentMap::wf`). A change of the signature needs its row again; a change
+of the body does not, so what the row rests on is the contract or, for
+`format.rs`, the review.
+
+| File | In | What | Why it may |
+|---|---|---|---|
+| `src/intent.rs` | `impl IntentMap` | `pub fn new(shape: Shape, token: [u8; 16]) -> (map: Self)` | A new map, with every region named and no sync under way. Proved: `wf`, and the value `State::new` |
+| `src/intent.rs` | `impl IntentMap` | `pub fn found(shape: Shape, token: [u8; 16], base: Option<Base>, bits: Vec<u64>) -> (map: Option<Self>)` | The map that a file held, no sync under way. Proved: `wf`, and the value `State::found`. That the file is synced first is a row above |
+| `src/intent.rs` | `impl IntentMap` | `pub fn kept_by(&mut self, token: [u8; 16])` | Changes the map, and ends the sync under way. Proved: `State::kept_by` |
+| `src/intent.rs` | `impl IntentMap` | `pub fn set(&mut self, first: u64, count: u64)` | Changes the map. Proved: `State::set` |
+| `src/intent.rs` | `impl IntentMap` | `pub fn write_begin(&mut self) -> (writes: Vec<Write>)` | Changes the map. Proved: `State::written` |
+| `src/intent.rs` | `impl IntentMap` | `pub fn sync_begin(&mut self) -> (token: Option<SyncToken>)` | **The one that makes a token.** Proved: one for each sync that it begins, with that sync's number and the map's start token, and none while a sync is under way |
+| `src/intent.rs` | `impl IntentMap` | `pub fn synced(&mut self, token: SyncToken, ok: bool)` | Takes a token and gives none back. Changes the map. Proved: `State::synced` |
+| `src/intent.rs` | `impl IntentMap` | `pub fn commit(&mut self, base: Base)` | Changes the map. Proved: `State::committed` |
+| `src/intent.rs` | `impl IntentMap` | `pub fn clear(&mut self, changed: impl Fn(u64, u64) -> bool) -> (cleared: u64)` | Changes the map. Proved: `State::cleared` |
+| `src/intent/format.rs` | `impl IntentMap` | `pub fn read(bytes: &[u8], shape: Shape) -> Result<Self, Distrust>` | A map made through `IntentMap::found` alone, from a file's bytes. Not proved: the row above on `format.rs` |
+| `src/intent/spec.rs` | `-` | `impl View for IntentMap` | The value that the proofs speak of. Its one function is a `spec` function, so nothing of it is in the product |

@@ -32,7 +32,10 @@
 //! original's sync.
 //!
 //! Neither a map nor a token is `Clone` or `Copy`, and nothing outside
-//! this module makes a token. What the compiler has to refuse, it is
+//! this module makes a token. A function here that hands one out, or can
+//! change one, is listed in `TRUSTED.md`, and CI holds the list against
+//! the source (`scripts/ci/verus_tokens.py`): a new one would verify, and
+//! no example below could name it. What the compiler has to refuse, it is
 //! asked to refuse here. Each case beside one that differs from it in
 //! that step alone, and compiles:
 //!
