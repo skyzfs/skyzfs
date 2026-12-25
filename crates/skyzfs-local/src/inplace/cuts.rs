@@ -145,7 +145,10 @@
 //!     until the groups passed the abandoned ones. ZFS flushes at each
 //!     group unless `zfs_nocacheflush` is set, which the agent's premise
 //!     refuses. The agent's check of the pool's load GUID sees that one
-//!     (M2.6b).
+//!     (M2.6b). The trigger that makes the cut after a rewind whole (M4.2)
+//!     does see it: the store notes the rewind when its first uberblock is
+//!     written ([`CutRule::begins_a_rewind`]), and the next cut counted
+//!     fires, whatever its group.
 //!
 //! Each rule has a defect among [`Mutants`] and a test that fails with
 //! it (`tests/cuts.rs`). The recorded pools of M2.T1 hold the parser,
@@ -334,7 +337,8 @@ pub(crate) enum Event {
     /// is whole): it follows a
     /// rewind by rule (R) and is the first of its fall (`.1`, true), or
     /// only its group is not above the cut before it, or is that group in
-    /// another state (`.1`, false).
+    /// another state, or a rewind began before it whose groups have passed
+    /// the top since (`.1`, false).
     Rewind(u64, bool),
 }
 
@@ -388,6 +392,10 @@ pub(crate) struct CutRule {
     /// trigger fires at the first cut of a fall, not at each cut below
     /// the top (M4.2).
     falling: bool,
+    /// The store began a write that begins a rewind
+    /// ([`CutRule::begins_a_rewind`]), and no cut has been counted since:
+    /// the next one fires the trigger, whatever its mark is by then.
+    rewinding: bool,
     cuts: Cuts,
     watching: Watching,
     /// What the cut state is to record, not yet taken.
@@ -417,6 +425,7 @@ impl CutRule {
             carrying: BTreeMap::new(),
             top: None,
             falling: false,
+            rewinding: false,
             cuts: Cuts::default(),
             watching: Watching::default(),
             events: Vec::new(),
@@ -657,6 +666,48 @@ impl CutRule {
         follows
     }
 
+    /// How a cut marked by `state` would fire the rewind trigger (M4.2),
+    /// were it counted now: as the first cut of a fall below the top,
+    /// and as one whose group is not above the newest cut's (or is that
+    /// group in another state), which a second rewind inside a fall and a
+    /// rewind on a pool made anew make.
+    fn fires(&self, state: &State) -> (bool, bool) {
+        let first_of_fall = self.follows_a_rewind(state) && !self.falling;
+        let below_newest = self.newest.is_some_and(|newest| {
+            state.txg < newest.txg || (state.txg == newest.txg && *state != newest)
+        });
+        (first_of_fall, below_newest)
+    }
+
+    /// Whether write `id`, received and not yet applied, carries an
+    /// uberblock that would mark a cut the rewind trigger fires at: once
+    /// it is on the disk, the pool there is the rewound one, whether a
+    /// flush ever cuts it or not. A repeat (a multihost write that still
+    /// carries the group before) does not.
+    pub(crate) fn begins_a_rewind(&self, id: RequestId) -> bool {
+        self.changes.get(&id).is_some_and(|change| {
+            change.found.iter().any(|uberblock| {
+                let fires = self.fires(&uberblock.state);
+                uberblock.verified()
+                    && uberblock.counts()
+                    && (fires.0 || fires.1)
+                    && self.marks(&uberblock.state)
+            })
+        })
+    }
+
+    /// The store begins a write that begins a rewind: until the next cut
+    /// is counted, which fires the trigger, [`CutRule::rewinding`] says
+    /// so.
+    pub(crate) fn rewind_begins(&mut self) {
+        self.rewinding = true;
+    }
+
+    /// Whether a rewind has begun and its first cut is not counted yet.
+    pub(crate) fn rewinding(&self) -> bool {
+        self.rewinding
+    }
+
     /// Whether an applied uberblock naming `state` marks: whether it is
     /// not a repeat.
     fn marks(&self, state: &State) -> bool {
@@ -685,7 +736,8 @@ impl CutRule {
 
     fn count(&mut self, id: RequestId, uberblock: Uberblock) {
         let state = uberblock.state;
-        let before = self.newest;
+        // The rewind trigger (M4.2), against the cut before this one.
+        let (first_of_fall, below_newest) = self.fires(&state);
         self.newest = Some(state);
         self.cuts.count += 1;
         let by_group = self.mutants.has(Mutants::ORDER_BY_GROUP);
@@ -716,17 +768,13 @@ impl CutRule {
             self.cuts.rewound = cut.number;
         }
         self.cuts.newest = Some(cut);
-        // The rewind trigger (M4.2): the first cut of a fall below the
-        // top, or a cut whose group is not above the cut before it (or
-        // is that group in another state), which a second rewind inside
-        // a fall and a rewind on a pool made anew make; once at each.
-        // Its event comes before the cut's, so the store acts on it
-        // before the cut's freeze stores the cut as the newest.
-        let first_of_fall = follows && !self.falling;
-        let below_previous = before.is_some_and(|before| {
-            state.txg < before.txg || (state.txg == before.txg && state != before)
-        });
-        if first_of_fall || below_previous {
+        // The trigger fires once at each rewind, and where one began since
+        // the cut before (`rewinding`), also if the pool's groups have
+        // passed the top with no flush between. Its event comes before
+        // the cut's, so the store acts on it before the cut's freeze
+        // stores the cut as the newest.
+        let rewinding = std::mem::take(&mut self.rewinding);
+        if first_of_fall || below_newest || rewinding {
             self.events.push(Event::Rewind(cut.number, first_of_fall));
         }
         self.events.push(Event::Cut(id, cut, state));

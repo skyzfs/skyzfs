@@ -488,6 +488,171 @@ fn a_start_after_a_death_before_the_first_flush_of_an_import_by_f_fires() {
     }
 }
 
+/// The regions the intent map names now.
+fn named(store: &InPlace<SimDisk>) -> u64 {
+    store.intent_figures().expect("an intent map").named
+}
+
+/// Groups 11 and 12 cut and committed, so that the map names no region
+/// (the volume has four, each with a label's ring).
+fn committed_two(disk: &SimDisk, region: &state::MemRegion, more: u32) -> InPlace<SimDisk> {
+    let mut store = start_on(disk, 0, region, ON_CALLER);
+    store.plant_more(more);
+    for (cut, txg) in [(1, 11), (2, 12)] {
+        group(&mut store, 100 * cut, txg, cut);
+        assert!(store.release_cut(cut));
+    }
+    assert_eq!(named(&store), 0, "nothing changed after cut 2");
+    store
+}
+
+/// The write of block `block` full of `byte`.
+fn write_of(block: u64, byte: u8) -> Op {
+    Op::Write {
+        offset: block * BLOCK,
+        data: Buf::filled(1, byte),
+    }
+}
+
+/// Request `id`, taken by the store and not waited for.
+fn submit(store: &mut InPlace<SimDisk>, id: u64, op: Op) {
+    let id = RequestId(id);
+    store.submit(Request { id, op }).expect("submitted");
+}
+
+/// Label 0's uberblock of group `txg` with `root`, at a later time.
+fn label_0_anew(txg: u64, root: u64) -> Op {
+    slot_write(
+        ring(0) + txg * super::cuts::SLOT,
+        stamped(txg, root, 9_999_999),
+    )
+}
+
+/// The uberblock that begins a rewind is written only once the intent
+/// map names every region durably: a state begun after it, in another
+/// boot or for any other reason, then counts every block. While the disk
+/// holds the map's sync, the uberblock is not on the image, though its
+/// own region is named durably already; a write elsewhere in that region
+/// goes on. The defects that name no more than the write's region, or do
+/// not wait, are noticed. The uberblock of a group above the top, and a
+/// repeat of the newest cut's behind it, as a multihost write brings one
+/// late, name their own region alone.
+#[test]
+fn a_rewinds_first_uberblock_waits_until_every_region_is_named_durably() {
+    let seen = |more: u32, writes: &[(u64, u64)]| {
+        let disk = created(70, 0);
+        let mut store = committed_two(&disk, &region(), more);
+        assert!(run(&mut store, 300, write_of(5, 0x55)).result.is_ok());
+        assert_eq!(named(&store), 1, "label 0's region, durably");
+        disk.hold_syncs_of(intent::INTENT_NAME);
+        let mut done = Vec::new();
+        for (id, &(txg, root)) in (301..).zip(writes) {
+            submit(&mut store, id, label_0_anew(txg, root));
+        }
+        submit(&mut store, 400, write_of(6, 0x66));
+        store.poll(&mut done);
+        let early: Vec<u64> = done.iter().map(|c| c.id.0).collect();
+        let names = named(&store);
+        disk.release_syncs();
+        while done.len() < writes.len() + 1 {
+            store.wait(&mut done, Duration::from_secs(60));
+        }
+        assert!(done.iter().all(|c| c.result.is_ok()));
+        (early, names)
+    };
+    // `-F` (group 12 in another state) and `-T` (below the top).
+    for rewind in [(12, 9), (11, 9)] {
+        assert_eq!(seen(0, &[rewind]), (vec![400], 4), "{rewind:?}");
+        assert_eq!(
+            seen(MoreMutants::REWIND_NOT_NAMED, &[rewind]),
+            (vec![301, 400], 1),
+            "{rewind:?}: not named: not noticed"
+        );
+        assert_eq!(
+            seen(MoreMutants::REWIND_NAMED_UNSYNCED, &[rewind]),
+            (vec![301, 400], 4),
+            "{rewind:?}: not waited for: not noticed"
+        );
+    }
+    assert_eq!(seen(0, &[(13, 3), (12, 2)]), (vec![301, 302, 400], 1));
+}
+
+/// A cut committed from before a rewind, and released between the
+/// rewind's first uberblock and its first cut, clears no region: until
+/// that cut, which is whole, is committed, a state begun anew must count
+/// every block. Its own release clears them. The defect that clears as at
+/// any release is noticed.
+#[test]
+fn a_release_after_a_rewinds_first_uberblock_clears_no_region() {
+    let names = |more: u32| {
+        let disk = created(71, 0);
+        let mut store = committed_two(&disk, &region(), more);
+        group(&mut store, 300, 13, 3);
+        assert!(run(&mut store, 310, label_0_anew(13, 9)).result.is_ok());
+        let begun = named(&store);
+        assert!(store.release_cut(3), "the cut from before the rewind");
+        let released = named(&store);
+        assert!(run(&mut store, 311, Op::Flush).result.is_ok());
+        assert!(store.cut_is_whole(4));
+        assert!(store.release_cut(4));
+        (begun, released, named(&store))
+    };
+    assert_eq!(names(0), (4, 4, 0));
+    assert_eq!(names(MoreMutants::REWIND_NAMES_CLEARED), (4, 1, 0));
+}
+
+/// A rewind by `-T` whose groups pass the abandoned top before a flush
+/// is received: the first cut after it is whole all the same, though its
+/// group is above every group seen. Before the fix its mark hid the
+/// rewind.
+#[test]
+fn a_rewind_that_passes_the_top_with_no_flush_makes_the_next_cut_whole() {
+    let whole = |more: u32| {
+        let disk = created(72, 0);
+        let mut store = committed_two(&disk, &region(), more);
+        for (id, txg) in [(300, 11), (301, 12), (302, 13)] {
+            assert!(run(&mut store, id, label_0_anew(txg, 9)).result.is_ok());
+        }
+        assert!(run(&mut store, 303, Op::Flush).result.is_ok());
+        assert_eq!(store.cuts().newest.map(|cut| cut.group), Some(13));
+        (store.cut_is_whole(3), store.discard_figures().rewinds)
+    };
+    assert_eq!(whole(0), (true, 1));
+    assert_eq!(whole(MoreMutants::REWIND_NOT_NAMED), (false, 0));
+}
+
+/// A start that takes up a state with a whole cut held, whose intent map
+/// names less, names every region, durably: a daemon from before the fix
+/// leaves that at a rewind. A mismatch stands in for the rewind here,
+/// since it makes the next cut whole and names nothing on a `complete`
+/// volume. Where the cut held is a delta the map stays as it is.
+#[test]
+fn a_start_that_takes_up_a_whole_cut_names_every_region() {
+    let names = |whole: bool| {
+        let disk = created(73, 0);
+        let region = region();
+        let mut store = committed_two(&disk, &region, 0);
+        if whole {
+            store.abandon_all_cuts();
+        }
+        assert!(run(&mut store, 300, label_0_anew(13, 9)).result.is_ok());
+        assert!(run(&mut store, 301, Op::Flush).result.is_ok());
+        assert_eq!((named(&store), store.cut_is_whole(3)), (1, whole));
+        drop(store);
+        disk.kill();
+        let store = start_on(&disk, 0, &region, ON_CALLER);
+        assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp));
+        assert_eq!(store.cut_is_whole(3), whole);
+        assert_eq!(store.discard_figures().start_whole, 0);
+        // Durably: a power cut that loses what no sync covered.
+        drop(store);
+        disk.power_cut(crate::sim::LoseAll);
+        named(&start_on(&disk, 0, &super::cuts::region(), ON_CALLER))
+    };
+    assert_eq!(names(true), 4);
+    assert_eq!(names(false), 1);
+}
+
 /// A discard across a word of the map (blocks 60 to 67, around 64) and
 /// one of the volume's last block: every block of each goes into the
 /// next cut as a discard, none beside them, and the slices' runs name

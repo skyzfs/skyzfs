@@ -779,6 +779,16 @@ impl MoreMutants {
     /// discarded blocks in its limit: one slice walks a discarded range
     /// of any length, in one turn of the queue's thread.
     pub(crate) const SLICE_DISCARDS_UNCOUNTED: u32 = 1 << 21;
+    /// The uberblock that begins a rewind is written with the intent map
+    /// as it is, as before the fix: a state begun anew before the rewind's
+    /// whole cut is committed counts only the regions named since.
+    pub(crate) const REWIND_NOT_NAMED: u32 = 1 << 22;
+    /// The uberblock that begins a rewind names every region and does not
+    /// wait for the sync that makes the names durable.
+    pub(crate) const REWIND_NAMED_UNSYNCED: u32 = 1 << 23;
+    /// A release between a rewind's first uberblock and its first cut
+    /// clears the regions as any other does.
+    pub(crate) const REWIND_NAMES_CLEARED: u32 = 1 << 24;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -1421,6 +1431,9 @@ struct Intent<F> {
 /// ([`InPlace::intent_synced`]).
 struct Waiting {
     request: Request,
+    /// The blocks whose regions are to be named, as `(first, count)`: the
+    /// request's, or every block for the write that begins a rewind.
+    blocks: (u64, u64),
     begun: u64,
     commits: u64,
 }
@@ -1657,7 +1670,9 @@ impl<D: Dir> InPlace<D> {
         store.note_overshoot();
         store.empty_cache().map_err(StartError::CacheKept)?;
         store.read_rings();
-        store.check_rewind_at_start();
+        store
+            .check_rewind_at_start()
+            .map_err(|e| StartError::Intent(e.to_string()))?;
         store.set_up_io().map_err(StartError::Io)?;
         // The free space before the first request, as the timer will
         // read it (M3.8, step 3).
@@ -2105,14 +2120,16 @@ impl<D: Dir> InPlace<D> {
         }
         match op {
             Op::Write { offset, data } => {
-                if !self.name_in_intent(offset, data.len() as u64) {
-                    return self.wait_for_intent(id, Op::Write { offset, data });
+                let blocks = self.blocks_to_name(id, offset, data.len() as u64);
+                if !self.name_in_intent(blocks) {
+                    return self.wait_for_intent(id, Op::Write { offset, data }, blocks);
                 }
                 self.write(id, offset, data);
             }
             Op::WriteZeroes { offset, len } => {
-                if !self.name_in_intent(offset, len) {
-                    return self.wait_for_intent(id, Op::WriteZeroes { offset, len });
+                let blocks = blocks_of(offset, len);
+                if !self.name_in_intent(blocks) {
+                    return self.wait_for_intent(id, Op::WriteZeroes { offset, len }, blocks);
                 }
                 self.write_zeroes(id, offset, len);
             }
@@ -3175,7 +3192,35 @@ impl<D: Dir> InPlace<D> {
         cut_state.vouch_whole_cuts(self.cache.is_none());
         self.state = Some(cut_state);
         self.keep_intent(shape, start, found_map, map_file, intent_header_sync)
+            .and_then(|()| self.name_what_the_state_counts())
             .map_err(|e| StartError::Intent(e.to_string()))
+    }
+
+    /// Where the cut state counts the whole volume as changed since the
+    /// newest committed cut, the intent map names every region, durably,
+    /// before the start serves. It does already where this daemon made the
+    /// state so. One from before the map was named at a rewind
+    /// ([`InPlace::blocks_to_name`]) left it naming the regions written
+    /// since alone, and installing this one is itself a start in the same
+    /// boot.
+    fn name_what_the_state_counts(&mut self) -> io::Result<()> {
+        let (Some(state), Some(intent)) = (&self.state, &self.intent) else {
+            return Ok(());
+        };
+        let committed = intent
+            .map
+            .base()
+            .filter(|base| base.state == state.id())
+            .map_or(0, |base| base.number);
+        let whole = state.changed_after(committed).is_none();
+        if !whole
+            || intent.map.named_count() == intent.map.shape().regions()
+            || self.more.has(MoreMutants::REWIND_NOT_NAMED)
+        {
+            return Ok(());
+        }
+        self.name_every_region();
+        self.write_intent(true)
     }
 
     /// A `complete` volume's start took up `state` with a cut held that
@@ -3426,16 +3471,56 @@ impl<D: Dir> InPlace<D> {
         Ok(())
     }
 
-    /// Whether a write or a write-zeroes of `len` bytes at `offset` may
-    /// begin now: the store keeps no intent map, or the map holds the
-    /// bits of every region it touches durably. Where it does not, the
-    /// bits are set here, and the request is to wait for the sync of
-    /// the map that covers them ([`InPlace::wait_for_intent`]).
-    fn name_in_intent(&mut self, offset: u64, len: u64) -> bool {
+    /// The blocks whose regions must be named durably before write `id`,
+    /// `len` bytes at `offset`, begins: its own, and every block of the
+    /// volume where it carries the uberblock that begins a rewind.
+    ///
+    /// Why every block. The map says where the image may differ from the
+    /// newest committed cut, as far as the pool can see. A discard that a
+    /// cut committed is a hole there, while the image keeps the bytes
+    /// (rule R6), and its region's bit is cleared all the same: no pool
+    /// that goes on from that cut reads the block. A rewound pool may.
+    /// The rewind's first cut is whole for that reason
+    /// ([`InPlace::rewound`]), but the word that it is whole is in the cut
+    /// state, which a reboot empties, as any reason to begin a new state
+    /// does. The state begun then counts the regions the map names, so
+    /// they must be all of them from before the rewound pool is on the
+    /// disk until that whole cut is committed: a release in between
+    /// clears none ([`InPlace::intent_committed`]).
+    fn blocks_to_name(&mut self, id: RequestId, offset: u64, len: u64) -> (u64, u64) {
+        if self.intent.is_none()
+            || self.more.has(MoreMutants::REWIND_NOT_NAMED)
+            || !self.cuts.begins_a_rewind(id)
+        {
+            return blocks_of(offset, len);
+        }
+        self.cuts.rewind_begins();
+        if self.more.has(MoreMutants::REWIND_NAMED_UNSYNCED) {
+            self.name_every_region();
+            return blocks_of(offset, len);
+        }
+        (0, self.geometry.size_bytes() / skyzfs_blk::BLOCK_SIZE)
+    }
+
+    /// Name every region of the intent map, in memory: the pages are to
+    /// be written and synced before a write relies on them.
+    fn name_every_region(&mut self) {
+        let blocks = self.geometry.size_bytes() / skyzfs_blk::BLOCK_SIZE;
+        if let Some(intent) = &mut self.intent {
+            intent.map.set(0, blocks);
+        }
+    }
+
+    /// Whether a write or a write-zeroes that needs the regions of
+    /// `blocks`, `(first, count)`, named may begin now: the store keeps
+    /// no intent map, or the map holds the bits of every one durably.
+    /// Where it does not, the bits are set here, and the request is to
+    /// wait for the sync of the map that covers them
+    /// ([`InPlace::wait_for_intent`]).
+    fn name_in_intent(&mut self, (first, count): (u64, u64)) -> bool {
         let Some(intent) = &mut self.intent else {
             return true;
         };
-        let (first, count) = blocks_of(offset, len);
         if intent.map.covers(first, count) {
             return true;
         }
@@ -3457,13 +3542,14 @@ impl<D: Dir> InPlace<D> {
     /// that come into clean regions while a sync is under way wait for
     /// the next one, together. The pages are written here, by direct
     /// I/O: a page of 4 KiB at a time, as a copy for a held cut is.
-    fn wait_for_intent(&mut self, id: RequestId, op: Op) {
+    fn wait_for_intent(&mut self, id: RequestId, op: Op, blocks: (u64, u64)) {
         let Some(intent) = &mut self.intent else {
             return self.resume(id, op);
         };
         intent.waits += 1;
         intent.waiting.push_back(Waiting {
             request: Request { id, op },
+            blocks,
             begun: intent.begun,
             commits: intent.commits,
         });
@@ -3573,11 +3659,7 @@ impl<D: Dir> InPlace<D> {
         let mut ready = Vec::new();
         let mut lost = false;
         for waiting in std::mem::take(&mut intent.waiting) {
-            let Some((offset, len)) = mutation_span(&waiting.request.op) else {
-                ready.push(waiting.request);
-                continue;
-            };
-            let (first, count) = blocks_of(offset, len);
+            let (first, count) = waiting.blocks;
             if intent.map.covers(first, count) || unchecked {
                 ready.push(waiting.request);
             } else {
@@ -3757,8 +3839,14 @@ impl<D: Dir> InPlace<D> {
         self.rewind_whole();
     }
 
-    /// What a rewind does to the held cuts ([`InPlace::rewound`]).
+    /// What a rewind does to the held cuts ([`InPlace::rewound`]), and to
+    /// the intent map: every region is named, as the open epoch is whole.
+    /// At the trigger they are, durably, since before the rewind's first
+    /// uberblock was written ([`InPlace::blocks_to_name`]).
     fn rewind_whole(&mut self) {
+        if !self.more.has(MoreMutants::REWIND_NOT_NAMED) {
+            self.name_every_region();
+        }
         if self.more.has(MoreMutants::REWIND_NOT_WHOLE) {
             // The defect: the discard bits go, and nothing is marked.
             if let Some(state) = &mut self.state {
@@ -3780,16 +3868,20 @@ impl<D: Dir> InPlace<D> {
     /// with the pool going on: the rings and the mark held cannot tell
     /// that from the first group of an import by `-F` applied and not
     /// cut, so a whole cut is the price. The whole cuts it marks are
-    /// counted ([`DiscardFigures::start_whole`]).
-    fn check_rewind_at_start(&mut self) {
+    /// counted ([`DiscardFigures::start_whole`]). The rewound pool may be
+    /// on the disk already, so the intent map's names are synced here,
+    /// before the start serves.
+    fn check_rewind_at_start(&mut self) -> io::Result<()> {
         if self.state.is_none() {
-            return;
+            return Ok(());
         }
         if self.cuts.start_follows_a_rewind() && !self.more.has(MoreMutants::NO_REWIND_START_CHECK)
         {
             self.discard_figures.start_whole += 1;
             self.rewind_whole();
+            self.write_intent(true)?;
         }
+        Ok(())
     }
 
     /// Discard tracking's figures since the start (M4.2).
@@ -4453,7 +4545,10 @@ impl<D: Dir> InPlace<D> {
         let Some(state) = self.state.as_ref() else {
             return true;
         };
-        let changed = state.changed_after(number);
+        // Between a rewind's first uberblock and its first cut, every
+        // region stays named (`blocks_to_name`).
+        let rewinding = self.cuts.rewinding() && !self.more.has(MoreMutants::REWIND_NAMES_CLEARED);
+        let changed = state.changed_after(number).filter(|_| !rewinding);
         let id = state.id();
         let Some(intent) = &mut self.intent else {
             return true;

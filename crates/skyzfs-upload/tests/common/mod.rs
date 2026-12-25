@@ -37,7 +37,7 @@ use skyzfs_local::inplace::{
     CutSlice, HoldCuts, InPlace, Lost, MemRegion, OpenOptions, Opened, VolumeConfig,
 };
 use skyzfs_local::io::Dir;
-use skyzfs_local::sim::{LoseAll, SimDisk};
+use skyzfs_local::sim::{Cut, Fate, LoseAll, SimDisk};
 use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
 use skyzfs_upload::publish::{Found, Snapshot};
 use skyzfs_upload::{
@@ -95,6 +95,8 @@ pub struct Fixture {
     /// The volume at each cut's instant, by the cut's group.
     pub at: BTreeMap<u64, Vec<u8>>,
     next_id: u64,
+    /// The volume's bytes: [`SIZE`], but for [`Fixture::sized`].
+    pub size: u64,
     /// Object storage, as the uploader reaches it.
     pub store: Store,
     pub vol: VolumeId,
@@ -119,7 +121,13 @@ impl Fixture {
     /// file's holes are, and its volume in object storage with no commit
     /// but the empty one.
     pub async fn new(seed: u64) -> Self {
-        Self::on(seed, false, Kind::Complete).await
+        Self::on(seed, 1, false, Kind::Complete).await
+    }
+
+    /// [`Fixture::new`], of `mib` MiB: a volume of more than four regions
+    /// of the intent map has some that hold no part of a label's ring.
+    pub async fn sized(seed: u64, mib: u64) -> Self {
+        Self::on(seed, mib, false, Kind::Complete).await
     }
 
     /// A `cache` volume (M3.1c) made from a commit in object storage
@@ -128,7 +136,7 @@ impl Fixture {
     /// it is present; its absent blocks are fetched from a base in
     /// memory with that content.
     pub async fn cache(seed: u64) -> Self {
-        Self::on(seed, false, Kind::Cache).await
+        Self::on(seed, 1, false, Kind::Cache).await
     }
 
     /// A `cache` volume made as `skyzfsd clone` makes one (M3.2): a
@@ -138,17 +146,18 @@ impl Fixture {
     /// (of no group, with no row) is the cache volume's base. The source
     /// is [`Fixture::source`]; nothing of the clone is present.
     pub async fn clone(seed: u64) -> Self {
-        Self::on(seed, false, Kind::Clone).await
+        Self::on(seed, 1, false, Kind::Clone).await
     }
 
     /// [`Fixture::new`], on a disk that says where a file's holes are: the
     /// image, made sparse, is all holes when its first state begins
     /// (M2.4e).
     pub async fn sparse(seed: u64) -> Self {
-        Self::on(seed, true, Kind::Complete).await
+        Self::on(seed, 1, true, Kind::Complete).await
     }
 
-    async fn on(seed: u64, holes: bool, kind: Kind) -> Self {
+    async fn on(seed: u64, mib: u64, holes: bool, kind: Kind) -> Self {
+        let size = mib * SIZE;
         let disk = SimDisk::new(seed);
         disk.set_seek_data(holes);
         disk.set_write_unit(BLOCK);
@@ -156,23 +165,24 @@ impl Fixture {
         disk.set_block_size(Some(BLOCK));
         let config = VolumeConfig {
             volume: *b"upload's volume.",
-            size_mib: 1,
+            size_mib: mib,
             base: Base::Empty,
             write_unit: 4096,
         };
-        let region = MemRegion::new(words_for(BLOCKS, records_for(BOUND)));
+        let region = MemRegion::new(words_for(size / BLOCK, records_for(BOUND)));
         let store = FaultStore::new(Recording::default());
         let vol = VolumeId(ulid::Ulid::from(seed as u128 + 1));
         let refs = Arc::new(ObjectRefStore::new(store.clone()));
-        Engine::create_volume(store.clone(), refs, vol, SIZE, cfg())
+        Engine::create_volume(store.clone(), refs, vol, size, cfg())
             .await
             .expect("the volume in object storage");
         let mut fx = Self {
             disk,
             region,
-            now: vec![0; SIZE as usize],
+            now: vec![0; size as usize],
             at: BTreeMap::new(),
             next_id: 1,
+            size,
             store,
             vol,
             base: None,
@@ -185,7 +195,7 @@ impl Fixture {
                 let clone = VolumeId(ulid::Ulid::from((seed as u128 + 1) | (1 << 64)));
                 let refs = Arc::new(ObjectRefStore::new(fx.store.clone()));
                 let engine =
-                    Engine::clone_volume(fx.store.clone(), refs, clone, SIZE, vol, base, cfg())
+                    Engine::clone_volume(fx.store.clone(), refs, clone, size, vol, base, cfg())
                         .await
                         .expect("the clone in object storage");
                 base = engine.head_commit_hash();
@@ -269,8 +279,8 @@ impl Fixture {
     /// The whole volume as `store` reads it, a request at a time.
     pub fn read_all(&mut self, store: &mut InPlace<SimDisk>) -> Vec<u8> {
         const AT_ONCE: u64 = 16;
-        let mut volume = Vec::with_capacity(SIZE as usize);
-        for first in (0..BLOCKS).step_by(AT_ONCE as usize) {
+        let mut volume = Vec::with_capacity(self.size as usize);
+        for first in (0..self.size / BLOCK).step_by(AT_ONCE as usize) {
             let id = RequestId(self.next_id);
             self.next_id += 1;
             let op = Op::Read {
@@ -317,7 +327,46 @@ impl Fixture {
     pub fn power_cut(&mut self, driver: Up) {
         drop(driver);
         self.disk.power_cut(LoseAll);
-        self.region = MemRegion::new(words_for(BLOCKS, records_for(BOUND)));
+        self.region = MemRegion::new(words_for(self.size / BLOCK, records_for(BOUND)));
+    }
+
+    /// The daemon died, everything it wrote reached the disk, and the cut
+    /// state's region on its memory file system is lost: a reboot with
+    /// nothing in flight. The intent map is what the daemon left, synced
+    /// or not, so the next start begins a state from it.
+    pub fn state_lost(&mut self, driver: Up) {
+        drop(driver);
+        self.disk.kill();
+        self.region = MemRegion::new(words_for(self.size / BLOCK, records_for(BOUND)));
+    }
+
+    /// The host lost power as the disk had taken every write but those
+    /// to the intent map that no sync covered: the worst a power cut can
+    /// leave for what the map is to say of the image.
+    pub fn power_cut_of_the_map(&mut self, driver: Up) {
+        struct MapLost;
+        impl MapLost {
+            fn is_map(name: Option<&str>) -> bool {
+                name == Some("intent.map")
+            }
+        }
+        impl Cut for MapLost {
+            fn sector(&mut self, name: Option<&str>, _: u64, _: usize) -> Fate {
+                if Self::is_map(name) {
+                    return Fate::Durable;
+                }
+                Fate::Latest
+            }
+            fn name(&mut self, _: usize, _: usize) -> bool {
+                true
+            }
+            fn length(&mut self, name: Option<&str>) -> bool {
+                !Self::is_map(name)
+            }
+        }
+        drop(driver);
+        self.disk.power_cut(MapLost);
+        self.region = MemRegion::new(words_for(self.size / BLOCK, records_for(BOUND)));
     }
 
     fn run(&mut self, store: &mut InPlace<SimDisk>, op: Op) {
@@ -333,7 +382,7 @@ impl Fixture {
     pub fn rebooted(&mut self, driver: Up) {
         drop(driver);
         self.disk.kill();
-        self.region = MemRegion::new(words_for(BLOCKS, records_for(BOUND)));
+        self.region = MemRegion::new(words_for(self.size / BLOCK, records_for(BOUND)));
         // The intent map's file, as the store names it.
         self.disk
             .remove("intent.map")
@@ -344,6 +393,23 @@ impl Fixture {
     pub fn write(&mut self, store: &mut InPlace<SimDisk>, block: u64, byte: u8) {
         self.wrote(block, byte);
         self.run(store, write_op(block, byte));
+    }
+
+    /// The disk refuses a write of block `block`, writing nothing, and
+    /// the volume fails with it. The disk is well again after.
+    pub fn fail_at(&mut self, store: &mut InPlace<SimDisk>, block: u64) {
+        self.disk.fail_write_of("home.img");
+        let id = RequestId(self.next_id);
+        self.next_id += 1;
+        let op = write_op(block, 0xEE);
+        store.submit(Request { id, op }).expect("submitted");
+        let mut done = Vec::new();
+        while done.is_empty() {
+            store.wait(&mut done, WAIT);
+        }
+        assert!(done.iter().all(|done| done.result.is_err()), "it fails");
+        assert!(store.is_failed());
+        self.disk.clear_faults();
     }
 
     /// Discard blocks `first` to `first + count` (M4.2): the next cut
@@ -385,6 +451,13 @@ impl Fixture {
     /// another root block pointer and a later time, then the flush. Its
     /// cut opens as itself at once.
     pub fn group_anew(&mut self, store: &mut InPlace<SimDisk>, txg: u64) {
+        self.labels_anew(store, txg);
+        self.run(store, Op::Flush);
+        self.at.insert(txg, self.now.clone());
+    }
+
+    /// [`Fixture::group_anew`]'s uberblocks, and no flush.
+    pub fn labels_anew(&mut self, store: &mut InPlace<SimDisk>, txg: u64) {
         let mut slot = uberblock(txg);
         for n in 0..16 {
             let word = (txg * 31 + 1).rotate_left(n as u32) ^ 0x5a5a;
@@ -392,12 +465,10 @@ impl Fixture {
         }
         slot[32..40].copy_from_slice(&1000u64.to_le_bytes());
         self.labels_of(store, slot, txg);
-        self.run(store, Op::Flush);
-        self.at.insert(txg, self.now.clone());
     }
 
     fn labels_of(&mut self, store: &mut InPlace<SimDisk>, uberblock: Buf, txg: u64) {
-        let labels = Labels::for_size(SIZE);
+        let labels = Labels::for_size(self.size);
         let rings: Vec<u64> = labels.rings().map(|ring| ring.start).collect();
         for ring in rings {
             let offset = ring + (txg % RING_SLOTS) * SLOT;
@@ -436,7 +507,7 @@ impl Fixture {
         let engine = Engine::open(inner.clone(), refs, vol, cfg())
             .await
             .expect("the engine at head");
-        let content = engine.read(0, SIZE).await.expect("the volume");
+        let content = engine.read(0, self.size).await.expect("the volume");
         let fsck = {
             let refs = ObjectRefStore::new(inner.clone());
             fsck(&inner, &refs, vol, &skynbd_engine::Encryption::Plain)
