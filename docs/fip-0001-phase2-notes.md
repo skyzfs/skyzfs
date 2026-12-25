@@ -22,12 +22,14 @@ These are the lead's proposal, used until the owner says otherwise.
 | 1 | CI check for T17 and the `TRUSTED.md` row | testing | in review, #389 |
 | 2 | Upkeep change and pin upgrade | testing | not started |
 | 3 | `verify` made a required check on `main` | owner (ruleset, admin only) | waiting |
-| 4 | Delete the seven tests of §6, with the table of §5.1; after task 3 | coding | waiting on 3 |
+| 4 | Delete the seven tests of §6, with the table of §5.1; after tasks 1 to 3 | coding | waiting |
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | asked for |
-| 6 | Review of 5, then the owner's approval | reviewer, owner | |
-| 7 | List of defects for the cut state (§4.6.2) | reviewer, not the author | |
-| 8 | Move and prove the cut state, planted patches | coding | after 6 |
-| 9 | Gate 2 table | lead | after 8 |
+| 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | |
+| 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | |
+| 8 | Move and prove the cut state, planted patches | coding | after 7 |
+| 9 | Throughput measurement, as §6 | testing | after 8 |
+| 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | after 8 |
+| 11 | Gate 2 table | lead | after 9 and 10 |
 
 ## Stage 3, after gate 2
 

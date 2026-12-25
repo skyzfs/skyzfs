@@ -379,13 +379,17 @@ flowchart LR
 - The intent map's model test, 465 lines, also exercises the cut state. It stays until stage 2, with its controls.
 - The trial is a test of the method and not of the savings.
 
-**The result of gate 1 (2026-12-25).** The owner approved it. The measured table is in the phase 1 notes. Two criteria were not closed when it was approved: one variant of defect T17 (a new function that forges a sync token) is rejected by no proof and no test, and the upkeep change and pin upgrade had not been made. A CI check is being added for the first (skyzfs/skyzfs#389). The upkeep is still done, as the first work of stage 2, because it is the only measure of what a proof costs to keep.
+**The result of gate 1 (2026-12-25).** The owner approved it, as an exception to "all of these, or we stop", with three criteria not closed: one variant of defect T17 (a new function that forges a sync token) was rejected by no proof and no test; one precondition was not named in `TRUSTED.md`; and the upkeep change and pin upgrade had not been made. A CI check and the row are being added (skyzfs/skyzfs#389). The upkeep is still done, as early work of stage 2, because it is the only measure of what a proof costs to keep. The measured table is in the phase 1 notes.
 
-**What is not proved.** Stage 1 showed that some rules cannot be proved, or not at a reasonable cost: that no function exists which should not, what an unverified caller does, the order of calls across threads, a file format, and that something happens in the end. From stage 2 on:
+**What is not proved.** Stage 1's theorems do not reach everything: that no function exists which should not (T17), what an unverified caller does, a file format, and that something happens in the end; stage 2 adds the order of calls across threads. From stage 2 on, before the proof of a module starts, its rules are sorted into three lists:
 
-- Before the proof of a module starts, its rules are sorted into three lists: **proved** (a theorem), **checked** (a test, a rig or a CI check, named) and **assumed** (a row of `TRUSTED.md`, with its test or "No test").
-- A rule goes to the second or third list, with a reason in one line, when the verifier cannot state it, when stating it needs a model larger than the code it speaks of, or when the proof would go over gate 1's 5 lines for a line. The lists are reviewed with the specification.
-- A listed defect of a rule that is not on the first list is rejected by the named check, or the list says that nothing rejects it. This extends §4.6.2: a CI check may stand in where neither a proof nor a test can fail, as for T17.
+- **Proved:** a theorem.
+- **Assumed:** a proof relies on it and does not show it. Each is a row of `TRUSTED.md` (§4.4), with its test or "No test", whether or not it is tested.
+- **Checked:** no proof relies on it. A test, a rig or a CI check covers it, and is named.
+
+A rule is left off the first list only when the verifier cannot state it, or when stating it needs a model larger than the code it speaks of, with the reason in one line. **The module's theorem, for stage 2 the one below, and whatever it needs are never left off:** if they cannot be proved, the stage stops and goes to the owner. The cost of a proof is no reason to leave a rule off, and gate 1's limit of 5 lines for a line holds as it is. The lists are reviewed with the specification and approved by the owner; a rule moves off the first list afterwards only with the owner's agreement.
+
+For gate 2, a listed defect of a rule that is not proved is rejected by its named test or CI check. This extends §4.6.2 in one way: a CI check may stand in where neither a proof nor a test can fail, as for T17. A defect that nothing rejects fails the gate, unless the owner accepts it by name.
 
 **Stage 2, the cut state.** `state.rs` is where a wrong rule makes a corrupt snapshot, and it has the most tests to retire. It is also the hardest proof: three held cuts, the records of copies, holes, and discards that are kept in memory only. The theorem is the one its first test is named after: every held cut reads as the volume was at its instant, after a death at any store.
 
