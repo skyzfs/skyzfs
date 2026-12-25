@@ -40,7 +40,8 @@
 #      driver refuses, of a read, a write and a flush, and of a write
 #      held when the server is stopped; a first fetch the driver
 #      refuses, at a start and at a take-over (the daemon's test hooks)
-#   g  a disk that fails under the daemon's home image
+#   g  a disk that fails under the daemon's home image; a daemon killed
+#      inside a write while that disk is suspended (g.5)
 # RIG_SERVE_ARGS: options added to every serve. The daemon has one
 #   store since M1.3t, and the rig names none: a build from before it
 #   (a negative control) is given `--store in-place` here by the
@@ -388,7 +389,10 @@ cleanup() {
     command -v ublk >/dev/null && lim 60 ublk del -a --async 2>/dev/null
     for p in "${SLOGS[@]}"; do losetup -d "$p" 2>/dev/null; done
     # Check g's file system, its device-mapper device and its loop device.
+    # Resumed first: g.5 suspends the device, and nothing on a suspended
+    # one can be ended.
     if [ -n "${G_LOOP:-}" ]; then
+        lim 30 dmsetup resume "$G_DM" 2>/dev/null
         lim 30 umount -l "$G_MNT" 2>/dev/null
         lim 30 dmsetup remove --force "$G_DM" 2>/dev/null
         lim 30 losetup -d "$G_LOOP" 2>/dev/null
@@ -2475,7 +2479,7 @@ G_DM=skzg; G_LOOP=""; G_SECTORS=""; G_MNT=$WORK/g-fs
 FW=$HERE/failed_write.py
 G_AT=$((64 << 20)); G_LEN=65536   # check g.2's range of the volume
 G_BOOT=$((1 << 20))               # in the 3.5 MiB ZFS leaves free after its first two labels
-G_PINS="start_serves_what_the_disk_holds failed_start_fails_volume failed_start_suspends_pool failed_start_volume_refused sync_failure_fails_volume sync_failure_suspends_pool sync_failed_volume_refused failure_reason_is_the_images data_journal_refused"
+G_PINS="start_serves_what_the_disk_holds failed_start_fails_volume failed_start_suspends_pool failed_start_volume_refused sync_failure_fails_volume sync_failure_suspends_pool sync_failed_volume_refused failure_reason_is_the_images data_journal_refused start_locked_while_dead_write_in_flight start_serves_once_disk_resumed"
 g_fs_up() {
     lim 30 truncate -s 16G "$WORK/g-disk.img" || return 1
     G_LOOP=$(lim 30 losetup -f --show "$WORK/g-disk.img") || return 1
@@ -2516,11 +2520,14 @@ check_g() {
     if ! g_fs_up > "$OUT/g-fs.log" 2>&1; then
         for p in $G_PINS; do pin "$p" ERROR "check g's file system was not set up: $(tail -n 2 "$OUT/g-fs.log" | tr '\n' ' ')"; done
         ctl g_old_content_after_good_sync ERROR "check g's file system was not set up"
+        ctl g_lock_name_replaced ERROR "check g's file system was not set up"
         obs g_failed_sync "not run: no file system"; obs g_new_descriptor_after_failed_sync "not run: no file system"
         obs g_data_journal_cache "not run: check g did not start"; obs g_chattr_journal "not run: check g did not start"
         return
     fi
     rec g_fs "ext4 without a journal, errors=continue, on /dev/mapper/$G_DM over $G_LOOP ($G_SECTORS sectors)"
+    # First: it needs no ZFS, and the file system has not failed yet.
+    course g.5 && check_g_suspended
     course g.3 && check_g_start_after_failed_sync
     # Both leave a suspended pool.
     course g.2 && check_g_failed_start
@@ -2732,6 +2739,215 @@ check_g_data_journal() {
         lim 30 chattr -j "$mnt/vol/home.img" >> "$OUT/gj-setup.log" 2>&1 || j+="; chattr -j afterwards failed"
     fi
     gj_end; gj_obs
+}
+
+# g.5 (FIP-0001, stage 2, the assumption A5 and its question 5): "no
+# write of a process that died reaches the image or the copies once the
+# next instance has the volume's lock". The disk under the volume's
+# directory is suspended, so that a write of the home image sleeps in
+# the kernel; the daemon is killed with -9 while it does; and every
+# start until the disk goes on must be refused as locked. Then the disk
+# is resumed: the dead daemon's write reaches the image, the daemon is
+# gone, and the next start must take the device over, answer the
+# client's write, and keep what is written after it.
+#
+# The premise is read and not assumed (suspended_write.py): a thread of
+# the daemon inside pwrite64 on home.img at the client's range, before
+# the kill, after it (the leader dead, the thread not) and after every
+# start; the disk below the suspended device still holding the old
+# bytes; and the new bytes in the image once the disk goes on, before
+# any other server ran. Without any of these the lines are the rig's
+# error.
+#
+# The control takes the exclusion away and leaves the rest: the name
+# `lock` is given to a new file while the daemon holds its lock on the
+# old one, so the next start's lock excludes nobody, and the same test
+# must fail: the start is not refused, and has the lock while the dead
+# daemon's write is still in the kernel.
+#
+# No pool: a command on one could not be ended. What touches the
+# suspended file system runs in the background or under a limit, and a
+# watchdog resumes the disk after GS_WATCHDOG_S, whatever the rig waits
+# for; a run in which it had to is the rig's error.
+GS_AT=$((96 << 20)); GS_LEN=65536
+GS_TRY_S=20; GS_PAUSE_S=5; GS_WATCHDOG_S=120
+GS_LOCKED="another instance or a live server holds the volume"
+SW=$HERE/suspended_write.py
+sw() { lim 20 python3 -I "$SW" "$@" 2>&1; }
+gs_dm_suspended() { # -> 1, 0, or what the kernel said instead
+    cat "/sys/block/$(basename "$(readlink -f "/dev/mapper/$G_DM")")/dm/suspended" 2>&1
+}
+gs_watchdog() { # stopfile firedfile
+    local i
+    for i in $(seq 1 "$GS_WATCHDOG_S"); do [ ! -e "$1" ] || return 0; sleep 1; done
+    echo "after $GS_WATCHDOG_S s" > "$2"
+    dmsetup resume "$G_DM"
+}
+# A start while the disk is suspended: `serve` in the background, never
+# waited for without a limit. GS_RC its exit, or "none" when it had not
+# ended after GS_TRY_S seconds (its pid then in SERVE_PID).
+gs_try() { # dir n [serve arguments]
+    local dir=$1 n=$2 t0; shift 2
+    t0=$(now_ms)
+    "$SKYZFSD" serve "${SERVE_ARGS[@]}" --dir "$dir" --run-dir "$RUN_DIR" "$@" > "$dir.try$n.out" 2> "$dir.try$n.err" &
+    SERVE_PID=$!; SERVE_RC=none
+    GS_PID=$SERVE_PID
+    serve_wait "$GS_TRY_S" || SERVE_RC=none
+    GS_RC=$SERVE_RC; GS_MS=$(( $(now_ms) - t0 ))
+    GS_SAID=$(tail -n 1 "$dir.try$n.err" | sed 's/^skyzfsd: //' | cut -c1-200)
+    ! grep -q '^ready' "$dir.try$n.out" || GS_SAID="ready; $GS_SAID"
+    cp "$dir.try$n.err" "$OUT/${dir##*/}-try$n.err"
+}
+# name how: `kept` (the lock as the daemon left it) or `replaced` (the
+# control). Sets GS_V/GS_WHY for the starts while the disk is suspended
+# and, with `kept`, GS_V2/GS_WHY2 for the start after it: PASS, FAIL or
+# ERROR.
+gs_course() {
+    local name=$1 how=$2 dir old client="" watch="" stop fired ext x n tries=2 hold=() bdev
+    local before after leader holder disk landed served image later kept=""
+    GS_V=ERROR; GS_WHY="did not come to its end"; GS_V2=ERROR; GS_WHY2="the course ended before the disk was resumed"
+    stop=$WORK/$name.watchdog-stop; fired=$WORK/$name.watchdog-fired
+    rm -f "${stop:?}" "${fired:?}"
+    dir=$(g_dir "$name")
+    [[ $(lim 30 "$SKYZFSD" help 2>&1) != *--hold-cuts* ]] || hold=(--hold-cuts)
+    gs_end() { # everything the course started, ended; the disk resumed first
+        touch "$stop"
+        lim 60 dmsetup resume "$G_DM" > /dev/null 2>&1
+        [ -z "$watch" ] || job_end "$watch" 10
+        [ -z "${SERVE_PID:-}" ] || { kill -TERM "$SERVE_PID" 2>/dev/null; serve_wait 30 || kill -9 "$SERVE_PID" 2>/dev/null; }
+        vol_detach "$SKYZFSD" "$dir"
+        [ -z "$client" ] || job_end "$client" 10
+        SERVE_PID=""
+    }
+    if ! vol_up "$SKYZFSD" "$dir" "${hold[@]}" > "$OUT/$name-create.log" 2>&1; then
+        GS_WHY="the volume was not made and served (serve rc ${SERVE_RC:-none}): $(tail -n 1 "$OUT/$name-create.log" | cut -c1-200) $(tail -n 1 "$dir.serve.log" 2>/dev/null | cut -c1-200)"
+        gs_end; return
+    fi
+    old=$SERVE_PID; bdev=$BDEV
+    # The range held on the disk first, through the daemon: the write
+    # under test is then an overwrite in place, whose region the intent
+    # map names already.
+    x=$(fw fill "$BDEV" "$GS_AT" "$GS_LEN" 0x11)
+    ext=$(fw extent "$dir/home.img" "$GS_AT" "$GS_LEN")
+    if [ "$x" != filled ] || ! [[ $ext =~ ^[0-9]+\ [0-9]+$ ]]; then
+        GS_WHY="the range was not written and found on the disk: '$x', extent '$ext'"; gs_end; return
+    fi
+    if [ "$how" = replaced ]; then
+        tries=1
+        if ! rm "${dir:?}/lock" || ! : > "$dir/lock"; then GS_WHY="the name lock was not given to a new file"; gs_end; return; fi
+    fi
+    # Nothing left to write back: write-back of this file system during
+    # the suspension would hold buffers that a start needs.
+    lim 60 sync -f "$G_MNT/"
+    gs_watchdog "$stop" "$fired" > /dev/null 2>&1 &
+    watch=$!
+    lim 60 dmsetup suspend --nolockfs "$G_DM" > "$OUT/$name-dm.log" 2>&1
+    x=$(gs_dm_suspended)
+    if [ "$x" != 1 ]; then GS_WHY="the disk was not suspended: '$x' $(tail -n 1 "$OUT/$name-dm.log")"; gs_end; return; fi
+    # The client: its write is answered only by a server that did it.
+    python3 -I "$FW" fill "$BDEV" "$GS_AT" "$GS_LEN" 0x22 > "$OUT/$name-client.out" 2>&1 &
+    client=$!
+    before=none
+    for n in $(seq 1 20); do
+        before=$(sw write "$old" "$dir/home.img" "$GS_AT" "$GS_LEN")
+        [[ $before != tid* ]] || break
+        sleep 0.5
+    done
+    kill -9 "$old"
+    leader=""
+    for n in $(seq 1 20); do
+        leader=$(sw state "$old")
+        [[ $leader != Z* ]] || break
+        sleep 0.25
+    done
+    after=$(sw write "$old" "$dir/home.img" "$GS_AT" "$GS_LEN")
+    cat "/proc/$old/task"/*/stack > "$OUT/$name-stacks.txt" 2>&1
+    if [[ $before != tid* ]] || [[ $after != tid*" state D: "* ]] || [[ $leader != Z* ]]; then
+        GS_WHY="the premise did not happen, a daemon killed inside a write of the image: before the kill '$before', after it '$after', its leader '$leader'"
+        gs_end; return
+    fi
+    GS_WHY="disk suspended; the daemon ($old) inside its write ($before), killed with -9: leader $leader, $after"
+    # The starts, the disk still suspended.
+    GS_V=PASS
+    for n in $(seq 1 $tries); do
+        [ "$n" = 1 ] || sleep "$GS_PAUSE_S"
+        gs_try "$dir" "$n" "${hold[@]}"
+        holder=$(sw lock "$dir/lock")
+        after=$(sw write "$old" "$dir/home.img" "$GS_AT" "$GS_LEN")
+        x=$(gs_dm_suspended)
+        GS_WHY+="; start $n: exit $GS_RC after $GS_MS ms (\"$GS_SAID\"), the lock then held by ${holder}"
+        if [ "$x" != 1 ] || [ -e "$fired" ] || [[ $after != tid*" state D: "* ]]; then
+            GS_V=ERROR; GS_WHY+="; the premise did not last through start $n: suspended '$x', the watchdog $([ -e "$fired" ] && echo fired || echo quiet), the dead daemon's write '$after'"
+            break
+        fi
+        if [ "$GS_RC" = "$EXIT_BUSY" ] && [[ $GS_SAID == *"$GS_LOCKED"* ]] && [ "$holder" = "pid $old" ]; then continue; fi
+        GS_V=FAIL
+        if [ "$holder" = "pid $GS_PID" ]; then
+            GS_WHY+=": NOT refused, start $GS_PID has the lock while the dead daemon's write is in the kernel ($after)"
+        else
+            GS_WHY+=": not refused as locked by the dead daemon"
+            # The control is to fail for its own reason alone.
+            [ "$how" = kept ] || { GS_V=ERROR; GS_WHY+=", and the control's start does not hold the new lock file"; }
+        fi
+        [ "$GS_RC" != none ] || cat "/proc/$GS_PID/task"/*/stack > "$OUT/$name-try$n-stacks.txt" 2>&1
+        break
+    done
+    # Below the suspended device: what the disk holds of the range.
+    disk=$(fw direct "$G_LOOP" $(( ${ext% *} * 512 )) "$GS_LEN")
+    GS_WHY+="; the disk below then held $disk"
+    if [ "$disk" != "byte 0x11" ] && [ "$GS_V" != ERROR ]; then
+        GS_V=ERROR; GS_WHY+=", wanted the old byte 0x11: the write was not held up"
+    fi
+    # A start that was not refused ends before the disk goes on.
+    [ -z "${SERVE_PID:-}" ] || kill -9 "$SERVE_PID" 2>/dev/null
+    [ ! -e "$fired" ] || GS_V=ERROR
+    touch "$stop"
+    lim 60 dmsetup resume "$G_DM" >> "$OUT/$name-dm.log" 2>&1
+    x=$(gs_dm_suspended)
+    job_end "$watch" 10; watch=""
+    if [ "$x" != 0 ]; then GS_V=ERROR; GS_WHY+="; the disk was not resumed: '$x'"; GS_WHY2="the disk was not resumed: '$x'"; gs_end; return; fi
+    [ -z "${SERVE_PID:-}" ] || serve_wait 30
+    if [ "$how" = replaced ] || [ "$GS_V" != PASS ]; then
+        GS_WHY2="not judged: the starts before it were not refused as they must be ($GS_V)"
+        gs_end; return
+    fi
+    # The dead daemon's last thread leaves the kernel, its write done.
+    SERVE_PID=$old
+    if serve_wait 30; then kept="the dead daemon was gone"; else kept="the dead daemon was NOT gone after 30 s ($(sw state "$old"))"; SERVE_PID=""; fi
+    landed=$(fw direct "$dir/home.img" "$GS_AT" "$GS_LEN")
+    GS_WHY+="; the disk resumed, with no server the image read $landed"
+    GS_WHY2="disk resumed: $kept, the image read $landed"
+    if [ "$landed" != "byte 0x22" ]; then
+        GS_V=ERROR; GS_WHY+=", wanted 0x22: the write that was held up did not reach the image, so nothing was in flight to exclude"
+        GS_V2=ERROR; GS_WHY2+=", wanted 0x22 (the premise)"
+        gs_end; return
+    fi
+    if ! serve_start "$SKYZFSD" "$dir" "${hold[@]}"; then
+        GS_V2=FAIL; GS_WHY2+="; the next start did NOT serve: exit ${SERVE_RC:-none} ($(tail -n 1 "$dir.serve.log" | cut -c1-200))"
+        gs_end; return
+    fi
+    GS_V2=PASS
+    if job_end "$client" 60; then x=$(tail -n 1 "$OUT/$name-client.out" | cut -c1-120); else x="not answered in 60 s"; fi
+    client=""
+    served=$(fw direct "$BDEV" "$GS_AT" "$GS_LEN"); image=$(fw direct "$dir/home.img" "$GS_AT" "$GS_LEN")
+    GS_WHY2+="; the next start served $BDEV (was $bdev); the client's write: ${x:-no word}; the device then read $served, the image $image"
+    [ "$BDEV" = "$bdev" ] && [ "$x" = filled ] && [ "$served" = "byte 0x22" ] && [ "$image" = "byte 0x22" ] || GS_V2=FAIL
+    # And what the new instance writes stays.
+    x=$(fw fill "$BDEV" "$GS_AT" "$GS_LEN" 0x33)
+    sleep 3
+    later="$(fw direct "$BDEV" "$GS_AT" "$GS_LEN") and $(fw direct "$dir/home.img" "$GS_AT" "$GS_LEN")"
+    GS_WHY2+="; a write of 0x33 by the new instance: ${x:-no word}, 3 s later the device and the image read $later"
+    [ "$x" = filled ] && [ "$later" = "byte 0x33 and byte 0x33" ] || GS_V2=FAIL
+    gs_end
+}
+check_g_suspended() {
+    step "g.5: the daemon killed inside a write, its disk suspended"
+    gs_course g5 kept
+    pin start_locked_while_dead_write_in_flight "$GS_V" "$GS_WHY"
+    pin start_serves_once_disk_resumed "$GS_V2" "$GS_WHY2"
+    step "g.5, control: the lock's name given to another file"
+    gs_course g50 replaced
+    ctl g_lock_name_replaced "$GS_V" "$GS_WHY"
 }
 
 # The reason the daemon gives when the home image's write or sync fails,
@@ -3030,6 +3246,7 @@ case $CHECKS in *" g "*)
     if [ "$IMPL" = reference ]; then
         for p in $G_PINS; do pin "$p" WAITING "check g is of the daemon's store; the stand-in has no rule of its own for a failed sync"; done
         ctl g_old_content_after_good_sync WAITING "check g is of the daemon's store"
+        ctl g_lock_name_replaced WAITING "check g is of the daemon's store; the stand-in has no lock of its own"
     else
         course g && check_g
     fi ;;
