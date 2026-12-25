@@ -23,10 +23,11 @@
 - **It covers both kinds of volume**, `complete` and `cache`. On a `cache`
   volume a block can be absent, and its content is then the base's and not
   the image's (§1.4).
-- **The theorem is false on today's code in one place**, which needs a small
-  change of the code before the proof (§3.5). A record of a copy keeps its cut
-  numbers in 32 bits. From cut 4,294,967,295 of one state on, a held cut can
-  read wrong content. This is too far away to meet.
+- **The theorem was false in one place, and a check at a start repairs it**
+  (§3.5). A record of a copy keeps its cut numbers in 32 bits. From cut
+  4,294,967,295 of one state on, a held cut would read wrong content. A start
+  now refuses a state that has made more than 2^31 cuts, and A12 assumes
+  that one serve makes no more than it may.
 - **A second place, which could happen in practice, is repaired** on `main`
   (skyzfs/skyzfs#392). A `cache` volume could be promoted to `complete` while a
   cut that counts the whole volume was held, and after the next start that cut
@@ -621,16 +622,17 @@ move kept them.
 
 ### 3.5 Where the theorem or a rule is, or was, false
 
-The 32 bits are about the theorem and are open. A slice's discards, about P60
-alone, and the promotion are repaired. The 32 bits and the promotion
+The 32 bits were about the theorem, a slice's discards about P60 alone. All
+three, the promotion with them, are repaired. The 32 bits and the promotion
 were run on the code as it was at ee614f00, in a scratch copy.
 
 **The 32 bits.** `record_plan` stores a record's two cut numbers in one word,
-32 bits each. Nothing checks that they fit. A scratch test that starts the
-count at 4,294,967,294 shows it on the code as it is: cut 4,294,967,295
+32 bits each. Nothing checked that they fit. A scratch test that starts the
+count at 4,294,967,294 showed it on the code of that time: cut 4,294,967,295
 reads the overwritten content of a block instead of its copy. One state
 lives until the next boot at the longest, so no volume will get there soon.
-But the theorem is false without a check (question 1).
+But the theorem is false without a check: a start makes it (question 1), and
+A12 covers one serve.
 
 **A slice's discards (repaired).** `slice_from` counted a discarded block against `limit`
 where the cut reads no holes, and did not where it did. So one slice of a
