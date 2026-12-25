@@ -120,6 +120,11 @@ jobs:
       # judge of the verifier's report. The proofs: the job `verify`.
       - run: python3 scripts/ci/verus_trusted.py
       - run: python3 scripts/ci/test_verus_trusted.py
+      # And each function that can hand out a token or an intent map
+      # (the defect T17, which neither the proofs nor a test of the
+      # crate can notice).
+      - run: python3 scripts/ci/verus_tokens.py
+      - run: python3 scripts/ci/test_verus_tokens.py
       - run: python3 scripts/ci/test_verus_report.py
       - run: bash tests/bench/test_copy_limit.sh
       - run: bash tests/bench/test_agent_beside.sh
@@ -296,8 +301,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
-      # Here too: a change to the list alone starts no `lint`.
+      # Here too: a change to the lists alone starts no `lint`.
       - run: python3 scripts/ci/verus_trusted.py
+      - run: python3 scripts/ci/verus_tokens.py
       - run: bash scripts/ci/verus.sh verify
 
   # The planted defects of the proved code (FIP-0001 §4.6, §5.1): on each
