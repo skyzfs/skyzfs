@@ -4072,3 +4072,549 @@ fn a_named_region_of_version_2_is_kept_at_its_own_length() {
     assert_eq!(taken.found_version, None);
     assert_eq!(taken.region.words(), words_for(BLOCKS, records));
 }
+
+// ---- rules that no other test held (FIP-0001's stage 2) ----
+//
+// Each test below was written for a defect that every other test passed,
+// from the independent list of defects of FIP-0001's stage 2 (#395). The
+// ids (CS...) are that list's.
+
+/// A region for the states of these tests, of zeros.
+fn refusing_region() -> MemRegion {
+    MemRegion::new(words_for(BLOCKS, records_for(REFUSING_BOUND)))
+}
+
+/// A volume of zeros with no copies, that refuses none.
+fn refusing_disk() -> Refusing {
+    Refusing {
+        disk: Disk {
+            image: vec![0; BLOCKS as usize],
+            copies: BTreeMap::new(),
+        },
+        refuse: false,
+    }
+}
+
+/// A new state in `region`, whose first cut holds the whole volume.
+fn begun_in(region: &MemRegion) -> CutState<MemRegion> {
+    CutState::begin(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+}
+
+/// Cut 1 of a new state, let go as uploaded.
+fn first_uploaded(region: &MemRegion) -> (CutState<MemRegion>, Refusing) {
+    let mut state = begun_in(region);
+    assert_eq!(state.freeze(&marked(1), true), 1);
+    state.flushed(1);
+    assert!(state.release(1));
+    (state, refusing_disk())
+}
+
+/// Write `value` to `block` as the store does: the state is told first.
+fn write_block(state: &mut CutState<MemRegion>, io: &mut Refusing, block: u64, value: u64) {
+    state.change(block, 1, io).expect("the change");
+    io.disk.image[block as usize] = value;
+}
+
+/// The content held cut `number` reads for `block`, which it must hold.
+fn content_of(state: &CutState<MemRegion>, io: &Refusing, number: u64, block: u64) -> u64 {
+    match state.read(number, block) {
+        Some(Read::Image) => io.disk.image[block as usize],
+        Some(Read::Copy(slot)) => io.disk.copies[&slot],
+        Some(Read::Zero) => 0,
+        read => panic!("cut {number}, block {block}: reads {read:?}"),
+    }
+}
+
+/// Run `step` with the daemon lost at store `death` of it. Whether it
+/// was: false where the step ends first.
+fn lost_at(region: &MemRegion, death: u64, step: impl FnOnce()) -> bool {
+    quiet_deaths();
+    region.die_at(death);
+    let done = catch_unwind(AssertUnwindSafe(step));
+    region.revive();
+    match done {
+        Ok(()) => false,
+        Err(payload) if payload.downcast_ref::<Lost>().is_some() => true,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// The daemon is lost at each store of `step` in turn, on what `prepare`
+/// leaves in a new region: `after` is given the store, and the state as
+/// the next start takes it up.
+fn lost_at_each_store(
+    prepare: impl Fn(&MemRegion) -> (CutState<MemRegion>, Refusing),
+    step: impl Fn(&mut CutState<MemRegion>, &mut Refusing),
+    after: impl Fn(u64, CutState<MemRegion>, Refusing),
+) {
+    for death in 0u64.. {
+        let region = refusing_region();
+        let (mut state, mut io) = prepare(&region);
+        if !lost_at(&region, death, || step(&mut state, &mut io)) {
+            assert!(death > 0, "the step stores nothing");
+            return;
+        }
+        drop(state);
+        let state = CutState::restore(region, SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state");
+        after(death, state, io);
+    }
+}
+
+/// The blocks that [`three_held`] writes, but for cut 1's.
+const THREE_HELD_WRITES: [u64; 8] = [20, 30, 31, 32, 40, 50, 100, 170];
+
+/// Write every block of [`THREE_HELD_WRITES`], then freeze six cuts, each
+/// let go before the next, and write the blocks again while each is held:
+/// the cut reads what they held at its instant. More cuts than there are maps, so
+/// that each map is the open one at some time: a bit that an earlier use
+/// left in one is a block that is not copied.
+fn six_cuts_read_as_written(state: &mut CutState<MemRegion>, io: &mut Refusing, case: &str) {
+    for block in THREE_HELD_WRITES {
+        write_block(state, io, block, block);
+    }
+    for round in 1..=6u64 {
+        let before = io.disk.image.clone();
+        let cut = state.freeze(&marked(1000 + round), true);
+        state.flushed(cut);
+        for block in THREE_HELD_WRITES {
+            write_block(state, io, block, round * 1000 + block);
+        }
+        for block in THREE_HELD_WRITES {
+            assert_eq!(
+                content_of(state, io, cut, block),
+                before[block as usize],
+                "{case}: cut {cut}, block {block}"
+            );
+        }
+        assert!(state.release(cut));
+    }
+}
+
+/// Cuts of large numbers read as the volume was at their instants, and
+/// name the cut that each is built on: over the edge of 16 bits, reached
+/// in under four days at a cut every five seconds, and up to the most
+/// cuts that a state is meant to make, 2^31. Making them would take too
+/// long, so the count is stored as it is after `made` cuts, all let go.
+/// CS008, CS009 and CS010: a cut's `lo`, a record's epochs, or the count
+/// kept in fewer bits.
+#[test]
+fn cuts_of_large_numbers_read_as_the_volume_at_their_instants() {
+    for made in [(1 << 16) - 3, (1 << 31) - 4] {
+        let mut region = refusing_region();
+        let (state, mut io) = first_uploaded(&region);
+        let open = state.open().first as u64;
+        drop(state);
+        region.store(at::COUNT, made | (open << OPEN_SHIFT));
+        region.store(at::OPEN_LO, made);
+        let mut state = CutState::restore(region, SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state");
+        for number in made + 1..=made + 4 {
+            write_block(&mut state, &mut io, 5, number);
+            assert_eq!(state.freeze(&marked(number), true), number);
+            state.flushed(number);
+            // The cut being uploaded and the one that waits.
+            for held in state.held() {
+                assert_eq!(held.lo, held.number - 1, "cut {}", held.number);
+            }
+            write_block(&mut state, &mut io, 5, 0);
+            for held in state.held() {
+                assert_eq!(content_of(&state, &io, held.number, 5), held.number);
+            }
+            if state.held().len() == 2 {
+                assert!(state.release(number - 1));
+            }
+        }
+    }
+}
+
+/// A state begun over one that is not taken up is the state begun in a
+/// region of zeros, word for word: nothing of the old one stays in a
+/// map or among the records. Its cuts then read as written. CS011: only
+/// the header made zero.
+#[test]
+fn a_state_begun_over_another_keeps_nothing_of_it() {
+    let region = refusing_region();
+    let (mut old, mut io) = three_held(&region);
+    // Copies for the held cuts, so that there are records too.
+    for block in THREE_HELD_WRITES {
+        write_block(&mut old, &mut io, block, 1);
+    }
+    assert!(old.figures().copied > 0);
+    drop(old);
+    let mut io = refusing_disk();
+    six_cuts_read_as_written(&mut begun_in(&region), &mut io, "begun over a state");
+
+    drop(begun_in(&region));
+    let fresh = refusing_region();
+    drop(begun_in(&fresh));
+    for at in 0..region.words() {
+        assert_eq!(region.load(at), fresh.load(at), "word {at}");
+    }
+}
+
+/// A daemon lost at any store of a begin from the regions that an intent
+/// map names leaves no state to take up, or one whose first cut holds
+/// all of them. CS023: the regions put in the open map after the magic.
+#[test]
+fn a_daemon_lost_inside_a_begin_from_an_intent_map_leaves_every_region_or_no_state() {
+    let changed = [(0, 64), (128, 64)];
+    let mut deaths = 0;
+    loop {
+        let region = refusing_region();
+        let begin = || {
+            drop(CutState::begin_with(
+                region.clone(),
+                SIZE,
+                REFUSING_BOUND,
+                OWNER,
+                Mutants(0),
+                Some(&changed),
+                None,
+            ));
+        };
+        let lost = lost_at(&region, deaths, begin);
+        let found = CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0));
+        assert!(lost || found.is_ok(), "a begin that ended leaves a state");
+        if let Ok(mut state) = found {
+            let cut = state.freeze(&marked(1), true);
+            let held: Vec<u64> = (0..64).chain(128..192).collect();
+            assert_eq!(state.map(cut), held, "a death at store {deaths}");
+        }
+        if !lost {
+            break;
+        }
+        deaths += 1;
+    }
+    assert!(deaths > 0);
+}
+
+/// A death while a mark is replaced leaves the old mark or the new one,
+/// whole. CS057: the new one written over the old; CS058: the slot
+/// chosen before it is written.
+#[test]
+fn a_death_while_a_mark_is_replaced_leaves_the_old_or_the_new() {
+    // Both slots are written before the mark is replaced.
+    let prepare = |region: &MemRegion| {
+        let mut state = begun_in(region);
+        state.set_mark(Some(&marked(1)));
+        state.set_mark(Some(&marked(2)));
+        (state, refusing_disk())
+    };
+    lost_at_each_store(
+        prepare,
+        |state, _| state.set_mark(Some(&marked(3))),
+        |death, state, _| {
+            let mark = state.mark();
+            assert!(
+                mark == Some(marked(2)) || mark == Some(marked(3)),
+                "a death at store {death}: {mark:?}"
+            );
+        },
+    );
+}
+
+/// A death in the freeze of a marked group leaves the group marked or
+/// cut: an acknowledged group is in no moment in neither. The cut before
+/// it is gone, so that the start finds no held cut that says which is
+/// the newest. CS063: the newest cut's state stored before the count, so
+/// that the start takes the mark for a cut's.
+#[test]
+fn a_death_in_a_freeze_leaves_the_group_marked_or_cut() {
+    let prepare = |region: &MemRegion| {
+        let (mut state, io) = first_uploaded(region);
+        state.set_mark(Some(&marked(2)));
+        (state, io)
+    };
+    lost_at_each_store(
+        prepare,
+        |state, _| {
+            state.freeze(&marked(2), true);
+        },
+        |death, state, _| {
+            let cut = state.held().iter().any(|cut| cut.state == marked(2));
+            assert!(
+                cut || state.mark() == Some(marked(2)),
+                "a death at store {death}: held {:?}, mark {:?}",
+                state.held(),
+                state.mark()
+            );
+        },
+    );
+}
+
+/// A freeze takes the mark of its own state and leaves any other: of a
+/// newer group, applied while the flush waited (CS066), and of the same
+/// group with another root, as after a rewind (CS067).
+#[test]
+fn a_freeze_leaves_the_mark_of_another_state() {
+    let same_group = State {
+        txg: marked(1).txg,
+        root: [7; ROOT_WORDS],
+    };
+    for newer in [marked(9), same_group] {
+        let mut state = begun_in(&refusing_region());
+        state.set_mark(Some(&newer));
+        state.freeze(&marked(1), true);
+        assert_eq!(state.mark(), Some(newer));
+    }
+    let mut state = begun_in(&refusing_region());
+    state.set_mark(Some(&marked(1)));
+    state.freeze(&marked(1), true);
+    assert_eq!(state.mark(), None);
+}
+
+/// A cut says whether it opens as itself as its freeze was told, and so
+/// does the newest cut's record, also after a death at any store of the
+/// freeze: cut 2 does not, in the slot of cut 1, which did, and the other
+/// way round. A publish offers only a cut that does. CS101: stored after
+/// the count (and CS061 and CS103: stored wrong or not at all).
+#[test]
+fn a_cut_says_whether_it_opens_as_itself_after_a_death_in_its_freeze() {
+    for itself in [false, true] {
+        let prepare = |region: &MemRegion| {
+            let mut state = begun_in(region);
+            state.freeze(&marked(1), !itself);
+            state.flushed(1);
+            assert!(state.release(1));
+            (state, refusing_disk())
+        };
+        let check = |state: &CutState<MemRegion>, case: &str| {
+            assert_eq!(state.held()[0].itself, itself, "{case}: the cut");
+            assert_eq!(
+                state.newest_cut(),
+                Some((marked(2), itself)),
+                "{case}: the newest"
+            );
+        };
+        lost_at_each_store(
+            prepare,
+            |state, _| {
+                state.freeze(&marked(2), itself);
+            },
+            |death, state, _| {
+                if state.count() == 2 {
+                    check(&state, &format!("a death at store {death}"));
+                }
+            },
+        );
+        let (mut state, _) = prepare(&refusing_region());
+        state.freeze(&marked(2), itself);
+        check(&state, "no death");
+    }
+}
+
+/// The next cut is built on the last cut released, also where newer cuts
+/// were let go in between and gave the open map their blocks: the cut's
+/// `lo` is that cut's number and not the newest one's. CS126.
+#[test]
+fn the_cut_after_newer_ones_went_is_built_on_the_one_released() {
+    let (mut state, mut io) = three_held(&refusing_region());
+    io.refuse = true;
+    // Cut 3 needs block 32's copy: cuts 3 and 4 go.
+    state.change(32, 1, &mut io).expect("the change goes on");
+    assert!(state.release(2));
+    assert!(state.held().is_empty());
+    let cut = state.freeze(&marked(5), true);
+    assert_eq!((cut, state.held()[0].lo), (5, 2));
+    assert_eq!(state.map(cut), [30, 31, 32, 40, 50, 100, 170]);
+}
+
+/// A death while a mismatch on a `cache` volume counts its present
+/// blocks leaves a next cut that is no whole one, or that holds every
+/// present block. CS157: the epoch marked as whole before the blocks are
+/// in the open map.
+#[test]
+fn a_death_while_a_mismatch_counts_the_present_blocks_leaves_none_out() {
+    let prepare = |region: &MemRegion| {
+        let (mut state, io) = first_uploaded(region);
+        state.hold_present_only(true);
+        (state, io)
+    };
+    lost_at_each_store(
+        prepare,
+        |state, _| {
+            state.abandon_all_present(&[(10, 5), (130, 2)]);
+        },
+        |death, mut state, _| {
+            state.hold_present_only(true);
+            let cut = state.freeze(&marked(2), true);
+            if state.is_whole_cut(cut) {
+                assert_eq!(
+                    state.map(cut),
+                    [10, 11, 12, 13, 14, 130, 131],
+                    "a death at store {death}"
+                );
+            }
+        },
+    );
+}
+
+/// After a death while a cut takes the map of the one it replaces, each
+/// held cut has one map again, and the maps left are clean: the cuts
+/// that follow read as written. CS169: the start leaves the move
+/// unfinished, so the cut keeps two maps, and its release clears one.
+#[test]
+fn a_death_while_a_cut_takes_a_map_leaves_the_maps_after_it_clean() {
+    lost_at_each_store(
+        three_held,
+        |state, _| state.flushed(4),
+        |death, mut state, mut io| {
+            let case = format!("a death at store {death}");
+            while let Some(cut) = state.held().first().map(|cut| cut.number) {
+                assert!(state.release(cut), "{case}: cut {cut} is uploaded");
+            }
+            six_cuts_read_as_written(&mut state, &mut io, &case);
+        },
+    );
+}
+
+/// A block written again after the newer cuts were let go, whose blocks
+/// the open map then holds, is not copied a second time for the cut
+/// still held: the cut reads the content of its instant, now and after
+/// a start. CS202: the block, already in the open map, is copied again,
+/// with the newer content.
+#[test]
+fn a_block_written_again_after_newer_cuts_went_is_not_copied_anew() {
+    let region = refusing_region();
+    let (mut state, mut io) = first_uploaded(&region);
+    for number in 2..=3 {
+        write_block(&mut state, &mut io, 20, number * 10);
+        write_block(&mut state, &mut io, 60 + number, number);
+        assert_eq!(state.freeze(&marked(number), true), number);
+        state.flushed(number);
+    }
+    // Cut 2 is being uploaded, with a copy of block 20. The copy of
+    // block 63 cannot be made: cut 3 goes.
+    io.refuse = true;
+    state.change(63, 1, &mut io).expect("the change goes on");
+    io.refuse = false;
+    let held: Vec<u64> = state.held().iter().map(|cut| cut.number).collect();
+    assert_eq!(held, [2]);
+    write_block(&mut state, &mut io, 20, 40);
+    assert_eq!(content_of(&state, &io, 2, 20), 20);
+    drop(state);
+    let state = CutState::restore(region, SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+        .map_err(|(e, _)| e)
+        .expect("the state");
+    assert_eq!(content_of(&state, &io, 2, 20), 20, "after a start");
+}
+
+/// A death while the cuts that need a copy that failed are let go: the
+/// write is issued again, copies work again, and a cut that is still
+/// held and holds the block reads what the block held before the write.
+/// CS229: the block's bit set before the cuts go, so that the write
+/// issued again makes no copy.
+#[test]
+fn a_death_while_the_cuts_that_need_a_failed_copy_go_leaves_the_others_right() {
+    let prepare = |region: &MemRegion| {
+        let (state, mut io) = three_held(region);
+        io.disk.image[32] = 1032;
+        io.refuse = true;
+        (state, io)
+    };
+    lost_at_each_store(
+        prepare,
+        |state, io| state.change(32, 1, io).expect("the change goes on"),
+        |death, mut state, mut io| {
+            io.refuse = false;
+            write_block(&mut state, &mut io, 32, 7);
+            for cut in state.held() {
+                if state.map(cut.number).contains(&32) {
+                    assert_eq!(
+                        content_of(&state, &io, cut.number, 32),
+                        1032,
+                        "a death at store {death}: cut {}",
+                        cut.number
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// The cuts that `state` holds are as `instants` has them: a cut's map is
+/// the blocks written in its epochs, and each reads the content of the
+/// cut's instant. `instants` has the blocks of each epoch, and the image
+/// at the cut that ended it.
+fn held_cuts_read_right(
+    state: &CutState<MemRegion>,
+    io: &Refusing,
+    instants: &BTreeMap<u64, (Vec<u64>, Vec<u64>)>,
+    case: &str,
+) {
+    for cut in state.held() {
+        let blocks: BTreeSet<u64> = instants
+            .range(cut.lo + 1..=cut.number)
+            .flat_map(|(_, (blocks, _))| blocks.iter().copied())
+            .collect();
+        let what = format!("{case}: cut {} of lo {}", cut.number, cut.lo);
+        assert!(
+            state.map(cut.number).into_iter().eq(blocks.clone()),
+            "{what}"
+        );
+        for block in blocks {
+            assert_eq!(
+                content_of(state, io, cut.number, block),
+                instants[&cut.number].1[block as usize],
+                "{what}, block {block}"
+            );
+        }
+    }
+}
+
+/// The daemon is lost in the abandoning of the cut being uploaded, and
+/// once more at each store of the start that follows: each held cut has
+/// the blocks of its epochs and reads as at its instant, at the second
+/// death and after a third start. CS088: a start that finds a taking
+/// under way moves the map before it lets the donor go, so that a second
+/// death leaves the donor held with its map moved away.
+#[test]
+fn a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right() {
+    let mut instants = BTreeMap::new();
+    let mut second_deaths = 0;
+    for first in 0u64.. {
+        let region = refusing_region();
+        let (mut state, mut io) = first_uploaded(&region);
+        // Cut 2 is being uploaded and cut 3 waits; block 20 is in both.
+        for (number, blocks) in [(2, vec![20]), (3, vec![20, 30, 100, 170])] {
+            for &block in &blocks {
+                write_block(&mut state, &mut io, block, number * 1000 + block);
+            }
+            assert_eq!(state.freeze(&marked(number), true), number);
+            state.flushed(number);
+            instants.insert(number, (blocks, io.disk.image.clone()));
+        }
+        for block in [20, 30, 100, 170] {
+            write_block(&mut state, &mut io, block, 9000 + block);
+        }
+        held_cuts_read_right(&state, &io, &instants, "before the abandoning");
+        if !lost_at(&region, first, || assert!(state.abandon_uploading(2))) {
+            assert!(first > 0 && second_deaths > 0);
+            return;
+        }
+        drop(state);
+        let left = region.snapshot();
+        for second in 0u64.. {
+            let region = left.snapshot();
+            let start = || {
+                CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+                    .map_err(|(e, _)| e)
+                    .expect("the state")
+            };
+            let lost = lost_at(&region, second, || drop(start()));
+            let case = format!("deaths at store {first} and at store {second} of the start");
+            let view = CutState::view(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+                .map_err(|(e, _)| e)
+                .expect("the state");
+            held_cuts_read_right(&view, &io, &instants, &case);
+            held_cuts_read_right(&start(), &io, &instants, &format!("{case}, started again"));
+            if !lost {
+                break;
+            }
+            second_deaths += 1;
+        }
+    }
+}
