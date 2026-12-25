@@ -1086,7 +1086,7 @@ fn cache_of_head(
         let superblock = run
             .storage
             .superblock(remote)
-            .map_err(&refused)?
+            .map_err(refused)?
             .ok_or_else(|| refused("it has no superblock: there is no base to take".into()))?;
         let mut notes = String::new();
         let mut say = |line: &str| notes.push_str(&format!("skyzfsd: {line}\n"));
