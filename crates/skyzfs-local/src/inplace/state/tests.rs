@@ -1603,6 +1603,60 @@ fn a_region_of_another_version_volume_or_boot_is_refused() {
     assert_eq!(back.load(at::VERSION), VERSION + 1);
 }
 
+/// Store the count of the state in `region` as it is after `made` cuts,
+/// all let go: making them would take too long. The open map stays.
+pub(in crate::inplace) fn count_as_made(region: &MemRegion, made: u64) {
+    let mut region = region.clone();
+    let open = region.load(at::COUNT) >> OPEN_SHIFT;
+    region.store(at::COUNT, made | (open << OPEN_SHIFT));
+    region.store(at::OPEN_LO, made);
+}
+
+/// A state of 2^31 cuts is taken up, and one of a cut more is refused
+/// and left as it was, whichever map is the open one (its number is in
+/// the count's word): a record keeps a cut's number in 32 bits, so the
+/// cuts of the next serve must have room. Not checking the count is
+/// noticed.
+#[test]
+fn a_state_past_the_most_cuts_a_start_takes_up_is_refused() {
+    assert_eq!(MOST_CUTS_AT_START, 2_147_483_648);
+    for open_moved in [false, true] {
+        let region = refusing_region();
+        let state = if open_moved {
+            first_uploaded(&region).0
+        } else {
+            begun_in(&region)
+        };
+        assert_eq!(state.open().first != 0, open_moved);
+        drop(state);
+        let taken = |mutants: u128| {
+            CutState::view(
+                region.clone(),
+                SIZE,
+                REFUSING_BOUND,
+                OWNER,
+                Mutants(mutants),
+            )
+            .map(|state| state.count())
+            .map_err(|(e, _)| e)
+        };
+        count_as_made(&region, MOST_CUTS_AT_START);
+        assert_eq!(taken(0), Ok(MOST_CUTS_AT_START));
+        for past in [MOST_CUTS_AT_START + 1, 1 << 32, (1 << OPEN_SHIFT) - 1] {
+            count_as_made(&region, past);
+            let before: Vec<u64> = (0..region.words()).map(|at| region.load(at)).collect();
+            assert_eq!(taken(0), Err(RegionError::Count(past)));
+            let after: Vec<u64> = (0..region.words()).map(|at| region.load(at)).collect();
+            assert_eq!(after, before, "a refused state is left as it was");
+            assert_eq!(
+                taken(Mutants::COUNT_UNCHECKED),
+                Ok(past),
+                "a count not checked is not noticed"
+            );
+        }
+    }
+}
+
 /// A state is named by the start that began it, and keeps that name
 /// when a later start takes it up under its own token; a state begun
 /// anew takes its own start's. Numbers of cuts begin again with every
