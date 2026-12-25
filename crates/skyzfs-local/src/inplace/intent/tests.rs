@@ -225,7 +225,7 @@ fn a_token_that_differs_in_its_last_byte_is_another_starts() {
 /// The functions here pass on to the proved map what they are given, and
 /// give back what it answers: no theorem speaks of them. A sync that
 /// failed is told as one that failed, and the regions of a second page
-/// are listed and counted.
+/// are listed, counted, cleared, set and written.
 #[test]
 fn a_failed_sync_and_a_second_page_get_through_to_the_proved_map() {
     let shape = Shape {
@@ -242,4 +242,14 @@ fn a_failed_sync_and_a_second_page_get_through_to_the_proved_map() {
     map.write_begin();
     sync(&mut map, false);
     assert!(!map.covers(PER_PAGE * 64, 1), "the sync failed");
+    map.clear(|_, _| false);
+    assert_eq!(map.named_count(), 0);
+    map.set(PER_PAGE * 64, 1);
+    let at: Vec<u64> = map.write_begin().iter().map(|(at, _)| *at).collect();
+    assert!(
+        at.contains(&(2 * PAGE as u64)),
+        "the second bit page: {at:?}"
+    );
+    sync(&mut map, true);
+    assert!(map.covers(PER_PAGE * 64, 1));
 }
