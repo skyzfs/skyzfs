@@ -148,12 +148,13 @@ pub ghost struct State {
 }
 
 /// The value of a map, all of it: a field added to `IntentMap` does not
-/// compile here before this says what it means.
+/// compile here before this says what it means. The number of regions
+/// named is no part of it: it follows from `bits` (`wf`).
 impl View for IntentMap {
     type V = State;
 
     open(super) spec fn view(&self) -> State {
-        let IntentMap { shape, token, base, bits, durable, dirty, unsynced, syncing, running, begun } = *self;
+        let IntentMap { shape, token, base, bits, tallied: _, durable, dirty, unsynced, syncing, running, begun } = *self;
         State {
             shape,
             token: token@,
@@ -170,12 +171,14 @@ impl View for IntentMap {
 
 impl IntentMap {
     /// What every map has: room for the bits of each region of its volume,
-    /// a record for each page, and no record of a sync that has ended.
+    /// a record for each page, no record of a sync that has ended, and the
+    /// right count of the regions named.
     pub open(super) spec fn wf(&self) -> bool {
         let pages = self.shape.page_count();
         &&& usize::BITS == 64
         &&& self.shape.region_blocks > 0
         &&& self.bits.len() == pages * WORDS_PER_PAGE
+        &&& self.tallied == tally(regions_in(self.bits@), 0, self.shape.region_count())
         &&& self.durable.len() == pages * WORDS_PER_PAGE
         &&& self.dirty.len() == pages + 1
         &&& whole_records(self.unsynced@, pages)
