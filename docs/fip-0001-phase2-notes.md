@@ -25,7 +25,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 3 | `verify` made a required check on `main` | owner (ruleset, admin only) | waiting |
 | 4 | Delete the seven tests of §6, with the table of §5.1; after tasks 1 to 3 | coding | waiting |
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | asked for |
-| 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | |
+| 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | done: `fip-0001-stage2-defects.md`, 311 defects, planted on `319ce00f`; 68 caught by no test, 16 of them harmful, each with a test in `fip-0001-stage2-defects-tests.rs` |
 | 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | |
 | 8 | Move and prove the cut state, planted patches | coding | after 7 |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
