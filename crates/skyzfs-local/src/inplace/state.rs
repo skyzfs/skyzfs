@@ -2775,11 +2775,18 @@ impl<R: Region> CutState<R> {
         let limit = limit.max(1);
         let mut block = from.min(self.blocks);
         let mut slice = Slice::default();
+        // The blocks of `slice.discards`: a slice is one turn of the
+        // queue's thread, whatever the range discarded.
+        let mut discarded = 0;
         while block < self.blocks
-            && slice.blocks.len() < limit
+            && slice.blocks.len() + discarded < limit
             && slice.zeroes.len() < SLICE_ZERO_RUNS
         {
             if self.take_discarded(&cut, block, &mut slice) {
+                // Not under the defect, which leaves them uncounted.
+                if !self.more.has(MoreMutants::SLICE_DISCARDS_UNCOUNTED) {
+                    discarded += 1;
+                }
                 block += 1;
                 continue;
             }
