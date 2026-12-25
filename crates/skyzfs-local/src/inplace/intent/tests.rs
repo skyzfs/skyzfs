@@ -1,5 +1,6 @@
-//! The intent map's own rules, without a store: its format, its trust,
-//! and what it holds durable at each step.
+//! The intent map's own rules, without a store: its format and its
+//! trust. What it holds durable at each step is proved, and no longer
+//! tested here (`skyzfs_proved::intent::spec`; FIP-0001 §6, stage 2).
 
 use super::proved::format::seal;
 use super::*;
@@ -67,34 +68,6 @@ fn a_shape_counts_its_regions_and_pages() {
         blocks: 64 * (PER_PAGE + 1),
     };
     assert_eq!(large.bit_pages(), 2);
-}
-
-/// The count of the regions named is the length of their list, on a
-/// map of two bit pages whose last word in each page is half used, with
-/// every region named, none, and some.
-#[test]
-fn the_regions_named_are_counted_as_listed() {
-    let shape = Shape {
-        identity: ID,
-        region_blocks: 64,
-        blocks: 64 * (PER_PAGE + 100) - 3,
-    };
-    let mut map = IntentMap::new(shape, T1, Mutants::default());
-    assert_eq!(map.named_count(), shape.regions());
-    assert_eq!(map.named_count(), map.named().len() as u64);
-    // Nothing changed anywhere: every bit is cleared.
-    map.clear(|_, _| false);
-    assert_eq!(map.named_count(), 0);
-    let mut seed = 0x5eed_u64;
-    for _ in 0..500 {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        let region = (seed >> 33) % shape.regions();
-        map.set(region * 64, 1);
-    }
-    for region in [PER_PAGE - 1, PER_PAGE, shape.regions() - 1] {
-        map.set(region * 64, 1);
-    }
-    assert_eq!(map.named_count(), map.named().len() as u64);
 }
 
 /// A new map names every region, and what it writes reads back as it
@@ -181,147 +154,41 @@ fn a_map_is_trusted_only_under_its_token_and_with_a_base() {
     assert_eq!(read.trust(Some(T2)), Ok(()));
 }
 
-/// A bit is durable only once a sync that began after its write has
-/// ended well: a write into its region waits until then.
+/// A file written over as the map changes names the regions that the
+/// map named at its last write, and no other: one cleared since an
+/// earlier write is gone, and one set again is there. That a bit covers
+/// a write only once a sync of its page has ended is proved
+/// (`skyzfs_proved::intent::spec`); what the bytes hold is not.
 #[test]
-fn a_bit_covers_a_write_only_once_its_write_is_synced() {
+fn a_file_written_again_names_what_the_map_named_last() {
     let mut map = IntentMap::new(shape(), T1, Mutants::default());
-    assert!(
-        !map.covers(0, 1),
-        "nothing is durable before the first sync"
-    );
     let mut file = settled(&mut map);
-    assert!(map.covers(0, 999 * 64 + 10));
     map.commit(BASE);
     write_out(&mut map, &mut file);
     map.clear(|_, _| false);
-    assert!(!map.covers(5 * 64, 1), "a clear covers no write");
-    // Set again before its page is written, the bit was never off the
-    // disk: it covers at once, and the page is written with it.
     map.set(4 * 64, 1);
-    assert!(map.covers(4 * 64, 64));
-    let image = map.write_begin();
-    assert_eq!(image.len(), 1);
+    // This write does not reach the file: the next one of the page names
+    // region 4 as well.
+    map.write_begin();
     sync(&mut map, true);
-    assert!(map.covers(4 * 64, 64));
-    assert!(!map.covers(5 * 64, 1), "written cleared");
     map.set(5 * 64 + 3, 70);
-    assert!(map.has_dirty());
-    assert!(!map.covers(5 * 64, 1), "set, not written");
     write_out(&mut map, &mut file);
-    assert!(!map.covers(5 * 64, 1), "written, not synced");
-    // A failed sync makes nothing durable.
     sync(&mut map, false);
-    assert!(!map.covers(5 * 64, 1));
     map.set(5 * 64, 1);
     write_out(&mut map, &mut file);
     sync(&mut map, true);
-    assert!(map.covers(5 * 64, 64));
-    assert!(map.covers(6 * 64, 64));
-    assert!(!map.covers(7 * 64, 1));
-    // Region 4's page was written in place of the file's here: the
-    // file holds what was written before, and this write's page.
-    let mut map_file = file.clone();
     map.set(0, 1);
-    write_out(&mut map, &mut map_file);
-    let read = IntentMap::read(&map_file, shape(), Mutants::default()).expect("whole");
+    write_out(&mut map, &mut file);
+    let read = IntentMap::read(&file, shape(), Mutants::default()).expect("whole");
     assert_eq!(read.named(), [0, 4, 5, 6]);
-    // The defect lets every write begin.
+}
+
+/// The defect lets every write begin: here with a map of which nothing
+/// is durable. `the_model_test_notices_each_defect_of_the_map` plants it.
+#[test]
+fn the_defect_lets_a_write_begin_that_no_bit_covers() {
     let defect = IntentMap::new(shape(), T1, Mutants(Mutants::INTENT_WRITE_UNCOVERED));
     assert!(defect.covers(0, 1));
-}
-
-/// A page written again with a bit cleared while a sync of an earlier
-/// write runs: the disk may hold either write, so the bit is not
-/// durable when that sync ends; a bit both writes set is.
-#[test]
-fn a_bit_cleared_by_a_later_write_is_not_made_durable_by_an_earlier_sync() {
-    let mut map = IntentMap::new(shape(), T1, Mutants::default());
-    let mut file = settled(&mut map);
-    map.commit(BASE);
-    write_out(&mut map, &mut file);
-    map.clear(|first, _| first < 2 * 64);
-    write_out(&mut map, &mut file);
-    sync(&mut map, true);
-    assert_eq!(map.named(), [0, 1]);
-    map.set(2 * 64, 1);
-    write_out(&mut map, &mut file);
-    let token = map.sync_begin().expect("no sync runs");
-    // While that sync runs, region 2 is let go and the page written.
-    map.clear(|first, _| first < 64);
-    write_out(&mut map, &mut file);
-    map.synced(token, true);
-    assert!(map.covers(0, 64), "set in both writes");
-    assert!(!map.covers(64, 1), "cleared in the later write");
-    assert!(!map.covers(2 * 64, 1), "cleared in the later write");
-    // Set again, region 2 is not durable: its page is to be written and
-    // synced first. (Asking `covers` alone would not show it: the bit is
-    // clear in memory whatever the sync made durable.)
-    map.set(2 * 64, 1);
-    assert!(
-        !map.covers(2 * 64, 1),
-        "the sync covered only the first write"
-    );
-    assert!(map.has_dirty(), "the page is to be written");
-}
-
-/// The review's D1 of #105: a page written with region 2's bit set, a
-/// sync begun, then while it runs the page written with the bit
-/// cleared (a clear after a commit) and once more with it set (a write
-/// into region 2). The disk may keep the clearing write and lose the
-/// last, and the sync covered only the first: region 2 is not durable
-/// when the sync ends, and a write there must wait for the next one.
-/// The defect calls it durable (`sync-unnarrowed.patch` in
-/// `skyzfs-proved`), and so did the first draft, which looked at the last
-/// write alone.
-#[test]
-fn a_bit_cleared_and_set_again_while_one_sync_runs_is_not_made_durable_by_it() {
-    let mut map = IntentMap::new(shape(), T1, Mutants::default());
-    let mut file = settled(&mut map);
-    map.commit(BASE);
-    map.clear(|first, _| first < 3 * 64);
-    // The page, with region 2 named, written and not yet synced; then
-    // a sync begins, which covers that write.
-    write_out(&mut map, &mut file);
-    let token = map.sync_begin().expect("no sync runs");
-    // While that sync runs: region 2 let go, its page written ...
-    map.clear(|first, _| first < 2 * 64);
-    write_out(&mut map, &mut file);
-    // ... then a write into region 2 sets it again, and the page is
-    // written again.
-    map.set(2 * 64, 1);
-    write_out(&mut map, &mut file);
-    map.synced(token, true);
-    assert!(map.covers(0, 2 * 64), "set in every write");
-    assert!(!map.covers(2 * 64, 1), "the disk may hold the second write");
-    // The next sync covers the last write, and makes it durable.
-    map.set(2 * 64, 1);
-    write_out(&mut map, &mut file);
-    sync(&mut map, true);
-    assert!(map.covers(2 * 64, 1));
-}
-
-/// A sync covers only the writes issued before it began: a bit set in a
-/// write while it runs is not durable when it ends.
-#[test]
-fn a_sync_covers_only_the_writes_issued_before_it_began() {
-    let mut map = IntentMap::new(shape(), T1, Mutants::default());
-    let mut file = settled(&mut map);
-    map.commit(BASE);
-    map.clear(|_, _| false);
-    write_out(&mut map, &mut file);
-    sync(&mut map, true);
-    assert_eq!(map.named(), Vec::<u64>::new());
-    map.set(0, 1);
-    write_out(&mut map, &mut file);
-    let token = map.sync_begin().expect("no sync runs");
-    map.set(64, 1);
-    write_out(&mut map, &mut file);
-    map.synced(token, true);
-    assert!(map.covers(0, 1), "written before the sync began");
-    assert!(!map.covers(64, 1), "written while it ran");
-    sync(&mut map, true);
-    assert!(map.covers(64, 1), "covered by the next");
 }
 
 /// A start that keeps a map it took up writes its header with its own
@@ -355,16 +222,34 @@ fn a_token_that_differs_in_its_last_byte_is_another_starts() {
     assert_eq!(map.trust(Some(T1)), Ok(()));
 }
 
-/// A clear names the regions in which something changed after the
-/// base's instant; the defect clears them too.
+/// The functions here pass on to the proved map what they are given, and
+/// give back what it answers: no theorem speaks of them. A sync that
+/// failed is told as one that failed, and the regions of a second page
+/// are listed, counted, cleared, set and written.
 #[test]
-fn a_bit_is_kept_where_its_region_changed_after_the_base() {
-    for (mutants, kept) in [(0, vec![3, 4]), (Mutants::INTENT_CLEARED_CHANGED, vec![])] {
-        let mut map = IntentMap::new(shape(), T1, Mutants(mutants));
-        settled(&mut map);
-        map.commit(BASE);
-        let changed = |first: u64, count: u64| first < 5 * 64 && first + count > 3 * 64;
-        map.clear(changed);
-        assert_eq!(map.named(), kept, "mutants {mutants:#x}");
-    }
+fn a_failed_sync_and_a_second_page_get_through_to_the_proved_map() {
+    let shape = Shape {
+        identity: ID,
+        region_blocks: 64,
+        blocks: 64 * (PER_PAGE + 1),
+    };
+    let mut map = IntentMap::new(shape, T1, Mutants::default());
+    assert_eq!(map.named_count(), PER_PAGE + 1);
+    let last = |first: u64, _: u64| first == PER_PAGE * 64;
+    map.clear(last);
+    assert_eq!(map.named(), [PER_PAGE]);
+    assert_eq!(map.named_count(), 1);
+    map.write_begin();
+    sync(&mut map, false);
+    assert!(!map.covers(PER_PAGE * 64, 1), "the sync failed");
+    map.clear(|_, _| false);
+    assert_eq!(map.named_count(), 0);
+    map.set(PER_PAGE * 64, 1);
+    let at: Vec<u64> = map.write_begin().iter().map(|(at, _)| *at).collect();
+    assert!(
+        at.contains(&(2 * PAGE as u64)),
+        "the second bit page: {at:?}"
+    );
+    sync(&mut map, true);
+    assert!(map.covers(PER_PAGE * 64, 1));
 }

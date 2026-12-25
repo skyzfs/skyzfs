@@ -3264,51 +3264,17 @@ fn a_bit_past_the_end_of_the_volume_is_not_listed() {
     assert_eq!(maps.blocks_from(&region, &[0], 130, 1), (vec![], None));
 }
 
-/// [`Maps::first_in`] gives the first block of the maps in a range, or
-/// none, over ranges that span several words of a map's summary. The
-/// state calls it on one stretch of [`RUN_LOOK`] blocks, which a single
-/// word of the summary covers, so no other test reaches past the first
-/// word (F4g, a plant for F4 of the review of #125).
+/// [`Maps::first_in`] passes on every map that it is given: the first
+/// block may lie in any of them. That the proved function finds it is
+/// proved; that this one asks it about all of them is not.
 #[test]
-fn the_first_block_in_a_range_is_found_over_several_words_of_the_summary() {
-    const BLOCKS: u64 = 5 * RUN_LOOK + 100;
-    let mut region = MemRegion::new(Maps::words(BLOCKS));
-    let maps = Maps::new(0, BLOCKS);
-    let in_first = [5, RUN_LOOK + 70, 3 * RUN_LOOK + 1];
-    let in_second = [2 * RUN_LOOK + 9, BLOCKS - 1];
-    for block in in_first {
-        maps.insert(&mut region, 0, block);
-    }
-    for block in in_second {
-        maps.insert(&mut region, 1, block);
-    }
-    let first: BTreeSet<u64> = in_first.into_iter().collect();
-    let both: BTreeSet<u64> = in_first.into_iter().chain(in_second).collect();
-    let froms = [
-        0,
-        5,
-        6,
-        RUN_LOOK,
-        RUN_LOOK + 71,
-        2 * RUN_LOOK + 9,
-        2 * RUN_LOOK + 10,
-        3 * RUN_LOOK + 2,
-        BLOCKS - 1,
-        BLOCKS,
-    ];
-    for from in froms {
-        for length in [0, 1, 64, RUN_LOOK, 3 * RUN_LOOK, BLOCKS, BLOCKS + 10] {
-            let until = from + length;
-            let end = until.min(BLOCKS).max(from);
-            for (named, set) in [(&[0][..], &first), (&[0, 1][..], &both)] {
-                assert_eq!(
-                    maps.first_in(&region, named, from, until),
-                    set.range(from..end).next().copied(),
-                    "maps {named:?}, {from}..{until}"
-                );
-            }
-        }
-    }
+fn the_first_block_of_two_maps_is_found_in_either() {
+    let (maps, mut region) = maps_alone(200);
+    maps.insert(&mut region, 0, 130);
+    maps.insert(&mut region, 1, 5);
+    assert_eq!(maps.first_in(&region, &[0, 1], 0, 200), Some(5));
+    assert_eq!(maps.first_in(&region, &[1, 0], 0, 200), Some(5));
+    assert_eq!(maps.first_in(&region, &[0, 1], 6, 200), Some(130));
 }
 
 /// A run of zeros is not cut where a look for its end stops, every

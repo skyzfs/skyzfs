@@ -5,7 +5,7 @@
 //! with the stable compiler to what is proved, on a few states and
 //! through the public API alone.
 
-use skyzfs_proved::intent::{Base, IntentMap, Shape, PAGE, PER_PAGE};
+use skyzfs_proved::intent::{Base, IntentMap, Shape, PAGE, PER_PAGE, WORDS_PER_PAGE};
 
 const T1: [u8; 16] = [1; 16];
 const T2: [u8; 16] = [2; 16];
@@ -230,4 +230,105 @@ fn a_bit_past_the_last_region_is_not_counted() {
     let read = IntentMap::read(&file, shape(10)).expect("whole");
     assert_eq!(read.named(), [3]);
     assert_eq!(read.named_count(), 1);
+}
+
+/// What the map counts, held against the list, which is made from the
+/// bits anew at each call.
+fn counted(map: &IntentMap) -> u64 {
+    let listed = map.named().len() as u64;
+    assert_eq!(map.named_count(), listed, "the count and the list");
+    listed
+}
+
+/// The count is kept, not taken from the bits when it is asked for, so
+/// every call that changes a map has to leave it right: a region named
+/// twice, or cleared twice, counts once. The volume has two bit pages,
+/// and its last region is short.
+#[test]
+fn the_count_follows_every_call() {
+    let regions = PER_PAGE + 70;
+    let short = Shape {
+        blocks: regions * REGION - 3,
+        ..shape(regions)
+    };
+    let last = (regions - 1) * REGION;
+    let mut map = IntentMap::new(short, T1);
+    assert_eq!(counted(&map), regions);
+    map.set(0, short.blocks);
+    assert_eq!(counted(&map), regions, "all of them named already");
+    map.commit(BASE);
+    assert_eq!(counted(&map), regions);
+    assert_eq!(map.clear(|first, _| first == last), regions - 1);
+    assert_eq!(counted(&map), 1, "the short region alone");
+    for _ in 0..2 {
+        map.set(last, 1);
+        assert_eq!(counted(&map), 1, "named already");
+    }
+    // Two regions, about the end of the first page, and one of them again.
+    for _ in 0..2 {
+        map.set(PER_PAGE * REGION - 1, 2);
+        assert_eq!(counted(&map), 3);
+    }
+    // Four, of which two are named already; and then none.
+    map.set((PER_PAGE - 2) * REGION, 4 * REGION);
+    assert_eq!(counted(&map), 5);
+    map.set(short.blocks, 100);
+    map.set(5, 0);
+    assert_eq!(counted(&map), 5, "no region touched");
+    for cleared in [1, 0] {
+        assert_eq!(map.clear(|first, _| first != last), cleared);
+        assert_eq!(counted(&map), 4, "the short region is gone, once");
+    }
+    map.set(last, 100);
+    assert_eq!(counted(&map), 5, "named again");
+    // No other call changes it.
+    write_out(&mut map, &mut Vec::new());
+    assert_eq!(counted(&map), 5);
+    let token = map.sync_begin().expect("no sync runs");
+    assert_eq!(counted(&map), 5);
+    map.clear(|first, _| first == last);
+    map.kept_by(T2);
+    assert_eq!(counted(&map), 1);
+    map.synced(token, true);
+    write_and_sync(&mut map, &mut Vec::new());
+    assert_eq!(counted(&map), 1);
+    assert_eq!(map.clear(|_, _| false), 1);
+    assert_eq!(counted(&map), 0);
+}
+
+/// A map made from words that are all ones, those past the volume's last
+/// region and past a page's last bit among them, counts the volume's
+/// regions alone, and goes on doing so. For volumes whose last region
+/// lies at the start, at the end and in the middle of a word, and at a
+/// page's end.
+#[test]
+fn bits_past_the_last_region_stay_out_of_the_count() {
+    for regions in [
+        1,
+        10,
+        64,
+        65,
+        PER_PAGE - 32,
+        PER_PAGE - 1,
+        PER_PAGE,
+        PER_PAGE + 1,
+        2 * PER_PAGE + 100,
+    ] {
+        let short = Shape {
+            blocks: regions * REGION - 3,
+            ..shape(regions)
+        };
+        let ones = vec![u64::MAX; short.bit_pages() as usize * WORDS_PER_PAGE];
+        let mut map = IntentMap::found(short, T1, Some(BASE), ones).expect("the right length");
+        assert_eq!(counted(&map), regions);
+        let last = (regions - 1) * REGION;
+        map.set(last, 2 * REGION);
+        assert_eq!(counted(&map), regions, "{regions}: past the end");
+        assert_eq!(map.clear(|first, _| first != last), 1);
+        assert_eq!(counted(&map), regions - 1, "{regions}: the last cleared");
+        assert_eq!(map.clear(|_, _| false), regions - 1);
+        assert_eq!(counted(&map), 0, "{regions}: all cleared");
+        map.set(last, 2 * REGION);
+        assert_eq!(counted(&map), 1, "{regions}: the last alone");
+    }
 }
