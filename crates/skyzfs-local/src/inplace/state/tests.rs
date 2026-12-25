@@ -4025,6 +4025,20 @@ fn region_v2_words() -> Vec<u64> {
     words
 }
 
+/// Make the file at `path`, a named region that holds a state of this
+/// version for a volume of `blocks` blocks with a bound of `bound` bytes,
+/// what a daemon of version 2 would have there: without the hole set and
+/// its word, which lie last, at that version's length.
+#[cfg(target_os = "linux")]
+pub(crate) fn make_version_2(path: &std::path::Path, blocks: u64, bound: u64) {
+    let mut bytes = std::fs::read(path).expect("the region");
+    let at = |word: usize| word * 8..word * 8 + 8;
+    assert_eq!(bytes[at(at::VERSION)], VERSION.to_le_bytes());
+    bytes[at(at::VERSION)].copy_from_slice(&2u64.to_le_bytes());
+    bytes.truncate(words_of(2, blocks, records_for(bound)) * 8);
+    std::fs::write(path, bytes).expect("the region");
+}
+
 /// A named region that holds a state of version 2, at that version's
 /// length, is opened at its own length and kept, with every word as it
 /// was, so that the start can take it up (M2.4e). A file of version 2 at
@@ -4615,6 +4629,160 @@ fn a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right() {
                 break;
             }
             second_deaths += 1;
+        }
+    }
+}
+
+// ---- the promotion's functions (P66, P67 and P69 of FIP-0001's stage 2) ----
+//
+// Each was written for a defect that every other test passed, planted
+// alone in its function. No call leaves a cut held with the open epoch
+// whole, which two of the rules speak of, so the tests make that state by
+// hand.
+
+/// Count the whole volume as changed in the open epoch, as a mismatch
+/// does once no cut is held, here also with cuts held.
+fn mark_the_open_epoch(state: &mut CutState<MemRegion>) {
+    state.store(at::WHOLE, state.epoch());
+}
+
+/// The cut that [`CutState::whole_held`] names, which asks and stores
+/// nothing.
+fn named_whole(state: &CutState<MemRegion>, region: &MemRegion) -> Option<u64> {
+    let stores = region.stores();
+    let named = state.whole_held();
+    assert_eq!(region.stores(), stores, "asking stored a word");
+    named
+}
+
+/// The cut that a promotion waits for (P66): the held cut that counts the
+/// whole volume; where only the open epoch does, the newest held; and
+/// none where neither does, or no cut is held.
+///
+/// Defects in the second case: it is not looked at, so none is named; the
+/// oldest held cut is named in the newest's place; a held cut is named
+/// where the open epoch is not whole.
+#[test]
+fn the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole() {
+    let region = refusing_region();
+    let (mut state, _) = three_held(&region);
+    assert_eq!(
+        named_whole(&state, &region),
+        None,
+        "cut 1 was the whole one"
+    );
+    mark_the_open_epoch(&mut state);
+    assert!([2, 3, 4].iter().all(|&cut| !state.is_whole_cut(cut)));
+    assert_eq!(named_whole(&state, &region), Some(4), "of 2, 3 and 4");
+    state.flushed(4);
+    assert_eq!(named_whole(&state, &region), Some(4), "of 2 and 4");
+    assert!(state.release(2));
+    assert_eq!(named_whole(&state, &region), Some(4), "4 alone");
+    assert!(state.release(4));
+    assert_eq!(named_whole(&state, &region), None, "no cut is held");
+
+    // The epoch is cut: from here on the held cut itself is whole, and
+    // the ones after it are not.
+    assert_eq!(state.freeze(&marked(5), true), 5);
+    assert_eq!(named_whole(&state, &region), Some(5), "5 is whole");
+    state.flushed(5);
+    assert_eq!(state.freeze(&marked(6), true), 6);
+    state.flushed(6);
+    assert_eq!(named_whole(&state, &region), Some(5), "of 5 and 6");
+    assert!(state.release(5));
+    assert_eq!(named_whole(&state, &region), None, "6 is not whole");
+}
+
+/// The open map is filled only with no cut held and the open epoch whole
+/// (P67). In every other state nothing is stored: a block put in the open
+/// map under a held cut counts as copied for it, so the next write to it
+/// makes no copy, and the cut reads what was written after its instant.
+///
+/// Defects: the map is filled with a cut held, where the open epoch is
+/// whole or where a held cut is; or with no cut held where the open epoch
+/// is not whole.
+#[test]
+fn the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole() {
+    let stores_nothing = |state: &mut CutState<MemRegion>, region: &MemRegion, what: &str| {
+        let stores = region.stores();
+        state.hold_every_block_if_whole();
+        assert_eq!(region.stores(), stores, "stored with {what}");
+    };
+
+    // A held cut that counts the whole volume, and an open epoch that
+    // does not.
+    let region = refusing_region();
+    let (mut state, mut io) = (begun_in(&region), refusing_disk());
+    write_block(&mut state, &mut io, 7, 70);
+    let cut = state.freeze(&marked(1), true);
+    stores_nothing(&mut state, &region, "a whole cut held");
+    write_block(&mut state, &mut io, 7, 71);
+    assert_eq!(content_of(&state, &io, cut, 7), 70);
+
+    // No cut held, and the open epoch not whole.
+    let region = refusing_region();
+    let (mut state, _) = first_uploaded(&region);
+    stores_nothing(&mut state, &region, "nothing whole");
+
+    // Cuts held, and the open epoch whole.
+    let region = refusing_region();
+    let (mut state, mut io) = three_held(&region);
+    let held = [(2, 20), (3, 31), (4, 40)];
+    for (_, block) in held {
+        io.disk.image[block as usize] = 1000 + block;
+    }
+    mark_the_open_epoch(&mut state);
+    stores_nothing(&mut state, &region, "cuts held and the open epoch whole");
+    for (_, block) in held {
+        write_block(&mut state, &mut io, block, 2000 + block);
+    }
+    for (cut, block) in held {
+        assert_eq!(
+            content_of(&state, &io, cut, block),
+            1000 + block,
+            "cut {cut} reads a write from after its instant"
+        );
+    }
+
+    // With the cuts gone the same state is filled, and the next cut has
+    // every block.
+    state.flushed(4);
+    assert!(state.release(2) && state.release(4));
+    state.hold_every_block_if_whole();
+    let cut = state.freeze(&marked(5), true);
+    assert_eq!(state.map(cut), (0..BLOCKS).collect::<Vec<_>>());
+}
+
+/// A state of version 2 vouches for no whole cut, whoever asks for it
+/// (P69): it has no word to say so in, and nothing is stored. In this
+/// version the word says what it was last told.
+///
+/// Defect: a state with no word counts as vouched, so that a start on a
+/// `complete` volume keeps a cut that an older daemon promoted over
+/// (`a_whole_cut_in_a_state_of_version_2_is_let_go_at_the_start`).
+#[test]
+fn a_state_of_version_2_vouches_for_no_whole_cut() {
+    let records = records_for(REFUSING_BOUND);
+    for (version, words) in [
+        (2, words_of(2, BLOCKS, records)),
+        (VERSION, words_for(BLOCKS, records)),
+    ] {
+        let region = MemRegion::new(words);
+        let mut state = begun_in(&region);
+        assert_eq!(region.load(at::VERSION), version);
+        assert!(!state.whole_cuts_vouched(), "version {version}, begun");
+        let cut = state.freeze(&marked(1), true);
+        assert!(state.is_whole_cut(cut));
+        for told in [true, true, false, false] {
+            let stores = region.stores();
+            let before = state.whole_cuts_vouched();
+            state.vouch_whole_cuts(told);
+            let says = version == VERSION && told;
+            assert_eq!(
+                (state.whole_cuts_vouched(), region.stores() - stores),
+                (says, u64::from(says != before)),
+                "version {version}, told {told}"
+            );
         }
     }
 }
