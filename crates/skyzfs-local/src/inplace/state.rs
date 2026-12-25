@@ -166,6 +166,16 @@
 //! sparse, an image written through as `create --zero-fill` makes it,
 //! has no holes, and behaves as before M2.4e.
 //!
+//! The word also vouches for the state's whole cuts: any value but 0
+//! says that a cut that counts the whole volume holds every block, as a
+//! `complete` volume's does ([`CutState::vouch_whole_cuts`]). A `cache`
+//! volume's state has 0 there, and so has a state without a set that an
+//! older daemon kept. A start that takes such a state up on a `complete`
+//! volume with a whole cut held lets every held cut go (`InPlace`'s
+//! `take_up_cut_state`): the volume was, or may have been, promoted by a
+//! daemon that did not look at the cut (`hydrate.rs`, "The cuts across
+//! it").
+//!
 //! # The region, and its size
 //!
 //! The state lives in a [`Region`] of 64-bit words, which a death of the
@@ -499,6 +509,13 @@ pub const HOLE_BLOCKS: u64 = 16;
 /// The hole set's words before its bits: what it is ([`Holes`]), and
 /// the chunks it named when the state began.
 const HOLE_HEADER: usize = 2;
+/// The hole set's first word where there is no set and the store said
+/// that a cut of the state that counts the whole volume holds every
+/// block ([`CutState::vouch_whole_cuts`]). Every other value but 0 says
+/// so too, since only a `complete` volume's state has a set. A daemon
+/// from before this value reads it as it reads 0, "no set", and stores
+/// 0 in a state it begins: so 0 vouches for nothing.
+const NO_HOLES_VOUCHED: u64 = 3;
 
 /// The words of a pool state: its group, then its root block pointer.
 const STATE_WORDS: usize = 1 + ROOT_WORDS;
@@ -964,8 +981,12 @@ pub struct CutState<R: Region> {
     /// ([`CutState::begin_present`], [`CutState::abandon_all_present`]).
     /// Its upload is a delta of those blocks onto the present map's base,
     /// the counterpart of a whole cut. Not in the region: the store sets
-    /// it on every state of a `cache` volume, begun or taken up, since a
-    /// volume is `cache` or not for good.
+    /// it on every state of a `cache` volume, begun or taken up. The one
+    /// state that is taken up under the other policy is a promoted
+    /// volume's (M3.7), and the promotion leaves none in which that
+    /// changes what a cut reads ([`CutState::whole_held`],
+    /// [`CutState::hold_every_block_if_whole`]); a demotion writes a new
+    /// start token, so its volume's state is begun anew.
     present_only: bool,
     /// The discard plane (M4.2, `state/discard.rs`): a discard bit a
     /// block in each map, laid out as the maps are, in memory only.
@@ -2065,6 +2086,70 @@ impl<R: Region> CutState<R> {
     /// or a cut that took such a cut's map. Its upload needs no base.
     pub fn is_whole_cut(&self, number: u64) -> bool {
         self.hold(number).is_some_and(|h| self.is_whole(&h.cut))
+    }
+
+    /// The held cut that counts the whole volume, if one is held (the
+    /// first, where more do), or the newest held where only the open
+    /// epoch does; `None` where neither does, or no cut is held. While
+    /// one is, a `cache` volume's state must not be taken up as a
+    /// `complete` one's: that cut leaves the blocks outside its map to
+    /// its base, no copy of them was made, and it would read them from
+    /// the image ([`CutState::counts_every_block`]; the promotion waits
+    /// for it, `hydrate.rs`).
+    pub(crate) fn whole_held(&self) -> Option<u64> {
+        let held = self.held();
+        let open = self.whole() > self.next_lo();
+        held.iter()
+            .find(|cut| self.is_whole(cut))
+            .or(held.last().filter(|_| open))
+            .map(|cut| cut.number)
+    }
+
+    /// With no cut held and the whole volume counted as changed in the
+    /// open epoch, put every block in the open map: the next cut then
+    /// holds every block by its map, whether the state is a `cache`
+    /// volume's or is taken up as a `complete` one's, and every write
+    /// after its instant copies what it reads. Every block must be
+    /// present. Nothing else is changed: with a cut held, a bit set here
+    /// would keep a later write from making that cut's copy. A death in
+    /// between leaves a superset of the changes.
+    pub(crate) fn hold_every_block_if_whole(&mut self) {
+        if self.held().is_empty() && self.whole() > self.next_lo() {
+            let open = self.open().first;
+            self.maps
+                .insert_range(&mut self.region, open, 0, self.blocks);
+        }
+    }
+
+    /// Whether a cut of this state that counts the whole volume is known
+    /// to hold every block, and not only those of its map: what the
+    /// region says of it, whoever kept it (the module's "The image's
+    /// holes"). False for every state of version 2, which has no word
+    /// for it.
+    pub(crate) fn whole_cuts_vouched(&self) -> bool {
+        self.holes_base.is_some_and(|base| self.load(base) != 0)
+    }
+
+    /// Say in the region that a cut that counts the whole volume holds
+    /// every block (`vouched`: the state of a `complete` volume, and of a
+    /// `cache` one about to be promoted), or that it holds those of its
+    /// map (a `cache` volume's). At most one store, and none in a state
+    /// of version 2.
+    pub(crate) fn vouch_whole_cuts(&mut self, vouched: bool) {
+        let Some(base) = self.holes_base else {
+            return;
+        };
+        match (vouched, self.load(base)) {
+            (true, 0) => self.store(base, NO_HOLES_VOUCHED),
+            (false, NO_HOLES_VOUCHED) => self.store(base, 0),
+            _ => {}
+        }
+    }
+
+    /// The word as a daemon from before it left it, for the tests.
+    #[cfg(test)]
+    pub(crate) fn unvouched_as_before(&mut self) {
+        self.vouch_whole_cuts(false);
     }
 
     /// The oldest held cut is abandoned at the bound. The one being

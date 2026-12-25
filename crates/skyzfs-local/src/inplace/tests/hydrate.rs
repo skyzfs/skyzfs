@@ -9,7 +9,9 @@
 //! up, the status `waiting`, and the walk goes on once it is back; the
 //! promotion cut short anywhere, at each kill point, then a power cut,
 //! leaves a volume that starts and reads every block as it was, and a
-//! start removes a stale map. Each rule has a planted defect that fails
+//! start removes a stale map; and a cut that counts the whole volume,
+//! made while blocks were absent, reads after the promotion as it did
+//! before. Each rule has a planted defect that fails
 //! its test ([`HydrateMutants`]).
 //!
 //! The tests' volume is 2 MiB, two chunks, 512 blocks.
@@ -54,12 +56,15 @@ fn base() -> BaseContent {
     Arc::new(base_block)
 }
 
-/// A test's volume: its disk, the blocks written (one byte each), and
-/// the I/O its starts take.
+/// A test's volume: its disk, the blocks written (one byte each), the
+/// I/O its starts take, and the held cuts' region where they hold cuts.
 struct Rig {
     disk: SimDisk,
     model: BTreeMap<u64, u8>,
     io: IoMode,
+    cuts: Option<state::MemRegion>,
+    /// The defects of [`MoreMutants`] its starts have.
+    more: u32,
 }
 
 impl Rig {
@@ -80,7 +85,35 @@ impl Rig {
             disk,
             model: BTreeMap::new(),
             io,
+            cuts: None,
+            more: 0,
         }
+    }
+
+    /// [`Rig::new`], whose starts hold cuts, as a volume that uploads.
+    fn with_cuts(seed: u64) -> Self {
+        Rig {
+            cuts: Some(state::MemRegion::new(state::words_for(
+                BLOCKS,
+                state::records_for(super::cuts::TEST_BOUND),
+            ))),
+            ..Rig::new(seed, ON_CALLER)
+        }
+    }
+
+    /// The daemon dies, and another takes the volume over in the same
+    /// boot.
+    fn taken_over(
+        &self,
+        store: InPlace<SimDisk>,
+    ) -> Result<(InPlace<SimDisk>, FakeControl, bool), String> {
+        drop(store);
+        self.disk.kill();
+        self.disk.clear_faults();
+        if let Some(region) = &self.cuts {
+            region.revive();
+        }
+        self.start_once(BOOT, 0, false)
     }
 
     /// Start on the rig's disk in `boot`, with `mutants`; acknowledging
@@ -105,12 +138,20 @@ impl Rig {
             acknowledge_failure: acknowledge,
             io: self.io,
             read_ahead: Some(BLOCK),
+            hold_cuts: self.cuts.as_ref().map(|region| HoldCuts {
+                region: CutRegion::Memory(region.clone()),
+                boot,
+                bound: Some(super::cuts::TEST_BOUND),
+                intent_region: Some(super::cuts::TEST_INTENT_REGION),
+                intent_header_sync: false,
+            }),
             ..OpenOptions::default()
         };
         let lock = lock(&self.disk).map_err(|e| e.to_string())?;
         let mut opened = Opened::open_with(self.disk.clone(), lock, options, Mutants(mutants))
             .map_err(|(e, _)| e.to_string())?;
         let stale = opened.stale_map_removed();
+        opened.plant_more(self.more);
         let (fetch, control) = FakeFetch::new(base());
         opened.serve_cache(Box::new(fetch), boot);
         let store = opened
@@ -1021,6 +1062,388 @@ fn the_kill_test_notices_the_map_removed_first_and_a_stale_map_kept() {
         "killed_at(PromotePoint::Sync, 0, Mutants::STALE_MAP_KEPT)",
         killed_at(PromotePoint::Sync, 0, Mutants::STALE_MAP_KEPT),
     );
+}
+
+/// When the cut of [`a_whole_cut_across`] is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// Before the walk: it is held when the last block is filled.
+    Before,
+    /// After the walk's end, by the daemon that walked: the open epoch
+    /// counts the whole volume when the last block is filled.
+    After,
+}
+
+/// The start as it was before it looked at who vouches for a whole cut:
+/// the defects of the promotion then show in what the cut reads, and not
+/// only in its being let go.
+const TAKES_ALL: u32 = MoreMutants::UNVOUCHED_WHOLE_TAKEN;
+
+/// The first block the tests of cuts write and read: past the labels of
+/// a 1 MiB volume, where `cuts::group` puts its uberblocks.
+const PAST_LABELS: u64 = 256;
+
+/// What the uploader reads of held cut `number`, a slice at a time, is
+/// the volume as `model` had it, laid over the base: a block the cut
+/// leaves out is its base's.
+fn cut_reads(
+    store: &mut InPlace<SimDisk>,
+    number: u64,
+    model: &BTreeMap<u64, u8>,
+    what: &str,
+) -> Result<(), String> {
+    let mut held = BTreeMap::new();
+    let mut from = Some(0);
+    while let Some(first) = from {
+        let mut buf = Buf::filled(16, 0xEE);
+        let slice = store
+            .read_cut_from(number, first, &mut buf)
+            .map_err(|e| format!("{what}: cut {number}: {e}"))?;
+        for (i, &block) in slice.blocks.iter().enumerate() {
+            held.insert(block, buf[i * BLOCK_USIZE..(i + 1) * BLOCK_USIZE].to_vec());
+        }
+        from = slice.next;
+    }
+    for block in PAST_LABELS..BLOCKS {
+        let mut base = vec![0; BLOCK_USIZE];
+        base_block(block, &mut base);
+        let want = model
+            .get(&block)
+            .map_or(base.clone(), |&byte| vec![byte; BLOCK_USIZE]);
+        let got = held.get(&block).unwrap_or(&base);
+        if *got != want {
+            return Err(format!(
+                "{what}: cut {number} reads block {block} as {:#x}.., not {:#x}.. as at its \
+                 instant",
+                got[0], want[0]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A cut that counts the whole volume, of a `cache` volume with blocks
+/// absent when the whole was marked, across the hydration to the end and
+/// the daemon's death in the same boot: what the uploader reads of it is
+/// the volume at its instant. Of the blocks absent then, one is written
+/// as soon as the walk has filled it, and one after the walk's end. With
+/// `kill`, the daemon dies at that step of the promotion where it comes.
+///
+/// A held cut makes the promotion wait, which the store says once; once
+/// it is let go (its commit), the promotion comes, and the next cut and
+/// every block are right across one more death. A cut not yet taken does
+/// not: the volume is promoted, and the cut then holds every block.
+fn a_whole_cut_across(
+    taken: Taken,
+    kill: Option<PromotePoint>,
+    mutants: u32,
+    more: u32,
+) -> Result<(), String> {
+    const EARLY: u64 = 400;
+    const LATE: u64 = 450;
+    let what = format!("{taken:?}, killed at {kill:?}");
+    let mut rig = Rig::with_cuts(300);
+    rig.more = more;
+    let (mut store, _control, _) = rig.start(BOOT, 0)?;
+    store.plant_hydration(mutants);
+    rig.write(&mut store, 300, 2, 0x30);
+    let mut at_instant = BTreeMap::new();
+    if taken == Taken::Before {
+        super::cuts::group(&mut store, 100, 7, 70);
+        at_instant = rig.model.clone();
+    }
+    let fired = Arc::new(Mutex::new(false));
+    if let Some(point) = kill {
+        let (disk, fired) = (rig.disk.clone(), fired.clone());
+        store.kill_at_promote(
+            point,
+            Box::new(move |_| {
+                *fired.lock().expect("the record") = true;
+                disk.halt_after(0);
+            }),
+        );
+    }
+    store.hydrate(0).map_err(|e| e.to_string())?;
+    let mut at = Instant::now();
+    turn_until(&mut store, &mut at, |store| {
+        !store.present_runs(EARLY, 1).is_empty()
+    })?;
+    if promoted(&store) {
+        return Err(format!("{what}: promoted with the walk under way"));
+    }
+    rig.write(&mut store, EARLY, 1, 0xE1);
+    turn_until(&mut store, &mut at, |store| {
+        store.hydrate_figures().hydrated == BLOCKS && store.hydrate.fetching.is_empty()
+    })?;
+    for _ in 0..50 {
+        store.hydrate_turn(at);
+        store.poll(&mut Vec::new());
+        at += TICK;
+    }
+    if *fired.lock().expect("the record") {
+        (store, _, _) = rig.taken_over(store)?;
+    } else {
+        let f = store.hydrate_figures();
+        let said: Vec<String> = std::iter::from_fn(|| store.take_hold_said()).collect();
+        let waits = said
+            .iter()
+            .filter(|s| s.contains("the promotion to complete waits for held cut 1,"))
+            .count();
+        let want = match taken {
+            Taken::Before => (HydrateState::Running, 1),
+            Taken::After => (HydrateState::Promoted, 0),
+        };
+        if mutants == 0 && ((f.state, waits) != want || f.hydrated != f.total) {
+            return Err(format!("{what}: {f:?}, said {said:?}"));
+        }
+    }
+    if taken == Taken::After {
+        super::cuts::group(&mut store, 100, 7, 70);
+        at_instant = rig.model.clone();
+    }
+    rig.write(&mut store, LATE, 1, 0xE2);
+    cut_reads(
+        &mut store,
+        1,
+        &at_instant,
+        &format!("{what}, before the death"),
+    )?;
+    let (mut store, _control, _) = rig.taken_over(store)?;
+    cut_reads(&mut store, 1, &at_instant, &format!("{what}, taken over"))?;
+
+    if !store.release_cut(1) {
+        return Err(format!("{what}: cut 1 is not held"));
+    }
+    store.hydrate(0).map_err(|e| e.to_string())?;
+    let mut at = Instant::now();
+    hydrate_out(&mut store, &mut at)?;
+    if !promoted(&store) {
+        return Err(format!("{what}: {:?}", store.hydrate_figures()));
+    }
+    rig.write(&mut store, EARLY + 1, 1, 0xE3);
+    super::cuts::group(&mut store, 200, 8, 80);
+    let at_instant = rig.model.clone();
+    rig.write(&mut store, EARLY + 2, 1, 0xE4);
+    let (mut store, _control, _) = rig.taken_over(store)?;
+    if store.cache_figures().is_some() {
+        return Err(format!("{what}: not complete at the end"));
+    }
+    if store
+        .held_cuts()
+        .iter()
+        .map(|c| c.number)
+        .collect::<Vec<_>>()
+        != [2]
+    {
+        return Err(format!("{what}: held {:?}", store.held_cuts()));
+    }
+    // Cut 2 is a delta onto cut 1.
+    let mut buf = Buf::filled(1, 0xEE);
+    for (block, byte) in [(LATE, 0xE2), (EARLY + 1, 0xE3)] {
+        let read = store
+            .read_cut(2, block, &mut buf)
+            .map_err(|e| e.to_string())?;
+        if !read || buf.to_vec() != vec![byte; BLOCK_USIZE] || at_instant[&block] != byte {
+            return Err(format!(
+                "{what}: cut 2 reads block {block}: {read}, {:#x}",
+                buf[0]
+            ));
+        }
+    }
+    if store
+        .read_cut(2, EARLY + 2, &mut buf)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!("{what}: cut 2 holds a block written after it"));
+    }
+    for block in PAST_LABELS..BLOCKS {
+        let done = run(&mut store, 90_000 + block, read_op(block, 1));
+        let mut want = vec![0; BLOCK_USIZE];
+        match rig.model.get(&block) {
+            Some(&byte) => want.fill(byte),
+            None => base_block(block, &mut want),
+        }
+        if done.buf.map(|buf| buf.to_vec()) != Some(want) {
+            return Err(format!("{what}: block {block} is not what it held"));
+        }
+    }
+    Ok(())
+}
+
+/// Every step at which the promotion can be cut short, and none.
+fn kills() -> Vec<Option<PromotePoint>> {
+    std::iter::once(None)
+        .chain(PromotePoint::ALL.into_iter().map(Some))
+        .collect()
+}
+
+#[test]
+fn a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion() {
+    for taken in [Taken::Before, Taken::After] {
+        for kill in kills() {
+            a_whole_cut_across(taken, kill, 0, 0).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+/// A promotion over a held cut that counts the whole volume is caught
+/// whether it ends or is cut short once the volume file says `complete`,
+/// and so is one that leaves the open map as it was before a whole cut:
+/// with a start that takes every cut up, by the bytes the cut reads, a
+/// write from after its instant; with this one, by the cut let go. A
+/// promotion that does not vouch for the whole cuts after it loses one.
+#[test]
+fn the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look() {
+    let wrong_bytes = |what: &str, result: Result<(), String>| match result {
+        Err(e) if e.contains("as at its instant") => eprintln!("{what}: caught: {e}"),
+        other => panic!("{what}: {other:?}"),
+    };
+    for kill in kills() {
+        if kill != Some(PromotePoint::New) {
+            wrong_bytes(
+                &format!("PROMOTES_AS_BEFORE, {kill:?}"),
+                a_whole_cut_across(
+                    Taken::Before,
+                    kill,
+                    HydrateMutants::PROMOTES_AS_BEFORE,
+                    TAKES_ALL,
+                ),
+            );
+        }
+    }
+    wrong_bytes(
+        "PROMOTES_OVER_WHOLE_CUT",
+        a_whole_cut_across(
+            Taken::Before,
+            None,
+            HydrateMutants::PROMOTES_OVER_WHOLE_CUT,
+            0,
+        ),
+    );
+    wrong_bytes(
+        "OPEN_WHOLE_LEFT",
+        a_whole_cut_across(Taken::After, None, HydrateMutants::OPEN_WHOLE_LEFT, 0),
+    );
+    caught(
+        "UNVOUCHED",
+        a_whole_cut_across(Taken::After, None, HydrateMutants::UNVOUCHED, 0),
+    );
+}
+
+/// A volume promoted by a daemon from before it looked at the cuts, with
+/// a whole cut held then or taken after, by that daemon or by the older
+/// one that took over from it: this daemon's start, in the same boot,
+/// lets the cut go, with a line, and the next cut holds every block as at
+/// its instant. That one is kept across the next start.
+#[test]
+fn a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start() {
+    for (taken, older_again) in [
+        (Taken::Before, false),
+        (Taken::Before, true),
+        (Taken::After, false),
+        (Taken::After, true),
+    ] {
+        let what = format!("{taken:?}, an older start between {older_again}");
+        let mut rig = Rig::with_cuts(330);
+        let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+        store.plant_hydration(HydrateMutants::PROMOTES_AS_BEFORE);
+        rig.write(&mut store, 300, 1, 0x30);
+        if taken == Taken::Before {
+            super::cuts::group(&mut store, 100, 7, 70);
+        }
+        assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+        hydrate_out(&mut store, &mut Instant::now()).expect("no wait");
+        assert!(promoted(&store), "{what}");
+        if taken == Taken::After {
+            super::cuts::group(&mut store, 100, 7, 70);
+        }
+        rig.write(&mut store, 400, 1, 0x40);
+        if older_again {
+            rig.more = TAKES_ALL;
+            (store, _, _) = rig.taken_over(store).expect("the older start");
+            assert_eq!(store.held_cuts().len(), 1, "{what}");
+            // The older start stored no word.
+            store.state.as_mut().expect("a state").unvouched_as_before();
+            rig.more = 0;
+        }
+        let (mut store, _control, _) = rig.taken_over(store).expect("this start");
+        assert!(store.cache_figures().is_none(), "{what}");
+        assert!(store.held_cuts().is_empty(), "{what}");
+        assert_eq!(store.cut_figures().abandoned, 1, "{what}");
+        let said = store.take_hold_said().expect("a line");
+        assert!(said.contains("Cuts [1] are abandoned"), "{what}: {said}");
+        super::cuts::group(&mut store, 200, 8, 80);
+        let at_instant = rig.model.clone();
+        rig.write(&mut store, 401, 1, 0x41);
+        let (mut store, _control, _) = rig.taken_over(store).expect("the next start");
+        assert_eq!(store.take_hold_said(), None, "{what}");
+        assert!(store.cut_is_whole(2), "{what}");
+        cut_reads(&mut store, 2, &at_instant, &what).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// Once a whole cut is let go the state still holds the epoch that
+/// counted the whole volume. A cut taken after it holds only its
+/// changes, so the promotion does not wait for that one, and it reads
+/// the same across the promotion and a death.
+#[test]
+fn a_cut_after_the_whole_one_does_not_hold_the_promotion() {
+    let mut rig = Rig::with_cuts(310);
+    let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+    rig.write(&mut store, 300, 1, 0x30);
+    super::cuts::group(&mut store, 100, 7, 70);
+    assert!(store.release_cut(1));
+    rig.write(&mut store, 301, 1, 0x31);
+    super::cuts::group(&mut store, 200, 8, 80);
+    assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+    let mut at = Instant::now();
+    hydrate_out(&mut store, &mut at).expect("no wait");
+    assert!(promoted(&store), "{:?}", store.hydrate_figures());
+    rig.write(&mut store, 301, 1, 0x32);
+    rig.write(&mut store, 400, 1, 0x40);
+    let (mut store, _control, _) = rig.taken_over(store).expect("taken over");
+    assert!(store.cache_figures().is_none());
+    let mut buf = Buf::filled(1, 0xEE);
+    assert!(store.read_cut(2, 301, &mut buf).expect("held"));
+    assert_eq!(buf.to_vec(), vec![0x31; BLOCK_USIZE]);
+    for outside in [300, 400] {
+        assert!(!store.read_cut(2, outside, &mut buf).expect("held"));
+    }
+    assert_eq!(store.take_hold_said(), None);
+}
+
+/// A volume whose cuts are never committed (`--hold-cuts` with no
+/// uploader) is not promoted while its whole cut is held. It is promoted
+/// at the walk's first turns of a later serve that holds no cuts, or of
+/// one in another boot, with no fetch.
+#[test]
+fn a_volume_that_commits_no_cut_is_promoted_by_a_later_serve() {
+    for later_boot in [false, true] {
+        let mut rig = Rig::with_cuts(320);
+        let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+        rig.write(&mut store, 300, 1, 0x30);
+        super::cuts::group(&mut store, 100, 7, 70);
+        assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+        let mut at = Instant::now();
+        hydrate_out(&mut store, &mut at).expect_err("waits");
+        assert!(run(&mut store, 1, Op::Flush).result.is_ok());
+        drop(store);
+        rig.disk.kill();
+        let boot = if later_boot {
+            rig = Rig {
+                cuts: Rig::with_cuts(0).cuts,
+                ..rig
+            };
+            LATER
+        } else {
+            rig.cuts = None;
+            BOOT
+        };
+        let (mut store, control, _) = rig.start(boot, 0).expect("started");
+        assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+        hydrate_out(&mut store, &mut Instant::now()).expect("promoted");
+        assert!(promoted(&store) && control.asked().is_empty());
+    }
 }
 
 /// The kill point at each step fires once, and only there.

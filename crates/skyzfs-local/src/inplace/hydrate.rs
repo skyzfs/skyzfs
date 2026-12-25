@@ -67,6 +67,48 @@
 //! present. Either is whole. From the next start on, rows 1 to 11 of the
 //! N2 table read their `complete` column.
 //!
+//! **The cuts across it.** The next start in the same boot takes the
+//! held cuts' state up as a `complete` volume's, where a cut that counts
+//! the whole volume holds every block. On a `cache` volume such a cut
+//! (the first of a state begun with nothing known, or the first after a
+//! mismatch) holds only the blocks of its map, those present when the
+//! whole was marked and those written since: it leaves the others to its
+//! base, and a write to one filled since makes no copy. Taken up so, it
+//! would read that write, from after its instant, and the uploader would
+//! commit it. So, at the turn that would promote, on the queue's thread,
+//! where no cut can be frozen before the rename:
+//!
+//! - **while such a cut is held the promotion waits**
+//!   ([`CutState::whole_held`](super::state::CutState::whole_held)): it
+//!   comes at the first turn after the cut is committed and let go. The
+//!   store says so in a line, once, and the status goes on saying
+//!   `running`, with `cache_hydrated` at `cache_hydrate_total`.
+//!   Meanwhile every block is local and none is evicted, so only the
+//!   volume file's word waits. Where no cut is ever committed (another
+//!   holder has the lease, the uploads stopped, `--hold-cuts` with no
+//!   uploader) the volume stays `cache` with every block local, and a
+//!   later serve with `--hydrate` promotes it;
+//! - **with no cut held, and the next one to count the whole volume,
+//!   every block is put in the open map** and the promotion goes on
+//!   ([`CutState::hold_every_block_if_whole`](super::state::CutState::hold_every_block_if_whole)):
+//!   the next cut then holds every block under either policy. It would
+//!   be wrong to wait here, since a volume that nothing writes never
+//!   takes that cut. The price is that this first cut uploads every
+//!   block, as the first cut of any `complete` volume with nothing
+//!   committed does.
+//!
+//! The promotion then says in the cut state that its whole cuts hold
+//! every block
+//! ([`CutState::vouch_whole_cuts`](super::state::CutState::vouch_whole_cuts)).
+//! A daemon from before this rule did neither, and may have promoted a
+//! volume with such a cut held: a start that takes up a `complete`
+//! volume's state with a whole cut held that the state does not vouch
+//! for lets every held cut go, with a line, and the next holds the whole
+//! volume (`InPlace`'s `let_go_unvouched`).
+//!
+//! A whole marked after the promotion, by a mismatch or a rewind in the
+//! same serve, counts every block as present, and so holds each.
+//!
 //! In the serve that promotes, the store keeps its map, all ones, to the
 //! end: no read is absent, so no fetch is asked for, and no pass of
 //! eviction runs; the uploader's changes of the base go on being written
@@ -189,6 +231,19 @@ impl HydrateMutants {
     pub(crate) const SCRUB_PASSES: u32 = 1 << 14;
     /// A bound too small for every block is taken, not refused.
     pub(crate) const BOUND_UNCHECKED: u32 = 1 << 15;
+    /// The promotion does not wait for a held cut that counts the whole
+    /// volume.
+    pub(crate) const PROMOTES_OVER_WHOLE_CUT: u32 = 1 << 16;
+    /// The promotion leaves the open map as it is where the next cut
+    /// counts the whole volume.
+    pub(crate) const OPEN_WHOLE_LEFT: u32 = 1 << 17;
+    /// The promotion does not say in the cut state that its whole cuts
+    /// hold every block.
+    pub(crate) const UNVOUCHED: u32 = 1 << 18;
+    /// The promotion as a daemon made it before it looked at the cuts.
+    #[cfg(test)]
+    pub(crate) const PROMOTES_AS_BEFORE: u32 =
+        Self::PROMOTES_OVER_WHOLE_CUT | Self::OPEN_WHOLE_LEFT | Self::UNVOUCHED;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -201,7 +256,9 @@ pub enum HydrateState {
     /// Not asked for (`serve` without `--hydrate`).
     #[default]
     Idle,
-    /// The walk goes on.
+    /// The walk goes on, or every block is local and the promotion waits
+    /// for its sync or for a held cut that counts the whole volume ("The
+    /// cuts across it" in the module docs).
     Running,
     /// The walk is held: by a held write's hold, ENOSPC, or the free
     /// space.
@@ -353,6 +410,8 @@ pub(super) struct Hydrate {
     /// The promotion failed: the walk is over, the volume served as
     /// `cache`.
     stopped: bool,
+    /// The line that the promotion waits for a held cut has been said.
+    wait_said: bool,
     /// Blocks asked for and filled since the start.
     fetched: u64,
     filled: u64,
@@ -687,12 +746,16 @@ impl<D: Dir> InPlace<D> {
         self.present_count() == total && self.hydrate.fetching.is_empty()
     }
 
-    /// The promotion's first step: where a mark is tentative, a sync of
-    /// the image that covers it is begun (as a flush's, covering none),
-    /// and the promotion waits for its end and the map's; once nothing
-    /// is tentative and no sync of the image or the map is under way, the
-    /// promotion itself ([`InPlace::promote`]).
+    /// The promotion's first step: nothing while a held cut counts the
+    /// whole volume ("The cuts across it" in the module docs); where a
+    /// mark is tentative, a sync of the image that covers it is begun (as
+    /// a flush's, covering none), and the promotion waits for its end and
+    /// the map's; once nothing is tentative and no sync of the image or
+    /// the map is under way, the promotion itself ([`InPlace::promote`]).
     fn promote_when_synced(&mut self) {
+        if self.waits_for_a_whole_cut() {
+            return;
+        }
         let Some(cache) = &self.cache else {
             return;
         };
@@ -706,7 +769,40 @@ impl<D: Dir> InPlace<D> {
             self.begin_sync(Vec::new());
             return;
         }
+        if let Some(state) = &mut self.state {
+            if !self.hydrate.mutants.has(HydrateMutants::OPEN_WHOLE_LEFT) {
+                state.hold_every_block_if_whole();
+            }
+            if !self.hydrate.mutants.has(HydrateMutants::UNVOUCHED) {
+                state.vouch_whole_cuts(true);
+            }
+        }
         self.promote();
+    }
+
+    /// Whether the promotion waits for a held cut that counts the whole
+    /// volume: said in a line at the first turn it does.
+    fn waits_for_a_whole_cut(&mut self) -> bool {
+        let Some(number) = self.state.as_ref().and_then(|state| state.whole_held()) else {
+            return false;
+        };
+        if self
+            .hydrate
+            .mutants
+            .has(HydrateMutants::PROMOTES_OVER_WHOLE_CUT)
+        {
+            return false;
+        }
+        if !self.hydrate.wait_said {
+            self.hydrate.wait_said = true;
+            self.space.say(format!(
+                "every block is local; the promotion to complete waits for held cut {number}, \
+                 which counts the whole volume and was begun while blocks were absent, to be \
+                 committed in object storage. Until then the volume is served on as a cache \
+                 volume, with no block fetched and none evicted"
+            ));
+        }
+        true
     }
 
     /// Rewrite the volume file as `complete`, then remove the map: see

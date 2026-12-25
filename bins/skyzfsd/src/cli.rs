@@ -712,7 +712,10 @@ pub const HELP: &str = "skyzfsd: one volume of the local store, served as a ublk
       file is rewritten to say complete (a new file, synced, renamed,
       the directory synced), then the present map is removed: from the
       next start the volume is a complete volume, and nothing is
-      fetched or evicted from then on. status shows it (cache_hydrate:
+      fetched or evicted from then on. While a cut that counts the whole
+      volume is held, the volume file is rewritten only once that cut is
+      committed: a line says so, and cache_hydrate stays running with
+      cache_hydrated at cache_hydrate_total. status shows it (cache_hydrate:
       idle, running, held, waiting while storage is out of reach,
       promoted, stopped). A complete volume has nothing to hydrate:
       --hydrate is taken there and does nothing. A bounded cache volume
