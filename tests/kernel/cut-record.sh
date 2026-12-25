@@ -264,10 +264,10 @@ CKEEP_NAMED="kkeep kkeep-blocks kkeep-kills kkeep-refuse kkeep-rule kkeep-cost"
 # name only: not in the cache rig's default list until they have run stable.
 CHYD_NAMED="chyd chydk chydc"
 # Hydration with object storage out of reach mid-walk, the foreground
-# during the walk, and an upload across the promotion (cache-hydm-record.sh,
-# cache-hydl-record.sh, cache-hydu-record.sh, the cache rig, M3.7), by name
-# only, as chyd's.
-CHYDB_NAMED="chydm chydl chydu"
+# during the walk, an upload across the promotion, and a cut held across it
+# (cache-hydm-record.sh, cache-hydl-record.sh, cache-hydu-record.sh,
+# cache-hydh-record.sh, the cache rig, M3.7), by name only, as chyd's.
+CHYDB_NAMED="chydm chydl chydu chydh"
 # The export's retry made to run (rec_busy), by name only.
 BUSY_NAMED="busy"
 # The sweep rig's courses (skyzfs-sweep-rig.yml; sweep-record.sh), by
@@ -336,6 +336,8 @@ fi
 . "$HERE/cache-hydl-record.sh"
 # shellcheck source=tests/kernel/cache-hydu-record.sh
 . "$HERE/cache-hydu-record.sh"
+# shellcheck source=tests/kernel/cache-hydh-record.sh
+. "$HERE/cache-hydh-record.sh"
 # shellcheck source=tests/kernel/sweep-record.sh
 . "$HERE/sweep-record.sh"
 
@@ -435,8 +437,14 @@ session_begin() { SESSION=$((SESSION + 1)); mark "session-$SESSION-begin"; }
 # RDIR/export-busy.tsv.
 EXPORT_WAITS="1 2 4 8"
 export_pool() {
-    local w rc err=$RDIR/export.err n=0
     session_end
+    export_retry "$RDIR/export.err"
+}
+# ERR [WHAT]: the export and its tries, zpool's words in the file ERR.
+# WHAT names the export in the rig's error. Without a session's end: node
+# B's read-only pool (cache-hydu-record.sh's hu_import) is of no session.
+export_retry() {
+    local w rc err=$1 what=${2:-zpool export $POOL} n=0
     for w in $EXPORT_WAITS ""; do
         rc=0
         # When this try began, for an ON_RIG_ERROR hook that must know
@@ -468,7 +476,7 @@ export_pool() {
                 *) rc="$rc, after $n busy refusals and then another failure" ;;
                 esac
             fi
-            rig_error "zpool export $POOL failed (status $rc)"
+            rig_error "$what failed (status $rc)"
         fi
         n=$((n + 1))
         export_held "$n" "$w"

@@ -222,10 +222,11 @@ name: skyzfs-cache-rig
 # promote-map-first`, each CAUGHT only by its own pin (WAITING while the
 # daemon offers no such plant).
 #
-# The courses chydm, chydl and chydu (M3.7, by name only;
+# The courses chydm, chydl, chydu and chydh (M3.7, by name only;
 # tests/kernel/cache-hydm-record.sh, cache-hydl-record.sh,
-# cache-hydu-record.sh, judged by cache_hydm_check.py, cache_hydl_check.py
-# and cache_hydu_check.py), on chyd's base and loop file systems. chydm:
+# cache-hydu-record.sh, cache-hydh-record.sh, judged by
+# cache_hydm_check.py, cache_hydl_check.py, cache_hydu_check.py and
+# cache_hydh_check.py), on chyd's base and loop file systems. chydm:
 # MinIO stopped mid-walk (ext4, XFS): the status says waiting within 10 s,
 # the local chunks read as head while it is down, writes are taken, the
 # walk asks no more than its eight fetches; MinIO back: running again,
@@ -242,7 +243,15 @@ name: skyzfs-cache-rig
 # (complete), each nudge's cut taken (FAILED where none), node B's image
 # of each head the volume's chunk for chunk and, in the label chunks, byte
 # for byte outside the labels, and imported read-only with each nudge
-# file's digest.
+# file's digest. chydh: cuts taken with blocks absent and held (another
+# holder has the lease) while --hydrate makes every block local; a block
+# the walk filled is written, the daemon killed, and the next start in
+# the same boot uploads: each commit must be the volume at its cut's
+# instant, without that write, and the promotion must wait for the cuts.
+# The control is the course on a daemon from before #392 (daemon_ref
+# 10ce64b3fd89d36bcc9161c9070abf07357e30fa): ext4_h_waits,
+# ext4_h_u1_nodeb and ext4_h_commits must read FAILED and every premise
+# ok.
 #
 # The courses kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule
 # and kkeep-cost (M3.10, `skyzfsd rebase --keep-local`, by name only;
@@ -280,7 +289,7 @@ on:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-26.04-arm"]'
       recordings:
-        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne chold choldhe choldnw cfloor cfloornf chtags chtagsc cbar cstart cstartc chyd chydk chydc chydm chydl chydu kkeep kkeep-blocks kkeep-kills kkeep-refuse kkeep-rule kkeep-cost crebasec crebase ckevict"
+        description: "courses separated by spaces: cput cpend cswap cadv ckill cnodesc clplain clkill clrefuse cunder cfull cfullb cfullu. Empty: the thirteen. By name: cevict cevictne chold choldhe choldnw cfloor cfloornf chtags chtagsc cbar cstart cstartc chyd chydk chydc chydm chydl chydu chydh kkeep kkeep-blocks kkeep-kills kkeep-refuse kkeep-rule kkeep-cost crebasec crebase ckevict"
         default: ""
       daemon_ref:
         description: "build skyzfsd and the agent from this commit (40 hex digits) and not from the checkout, under the checkout's rig. Empty: the checkout"
@@ -387,6 +396,8 @@ jobs:
       - run: bash tests/kernel/test_cache_hydm_record.sh
       - run: bash tests/kernel/test_cache_hydl_record.sh
       - run: bash tests/kernel/test_cache_hydu_record.sh
+      - run: python3 tests/kernel/test_cache_hydh_check.py -v
+      - run: bash tests/kernel/test_cache_hydh_record.sh
 
   plan:
     name: which jobs

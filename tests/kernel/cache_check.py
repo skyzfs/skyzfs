@@ -169,9 +169,10 @@ cache_evict_check.py, chold, choldhe, choldnw, cfloor and cfloornf
 and cstartc (cache-start-record.sh, M3.8, #267) to cache_start_check.py,
 and crebase and crebasec (cache-rebase-record.sh, M3.8 Q8) to
 cache_rebase_check.py, and chyd, chydk and chydc (cache-hyd-record.sh,
-M3.7) to cache_hyd_check.py, and chydm, chydl and chydu
-(cache-hydm-record.sh, cache-hydl-record.sh, cache-hydu-record.sh, M3.7)
-to cache_hydm_check.py, cache_hydl_check.py and cache_hydu_check.py, and
+M3.7) to cache_hyd_check.py, and chydm, chydl, chydu and chydh
+(cache-hydm-record.sh, cache-hydl-record.sh, cache-hydu-record.sh,
+cache-hydh-record.sh, M3.7) to cache_hydm_check.py, cache_hydl_check.py,
+cache_hydu_check.py and cache_hydh_check.py, and
 kkeep, kkeep-blocks, kkeep-kills, kkeep-refuse, kkeep-rule and kkeep-cost
 (M3.10, `rebase --keep-local`, cache-keep-record.sh) to
 cache_keep_check.py.
@@ -214,7 +215,8 @@ KEEP_COURSES = ('kkeep', 'kkeep-blocks', 'kkeep-kills', 'kkeep-refuse', 'kkeep-r
 # cache-hyd-record.sh's courses and controls (M3.7), which cache_hyd_check.py judges.
 HYD_COURSES = ('chyd', 'chydk', 'chydc')
 # The courses of M3.7's second rig package, each with its own check.
-HYDB_CHECKS = {'chydm': 'cache_hydm_check', 'chydl': 'cache_hydl_check', 'chydu': 'cache_hydu_check'}
+HYDB_CHECKS = {'chydm': 'cache_hydm_check', 'chydl': 'cache_hydl_check', 'chydu': 'cache_hydu_check',
+               'chydh': 'cache_hydh_check'}
 # The points at which no commit of serve 2's has landed, and those at
 # which its first has.
 BEFORE_COMMIT = ('put:1', 'pending:1')
@@ -1029,8 +1031,9 @@ def main(node_b=real_node_b):
         import cache_hyd_check
         return cache_hyd_check.main()
     if sys.argv[1] in HYDB_CHECKS:
-        # Storage out of reach mid-walk, the foreground during it, and an
-        # upload across the promotion (M3.7): their checks.
+        # Storage out of reach mid-walk, the foreground during it, an
+        # upload across the promotion, and a cut held across it (M3.7):
+        # their checks.
         import importlib
         return importlib.import_module(HYDB_CHECKS[sys.argv[1]]).main()
     name, rdir = sys.argv[1], os.path.abspath(sys.argv[2])
