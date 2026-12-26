@@ -23,7 +23,7 @@ has() { # name got part
     case $2 in *"$3"*) echo "ok   $1" ;; *) echo "FAIL $1: '$3' not in '$2'"; fails=$((fails + 1)) ;; esac
 }
 eval "$(sed -n '/^EXIT_FAILED=/p; /^GS_AT=/p; /^GS_TRY_S=/p; /^GS_LOCKED=/p' "$RIG")"
-for f in rec pin ctl now_ms serve_wait job_end fw sw gs_watchdog gs_try gs_course check_g_suspended; do
+for f in rec pin ctl now_ms serve_wait job_end fw sw gs_watchdog gs_join gs_try gs_course check_g_suspended; do
     eval "$(sed -n "/^$f() .*}\( *#.*\)\?\$/{p;q}; /^$f() {/,/^}\$/p" "$RIG")"
     declare -F "$f" > /dev/null || { echo "FAIL the rig has no function $f"; exit 2; }
 done
@@ -269,6 +269,30 @@ eval "$was"
 gs_course() { case $2 in kept) GS_V=PASS; GS_WHY=a; GS_V2=PASS; GS_WHY2=b ;; *) GS_V=FAIL; GS_WHY=c ;; esac; }
 check_g_suspended > /dev/null
 is "the lines" "$(tr '\t\n' '=;' < "$R")" "pin_start_locked_while_dead_write_in_flight=PASS: a;pin_start_serves_once_disk_resumed=PASS: b;ctl_g_lock_name_replaced=FAIL: c;"
+
+# The watchdog's last sleep: the caller sees no `fired` and says stop
+# while the watchdog is past its last look. Its own dmsetup, its own
+# files.
+watched() { # a watchdog of one second, in the background: $w
+    local f; for f in wstop wfired wdm; do [ ! -e "$T/$f" ] || unlink "$T/$f"; done
+    ( GS_WATCHDOG_S=1; dmsetup() { echo "$*" >> "$T/wdm"; }; gs_watchdog "$T/wstop" "$T/wfired" ) & w=$!
+}
+there() { [ -e "$T/$1" ] && echo yes || echo no; }
+watched; wait "$w"
+is "never told to stop: it fires and resumes" "$(there wfired) $(cat "$T/wdm")" "yes resume $G_DM"
+watched; sleep 0.3; : > "$T/wstop"; wait "$w"
+is "told in its last sleep: it does not fire" "$(there wfired) $(there wdm)" "no no"
+# It fired after the caller looked: the join says so.
+[ ! -e "$T/wfired" ] || unlink "$T/wfired"
+( sleep 0.3; echo after > "$T/wfired" ) & w=$!
+GS_V=PASS; GS_WHY=w
+is "no fired file at the caller's look" "$(there wfired)" no
+gs_join "$w" "$T/wfired"
+is "fired after the look: an ERROR, and said" "$GS_V/$GS_WHY" "ERROR/w; the watchdog fired"
+unlink "$T/wfired"; true & w=$!
+GS_V=FAIL; GS_WHY=w
+gs_join "$w" "$T/wfired"
+is "not fired: the verdict stands" "$GS_V/$GS_WHY" FAIL/w
 
 [ "$fails" = 0 ] || { echo "$fails failed"; exit 1; }
 echo "all passed"

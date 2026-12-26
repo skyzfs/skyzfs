@@ -2780,8 +2780,17 @@ gs_dm_suspended() { # -> 1, 0, or what the kernel said instead
 gs_watchdog() { # stopfile firedfile
     local i
     for i in $(seq 1 "$GS_WATCHDOG_S"); do [ ! -e "$1" ] || return 0; sleep 1; done
+    # Told to stop during the last sleep.
+    [ ! -e "$1" ] || return 0
     echo "after $GS_WATCHDOG_S s" > "$2"
     dmsetup resume "$G_DM"
+}
+# Waits for the watchdog, which was told to stop. It may have looked for
+# the stop file just before that and fired after the caller looked for
+# `fired`: only when it has ended is it known whether it did.
+gs_join() { # pid firedfile
+    job_end "$1" 10
+    [ ! -e "$2" ] || { GS_V=ERROR; GS_WHY+="; the watchdog fired"; }
 }
 # A start while the disk is suspended: `serve` in the background, never
 # waited for without a limit. GS_RC its exit, or "none" when it had not
@@ -2912,7 +2921,7 @@ gs_course() {
     touch "$stop"
     lim 60 dmsetup resume "$G_DM" >> "$OUT/$name-dm.log" 2>&1
     x=$(gs_dm_suspended)
-    job_end "$watch" 10; watch=""
+    gs_join "$watch" "$fired"; watch=""
     if [ "$x" != 0 ]; then GS_V=ERROR; GS_WHY+="; the disk was not resumed: '$x'"; GS_WHY2="the disk was not resumed: '$x'"; gs_end; return; fi
     [ -z "${SERVE_PID:-}" ] || serve_wait 30
     if [ "$how" = replaced ] || [ "$GS_V" != PASS ]; then
