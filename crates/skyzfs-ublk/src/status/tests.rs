@@ -112,6 +112,12 @@ fn sample() -> Status {
                 blocks: 231,
                 start_whole: 1,
             }),
+            imports: Some(ImportsShown {
+                older: 421,
+                other: 422,
+                unseen: 423,
+                checkpoint: 424,
+            }),
         },
     }
 }
@@ -418,6 +424,8 @@ fn the_file_has_the_documented_layout() {
     }));
     // The encryption (version 32): field i is 400 + i.
     fields.extend((0..20u64).map(|i| (2328 + 8 * i as usize, 400 + i)));
+    // The imports that went back (version 33).
+    fields.extend((0..4u64).map(|i| (2488 + 8 * i as usize, 421 + i)));
     for (at, value) in fields {
         assert_eq!(u64_at(&bytes, at), value, "the field at {at}");
     }
@@ -527,6 +535,7 @@ fn as_of(version: u32) -> Status {
     status.shown.cache = None;
     status.shown.discards = None;
     status.shown.encryption = None;
+    status.shown.imports = None;
     status.counters.stop_left = 0;
     status.counters.in_flight_max = 0;
     if version < 10 {
@@ -826,6 +835,7 @@ fn without_cache(status: &mut Status) {
     status.shown.cache = None;
     status.shown.discards = None;
     status.shown.encryption = None;
+    status.shown.imports = None;
 }
 
 /// What a file of the twenty-fourth version does not say, and reads as
@@ -898,7 +908,68 @@ fn without_sweeps(status: &mut Status) {
 /// encryption (M4.5f), which reads as none, so that `status` prints none
 /// of its keys.
 fn without_encryption(status: &mut Status) {
+    without_imports(status);
     status.shown.encryption = None;
+}
+
+/// What a file of the thirty-second version does not say: the imports
+/// that went back (design §5.2), which read as none, so that `status`
+/// prints none of their keys.
+fn without_imports(status: &mut Status) {
+    status.shown.imports = None;
+}
+
+/// A file of the thirty-second version (2488 bytes, `SKYZST32`): this
+/// version's fields up to the encryption, at the same places.
+fn thirty_second_file() -> Vec<u8> {
+    let mut bytes = encode(&sample())[..2488].to_vec();
+    bytes[..8].copy_from_slice(b"SKYZST32");
+    bytes
+}
+
+/// The keys of the imports that went back, in `status`'s order, and what
+/// the sample says of them.
+const IMPORT_KEYS: [(&str, &str); 4] = [
+    ("cut_back_older", "421"),
+    ("cut_back_other", "422"),
+    ("cut_back_unseen", "423"),
+    ("cut_back_checkpoint", "424"),
+];
+
+/// The counts of imports that went back (design §5.2, version 33) are
+/// written, read back, printed after the discards' and exposed as
+/// counters; a file of the thirty-second version is read with none of
+/// them: `status` prints no such line, and the metrics read 0.
+///
+/// Mutants: the four read from a file of the thirty-second version (past
+/// its end); a key printed for it; two of the four swapped.
+#[test]
+fn the_imports_that_went_back_are_written_read_and_printed() {
+    let read = decode(&encode(&sample())).expect("read");
+    assert_eq!(read, sample());
+    let lines = report(None, Some(&read), Noted::Nothing, &read.boot, 251);
+    let shown = keys(&read);
+    let at = |key: &str| lines.iter().position(|(k, _)| *k == key).expect(key);
+    for (i, (key, said)) in IMPORT_KEYS.into_iter().enumerate() {
+        assert_eq!(value(&lines, key), Some(said), "{key}");
+        assert_eq!(at(key), at("discard_start_whole") + 1 + i, "{key}");
+        assert_eq!(kind_of(key), Some(Kind::Counter), "{key}");
+        assert!(
+            shown.contains(&(key, Value::Number(said.parse().expect("a number")))),
+            "{key}"
+        );
+    }
+
+    let read = decode(&thirty_second_file()).expect("read");
+    let mut expected = sample();
+    expected.version = 32;
+    without_imports(&mut expected);
+    assert_eq!(read, expected);
+    let lines = report(None, Some(&read), Noted::Nothing, &read.boot, 251);
+    for (key, _) in IMPORT_KEYS {
+        assert_eq!(value(&lines, key), None, "{key}");
+        assert!(keys(&read).contains(&(key, Value::Number(0))), "{key}");
+    }
 }
 
 /// A file of the thirty-first version (2328 bytes, `SKYZST31`): this
@@ -940,7 +1011,7 @@ fn a_file_of_the_thirty_first_version_is_read_with_no_encryption() {
 #[test]
 fn the_encryption_keys_are_written_read_and_printed() {
     assert_eq!(ENCRYPTION_KEYS.len(), 20);
-    assert_eq!(LEN, 2328 + 8 * ENCRYPTION_KEYS.len());
+    assert_eq!(IMPORTS_AT, 2328 + 8 * ENCRYPTION_KEYS.len());
     let status = sample();
     let read = decode(&encode(&status)).expect("read");
     assert_eq!(read, status);
@@ -1134,11 +1205,11 @@ fn a_file_of_the_twenty_ninth_version_is_read_with_no_discards() {
     assert!(lines.iter().all(|(_, v)| v != &0xfeed_u64.to_string()));
 
     let bytes = encode(&sample());
-    assert_eq!((bytes.len(), &bytes[..8]), (2488, &b"SKYZST32"[..]));
+    assert_eq!((bytes.len(), &bytes[..8]), (2520, &b"SKYZST33"[..]));
     let thirtieth = decode(&bytes).expect("a status");
     assert_eq!(thirtieth, sample());
     let lines = lines_of(&thirtieth);
-    assert_eq!(value(&lines, "status_version"), Some("32"));
+    assert_eq!(value(&lines, "status_version"), Some("33"));
     for (key, said) in DISCARD_KEYS {
         assert_eq!(value(&lines, key), Some(said), "{key}");
     }
@@ -2658,6 +2729,7 @@ fn a_file_of_the_twelfth_version_is_read_without_held_cuts() {
     expected.shown.cache = None;
     expected.shown.discards = None;
     expected.shown.encryption = None;
+    expected.shown.imports = None;
     expected.counters.stop_left = 0;
     expected.counters.in_flight_max = 0;
     assert_eq!(read, expected);
@@ -2776,6 +2848,7 @@ fn a_file_of_the_eleventh_version_is_read_without_whether_the_cut_opens_as_itsel
     expected.shown.cache = None;
     expected.shown.discards = None;
     expected.shown.encryption = None;
+    expected.shown.imports = None;
     expected.counters.stop_left = 0;
     expected.counters.in_flight_max = 0;
     if let Some(CutsShown {
@@ -3258,6 +3331,10 @@ fn the_report_has_the_keys_the_rig_reads_and_says_whose_the_counters_are() {
             "discard_ops",
             "discard_blocks",
             "discard_start_whole",
+            "cut_back_older",
+            "cut_back_other",
+            "cut_back_unseen",
+            "cut_back_checkpoint",
             "intent_state",
             "intent_region_bytes",
             "intent_regions",
@@ -3858,6 +3935,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         ("30", b"SKYZST30"),
         ("31", b"SKYZST31"),
         ("32", b"SKYZST32"),
+        ("33", b"SKYZST33"),
     ] {
         let mut bytes = match version {
             "8" => tenth_file()[..1960].to_vec(),
@@ -3884,6 +3962,7 @@ fn status_prints_the_version_of_the_file_it_read() {
             "29" => twenty_ninth_file(),
             "30" => thirtieth_file(),
             "31" => thirty_first_file(),
+            "32" => thirty_second_file(),
             _ => std::mem::take(&mut current),
         };
         bytes[..8].copy_from_slice(magic);
@@ -3899,7 +3978,7 @@ fn status_prints_the_version_of_the_file_it_read() {
         assert_eq!(value(&lines, "status_version"), Some(version));
         assert_eq!(read.version.to_string(), version);
     }
-    assert_eq!(VERSION, 32);
+    assert_eq!(VERSION, 33);
 }
 
 /// A post wakes the publishing thread only when it waits for a change.

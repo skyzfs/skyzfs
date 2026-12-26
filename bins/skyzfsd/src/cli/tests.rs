@@ -1368,9 +1368,9 @@ fn the_plants_are_parsed() {
                 "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, \
                  punch-first, promote-map-first, hydrate-evicts, hydrate-overwrites, \
                  discard-keeps-on-write, give-no-mask, d-not-cleared-at-let-go, \
-                 d-by-c-summary, rewind-keeps-d, rewind-not-whole, no-rewind-start-check, or \
-                 with --sweep a sweep's: sweep-parent-not-rooted, sweep-pins-not-rooted, \
-                 sweep-reader-not-rooted, sweep-reader-never-expires, sweep-bottom-up, \
+                 d-by-c-summary, rewind-keeps-d, rewind-not-whole, no-rewind-start-check, \
+                 no-import-check, or with --sweep a sweep's: sweep-parent-not-rooted, \
+                 sweep-pins-not-rooted, sweep-reader-not-rooted, sweep-reader-never-expires, sweep-bottom-up, \
                  sweep-lost-ignored, sweep-unsure-ignored, sweep-basepin-not-rooted, \
                  sweep-known-not-rooted, sweep-ready-not-rooted or sweep-per-round"
             )),
@@ -1459,6 +1459,31 @@ fn the_plants_of_discard_tracking_and_the_kill_at_freeze_are_parsed() {
         );
     }
     assert!(HOOKS_USAGE.contains("[--kill-at-freeze mark]"));
+}
+
+/// `--plant no-import-check` (design §5.2) is parsed as its plant, with the
+/// store's plant of the same name, on a usage line of its own; it is
+/// neither one of discard tracking's nor one of hydration's, so a `cache`
+/// volume takes it, and it needs no `--hydrate`.
+///
+/// Mutants: the name parsed as another plant; counted as one of discard
+/// tracking's.
+#[test]
+fn the_plant_of_the_imports_check_is_parsed() {
+    let Ok(Command::Serve(serve)) = hooked("serve --dir /v/a --plant no-import-check") else {
+        panic!("--plant no-import-check");
+    };
+    let plant = Plant::NoImportCheck;
+    assert_eq!(serve.hooks.plants, [plant]);
+    assert_eq!(plant.name(), "no-import-check");
+    assert!(!plant.discard() && !plant.hydration());
+    #[cfg(feature = "test-hooks")]
+    {
+        let store = skyzfs_local::inplace::Plant::named(plant.name()).expect("the store's plant");
+        assert_eq!(store.name(), plant.name());
+        assert!(!store.cache_only() && !store.at_start());
+    }
+    assert!(HOOKS_USAGE.contains("[--plant no-import-check]"));
 }
 
 /// `--kill-at-promote STEP` (M3.7): each of the four steps of the
