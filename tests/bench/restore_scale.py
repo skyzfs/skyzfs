@@ -21,6 +21,9 @@ The split of a restore (split()):
   labels     from there to the step's end (the labels read)
   rewrite    the GUID rewrite
   import     `zpool import`
+  premises   from the import's end to the step `log`: the agent's reads of
+             the pool before it changes it (its datasets, every snapshot,
+             the holds), which no step line covers
   between    the steps log to rollback, each also on its own
   mount      the step `mount`: at its end every dataset is mounted
   read       from the agent's end to the first bytes of the file
@@ -52,7 +55,8 @@ POLL_S = 0.02
 STEPS = ('resolve', 'clone', 'rewrite', 'import', 'log', 'holds', 'members', 'aside', 'destroys', 'renames',
          'properties', 'rollback', 'mount')
 BETWEEN = STEPS[4:12]
-SPLIT = ('clone', 'start', 'labels', 'rewrite', 'import', 'between', 'mount', 'read', 'other')
+COUNTS = ('cache_fetches', 'cache_filled', 'cache_present_blocks')
+SPLIT = ('clone', 'start', 'labels', 'rewrite', 'import', 'premises', 'between', 'mount', 'read', 'other')
 CELLS = ('base', 'v1t', 'v4t', 'd1000', 's1000', 'f2m', 'frag')
 # The time limits met, by the words that say so.
 LIMITS = (
@@ -167,6 +171,8 @@ class Poll:
         self.serve_mem = {}
         self.serve_read_at_ready = None
         self.next_mounts = 0.0
+        self.last = {}
+        self.next_last = 0.0
         self.store0 = self.store()
 
     def now(self):
@@ -191,7 +197,7 @@ class Poll:
         b = self.store()
         self.samples.append({'at': at, 't': round(self.now(), 4),
                              'store_bytes': b - self.store0 if None not in (b, self.store0) else None,
-                             **{k: num(s.get(k)) for k in ('cache_fetches', 'cache_filled', 'cache_present_blocks')}})
+                             **{k: num(s.get(k)) for k in COUNTS}})
         return s
 
     def look(self, pid):
@@ -222,6 +228,12 @@ class Poll:
             if st:
                 self.steps[st[0]] = [round((x - self.t0) / 1e9, 4) for x in st[1:]]
                 self.sample(st[0])
+        # How far a restore had come that is stopped inside a step.
+        if 'ready' in self.seen and self.now() >= self.next_last:
+            self.next_last = self.now() + 5
+            st = self.status()
+            if st:
+                self.last = {'t': round(self.now(), 4), **{k: num(st.get(k)) for k in COUNTS}}
         if 'rollback' in self.steps and self.now() >= self.next_mounts:
             self.next_mounts = self.now() + 0.1
             if self.mounted():
@@ -267,7 +279,7 @@ def leg(a):
     st = p.sample('end')
     r['mounted'] = p.mounted()
     r['err'] = why or (' '.join(slurp(os.path.join(a.dir, 'restore.err')).split())[-900:] if r['rc'] else '')
-    r.update(steps=p.steps, seen=p.seen, samples=p.samples, clone_mem=p.clone_mem, serve_mem=p.serve_mem,
+    r.update(steps=p.steps, seen=p.seen, samples=p.samples, last=p.last, clone_mem=p.clone_mem, serve_mem=p.serve_mem,
              serve_read_bytes_at_ready=p.serve_read_at_ready)
     files = {}
     for name in ('vol/present.map', 'vol/intent.map', 'vol/home.img', 'manifest'):
@@ -382,7 +394,7 @@ def split(g):
     # A poll is late, and never before the step it lies in.
     ready = min(max(seen['ready'], s['clone'][0]), s['clone'][1])
     r = {'clone': dur('resolve'), 'start': ready - s['clone'][0], 'labels': s['clone'][1] - ready,
-         'rewrite': dur('rewrite'), 'import': dur('import'), 'between': sum(dur(n) for n in BETWEEN),
+         'rewrite': dur('rewrite'), 'import': dur('import'), 'premises': s['log'][0] - s['import'][1], 'between': sum(dur(n) for n in BETWEEN),
          'mount': dur('mount'), 'read': g['read_s'] - g['agent_s']}
     r['other'] = g['read_s'] - sum(r.values())
     return r
@@ -395,12 +407,25 @@ def limit_of(words):
     return None
 
 
+def how_far(g):
+    """Where a restore that failed had come, in words."""
+    if not g.get('agent_s'):
+        return ''
+    steps = list(g.get('steps') or {})
+    last = g.get('last') or {}
+    text = f"ended after {g['agent_s']:.1f} s, the last step done " + (
+        f"`{steps[-1]}` at {g['steps'][steps[-1]][1]:.1f} s" if steps else 'none')
+    if last.get('cache_fetches') is not None:
+        text += f", {last['cache_fetches']} fetches at {last['t']:.1f} s"
+    return text + ': '
+
+
 def word_of(g):
     """(word, why) of a leg: MEASURED, or FAILED, or ERROR."""
     if not g or 'rc' not in g:
         return 'ERROR', 'no leg.json'
     if g['rc'] != 0:
-        return 'FAILED', f"the restore ended {g['rc']}: {g.get('err', '')}"
+        return 'FAILED', how_far(g) + f"the restore ended {g['rc']}: {g.get('err', '')}"
     if not g.get('read_ok'):
         return 'FAILED', f"restored, but the file was not read {g.get('err', '')}".strip()
     if g.get('mounted', 0) < g['datasets'] - 1:

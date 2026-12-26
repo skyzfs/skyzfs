@@ -78,6 +78,15 @@ class Split(Base):
         self.assertAlmostEqual(s['read'], 0.2)
         self.assertAlmostEqual(s['other'], 0.6)
 
+    def test_what_lies_between_the_import_and_the_log_is_the_premises(self):
+        g = good()
+        for n in rs.STEPS[4:]:
+            g['steps'][n] = [t + 80 for t in g['steps'][n]]
+        g.update(agent_s=g['agent_s'] + 80, read_s=g['read_s'] + 80)
+        s = rs.split(g)
+        self.assertAlmostEqual(s['premises'], 80)
+        self.assertAlmostEqual(s['other'], 0.6)
+
     def test_a_late_poll_stays_in_its_step(self):
         g = good()
         g['seen']['ready'] = g['steps']['clone'][1] + 0.05
@@ -111,6 +120,15 @@ class Words(Base):
         self.assertEqual(rc, 1)
         self.assertIn("the agent's limit for the serve's start (120 s)", text)
         self.assertIn(err, text)
+
+    def test_a_failed_restore_says_how_far_it_came(self):
+        g = good(rc=1, err='`zfs` did not end within 302.2 s: killed', agent_s=317.0,
+                 last={'t': 315.0, 'cache_fetches': 1180})
+        g['steps'] = {n: g['steps'][n] for n in rs.STEPS[:4]}
+        rc, text = self.summary(self.cell(legs={'l10a': good(), 'l100a': g}))
+        self.assertEqual(rc, 1)
+        self.assertIn('ended after 317.0 s, the last step done `import` at 4.5 s, 1180 fetches at 315.0 s', text)
+        self.assertIn('a time limit of the agent for a command', text)
 
     def test_a_failure_with_no_known_limit_says_so(self):
         rc, text = self.summary(self.cell(legs={'l10a': good(rc=1, err='cannot open pool'), 'l100a': good(100)}))
