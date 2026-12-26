@@ -224,7 +224,14 @@ impl Fixture {
     /// (`OpenOptions::acknowledge_failure`).
     pub fn start_acknowledging(&self, acknowledge: bool) -> InPlace<SimDisk> {
         let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
-        self.start_on(acknowledge, base).0
+        self.start_on(acknowledge, base, true).0
+    }
+
+    /// [`Fixture::start`], on a device created anew: the pool is imported
+    /// again, and a mark the cut state held is dropped.
+    pub fn start_created(&self) -> InPlace<SimDisk> {
+        let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
+        self.start_on(false, base, false).0
     }
 
     /// [`Fixture::start`], with a `cache` volume's absent blocks fetched
@@ -237,7 +244,7 @@ impl Fixture {
             let at = (block * BLOCK) as usize;
             into.copy_from_slice(&content[at..at + into.len()]);
         });
-        let (store, control) = self.start_on(false, base);
+        let (store, control) = self.start_on(false, base, true);
         (store, control.expect("a cache volume"))
     }
 
@@ -245,6 +252,7 @@ impl Fixture {
         &self,
         acknowledge: bool,
         base: BaseContent,
+        taken_over: bool,
     ) -> (InPlace<SimDisk>, Option<FakeControl>) {
         let options = OpenOptions {
             acknowledge_failure: acknowledge,
@@ -272,7 +280,9 @@ impl Fixture {
             opened.serve_cache(Box::new(fetch), BOOT);
             control = Some(fake);
         }
-        opened.device_taken_over();
+        if taken_over {
+            opened.device_taken_over();
+        }
         (opened.start(None).expect("the in-place store"), control)
     }
 

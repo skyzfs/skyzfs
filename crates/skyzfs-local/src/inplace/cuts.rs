@@ -125,6 +125,14 @@
 //!   place of a mark in the cut state). The top is in memory too, read
 //!   again from the rings at each start.
 //!
+//!   A rewind by `-T` whose groups pass the abandoned top with no flush
+//!   reaching its barrier between makes a cut above every group seen. The
+//!   store notes a rewind when its first uberblock is written
+//!   ([`CutRule::begins_a_rewind`]), so the next cut counted is marked,
+//!   and fires the trigger that makes it whole (M4.2), whatever its
+//!   group. A start that finds a rewind begun and not cut goes on so
+//!   (`InPlace::check_rewind_at_start`).
+//!
 //!   What (R) does not see:
 //!   - **A rewind to a checkpoint.** `zpool import
 //!     --rewind-to-checkpoint` writes the checkpointed uberblock as the
@@ -140,15 +148,6 @@
 //!     #142's). Nothing is left for a publish under way (design §5.2):
 //!     a checkpoint taken while the agent is down comes after its
 //!     snapshot, so a rewind to it keeps `pool@t`.
-//!   - **A rewind whose new groups pass the top before any cut is
-//!     counted**: an import by `-T`, with no flush reaching its barrier
-//!     until the groups passed the abandoned ones. ZFS flushes at each
-//!     group unless `zfs_nocacheflush` is set, which the agent's premise
-//!     refuses. The agent's check of the pool's load GUID sees that one
-//!     (M2.6b). The trigger that makes the cut after a rewind whole (M4.2)
-//!     does see it: the store notes the rewind when its first uberblock is
-//!     written ([`CutRule::begins_a_rewind`]), and the next cut counted
-//!     fires, whatever its group.
 //!
 //! Each rule has a defect among [`Mutants`] and a test that fails with
 //! it (`tests/cuts.rs`). The recorded pools of M2.T1 hold the parser,
@@ -275,7 +274,8 @@ pub struct Cuts {
     pub newest: Option<Cut>,
     /// The number of the newest cut that may follow a rewind: whose
     /// group is not above the highest group the store has seen since its
-    /// start in another state, or the count the store started with if
+    /// start in another state, or that is the first since such a group's
+    /// uberblock was written, or the count the store started with if
     /// that is higher; 0 where neither is, so that no request is below
     /// it (work package M2.6a). A publish asked after a lower count is
     /// refused `rewound`.
@@ -393,8 +393,9 @@ pub(crate) struct CutRule {
     /// the top (M4.2).
     falling: bool,
     /// The store began a write that begins a rewind
-    /// ([`CutRule::begins_a_rewind`]), and no cut has been counted since:
-    /// the next one fires the trigger, whatever its mark is by then.
+    /// ([`CutRule::begins_a_rewind`]), or an instance before it did, and no
+    /// cut has been counted since: the next one is marked as a rewind's
+    /// and fires the trigger, whatever its own mark is by then.
     rewinding: bool,
     cuts: Cuts,
     watching: Watching,
@@ -746,6 +747,7 @@ impl CutRule {
 
     fn count(&mut self, id: RequestId, uberblock: Uberblock) {
         let state = uberblock.state;
+        let rewinding = std::mem::take(&mut self.rewinding);
         // The rewind trigger (M4.2), against the cut before this one.
         let (first_of_fall, below_newest) = self.fires(&state);
         self.newest = Some(state);
@@ -772,7 +774,9 @@ impl CutRule {
                 .newest
                 .is_some_and(|before| cut.group <= before.group)
         } else {
-            follows
+            // Also where the pool's groups have passed the top since the
+            // rewind began, with no flush between.
+            follows || rewinding
         };
         if rewound && !self.mutants.has(Mutants::REWIND_UNSEEN) {
             self.cuts.rewound = cut.number;
@@ -783,7 +787,6 @@ impl CutRule {
         // passed the top with no flush between. Its event comes before
         // the cut's, so the store acts on it before the cut's freeze
         // stores the cut as the newest.
-        let rewinding = std::mem::take(&mut self.rewinding);
         if first_of_fall || below_newest || rewinding {
             self.events.push(Event::Rewind(cut.number, first_of_fall));
         }

@@ -184,11 +184,11 @@ async fn a_failure_after_a_rewind_uploads_every_block_the_rewound_pool_reaches()
 }
 
 /// A kill between a rewind's first uberblock and its first cut, with a
-/// cut from before the rewind held: the daemon that takes over uploads
-/// and releases that cut, which must clear no region of the map, as in
-/// the daemon that saw the rewind begin. The pool goes on past the
-/// abandoned top, and a reboot takes the state before the whole cut is
-/// committed.
+/// cut from before the rewind held: the daemon that takes over must not
+/// clear a region of the map by a release of that cut. The rewind let it
+/// go, so nothing is uploaded before the rewind's first cut. The pool goes
+/// on past the abandoned top, and a reboot takes the state before the
+/// whole cut is committed.
 #[tokio::test]
 async fn a_kill_before_a_rewinds_first_cut_does_not_forget_the_rewind() {
     let case = "killed, then a release";
@@ -204,8 +204,8 @@ async fn a_kill_before_a_rewinds_first_cut_does_not_forget_the_rewind() {
         Some(&CutsTakenUp::TakenUp),
         "{case}"
     );
-    up.run().await.expect("the cut from before the rewind");
-    assert_eq!(fx.uploaded().await.group, Some(10), "{case}");
+    up.run().await.expect("nothing to upload");
+    assert_eq!(fx.uploaded().await.group, Some(9), "{case}");
     fx.flush(up.local(), 8);
     for txg in 9..12 {
         fx.group_anew(up.local(), txg);
@@ -220,10 +220,10 @@ async fn a_kill_before_a_rewinds_first_cut_does_not_forget_the_rewind() {
 }
 
 /// The same where the cut held from before the rewind is a whole one: it
-/// holds the block's trim, and its commit had landed when the daemon was
-/// killed. While it is held the state counts the whole volume as changed
-/// since the committed cut, which says nothing of the next cut: the
-/// release that finds it committed must clear no region either.
+/// holds the block's trim, and its commit had landed, and it was not let
+/// go, when the rewind began. While it was held the state counted the
+/// whole volume as changed since the committed cut, which says nothing of
+/// the next cut.
 #[tokio::test]
 async fn a_whole_cut_held_from_before_a_rewind_does_not_hide_it() {
     let case = "a whole cut held";
@@ -246,8 +246,8 @@ async fn a_whole_cut_held_from_before_a_rewind_does_not_hide_it() {
     fx.died(up);
 
     let mut up = fx.driver(fx.start(), 16);
-    let steps = up.run().await.expect("the cut from before the rewind");
-    assert_eq!(steps, [Step::FoundCommitted { number: 1 }], "{case}");
+    up.run().await.expect("nothing to upload");
+    assert_eq!(up.local().held_cuts(), [], "{case}");
     fx.flush(up.local(), 8);
     for txg in 9..12 {
         fx.group_anew(up.local(), txg);
@@ -290,6 +290,33 @@ async fn a_kill_before_the_first_cut_of_a_state_does_not_forget_the_rewind() {
         assert_eq!(data_uploaded(&fx).await, BYTE, "{case}");
         fx.assert_uploaded(next, &case).await;
     }
+}
+
+/// The same after two starts, the first on a device created anew, which
+/// drops the mark, where the rewound pool has changed a block in every
+/// region: then neither a mark nor the intent map's names tell the second
+/// start that a rewind began, the rings hold the new group alone, and the
+/// cut state itself must say it (the review of #407).
+#[tokio::test]
+async fn two_starts_before_the_first_cut_of_a_state_do_not_forget_the_rewind() {
+    let case = "two starts, every region changed";
+    let (mut fx, up) = trimmed(case).await;
+    fx.state_lost(up);
+    let mut up = fx.driver(fx.start(), 16);
+    fx.wrote(DATA, BYTE);
+    for region in 0..MIB * SIZE / BLOCK / 64 {
+        fx.write(up.local(), region * 64 + 1, 0x77);
+    }
+    fx.labels_anew(up.local(), 9);
+    fx.died(up);
+    let up = fx.driver(fx.start_created(), 16);
+    fx.died(up);
+
+    let mut up = fx.driver(fx.start(), 16);
+    fx.group_anew(up.local(), 10);
+    up.run().await.expect("the upload after the second start");
+    assert_eq!(data_uploaded(&fx).await, BYTE, "{case}");
+    fx.assert_uploaded(10, case).await;
 }
 
 /// What an operator does to have the next cut hold the whole volume, on

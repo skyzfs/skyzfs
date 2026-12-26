@@ -786,13 +786,14 @@ impl MoreMutants {
     /// The uberblock that begins a rewind names every region and does not
     /// wait for the sync that makes the names durable.
     pub(crate) const REWIND_NAMED_UNSYNCED: u32 = 1 << 23;
-    /// A release between a rewind's first uberblock and its first cut
-    /// clears the regions as any other does.
-    pub(crate) const REWIND_NAMES_CLEARED: u32 = 1 << 24;
     /// A start does not take up a rewind that began before it and has no
     /// cut yet: a release clears regions again, and the next cut may not
     /// be whole. Planted before the start.
-    pub(crate) const REWIND_FORGOTTEN_AT_START: u32 = 1 << 25;
+    pub(crate) const REWIND_FORGOTTEN_AT_START: u32 = 1 << 24;
+    /// The uberblock that begins a rewind is written with nothing stored
+    /// in the cut state, which says so only at the rewind's first cut: a
+    /// start in between has the mark alone to go by.
+    pub(crate) const REWIND_NOT_STORED: u32 = 1 << 25;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -3499,8 +3500,16 @@ impl<D: Dir> InPlace<D> {
     /// state, which a reboot empties, as any reason to begin a new state
     /// does. The state begun then counts the regions the map names, so
     /// they must be all of them from before the rewound pool is on the
-    /// disk until that whole cut is committed: a release in between
-    /// clears none ([`InPlace::intent_committed`]).
+    /// disk until that whole cut is committed.
+    ///
+    /// The cut state is told first, before the uberblock is written: every
+    /// held cut goes and the open epoch is whole, as at the trigger
+    /// ([`InPlace::rewind_whole`]). So whatever instance makes the next
+    /// cut makes it whole, however many starts lie between and whatever
+    /// they find of the mark; and no release clears a region, since the
+    /// whole volume counts as changed after every cut before. A cut from
+    /// before the rewind is of no more use: the rewind's first cut would
+    /// abandon it.
     fn blocks_to_name(&mut self, id: RequestId, offset: u64, len: u64) -> (u64, u64) {
         if self.intent.is_none()
             || self.more.has(MoreMutants::REWIND_NOT_NAMED)
@@ -3508,9 +3517,15 @@ impl<D: Dir> InPlace<D> {
         {
             return blocks_of(offset, len);
         }
-        self.cuts.rewind_begins();
+        if !self.cuts.rewinding() {
+            self.cuts.rewind_begins();
+            if self.more.has(MoreMutants::REWIND_NOT_STORED) {
+                self.name_every_region();
+            } else {
+                self.rewind_whole();
+            }
+        }
         if self.more.has(MoreMutants::REWIND_NAMED_UNSYNCED) {
-            self.name_every_region();
             return blocks_of(offset, len);
         }
         (0, self.geometry.size_bytes() / skyzfs_blk::BLOCK_SIZE)
@@ -3844,7 +3859,7 @@ impl<D: Dir> InPlace<D> {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(die) = self.freeze_kill.take() {
             die(&format!(
-                "mark: cut {cut} follows a rewind; neither it nor the whole mark is stored"
+                "mark: cut {cut} follows a rewind, and it is not stored"
             ));
         }
         #[cfg(not(any(test, feature = "test-hooks")))]
@@ -3887,9 +3902,9 @@ impl<D: Dir> InPlace<D> {
     /// before the start serves.
     ///
     /// Otherwise a rewind may have begun and have no cut yet
-    /// ([`InPlace::rewind_begun_before`]). Then this instance goes on as
-    /// the one that saw it begin would: every region is named, durably, a
-    /// release clears none, and the next cut fires the trigger.
+    /// ([`InPlace::rewind_begun_before`]), and the start does the same.
+    /// In both cases the next cut counts as a rewind's for the publishes
+    /// too ([`cuts::Cuts::rewound`]), whatever its group.
     fn check_rewind_at_start(&mut self) -> io::Result<()> {
         if self.state.is_none() {
             return Ok(());
@@ -3898,66 +3913,37 @@ impl<D: Dir> InPlace<D> {
         if self.more.has(MoreMutants::NO_REWIND_START_CHECK) {
             return Ok(());
         }
+        let begun =
+            !self.more.has(MoreMutants::REWIND_FORGOTTEN_AT_START) && self.rewind_begun_before();
         if follows {
             self.discard_figures.start_whole += 1;
-            self.rewind_whole();
-            self.write_intent(true)?;
-        } else if self.rewind_begun_before()
-            && !self.more.has(MoreMutants::REWIND_FORGOTTEN_AT_START)
-        {
+        }
+        if follows || begun {
             self.cuts.rewind_begins();
-            self.name_every_region();
+            self.rewind_whole();
             self.write_intent(true)?;
         }
         Ok(())
     }
 
-    /// Whether an instance before this one may have begun a rewind
-    /// ([`InPlace::blocks_to_name`]) that has no cut yet, which the cut
-    /// state taken up does not say. Two signs, either of which will do:
+    /// Whether an instance before this one may have begun a rewind that
+    /// has no cut yet. Two signs, either of which will do:
     ///
-    /// - the intent map names every region, and one of them holds nothing
-    ///   (nothing present, on a `cache` volume) that the state counts as
-    ///   changed since the committed cut. Only a rewind names a region
-    ///   with no change to it, but for a write that its daemon did not
-    ///   live to begin. This one needs no mark: the daemon may have died
-    ///   before it recorded one. While a whole cut is held the state
-    ///   counts a change in every region, and this one is silent;
+    /// - the next cut is whole: the instance that saw the rewind begin
+    ///   stored that before its uberblock was written
+    ///   ([`InPlace::blocks_to_name`]). A mismatch, or a state begun with
+    ///   nothing known, stores the same;
     /// - the mark taken up may begin a rewind
     ///   ([`cuts::CutRule::mark_may_begin_a_rewind`]). This one is for a
-    ///   daemon from before the map was named at a rewind.
-    ///
-    /// Either can be wrong where no pool was rewound: a daemon lost
-    /// between the first uberblock of a state and its flush looks the
-    /// same. The price is one whole cut.
+    ///   daemon from before the cut state was told, and it can be wrong: a
+    ///   daemon lost between the first uberblock of a state and its flush
+    ///   looks the same. The price is one whole cut.
     fn rewind_begun_before(&self) -> bool {
-        if self.cuts_at_start != Some(CutsTakenUp::TakenUp) {
-            return false;
-        }
-        let (Some(state), Some(intent)) = (&self.state, &self.intent) else {
-            return false;
-        };
-        if state.next_is_whole() {
-            // The rewind's cut is whole as it is, and until it is
-            // released no release clears a region.
-            return false;
-        }
-        let shape = intent.map.shape();
-        let named_unchanged = |words: Vec<usize>| {
-            let changed = regions_of(&words, shape.region_blocks);
-            intent.map.named_count() == shape.regions()
-                && (0..shape.regions()).any(|region| {
-                    let (first, count) = shape.blocks_of(region);
-                    !changed.contains(&region)
-                        && (self.cache.is_none() || !self.present_runs(first, count).is_empty())
-                })
-        };
-        state
-            .changed_after(self.committed_here())
-            .is_some_and(named_unchanged)
-            || self
-                .mark_found
-                .is_some_and(|mark| self.cuts.mark_may_begin_a_rewind(&mark))
+        self.cuts_at_start == Some(CutsTakenUp::TakenUp)
+            && (self.state.as_ref().is_some_and(CutState::next_is_whole)
+                || self
+                    .mark_found
+                    .is_some_and(|mark| self.cuts.mark_may_begin_a_rewind(&mark)))
     }
 
     /// The number of the newest committed cut, as the intent map names it,
@@ -4631,10 +4617,7 @@ impl<D: Dir> InPlace<D> {
         let Some(state) = self.state.as_ref() else {
             return true;
         };
-        // Between a rewind's first uberblock and its first cut, every
-        // region stays named (`blocks_to_name`).
-        let rewinding = self.cuts.rewinding() && !self.more.has(MoreMutants::REWIND_NAMES_CLEARED);
-        let changed = state.changed_after(number).filter(|_| !rewinding);
+        let changed = state.changed_after(number);
         let id = state.id();
         let Some(intent) = &mut self.intent else {
             return true;

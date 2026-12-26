@@ -331,7 +331,9 @@ fn start_planted(
         .expect("the in-place store")
 }
 
-/// How a store started after a death in a rewind's step comes up:
+/// How a store started after a death in a rewind's step comes up, where
+/// the daemon lost stored nothing at the rewind's first uberblock (one from
+/// before it did, which leaves the start's check of the rings alone):
 /// `before` writes groups to the store, `kill` arms the kill point where
 /// the rewind's trigger fires, before its whole mark and its cut's
 /// freeze; then the store is lost, and the next one is started on the
@@ -361,6 +363,7 @@ fn start_after_on(
     let disk = created(64, 0);
     let region = region();
     let mut store = start_on(&disk, 0, &region, ON_CALLER);
+    store.plant_more(MoreMutants::REWIND_NOT_NAMED);
     if kill {
         store.kill_at_freeze_mark(Box::new(|_| std::panic::panic_any(state::Lost)));
     }
@@ -439,9 +442,10 @@ fn mark_not_cut(store: &mut InPlace<SimDisk>) {
 /// new state: the start acts as the trigger would, every held cut goes,
 /// and the next cut, group 13's, is whole; no such check at a start
 /// (`NO_REWIND_START_CHECK`) is noticed. After `-T` back to 10 the
-/// newest cut is group 12, the top: the start does not fire, and the
+/// newest cut is group 12, the top: the rings say nothing, and the
 /// pool's next group, 11, is below that cut and fires the trigger
-/// itself. A daemon lost between an applied uberblock and its flush,
+/// itself; the mark held, group 10's, says that a rewind began, and the
+/// start goes on with it. A daemon lost between an applied uberblock and its flush,
 /// the pool going on, leaves the newest cut below the rings' top too:
 /// the start cannot tell it from the first group of an import by `-F`
 /// applied and not cut, and fires.
@@ -457,13 +461,20 @@ fn a_start_after_a_death_in_a_rewind_makes_the_next_cut_whole() {
         start_whole == 0 && !held.is_empty() && !whole,
         "-F: no rewind check at a start: not noticed"
     );
-    let (start_whole, held, whole) = start_after(&rewind_by_t, true, 0, 11);
+    let forgotten = MoreMutants::REWIND_FORGOTTEN_AT_START;
+    let (start_whole, held, whole) = start_after(&rewind_by_t, true, forgotten, 11);
     assert_eq!(
         (start_whole, held.last()),
         (0, Some(&3)),
         "-T: group 12's cut is the newest held"
     );
     assert!(whole, "-T: the cut of group 11 fires and is whole");
+    let (start_whole, held, whole) = start_after(&rewind_by_t, true, 0, 11);
+    assert_eq!(
+        (start_whole, held, whole),
+        (0, vec![], true),
+        "-T: the mark held says a rewind began"
+    );
     let (start_whole, held, whole) = start_after(&mark_not_cut, false, 0, 13);
     assert_eq!(
         (start_whole, held, whole),
@@ -589,28 +600,30 @@ fn a_rewinds_first_uberblock_waits_until_every_region_is_named_durably() {
     assert_eq!(seen(0, &[(13, 3), (12, 2)]), (vec![301, 302, 400], 1));
 }
 
-/// A cut committed from before a rewind, and released between the
-/// rewind's first uberblock and its first cut, clears no region: until
-/// that cut, which is whole, is committed, a state begun anew must count
-/// every block. Its own release clears them. The defect that clears as at
-/// any release is noticed.
+/// The first uberblock of a rewind, before it is written, has every cut
+/// held from before it abandoned and the next cut whole. So no release
+/// comes between that uberblock and the rewind's first cut to clear a
+/// region; the release of that cut clears them. Where the cut state is
+/// told nothing, the cut before is let go and clears regions: noticed.
 #[test]
-fn a_release_after_a_rewinds_first_uberblock_clears_no_region() {
+fn a_rewinds_first_uberblock_abandons_the_cuts_from_before_it() {
     let names = |more: u32| {
         let disk = created(71, 0);
         let mut store = committed_two(&disk, &region(), more);
         group(&mut store, 300, 13, 3);
         assert!(run(&mut store, 310, label_0_anew(13, 9)).result.is_ok());
-        let begun = named(&store);
-        assert!(store.release_cut(3), "the cut from before the rewind");
-        let released = named(&store);
+        let begun = (named(&store), store.held_cuts().len());
+        let released = (store.release_cut(3), named(&store));
         assert!(run(&mut store, 311, Op::Flush).result.is_ok());
         assert!(store.cut_is_whole(4));
         assert!(store.release_cut(4));
         (begun, released, named(&store))
     };
-    assert_eq!(names(0), (4, 4, 0));
-    assert_eq!(names(MoreMutants::REWIND_NAMES_CLEARED), (4, 1, 0));
+    assert_eq!(names(0), ((4, 0), (false, 4), 0));
+    assert_eq!(
+        names(MoreMutants::REWIND_NOT_STORED),
+        ((4, 1), (true, 1), 0)
+    );
 }
 
 /// A rewind by `-T` whose groups pass the abandoned top before a flush
@@ -667,22 +680,18 @@ fn a_start_that_takes_up_a_whole_cut_names_every_region() {
 
 /// A daemon lost between a `-T`'s first uberblock and its flush: the next
 /// goes on with the rewind, on the device taken over or on one created
-/// anew. Every region is named, durably, before it serves; the release of
-/// a cut held from before the rewind clears none; and the next cut is
-/// whole. The same after a daemon from before the fix, which named label
-/// 0's region alone: the mark it held says so. A start that forgets the
-/// rewind is noticed.
+/// anew. Before it serves, every region is named, durably, and the cut
+/// held from before the rewind is gone; the next cut is whole, and is
+/// marked for the publishes, though the pool has passed the abandoned
+/// top. The same after a daemon from before the fix, which named label
+/// 0's region alone: the mark it held says so, and a start that does not
+/// look is noticed.
 #[test]
 fn a_start_goes_on_with_a_rewind_that_has_no_cut_yet() {
-    let names = |old: bool, more: u32, taken_over: bool| {
+    let names = |first: u32, more: u32, taken_over: bool| {
         let disk = created(74, 0);
         let region = region();
-        let old = if old {
-            MoreMutants::REWIND_NOT_NAMED
-        } else {
-            0
-        };
-        let mut store = committed_two(&disk, &region, old);
+        let mut store = committed_two(&disk, &region, first);
         assert!(run(&mut store, 300, label_0_anew(13, 3)).result.is_ok());
         assert!(run(&mut store, 301, Op::Flush).result.is_ok());
         assert!(run(&mut store, 302, label_0_anew(11, 9)).result.is_ok());
@@ -691,30 +700,87 @@ fn a_start_goes_on_with_a_rewind_that_has_no_cut_yet() {
         let mut store = start_planted(&disk, &region, more, taken_over);
         assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp));
         assert_eq!(store.discard_figures().start_whole, 0);
-        let named_at_start = named(&store);
-        assert!(store.release_cut(3), "the cut from before the rewind");
-        let released = named(&store);
+        let released = store.release_cut(3);
+        let named = named(&store);
         // The pool goes on past the abandoned top before its next flush.
         assert!(run(&mut store, 400, label_0_anew(14, 9)).result.is_ok());
         assert!(run(&mut store, 401, Op::Flush).result.is_ok());
-        let whole = store.cut_is_whole(4);
-        drop(store);
-        disk.power_cut(crate::sim::LoseAll);
-        let after = named(&start_on(&disk, 0, &super::cuts::region(), ON_CALLER));
-        (named_at_start, released, whole, after)
+        let marked = store.cuts().rewound == 4;
+        (released, named, store.cut_is_whole(4), marked)
     };
+    let old = MoreMutants::REWIND_NOT_NAMED;
     let forgotten = MoreMutants::REWIND_FORGOTTEN_AT_START;
     for taken_over in [true, false] {
-        for old in [false, true] {
-            let case = format!("old {old}, taken over {taken_over}");
-            assert_eq!(names(old, 0, taken_over), (4, 4, true, 4), "{case}");
-            let (_, released, whole, _) = names(old, forgotten, taken_over);
-            assert!(
-                released < 4 && !whole,
-                "{case}: forgotten at the start: not noticed"
+        for first in [0, old] {
+            assert_eq!(
+                names(first, 0, taken_over),
+                (false, 4, true, true),
+                "first {first:#x}, taken over {taken_over}"
             );
         }
+        assert_eq!(
+            names(old, forgotten, taken_over),
+            (true, 1, false, false),
+            "taken over {taken_over}: forgotten at the start: not noticed"
+        );
+        // What the daemon that saw the rewind begin stored is enough for
+        // the content, not for the publishes.
+        assert_eq!(names(0, forgotten, taken_over), (false, 4, true, false));
     }
+}
+
+/// A daemon killed when the uberblocks of a `-F`'s first group are on the
+/// disk and before it took their results, so that it recorded no mark, in
+/// a cut state with no cut yet and a change in every region (the review
+/// of #407): the rings hold the new state alone, the kernel hands the
+/// writes to the next daemon again, and the pool goes on. The next cut is
+/// whole, by what was stored before the first of them was written; where
+/// nothing was, it is not: noticed.
+#[test]
+fn a_death_before_a_rewinds_uberblock_is_taken_does_not_forget_it() {
+    let whole = |more: u32| {
+        let disk = created(75, 0);
+        drop(committed_two(&disk, &region(), 0));
+        disk.kill();
+        // Another cut state, begun from an intent map that names nothing.
+        let region = region();
+        let mut store = start_on(&disk, 0, &region, IoMode::default());
+        store.plant_more(more);
+        for of in 0..4 {
+            assert!(run(&mut store, 300 + of, write_of(64 * of + 1, 1))
+                .result
+                .is_ok());
+        }
+        assert_eq!(named(&store), 4);
+        let anew = |label: usize| {
+            let at = ring(label) + 12 * super::cuts::SLOT;
+            slot_write(at, stamped(12, 9, 9_999_999))
+        };
+        let before = disk.writes_of(crate::store::HOME_NAME);
+        for label in 0..skyzfs_uberblock::LABELS {
+            submit(&mut store, 310 + label as u64, anew(label));
+        }
+        let all = before + skyzfs_uberblock::LABELS as u64;
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        while disk.writes_of(crate::store::HOME_NAME) < all {
+            assert!(std::time::Instant::now() < limit, "the uberblocks' writes");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        store.abandon();
+        disk.kill();
+
+        let mut store = start_on(&disk, 0, &region, ON_CALLER);
+        assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp));
+        for label in 0..skyzfs_uberblock::LABELS {
+            assert!(run(&mut store, 400 + label as u64, anew(label))
+                .result
+                .is_ok());
+        }
+        assert!(run(&mut store, 410, Op::Flush).result.is_ok());
+        store.cut_is_whole(1)
+    };
+    assert!(whole(0));
+    assert!(!whole(MoreMutants::REWIND_NOT_STORED), "not noticed");
 }
 
 /// A discard across a word of the map (blocks 60 to 67, around 64) and
