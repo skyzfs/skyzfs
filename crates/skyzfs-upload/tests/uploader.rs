@@ -771,6 +771,10 @@ impl<L: skyzfs_upload::Local> skyzfs_upload::Local for Slow<L> {
     async fn abandon_all(&mut self) -> Vec<u64> {
         self.inner.abandon_all().await
     }
+
+    async fn rewind_drops(&mut self) -> u64 {
+        self.inner.rewind_drops().await
+    }
 }
 
 /// The lease's expiry, as the status shows it.
@@ -2674,7 +2678,9 @@ where
 /// ask ([`a_rewind_and_an_ask_with_an_older_count`]): with the store's
 /// mark given with it, the request is refused `rewound` at once, though
 /// the uploader's own mark is still 0. Asked again with the count read
-/// anew, it is published on the next cut above the abandoned group.
+/// anew, it is refused at the next cut, which passes over the abandoned
+/// group 51 and may be of its history; asked once more, it is published
+/// on the cut after.
 ///
 /// Mutant: the mark given with the request not taken (the uploader's
 /// own is 0 until its check of cut 3): the request is accepted, its
@@ -2707,32 +2713,39 @@ async fn a_publish_asked_after_a_rewind_with_an_older_count_is_refused_beside_a_
     assert_eq!(snap(&fx, "t").await.0, None, "no cut carries it");
 
     // Asked again with the count read anew (the agent checks `pool@t`
-    // first, M2.6): the next cut above the abandoned group 51 carries it.
-    // The cuts of groups 41 to 51 would each be marked, the cost of rule
-    // (R) after `-T`.
-    let (count, rewound) = counted(&mut up);
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    up.control(Control::Ask {
-        request: asked(state, "t", count, 40),
-        rewound,
-        reply,
-    });
-    assert_eq!(answer.await.ok(), Some(Answer::Accepted));
-    {
-        let store = up.driver().expect("the driver").local();
-        fx.write(store, 13, 0x13);
-        fx.group(store, 52);
-    }
-    for _ in 0..100 {
-        let wait = up.turn().await;
-        if up.publishing().progress("t") != Progress::Pending {
-            break;
+    // first, M2.6). The cuts of groups 41 to 51 would each be marked, the
+    // cost of rule (R) after `-T`, and so is group 52's, which passes over
+    // the abandoned group 51; the cut after it carries the publish.
+    for txg in [52, 53] {
+        let (count, rewound) = counted(&mut up);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        up.control(Control::Ask {
+            request: asked(state, "t", count, 40),
+            rewound,
+            reply,
+        });
+        assert_eq!(answer.await.ok(), Some(Answer::Accepted));
+        {
+            let store = up.driver().expect("the driver").local();
+            fx.write(store, 13, txg as u8);
+            fx.group(store, txg);
         }
-        tokio::time::advance(wait).await;
+        for _ in 0..100 {
+            let wait = up.turn().await;
+            if up.publishing().progress("t") != Progress::Pending {
+                break;
+            }
+            tokio::time::advance(wait).await;
+        }
+        let wanted = if txg == 52 {
+            Progress::Refused(Refusal::Rewound)
+        } else {
+            Progress::Done(head_of(&fx).await)
+        };
+        assert_eq!(up.publishing().progress("t"), wanted, "group {txg}");
+        until_idle(&mut up, 100).await;
+        fx.assert_uploaded(txg, "the cut").await;
     }
-    let head = head_of(&fx).await;
-    assert_eq!(up.publishing().progress("t"), Progress::Done(head));
-    fx.assert_uploaded(52, "cut 4").await;
 }
 
 /// B3 of the review of #140 (work package M2.6a), a cut of the old
@@ -3667,6 +3680,94 @@ async fn a_whole_cut_lost_waits_a_minute_doubling_to_fifteen_until_a_cut_is_comm
     // The load drops again: the heir goes up whole onto head.
     until_idle(&mut up, 1000).await;
     fx.assert_uploaded(22, "the heir of the whole cut lost after the commit")
+        .await;
+}
+
+/// A whole cut that a rewind takes, or a return to the history the
+/// rewind abandoned, is followed by the next cut at once: the wait is for
+/// a load that fills the bound, and a rewind is none. The rig's agent
+/// course `r` lost a minute there: the groups passed over after a `-T`
+/// took a whole cut under way. A whole cut taken at the bound after that
+/// waits a minute, the first wait: what the rewinds took did not count.
+///
+/// Mutants: `Step::Lost`'s `rewound` always false (the wait comes), or
+/// always true (the bound's does not); the store counts no drop where
+/// the rewind begins, or none at a group passed over; the uploader's
+/// `rewound` cuts double the wait.
+#[tokio::test(start_paused = true)]
+async fn a_whole_cut_that_a_rewind_takes_is_followed_by_the_next_at_once() {
+    let mut fx = Fixture::new(104).await;
+    let mut store = fx.start();
+    for block in 0..OVER {
+        fx.write(&mut store, 100 + block, 0x07);
+    }
+    for group in [7, 12, 20, 30] {
+        fx.group(&mut store, group);
+    }
+    let clock = Clock::new();
+    let make: Box<dyn FnMut(u64) -> Fenced> = Box::new(fenced(&fx, &clock));
+    let mut up: Turned = Uploader::with_slices(store, keeper(&fx, &clock), make, 8);
+
+    // The first cut, whole, is being read when the pool is rewound below
+    // group 12, and the rewind's own whole cut is at its commit when
+    // group 13 passes over 12.
+    until_reading(&mut up, 100).await;
+    let began = tokio::time::Instant::now();
+    fx.group_anew(up.driver().expect("the driver").local(), 9);
+    until_doing(&mut up, Doing::Committing, 1000).await;
+    let figures = up.driver().expect("the driver").figures().clone();
+    assert_eq!(figures.lost_whole, 1, "the rewind took the first cut");
+    fx.group_anew(up.driver().expect("the driver").local(), 13);
+    until_reading(&mut up, 100).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(1), "no wait: {took:?}");
+    let figures = up.driver().expect("the driver").figures().clone();
+    assert_eq!((figures.lost_whole, figures.uploaded), (2, 0));
+
+    // Group 13's cut, whole as well, goes at the bound, with nothing
+    // committed since the two that the rewinds took.
+    over_the_bound(&mut fx, &mut up, 0x40, 14);
+    let (wait, waited, _) = a_whole_cut_lost(&mut up).await;
+    assert_eq!((wait, waited), (Duration::from_secs(60), wait));
+    until_idle(&mut up, 1000).await;
+    fx.assert_uploaded(14, "the heir of the cut the bound took")
+        .await;
+}
+
+/// A rewind between two whole cuts lost at the bound neither ends the
+/// waits nor counts in them: 60 s, none, then 120 s.
+#[tokio::test(start_paused = true)]
+async fn a_rewind_between_two_whole_cuts_lost_at_the_bound_leaves_the_waits_as_they_were() {
+    let mut fx = Fixture::new(105).await;
+    let mut store = fx.start();
+    for block in 0..OVER {
+        fx.write(&mut store, 100 + block, 0x07);
+    }
+    fx.group(&mut store, 7);
+    let clock = Clock::new();
+    let make: Box<dyn FnMut(u64) -> Fenced> = Box::new(fenced(&fx, &clock));
+    let mut up: Turned = Uploader::with_slices(store, keeper(&fx, &clock), make, 8);
+
+    until_reading(&mut up, 100).await;
+    over_the_bound(&mut fx, &mut up, 0x40, 20);
+    let (wait, waited, _) = a_whole_cut_lost(&mut up).await;
+    assert_eq!((wait, waited), (Duration::from_secs(60), wait));
+
+    // The heir is being read when the pool is rewound.
+    until_reading(&mut up, 100).await;
+    let began = tokio::time::Instant::now();
+    fx.group_anew(up.driver().expect("the driver").local(), 9);
+    until_reading(&mut up, 100).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(1), "no wait: {took:?}");
+    let figures = up.driver().expect("the driver").figures().clone();
+    assert_eq!((figures.lost_whole, figures.uploaded), (2, 0));
+
+    over_the_bound(&mut fx, &mut up, 0x41, 21);
+    let (wait, waited, _) = a_whole_cut_lost(&mut up).await;
+    assert_eq!((wait, waited), (Duration::from_secs(120), wait));
+    until_idle(&mut up, 1000).await;
+    fx.assert_uploaded(21, "the heir of the cut the bound took")
         .await;
 }
 

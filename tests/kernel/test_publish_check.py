@@ -77,6 +77,7 @@ class Tables(unittest.TestCase):
                 'tk-after': ('unknown',),             # a pending publish lives in memory only
                 'tk-again': ('refused rewound',),  # the count from before the take-over
                 'tk-anew': ('accepted',),
+                'tk-marked': ('none', 'refused rewound'),  # once, by the kill's timing
                 'tk-end': ('done ',),
                 'tw-last': ('withdrawn', 'unknown'),
             },
@@ -85,6 +86,7 @@ class Tables(unittest.TestCase):
                 'm1-after': ('unknown',),
                 'm1-again': ('refused rewound',),
                 'm1-anew': ('accepted',),
+                'm1-marked': ('none', 'refused rewound'),  # once, by the kill's timing
                 'm1-end': ('done ',),
             },
             'pkillpub': {
@@ -92,6 +94,7 @@ class Tables(unittest.TestCase):
                 'p1-after': ('unknown',),
                 'p1-again': ('refused rewound',),
                 'p1-anew': ('accepted',),
+                'p1-marked': ('none', 'refused rewound'),  # once, by the kill's timing
                 'p1-end': ('refused taken',),     # landed on a cut counted before the new count
                 'p1-look': ('snap ',),            # on the commit that landed (pin_p1_found)
             },
@@ -851,10 +854,11 @@ def trim_records(events):
 
 # Phase a as the daemon as built leaves it: blocks 100 to 103 written
 # with the files, cut 2; freed and trimmed, cut 4 after the trim; the
-# rewind, cut 5 opens only as one, cut 6 is past the top, cut 7 is q1's.
+# rewind, whose import writes cut 5, which opens only as one, and cut 6,
+# past the top; cut 7 is q1's.
 PHASE_A = [('c', 1, 10), ('m', 'a-begin'), ('w', 100, 4), ('c', 2, 11), ('m', 'a-end'), ('m', 'a-freed'),
            ('c', 3, 12), ('t', 100 * 4096, 4 * 4096), ('m', 'a-trimmed'), ('c', 4, 13), ('m', 'a-rewind'),
-           ('c', 5, 11, False), ('c', 6, 14), ('c', 7, 15)]
+           ('c', 5, 11, False), ('c', 6, 14), ('m', 'session-2-ready'), ('c', 7, 15)]
 
 
 class Trim(unittest.TestCase):
@@ -969,6 +973,28 @@ class Trim(unittest.TestCase):
         self.assertEqual(pc.hole_committed(dcuts[:3], max(trims.values()), rewind, (S, 3, 12)),
                          ['no cut was counted after the trim'])
 
+    def test_no_abandoned_group_passed_over(self):
+        """Plant: the new history steps over a group the rewind
+        abandoned, once the import returned: its cut is whole again."""
+        def over(*groups, t=9, number=None):
+            ev = PHASE_A[:11] + [('c', 5, 11, False), ('c', 6, 13, False), ('m', 'session-2-ready')]
+            ev += [('c', 7 + k, g, g > 13) for k, g in enumerate(groups)]
+            records, dcuts = trim_records(ev)
+            at = {r['mark']: r['i'] for r in records if 'mark' in r['flags']}
+            return pc.passed_over(dcuts, t, at['a-rewind'], at['session-2-ready'], number or 6 + len(groups))
+        # The import went over 12 itself; then 14 and on, above the top 13.
+        self.assertEqual(over(14, 17, 20), [])
+        # A `-T` back below the top, as phase b's second: each group in turn.
+        self.assertEqual(over(10, 11, 12, 13, 14), [])
+        self.assertEqual(over(10, 12, 13, 14), ['cut 8 of group 12, after group 10, passed over 11 of the abandoned '
+                                                'history: it is whole again'])
+        self.assertIn('passed over 12, 13', over(11, 14)[0])
+        # Not above T: no group of the abandoned history.
+        self.assertEqual(over(10, 12, 13, 14, t=11), [])
+        # After the published cut it changes nothing node B reads.
+        self.assertEqual(over(10, 11, 14, number=8), [])
+        self.assertEqual(len(over(10, 11, 14, number=9)), 1)
+
     def test_a_block_discarded_again_keeps_its_first_discard(self):
         """autotrim can discard a block twice: the hole committed after the
         first discard stays in the chain (plant: the last discard taken,
@@ -985,7 +1011,7 @@ class Trim(unittest.TestCase):
         before the store stopped."""
         st = {'uploaded': '5', 'cuts_held': '3'}
         self.assertEqual(pc.stall_held(st, st, st, 10, 20), [])
-        self.assertIn('uploaded at the stop, the export and the import: 5, 5, 6',
+        self.assertIn('uploaded at the stop, the export and the abandoned top: 5, 5, 6',
                       pc.stall_held(st, st, dict(st, uploaded='6'), 10, 20)[0])
         self.assertIn('none', pc.stall_held({}, st, st, 10, 20)[0])
         self.assertEqual(pc.stall_held(st, dict(st, cuts_held='0'), st, 10, 20), ['cuts held at the export: 0'])

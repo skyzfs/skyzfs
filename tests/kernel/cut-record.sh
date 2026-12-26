@@ -1945,7 +1945,7 @@ rec_ufailed() {
 # answers the check judges to DIR/ends.tsv as LABEL and the answer
 # (publish_check.py's EXPECTED names the labels).
 pagent() { python3 -I "$HERE/publish_agent.py" "$1" "$SKYZFSD" "$VOL" "$RUN" "$RDIR/agent.tsv" "${@:2}"; }
-pend() { printf '%s\t%s\n' "$1" "$2" >> "$RDIR/ends.tsv"; }
+pend() { printf '%s\t%s\n' "$1" "$2" >> "${ENDS:-$RDIR/ends.tsv}"; }
 # LABEL T [OPTION...]: the agent's whole publish of POOL@T; its end.
 pflow() {
     local label=$1 t=$2 out rc=0
@@ -2053,6 +2053,33 @@ pwait() {
         sleep 1
     done
     pend "$1" "$out"
+}
+# LABEL T SECONDS [record]: T asked anew after a kill (panew, LABEL-anew)
+# and waited for (pwait with sync, LABEL-end). A kill between an uberblock
+# and its flush makes the next instance take that uberblock for a
+# rewind's, and mark the first cut it counts: a T asked anew before that
+# cut ends `refused rewound` once, by the kill's timing alone. T is then
+# asked anew once more, as the agent's AskAnew does, and the first
+# try's end goes to LABEL-marked (`none` where there was none). The marks
+# after a kill are one, so a second refusal is LABEL-end's.
+pland() {
+    local ENDS=$RDIR/ends-try.tsv try end marked=none
+    for try in 1 2; do
+        : > "$ENDS"
+        panew "$1-anew" "$2" "${4:-}"
+        end=$(tail -n 1 "$ENDS" | cut -f 2-)
+        if [[ $end == accepted* ]]; then
+            pwait "$1-end" "$2" "$3" sync
+            end=$(tail -n 1 "$ENDS" | cut -f 2-)
+        else
+            pend "$1-end" "$end"
+        fi
+        [[ $try = 1 && $end == "refused rewound"* ]] || break
+        marked=$end
+        log "$NAME: $2 asked anew ended $end: a cut marked since the kill; asked anew once more"
+    done
+    ENDS="" pend "$1-marked" "$marked"
+    cat "$ENDS" >> "$RDIR/ends.tsv"
 }
 # LABEL BYTES: BYTES (printf %b) sent as they are to the socket.
 # LABEL DATA [GREETING_OUT]: a raw request (publish_agent.py raw), DATA
@@ -2247,8 +2274,9 @@ rec_prewindc() {
 #   before the rewind (the check's premise_q1_hole_committed). The pool
 #   imported at T has autotrim on again: T is from before it went off.
 #   Then the status (DIR/a-status.txt), the export, the abandoned top
-#   (DIR/a-top.txt, as prewind's), the mark a-rewind, `-T`, past the top
-#   (past_top, with the count above the rewind mark), and q1 published
+#   (DIR/a-top.txt, as prewind's), the mark a-rewind, `-T`, a group at a
+#   time up to the top (ptrim_climb) and past it (past_top, with the
+#   count above the rewind mark), and q1 published
 #   with a sync at each look; the status
 #   once uploaded_whole has passed a-status's (DIR/a-after-status.txt).
 #   `rewind-not-whole` is caught here: the holes stay in the chain.
@@ -2256,10 +2284,11 @@ rec_prewindc() {
 #   second later in DIR/b-down-status.txt), files B written, deleted and
 #   trimmed as A were, one more group synced so that a cut holds the
 #   trim's discards, the status (DIR/b-status.txt), the export, `-T`
-#   with the store still down (DIR/b-rewound-status.txt: nothing was
-#   committed since b-down, so the discards were never let go, the
-#   check's premise_q2_held_through_the_rewind), then the store back and
-#   q2 published as q1. `rewind-keeps-d` is caught here: the whole cut
+#   and the way up to the abandoned top with the store still down
+#   (DIR/b-rewound-status.txt: nothing was committed since b-down, so the
+#   discards were never let go, the check's
+#   premise_q2_held_through_the_rewind), then the store back (mark b-up)
+#   and q2 published as q1. `rewind-keeps-d` is caught here: the whole cut
 #   keeps the discards as holes.
 #
 # ptrim runs both phases on the daemon as built; ptrimnw runs a with
@@ -2413,11 +2442,36 @@ ptrim_rewind() {
     log "$NAME: importing at group $t, below the top $top"
     import_pool -T "$t"
 }
+# PHASE: the rewound pool up to the abandoned top (DIR/PHASE-top.txt) in
+# groups that follow each other, each with a write: `zfs set` writes the
+# open group and waits for that one, where a write and `zpool sync` go
+# three groups on. A new history that passes over an abandoned group's
+# number cannot be told from an import back to that history, and its cut
+# there is whole again (design §5.2). The course is about the rewind's own
+# whole cut: a second one, of the image's content, mends whatever the
+# first left out, and hid the plant rewind-keeps-d (run 51878011270: cuts
+# 13 to 25 held 2083 holes of 2083 blocks, 57 passed over 55, and the next
+# cut committed had none). The check reads that none was passed over
+# (premise_T_no_group_passed_over).
+ptrim_climb() {
+    local top n _k
+    top=$(cat "$RDIR/$1-top.txt")
+    for _k in $(seq 1 200); do
+        n=$(groups_written | tail -n 1)
+        [ "${n:-0}" -lt "$top" ] || return 0
+        z 60 zfs set "skz:climb=$_k" "$POOL"
+    done
+    # What the last of them left.
+    n=$(groups_written | tail -n 1)
+    [ "${n:-0}" -lt "$top" ] || return 0
+    rig_error "the pool is at group ${n:-none} after 200 groups, below the abandoned top $top"
+}
 # PHASE T: past the abandoned top, T published with a sync at each look;
 # then the status until uploaded_whole has passed PHASE-status.txt's,
 # for up to 30 s, in DIR/PHASE-after-status.txt (the check judges it).
 ptrim_publish() {
     local w
+    ptrim_climb "$1"
     past_top 600 above
     pflow "$2" "$2" --sync --limit-s 900
     w=$(skey "$1-status.txt" uploaded_whole)
@@ -2473,7 +2527,15 @@ ptrim_stall() {
     ptrim_ring b
     ustatus b-status.txt
     ptrim_rewind b
+    # Up to the abandoned top before the store is back: a cut that passes
+    # over an abandoned group is whole again, and once the rewind's own
+    # whole cut is committed and let go, the daemon has let go of the
+    # discards it held too, so such a cut would mend what that one left
+    # out. With nothing committed until no group is left to pass over, the
+    # discards stay held through every such cut.
+    ptrim_climb b
     ustatus b-rewound-status.txt
+    mark b-up
     bash -c "$S3_UP" > "$RDIR/s3-up.log" 2>&1 || rig_error "CUT_S3_UP failed: $(tail -n 2 "$RDIR/s3-up.log")"
     S3_IS_DOWN=""
     for _i in $(seq 1 60); do nodeb row > /dev/null 2>&1 && break; sleep 1; done
@@ -2514,7 +2576,8 @@ rec_ptrimkd() {
 # neither (pending publishes are in memory). tk asked again as it was
 # asked is refused `rewound`: the instance's count at its start is a
 # rewind mark (rule (R), M2.6a), and cuts were counted after tk's C.
-# Asked anew with a count read then, tk is published. tw, never asked
+# Asked anew with a count read then, tk is published, at the second time
+# of asking where the kill left an uberblock with no flush (pland). tw, never asked
 # again, must read withdrawn or unknown, and never be there (the lead's
 # addition: a kill after the withdrawal was answered and before the
 # publish could land).
@@ -2532,8 +2595,7 @@ rec_pkill() {
     pask tw-after progress tw
     pask tk-after progress tk
     pagain tk-again tk "$(preq tk 2)"
-    panew tk-anew tk record
-    pwait tk-end tk 600 sync
+    pland tk tk 600 record
     pask tw-last progress tw
     load 1
     export_pool
@@ -2546,7 +2608,8 @@ rec_pkill() {
 # Node B reads snap/T between the kill and the take-over
 # (DIR/T-between.txt). The next instance does not know T. Asked again as
 # it was asked, T is refused `rewound` (the instance's count at its start
-# is a rewind mark, rule (R), M2.6a). Asked anew with a count read then:
+# is a rewind mark, rule (R), M2.6a). Asked anew with a count read then
+# (pland):
 # m1 (manifest:1) is made and done; p1 (publish:1) is accepted, then
 # refused `taken` by the lookup, since the row that landed names a cut
 # counted before the new count; `look p1` then reads that row on the
@@ -2574,12 +2637,10 @@ rec_pkillat() {
     pask "$t-after" progress "$t"
     pagain "$t-again" "$t" "$(preq "$t" 2)"
     if [ "$t" = p1 ]; then
-        panew "$t-anew" "$t"
-        pwait "$t-end" "$t" 600 sync
+        pland "$t" "$t" 600
         pask "$t-look" look "$t"
     else
-        panew "$t-anew" "$t" record
-        pwait "$t-end" "$t" 600 sync
+        pland "$t" "$t" 600 record
     fi
     load 1
     export_pool

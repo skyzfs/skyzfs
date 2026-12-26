@@ -444,6 +444,66 @@ is "panew: a cuts answer with no state is the rig's error" \
     "$(panew_trace "cuts attachment=$A32 state=none count=0 group=none opens=none" record)" \
     "rig_error a cuts answer the rig cannot read: cuts attachment=$A32 state=none count=0 group=none opens=none"
 
+# pland asks anew, and once more after `refused rewound` alone: a second
+# refusal is the publish's end.
+pl_fn=$(sed -n '/^pland() {$/,/^}$/p;/^pend() /p' "$SCRIPT")
+is "pland is in the script" "$([ -n "$pl_fn" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+pland_trace() { ( # what each ask and wait answers in turn, a word each
+    RDIR=$(mktemp -d); NAME=course
+    # shellcheck disable=SC2086  # one answer a word
+    printf '%s\n' $1 > "$RDIR/answers"
+    next() { local a; a=$(head -n 1 "$RDIR/answers"); sed -i 1d "$RDIR/answers"; echo "${a//_/ }"; }
+    panew() { echo "panew $*" >> "$RDIR/calls"; pend "$1" "$(next)"; }
+    pwait() { echo "pwait $*" >> "$RDIR/calls"; pend "$1" "$(next)"; }
+    log() { :; }
+    eval "$pl_fn"
+    printf 'before\tx\n' > "$RDIR/ends.tsv"
+    pland tk tk 600 record
+    pend after y
+    cat "$RDIR/calls" "$RDIR/ends.tsv"; rm -rf "${RDIR:?}"
+) 2>&1; }
+PL_ONCE='panew tk-anew tk record
+pwait tk-end tk 600 sync'
+is "pland: published at the first ask, none marked" \
+    "$(pland_trace "accepted done_commit=1")" "$PL_ONCE
+before	x
+tk-marked	none
+tk-anew	accepted
+tk-end	done commit=1
+after	y"
+is "pland: a mark ends the first, asked anew once more" \
+    "$(pland_trace "accepted refused_rewound_a_rewind accepted done_commit=1")" "$PL_ONCE
+$PL_ONCE
+before	x
+tk-marked	refused rewound a rewind
+tk-anew	accepted
+tk-end	done commit=1
+after	y"
+is "pland: a mark between the count read and the ask counts as the one" \
+    "$(pland_trace "refused_rewound_x accepted done_commit=1")" "panew tk-anew tk record
+$PL_ONCE
+before	x
+tk-marked	refused rewound x
+tk-anew	accepted
+tk-end	done commit=1
+after	y"
+is "pland: a second refusal is the end, not asked again" \
+    "$(pland_trace "accepted refused_rewound_x accepted refused_rewound_y accepted done")" "$PL_ONCE
+$PL_ONCE
+before	x
+tk-marked	refused rewound x
+tk-anew	accepted
+tk-end	refused rewound y
+after	y"
+is "pland: another refusal is the end at once" \
+    "$(pland_trace "accepted refused_taken accepted done")" "$PL_ONCE
+before	x
+tk-marked	none
+tk-anew	accepted
+tk-end	refused taken
+after	y"
+
 # past_top syncs a group at a time until the newest cut opens as itself.
 pt_fn=$(sed -n '/^past_top() {$/,/^}$/p' "$SCRIPT")
 is "past_top is in the script" "$([ -n "$pt_fn" ] && echo yes)" yes
@@ -504,8 +564,8 @@ is "prewind: asks (refused rewound), brings the store back, waits for the rewind
     "$(order_of rec_prewind '^    (pflow|asked|bash -c "\$S3_UP"|row_past|rm -f "\$WORK/watch.pause"|past_top|panew|pwait)')" \
     "pflow bash row_past rm past_top panew pwait "
 is "pkill: tk asked again as it was, then anew with a count read then" \
-    "$(order_of rec_pkill '^    (pask tk-after|pagain|panew|pwait tk-end)')" \
-    "pask pagain panew pwait "
+    "$(order_of rec_pkill '^    (pask tk-after|pagain|pland tk tk 600 record$)')" \
+    "pask pagain pland "
 is "prewind: the agent does not sync groups itself" \
     "$(sed -n '/^rec_prewind() {$/,/^}$/p' "$SCRIPT" | grep -c 'pflow r1 .*--sync')" 0
 is "pkill: withdraws, waits for a commit past tw's G, reads the status, then asks tk and kills" \
@@ -532,18 +592,19 @@ is "prewind's top before any cut is empty (the rig's error)" \
 # first, since the publish found was made for it.
 pk_fn=$(sed -n '/^rec_pkillat() {$/,/^}$/p' "$SCRIPT")
 is "pkillat: after the take-over, asks how T stands, asks again, then anew, waits, and looks at p1" \
-    "$(grep -nE '^ +(pask "\$t-after"|pagain "\$t-again"|if \[ "\$t" = p1 \]|panew "\$t-anew"|pwait "\$t-end"|pask "\$t-look" look|else)' <<< "$pk_fn" | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    "pask pagain if panew pwait pask else panew pwait "
+    "$(grep -nE '^ +(pask "\$t-after"|pagain "\$t-again"|if \[ "\$t" = p1 \]|pland "\$t" "\$t" 600|pask "\$t-look" look|else)' <<< "$pk_fn" | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "pask pagain if pland pask else pland "
 is "pkillat: p1 asked anew is not recorded, the others are" \
-    "$(sed -n '/^    if \[ "\$t" = p1 \]; then$/,/^    fi$/p' <<< "$pk_fn" | grep -E '^ +panew ' | sed 's/^ *//')" \
-    'panew "$t-anew" "$t"
-panew "$t-anew" "$t" record'
-is "every panew of the script, with its arguments" \
-    "$(grep -E '^ +panew ' "$SCRIPT" | sed 's/^ *//')" \
-    'panew r1-anew r1 record
-panew tk-anew tk record
-panew "$t-anew" "$t"
-panew "$t-anew" "$t" record'
+    "$(sed -n '/^    if \[ "\$t" = p1 \]; then$/,/^    fi$/p' <<< "$pk_fn" | grep -E '^ +pland ' | sed 's/^ *//')" \
+    'pland "$t" "$t" 600
+pland "$t" "$t" 600 record'
+is "every panew and pland of the script, with its arguments" \
+    "$(grep -E '^ +(panew|pland) ' "$SCRIPT" | sed 's/^ *//')" \
+    'panew "$1-anew" "$2" "${4:-}"
+panew r1-anew r1 record
+pland tk tk 600 record
+pland "$t" "$t" 600
+pland "$t" "$t" 600 record'
 is "pkillat: asking again records nothing (the take-over's request is refused)" \
     "$(grep -cE '^ +pagain (tk-again|"\$t-again") .* record$' "$SCRIPT")" 0
 
@@ -1592,18 +1653,20 @@ rc 0 looks=3" ] && echo missed || echo caught)" "1 caught"
 ph_true=$(printf '%s\n' "$ph_fn" | sed 's/^        || rig_error "premise_q1_hole_committed: node B.*$/        || true/')
 is "planted: the bound's passing swallowed is caught" \
     "$(grep -c '^        || true$' <<< "$ph_true") $(ptrim_hole_trace "$ph_true" 9 "10" | grep -c '^rig_error premise_q1_hole_committed')" "1 0"
-is "ptrim_stall: the store down before the files, held through the import, then back, then q2" \
-    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_clear|ptrim_ring|ptrim_rewind|rm -f|ptrim_publish)')" \
-    "touch bash mark ustatus ptrim_write ptrim_free ptrim_clear ptrim_clear ptrim_ring ustatus ptrim_rewind ustatus bash rm ptrim_publish "
-is "ptrim_stall's statuses: at the stop, at the export, after the import" \
+is "ptrim_stall: the store down before the files, held through the import and up to the top, then back, then q2" \
+    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_clear|ptrim_ring|ptrim_rewind|ptrim_climb|rm -f|ptrim_publish)')" \
+    "touch bash mark ustatus ptrim_write ptrim_free ptrim_clear ptrim_clear ptrim_ring ustatus ptrim_rewind ptrim_climb ustatus mark bash rm ptrim_publish "
+is "ptrim_stall's marks around the outage" "$(steps_of ptrim_stall '^    mark ' | tr '\n' ' ')" "mark b-down mark b-up "
+is "ptrim_stall's statuses: at the stop, at the export, at the abandoned top" \
     "$(steps_of ptrim_stall '^    ustatus ')" 'ustatus b-down-status.txt
 ustatus b-status.txt
 ustatus b-rewound-status.txt'
 is "ptrim_rewind: exports, reads the top, marks, imports at T" \
     "$(order_of ptrim_rewind '^    (export_pool|out=|top=|echo|mark|import_pool)')" \
     "export_pool out=\$(pagent top=\$(sed echo mark import_pool "
-is "ptrim_publish: past the top, then the publish with a sync at each look, then uploaded_whole" \
-    "$(steps_of ptrim_publish '^    (past_top|pflow|status_until)')" 'past_top 600 above
+is "ptrim_publish: up to the top a group at a time, past it, then the publish with a sync at each look, then uploaded_whole" \
+    "$(steps_of ptrim_publish '^    (ptrim_climb|past_top|pflow|status_until)')" 'ptrim_climb "$1"
+past_top 600 above
 pflow "$2" "$2" --sync --limit-s 900
 status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true'
 is "ptrim_write marks around the files and their sync" \
@@ -1612,6 +1675,31 @@ is "ptrim_free: the status, marked, deleted, groups until the discards, marked" 
     "$(order_of ptrim_free '^    (ustatus|mark|rm|for|echo|z )')" "ustatus mark rm for echo mark "
 is "ptrim_free: no manual trim (it writes a group a metaslab, run 49938682463)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -cE '^ +(z [0-9]+ )?zpool trim')" 0
+# ptrim_climb: a property set at a time until the newest group that wrote
+# is the abandoned top.
+pc_fn=$(sed -n '/^ptrim_climb() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_climb is in the script" "$([ -n "$pc_fn" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+climb_trace() { ( # the group the import left ("" for none), the top, what a set adds
+    RDIR=$(mktemp -d); POOL=p
+    echo "$1" > "$RDIR/g"; echo "$2" > "$RDIR/b-top.txt"; step=$3
+    groups_written() { cat "$RDIR/g"; }
+    z() { echo "$*" >> "$RDIR/sets"; echo $(($(cat "$RDIR/g") + step)) > "$RDIR/g"; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$pc_fn"
+    ptrim_climb b; echo "rc=$? at $(cat "$RDIR/g")"; cat "$RDIR/sets" 2>/dev/null; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_climb: three groups below the top, three sets" "$(climb_trace 52 55 1)" "rc=0 at 55
+60 zfs set skz:climb=1 p
+60 zfs set skz:climb=2 p
+60 zfs set skz:climb=3 p"
+is "ptrim_climb: at the top, or above it, nothing" "$(climb_trace 55 55 1) $(climb_trace 60 55 1)" "rc=0 at 55 rc=0 at 60"
+is "ptrim_climb: no group that wrote yet counts as below" "$(climb_trace "" 1 1 | head -n 1)" "rc=0 at 1"
+is "ptrim_climb: at the top with the 200th set, not one set later" \
+    "$(climb_trace 13 213 1 | sed -n '1p;$p') $(climb_trace 13 214 1)" "rc=0 at 213
+60 zfs set skz:climb=200 p rig_error the pool is at group 213 after 200 groups, below the abandoned top 214"
+is "ptrim_climb: a pool that does not move is the rig's error" "$(climb_trace 11 55 0)" \
+    "rig_error the pool is at group 11 after 200 groups, below the abandoned top 55"
 is "PTRIM_NUDGES is 20: the walk's 16 metaslabs, its last wait, and the defer's; PTRIM_KICKS 5, a metaslab's" \
     "$(grep -cE '^(PTRIM_NUDGES=20|PTRIM_KICKS=5)$' "$SCRIPT")" 2
 # ptrim_free: a nudge at a time until discard_blocks has grown by the

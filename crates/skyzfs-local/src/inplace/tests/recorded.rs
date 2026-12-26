@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use skyzfs_uberblock::{label_checksum_holds, ByteOrder, Labels, SLOT_SIZES};
 
 use super::*;
-use crate::inplace::cuts::CutRule;
+use crate::inplace::cuts::{CutRule, Event};
 
 /// Where the recorded pools are.
 const POOLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/pools");
@@ -292,6 +292,13 @@ fn replay(pool: &Pool, mutants: u128, restart: bool) -> Vec<Counted> {
 /// `restart` the rule's numbers are the record's; with it, each store
 /// begun counts from 0 again and its marks are not the record's.
 fn replay_marking(pool: &Pool, mutants: u128, restart: bool) -> (Vec<Counted>, Vec<u64>) {
+    let (counted, marks, _) = replay_firing(pool, mutants, restart);
+    (counted, marks)
+}
+
+/// [`replay_marking`], and the numbers of the cuts that fire the rewind
+/// trigger (M4.2), each as its store counts it.
+fn replay_firing(pool: &Pool, mutants: u128, restart: bool) -> (Vec<Counted>, Vec<u64>, Vec<u64>) {
     let labels = Labels::for_size(pool.dev_bytes);
     let rings: Vec<_> = labels.rings().collect();
     // The rings as the record has left them so far.
@@ -330,10 +337,15 @@ fn replay_marking(pool: &Pool, mutants: u128, restart: bool) -> (Vec<Counted>, V
     // A record's write is request 3i, a flush before it 3i+1, a flush
     // after it 3i+2; the records before an instant follow from which.
     let mut marks: Vec<u64> = Vec::new();
+    let mut fired: Vec<u64> = Vec::new();
     let mut flush = |rule: &mut CutRule, id: u64| {
         let id = RequestId(id);
         rule.received(id, &Op::Flush);
         rule.barrier(id);
+        fired.extend(rule.take_events().iter().filter_map(|event| match event {
+            Event::Rewind(cut, _) => Some(*cut),
+            _ => None,
+        }));
         let rewound = rule.cuts().rewound;
         if marks.last().copied().unwrap_or(0) != rewound {
             marks.push(rewound);
@@ -408,7 +420,7 @@ fn replay_marking(pool: &Pool, mutants: u128, restart: bool) -> (Vec<Counted>, V
         }
     }
     take(&heard);
-    (counted, marks)
+    (counted, marks, fired)
 }
 
 /// The reference's cuts of a recorded pool, with whether each opens as
@@ -589,7 +601,13 @@ fn the_recordings_notice_the_defects_of_a_repeat() {
 /// `multihost` it is the stale cuts 10 and 27, a state of an older cut
 /// written again after a newer one, whose group errs low: the
 /// conservative reading takes them for rewinds (the agent publishes no
-/// pool with `multihost=on`, design §6.2). A mark that does not move
+/// pool with `multihost=on`, design §6.2).
+///
+/// It moves too at a cut above them all that passes over a group before
+/// the rewind, which cannot be told from a return to the abandoned
+/// history: in `rewindsync` cut 28, group 52 after 49, over the abandoned
+/// 51, and in `multihost` the cut after each stale one. With no return
+/// seen (the defect `RETURN_UNSEEN`) it does not. A mark that does not move
 /// (the defect `REWIND_UNSEEN`) is noticed in each pool the table names;
 /// one that compares a cut with the cut before it alone (the defect
 /// `REWIND_BY_PREVIOUS`) moves only at the first cut of each `-T`.
@@ -602,19 +620,30 @@ fn the_rewind_mark_moves_at_the_recorded_rewinds() {
         ("rewindsync", &[23, 24, 25, 26, 27]),
     ];
     let mut found: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut passed_over: Vec<(String, Vec<u64>)> = Vec::new();
     for pool in pools() {
         let reference = reference(&pool);
-        let mut top = None;
-        let mut wanted = Vec::new();
+        let mut before: Vec<u64> = Vec::new();
+        let (mut wanted, mut jumped) = (Vec::new(), Vec::new());
         for &(number, group, ..) in &reference {
-            if top.is_some_and(|top| group <= top) {
+            let newest = before.last().copied().unwrap_or(group);
+            if before.iter().any(|&other| group <= other) {
                 wanted.push(number);
+            } else if before.iter().any(|&other| newest < other && other < group) {
+                jumped.push(number);
             }
-            top = top.max(Some(group));
+            before.push(group);
         }
         let (counted, marks) = replay_marking(&pool, 0, false);
         assert_eq!(counted, reference, "{}", pool.name);
-        assert_eq!(marks, wanted, "{}", pool.name);
+        let mut both = [wanted.clone(), jumped.clone()].concat();
+        both.sort_unstable();
+        assert_eq!(marks, both, "{}", pool.name);
+        let (_, unmarked) = replay_marking(&pool, Mutants::RETURN_UNSEEN, false);
+        assert_eq!(unmarked, wanted, "{}: with no return seen", pool.name);
+        if !jumped.is_empty() {
+            passed_over.push((pool.name.clone(), jumped));
+        }
         let (_, unseen) = replay_marking(&pool, Mutants::REWIND_UNSEEN, false);
         assert!(
             wanted.is_empty() || unseen.is_empty(),
@@ -637,4 +666,46 @@ fn the_rewind_mark_moves_at_the_recorded_rewinds() {
         .map(|(name, cuts)| (name.as_str(), cuts.as_slice()))
         .collect();
     assert_eq!(found, pinned, "the recorded rewinds");
+    let passed_over: Vec<(&str, &[u64])> = passed_over
+        .iter()
+        .map(|(name, cuts)| (name.as_str(), cuts.as_slice()))
+        .collect();
+    assert_eq!(
+        passed_over,
+        [("multihost", &[11, 28][..]), ("rewindsync", &[28][..])],
+        "the abandoned groups passed over"
+    );
+}
+
+/// What the rewind trigger costs on the recordings of ZFS 2.4.1: the cuts
+/// it fires at, and those it fired at before a return to the abandoned
+/// history was seen (the defect `RETURN_UNSEEN`). The new history of a
+/// `-T` passes over numbers of groups at most of its cuts (39, 41, 43,
+/// 44, 47, 48, 51 in `rewind`), and one more is whole there, cut 25,
+/// which passes over the abandoned group 42; in `rewindsync` cut 28 too,
+/// over 51. A trigger that fired at every group passed over in the fall
+/// would make four and five more. A plain import that goes on, and every
+/// recording not here, has none.
+#[test]
+fn the_trigger_fires_at_the_rewinds_and_the_abandoned_groups_passed_over() {
+    let fired: Vec<(String, Vec<u64>, Vec<u64>)> = pools()
+        .into_iter()
+        .map(|pool| {
+            let (_, _, fired) = replay_firing(&pool, 0, false);
+            let (_, _, before) = replay_firing(&pool, Mutants::RETURN_UNSEEN, false);
+            (pool.name, fired, before)
+        })
+        .filter(|(_, fired, _)| !fired.is_empty())
+        .collect();
+    let wanted = [
+        ("multihost", vec![10, 11, 27, 28], vec![10, 27]),
+        ("rewind", vec![23, 25], vec![23]),
+        ("rewindf", vec![19], vec![19]),
+        ("rewindsync", vec![23, 25, 28], vec![23]),
+    ];
+    let wanted: Vec<_> = wanted
+        .into_iter()
+        .map(|(name, fired, before)| (name.to_string(), fired, before))
+        .collect();
+    assert_eq!(fired, wanted);
 }
