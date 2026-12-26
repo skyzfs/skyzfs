@@ -15,6 +15,8 @@
 #                      apply it, require that the proof of the function it
 #                      names fails and that each test it names fails, and
 #                      take it back
+#   verus.sh heads PATCH...
+#                      check the patches' heads alone, with no verifier
 #
 # The head of a patch has one line `Proof: ` with the function, one line
 # `Package: `, and a line `Test: ` for each test. `Proof: none` is for a
@@ -119,6 +121,10 @@ header() {
     local value
     value=$(sed -n "s/^$1: //p" "$2")
     [ -n "$value" ] || error "$2 has no line '$1: '"
+    # A padded value would pass the checks below and be read as `none`.
+    if grep -qE '^[[:space:]]|[[:space:]]$' <<<"$value"; then
+        error "$2 has spaces around the value of '$1: '"
+    fi
     echo "$value"
 }
 
@@ -134,8 +140,10 @@ proof_fails() {
     return 1
 }
 
-defect() {
-    local patch=$1 proof package tests test touched
+# Read the head of patch $1 into proof, package, tests and touched, and
+# stop where it asks for less than it may.
+heads() {
+    local patch=$1
     proof=$(header Proof "$patch") || exit 2
     package=$(header Package "$patch") || exit 2
     tests=$(header Test "$patch") || exit 2
@@ -153,6 +161,11 @@ $models"
     if [ "$proof $tests" = "none none" ]; then
         error "$patch asks for no proof and for no test"
     fi
+}
+
+defect() {
+    local patch=$1 proof package tests test touched
+    heads "$patch"
     git -C "$root" apply "$patch" || {
         echo "it no longer applies: write it again for the code as it is" >&2
         return 1
@@ -160,7 +173,7 @@ $models"
     applied=$patch
     local ok=0
     proof_fails "$proof" || ok=1
-    while read -r test; do
+    while IFS= read -r test; do
         if [ "$test" = none ]; then
             echo "no test is asked: $touched has no code that runs"
             continue
@@ -199,6 +212,13 @@ defects)
     shift
     get
     defects "$@"
+    ;;
+heads)
+    # The checks of the patches' heads alone: no verifier is needed.
+    shift
+    for patch; do
+        heads "$(realpath "$patch")"
+    done
     ;;
 *) error "say get, verify or defects (see the head of this file)" ;;
 esac
