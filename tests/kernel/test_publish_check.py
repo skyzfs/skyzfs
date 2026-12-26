@@ -77,6 +77,7 @@ class Tables(unittest.TestCase):
                 'tk-after': ('unknown',),             # a pending publish lives in memory only
                 'tk-again': ('refused rewound',),  # the count from before the take-over
                 'tk-anew': ('accepted',),
+                'tk-marked': ('none', 'refused rewound'),  # once, by the kill's timing
                 'tk-end': ('done ',),
                 'tw-last': ('withdrawn', 'unknown'),
             },
@@ -85,6 +86,7 @@ class Tables(unittest.TestCase):
                 'm1-after': ('unknown',),
                 'm1-again': ('refused rewound',),
                 'm1-anew': ('accepted',),
+                'm1-marked': ('none', 'refused rewound'),  # once, by the kill's timing
                 'm1-end': ('done ',),
             },
             'pkillpub': {
@@ -92,6 +94,7 @@ class Tables(unittest.TestCase):
                 'p1-after': ('unknown',),
                 'p1-again': ('refused rewound',),
                 'p1-anew': ('accepted',),
+                'p1-marked': ('none', 'refused rewound'),  # once, by the kill's timing
                 'p1-end': ('refused taken',),     # landed on a cut counted before the new count
                 'p1-look': ('snap ',),            # on the commit that landed (pin_p1_found)
             },

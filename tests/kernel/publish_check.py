@@ -76,7 +76,9 @@ Rule (R) (M2.6a): a request asked with a count from before a take-over
 (pkill, pkillman, pkillpub) or from below the top of a rewind's
 abandoned groups (prewind) is answered `refused rewound`, and the
 courses pin it; asked anew with a count read then, as the agent's
-AskAnew asks, it is published. p1 asked anew is refused `taken` (what
+AskAnew asks, it is published. After a kill that ask may be refused
+`rewound` once more, by the kill's timing (MARKED), and is then asked
+anew once, never twice. p1 asked anew is refused `taken` (what
 landed before the kill was carried by a cut counted before the new
 count), and `look p1` then names the commit of snap/p1: for p1 the
 `snap` answer of the look stands in for `done` above.
@@ -296,6 +298,13 @@ from cut_check import RigError  # noqa: E402
 COURSES = ('pplain', 'prewind', 'prewindf', 'prewindc', 'pkill', 'pkillman', 'pkillpub', 'pchannel', 'passist',
            'ptrim', 'ptrimnw', 'ptrimkd', 'pretire', 'pkillret')
 
+# How the first try at asking T anew after a kill ended (cut-record.sh's
+# pland), where that was not T's end: a kill between an uberblock and its
+# flush makes the next instance mark the first cut it counts, and an ask
+# made before that cut is refused `rewound` once. Asked anew once more, it
+# must end as the table says: a second refusal is T's end, and a failure.
+MARKED = ('none', 'refused rewound')
+
 # label -> the answers allowed, each a prefix of the answer line.
 EXPECTED = {
     'pplain': {
@@ -351,6 +360,7 @@ EXPECTED = {
         'tk-after': ('unknown',),             # pending publishes are in memory
         'tk-again': ('refused rewound',),     # the new instance's count at its start is a mark
         'tk-anew': ('accepted',),
+        'tk-marked': MARKED,
         'tk-end': ('done ',),
         'tw-last': ('withdrawn', 'unknown'),
     },
@@ -361,6 +371,7 @@ EXPECTED = {
         'm1-after': ('unknown',),
         'm1-again': ('refused rewound',),
         'm1-anew': ('accepted',),
+        'm1-marked': MARKED,
         'm1-end': ('done ',),
     },
     'pkillpub': {
@@ -368,6 +379,7 @@ EXPECTED = {
         'p1-after': ('unknown',),
         'p1-again': ('refused rewound',),
         'p1-anew': ('accepted',),
+        'p1-marked': MARKED,
         # The lookup finds what landed, on a cut counted before the new
         # count: not this request's, so `taken`; the look reads the row.
         'p1-end': ('refused taken',),

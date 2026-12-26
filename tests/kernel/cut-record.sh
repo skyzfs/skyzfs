@@ -1945,7 +1945,7 @@ rec_ufailed() {
 # answers the check judges to DIR/ends.tsv as LABEL and the answer
 # (publish_check.py's EXPECTED names the labels).
 pagent() { python3 -I "$HERE/publish_agent.py" "$1" "$SKYZFSD" "$VOL" "$RUN" "$RDIR/agent.tsv" "${@:2}"; }
-pend() { printf '%s\t%s\n' "$1" "$2" >> "$RDIR/ends.tsv"; }
+pend() { printf '%s\t%s\n' "$1" "$2" >> "${ENDS:-$RDIR/ends.tsv}"; }
 # LABEL T [OPTION...]: the agent's whole publish of POOL@T; its end.
 pflow() {
     local label=$1 t=$2 out rc=0
@@ -2053,6 +2053,33 @@ pwait() {
         sleep 1
     done
     pend "$1" "$out"
+}
+# LABEL T SECONDS [record]: T asked anew after a kill (panew, LABEL-anew)
+# and waited for (pwait with sync, LABEL-end). A kill between an uberblock
+# and its flush makes the next instance take that uberblock for a
+# rewind's, and mark the first cut it counts: a T asked anew before that
+# cut ends `refused rewound` once, by the kill's timing alone. T is then
+# asked anew once more, as the agent's AskAnew does, and the first
+# try's end goes to LABEL-marked (`none` where there was none). The marks
+# after a kill are one, so a second refusal is LABEL-end's.
+pland() {
+    local ENDS=$RDIR/ends-try.tsv try end marked=none
+    for try in 1 2; do
+        : > "$ENDS"
+        panew "$1-anew" "$2" "${4:-}"
+        end=$(tail -n 1 "$ENDS" | cut -f 2-)
+        if [[ $end == accepted* ]]; then
+            pwait "$1-end" "$2" "$3" sync
+            end=$(tail -n 1 "$ENDS" | cut -f 2-)
+        else
+            pend "$1-end" "$end"
+        fi
+        [[ $try = 1 && $end == "refused rewound"* ]] || break
+        marked=$end
+        log "$NAME: $2 asked anew ended $end: a cut marked since the kill; asked anew once more"
+    done
+    ENDS="" pend "$1-marked" "$marked"
+    cat "$ENDS" >> "$RDIR/ends.tsv"
 }
 # LABEL BYTES: BYTES (printf %b) sent as they are to the socket.
 # LABEL DATA [GREETING_OUT]: a raw request (publish_agent.py raw), DATA
@@ -2514,7 +2541,8 @@ rec_ptrimkd() {
 # neither (pending publishes are in memory). tk asked again as it was
 # asked is refused `rewound`: the instance's count at its start is a
 # rewind mark (rule (R), M2.6a), and cuts were counted after tk's C.
-# Asked anew with a count read then, tk is published. tw, never asked
+# Asked anew with a count read then, tk is published, at the second time
+# of asking where the kill left an uberblock with no flush (pland). tw, never asked
 # again, must read withdrawn or unknown, and never be there (the lead's
 # addition: a kill after the withdrawal was answered and before the
 # publish could land).
@@ -2532,8 +2560,7 @@ rec_pkill() {
     pask tw-after progress tw
     pask tk-after progress tk
     pagain tk-again tk "$(preq tk 2)"
-    panew tk-anew tk record
-    pwait tk-end tk 600 sync
+    pland tk tk 600 record
     pask tw-last progress tw
     load 1
     export_pool
@@ -2546,7 +2573,8 @@ rec_pkill() {
 # Node B reads snap/T between the kill and the take-over
 # (DIR/T-between.txt). The next instance does not know T. Asked again as
 # it was asked, T is refused `rewound` (the instance's count at its start
-# is a rewind mark, rule (R), M2.6a). Asked anew with a count read then:
+# is a rewind mark, rule (R), M2.6a). Asked anew with a count read then
+# (pland):
 # m1 (manifest:1) is made and done; p1 (publish:1) is accepted, then
 # refused `taken` by the lookup, since the row that landed names a cut
 # counted before the new count; `look p1` then reads that row on the
@@ -2574,12 +2602,10 @@ rec_pkillat() {
     pask "$t-after" progress "$t"
     pagain "$t-again" "$t" "$(preq "$t" 2)"
     if [ "$t" = p1 ]; then
-        panew "$t-anew" "$t"
-        pwait "$t-end" "$t" 600 sync
+        pland "$t" "$t" 600
         pask "$t-look" look "$t"
     else
-        panew "$t-anew" "$t" record
-        pwait "$t-end" "$t" 600 sync
+        pland "$t" "$t" 600 record
     fi
     load 1
     export_pool

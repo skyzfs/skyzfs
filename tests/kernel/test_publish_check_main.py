@@ -198,7 +198,7 @@ COURSES = {
     'pkill': {
         'ends': {'tw': 'pending after 7', 'tw-withdraw': 'withdrawn', 'tw-look': 'absent', 'tk': 'pending after 9',
                  'tw-after': 'unknown', 'tk-after': 'unknown', 'tk-again': 'refused rewound',
-                 'tk-anew': 'accepted', 'tk-end': 'done commit=' + commit_of('tk'), 'tw-last': 'unknown'},
+                 'tk-anew': 'accepted', 'tk-marked': 'none', 'tk-end': 'done commit=' + commit_of('tk'), 'tw-last': 'unknown'},
         'requests': {'tw': (7, 50, 20), 'tk': [(9, 80, 50), (11, 80, 50)]},
         'rows': {'tk': (12, 80)},
         'log': [(PID, [(8, 49, True), ('publish', 'withdraw', 'tw withdrawn'), (9, 50, True)]),
@@ -207,7 +207,7 @@ COURSES = {
                   'tw-status.txt': 'publish_withdrawn 1\npublish_pending 0\npublish_published 0\n'},
     },
     'pkillpub': {
-        'ends': {'p1': 'unknown', 'p1-after': 'unknown', 'p1-again': 'refused rewound', 'p1-anew': 'accepted',
+        'ends': {'p1': 'unknown', 'p1-after': 'unknown', 'p1-again': 'refused rewound', 'p1-anew': 'accepted', 'p1-marked': 'none',
                  'p1-end': 'refused taken',
                  # As node B's row of p1 reads (FakeNodeB): cut 8 of group 50 and its manifest.
                  'p1-look': look_of('p1', 8, 50)},
@@ -220,7 +220,7 @@ COURSES = {
         'between': 'p1',
     },
     'pkillman': {
-        'ends': {'m1': 'unknown', 'm1-after': 'unknown', 'm1-again': 'refused rewound', 'm1-anew': 'accepted',
+        'ends': {'m1': 'unknown', 'm1-after': 'unknown', 'm1-again': 'refused rewound', 'm1-anew': 'accepted', 'm1-marked': 'none',
                  'm1-end': 'done commit=' + commit_of('m1')},
         'requests': {'m1': [(7, 50, 50), (9, 50, 50)]},
         'rows': {'m1': (10, 50)},
@@ -533,6 +533,20 @@ class Pins(unittest.TestCase):
                     f.write(''.join(f'{k}\t{answer if k == label else v}\n' for k, v in rows))
             rc, lines = run_course(course, change)
             self.assertEqual((rc, lines[f'pin_answer_{label}'][0]), (1, 'FAILED'), course)
+
+    def test_one_mark_after_a_kill_is_allowed_and_a_second_ends_1(self):
+        """A kill between an uberblock and its flush marks the next
+        instance's first cut: the first ask anew may end `refused
+        rewound`. The last end must be the course's own, and no other
+        refusal is taken for the mark's."""
+        rewound = 'refused rewound a rewind may have been counted after the count asked from'
+        for course, t in (('pkill', 'tk'), ('pkillman', 'm1'), ('pkillpub', 'p1')):
+            rc, lines = run_course(course, answer(f'{t}-marked', rewound))
+            self.assertEqual((rc, lines[f'pin_answer_{t}-marked'][0]), (0, 'ok'), course)
+            rc, lines = run_course(course, answer(f'{t}-end', rewound))
+            self.assertEqual((rc, lines[f'pin_answer_{t}-end'][0]), (1, 'FAILED'), course)
+            rc, lines = run_course(course, answer(f'{t}-marked', 'refused store'))
+            self.assertEqual((rc, lines[f'pin_answer_{t}-marked'][0]), (1, 'FAILED'), course)
 
     def test_a_daemon_without_rule_r_at_the_ask_ends_1_with_its_own_log(self):
         """B2 of #141's review: the request log as such a daemon writes it

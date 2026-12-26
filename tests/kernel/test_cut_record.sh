@@ -444,6 +444,66 @@ is "panew: a cuts answer with no state is the rig's error" \
     "$(panew_trace "cuts attachment=$A32 state=none count=0 group=none opens=none" record)" \
     "rig_error a cuts answer the rig cannot read: cuts attachment=$A32 state=none count=0 group=none opens=none"
 
+# pland asks anew, and once more after `refused rewound` alone: a second
+# refusal is the publish's end.
+pl_fn=$(sed -n '/^pland() {$/,/^}$/p;/^pend() /p' "$SCRIPT")
+is "pland is in the script" "$([ -n "$pl_fn" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+pland_trace() { ( # what each ask and wait answers in turn, a word each
+    RDIR=$(mktemp -d); NAME=course
+    # shellcheck disable=SC2086  # one answer a word
+    printf '%s\n' $1 > "$RDIR/answers"
+    next() { local a; a=$(head -n 1 "$RDIR/answers"); sed -i 1d "$RDIR/answers"; echo "${a//_/ }"; }
+    panew() { echo "panew $*" >> "$RDIR/calls"; pend "$1" "$(next)"; }
+    pwait() { echo "pwait $*" >> "$RDIR/calls"; pend "$1" "$(next)"; }
+    log() { :; }
+    eval "$pl_fn"
+    printf 'before\tx\n' > "$RDIR/ends.tsv"
+    pland tk tk 600 record
+    pend after y
+    cat "$RDIR/calls" "$RDIR/ends.tsv"; rm -rf "${RDIR:?}"
+) 2>&1; }
+PL_ONCE='panew tk-anew tk record
+pwait tk-end tk 600 sync'
+is "pland: published at the first ask, none marked" \
+    "$(pland_trace "accepted done_commit=1")" "$PL_ONCE
+before	x
+tk-marked	none
+tk-anew	accepted
+tk-end	done commit=1
+after	y"
+is "pland: a mark ends the first, asked anew once more" \
+    "$(pland_trace "accepted refused_rewound_a_rewind accepted done_commit=1")" "$PL_ONCE
+$PL_ONCE
+before	x
+tk-marked	refused rewound a rewind
+tk-anew	accepted
+tk-end	done commit=1
+after	y"
+is "pland: a mark between the count read and the ask counts as the one" \
+    "$(pland_trace "refused_rewound_x accepted done_commit=1")" "panew tk-anew tk record
+$PL_ONCE
+before	x
+tk-marked	refused rewound x
+tk-anew	accepted
+tk-end	done commit=1
+after	y"
+is "pland: a second refusal is the end, not asked again" \
+    "$(pland_trace "accepted refused_rewound_x accepted refused_rewound_y accepted done")" "$PL_ONCE
+$PL_ONCE
+before	x
+tk-marked	refused rewound x
+tk-anew	accepted
+tk-end	refused rewound y
+after	y"
+is "pland: another refusal is the end at once" \
+    "$(pland_trace "accepted refused_taken accepted done")" "$PL_ONCE
+before	x
+tk-marked	none
+tk-anew	accepted
+tk-end	refused taken
+after	y"
+
 # past_top syncs a group at a time until the newest cut opens as itself.
 pt_fn=$(sed -n '/^past_top() {$/,/^}$/p' "$SCRIPT")
 is "past_top is in the script" "$([ -n "$pt_fn" ] && echo yes)" yes
@@ -504,8 +564,8 @@ is "prewind: asks (refused rewound), brings the store back, waits for the rewind
     "$(order_of rec_prewind '^    (pflow|asked|bash -c "\$S3_UP"|row_past|rm -f "\$WORK/watch.pause"|past_top|panew|pwait)')" \
     "pflow bash row_past rm past_top panew pwait "
 is "pkill: tk asked again as it was, then anew with a count read then" \
-    "$(order_of rec_pkill '^    (pask tk-after|pagain|panew|pwait tk-end)')" \
-    "pask pagain panew pwait "
+    "$(order_of rec_pkill '^    (pask tk-after|pagain|pland tk tk 600 record$)')" \
+    "pask pagain pland "
 is "prewind: the agent does not sync groups itself" \
     "$(sed -n '/^rec_prewind() {$/,/^}$/p' "$SCRIPT" | grep -c 'pflow r1 .*--sync')" 0
 is "pkill: withdraws, waits for a commit past tw's G, reads the status, then asks tk and kills" \
@@ -532,18 +592,19 @@ is "prewind's top before any cut is empty (the rig's error)" \
 # first, since the publish found was made for it.
 pk_fn=$(sed -n '/^rec_pkillat() {$/,/^}$/p' "$SCRIPT")
 is "pkillat: after the take-over, asks how T stands, asks again, then anew, waits, and looks at p1" \
-    "$(grep -nE '^ +(pask "\$t-after"|pagain "\$t-again"|if \[ "\$t" = p1 \]|panew "\$t-anew"|pwait "\$t-end"|pask "\$t-look" look|else)' <<< "$pk_fn" | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
-    "pask pagain if panew pwait pask else panew pwait "
+    "$(grep -nE '^ +(pask "\$t-after"|pagain "\$t-again"|if \[ "\$t" = p1 \]|pland "\$t" "\$t" 600|pask "\$t-look" look|else)' <<< "$pk_fn" | cut -d: -f2- | sed 's/^ *//; s/ .*//' | tr '\n' ' ')" \
+    "pask pagain if pland pask else pland "
 is "pkillat: p1 asked anew is not recorded, the others are" \
-    "$(sed -n '/^    if \[ "\$t" = p1 \]; then$/,/^    fi$/p' <<< "$pk_fn" | grep -E '^ +panew ' | sed 's/^ *//')" \
-    'panew "$t-anew" "$t"
-panew "$t-anew" "$t" record'
-is "every panew of the script, with its arguments" \
-    "$(grep -E '^ +panew ' "$SCRIPT" | sed 's/^ *//')" \
-    'panew r1-anew r1 record
-panew tk-anew tk record
-panew "$t-anew" "$t"
-panew "$t-anew" "$t" record'
+    "$(sed -n '/^    if \[ "\$t" = p1 \]; then$/,/^    fi$/p' <<< "$pk_fn" | grep -E '^ +pland ' | sed 's/^ *//')" \
+    'pland "$t" "$t" 600
+pland "$t" "$t" 600 record'
+is "every panew and pland of the script, with its arguments" \
+    "$(grep -E '^ +(panew|pland) ' "$SCRIPT" | sed 's/^ *//')" \
+    'panew "$1-anew" "$2" "${4:-}"
+panew r1-anew r1 record
+pland tk tk 600 record
+pland "$t" "$t" 600
+pland "$t" "$t" 600 record'
 is "pkillat: asking again records nothing (the take-over's request is refused)" \
     "$(grep -cE '^ +pagain (tk-again|"\$t-again") .* record$' "$SCRIPT")" 0
 
