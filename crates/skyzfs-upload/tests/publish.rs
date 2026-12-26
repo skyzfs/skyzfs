@@ -1678,3 +1678,53 @@ async fn a_publish_asked_before_a_rewind_by_f_is_not_carried_by_its_first_cut() 
     let snapshot = published(&fx, "t", "cut 3").await.expect("published");
     assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (3, 13));
 }
+
+/// The same where a `-T`'s groups pass the abandoned top before a flush
+/// is received (the review of #407): `t` is asked after cut 1 of group
+/// 12, the rewound pool writes groups 10 to 13 anew, and one flush cuts
+/// the last. Cut 2 is above every group seen and opens as itself, but the
+/// store saw the rewind begin, so its mark is 2 and `t` is refused. The
+/// same where the daemon is lost before that flush: the next one is asked
+/// again with the same count, by an agent that did not see the rewind.
+#[tokio::test]
+async fn a_publish_asked_before_a_rewind_that_passes_the_top_is_not_carried() {
+    for (restarts, last) in [(false, 13), (true, 13), (true, 10)] {
+        let case = format!("restarted {restarts}, after group {last}");
+        let mut fx = Fixture::new(65).await;
+        let mut store = fx.start();
+        fx.write(&mut store, 100, 0x12);
+        fx.group(&mut store, 12);
+        let mut up = driver(&fx, store);
+        up.run().await.expect("cut 1");
+        assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted, "{case}");
+        up.run().await.expect("the lookup");
+        for txg in 10..=last {
+            fx.labels_anew(up.local(), txg);
+        }
+        if restarts {
+            fx.died(up);
+            up = restarted(&fx);
+            assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted, "{case}");
+            up.run().await.expect("the lookup again");
+        }
+        for txg in last + 1..=13 {
+            fx.labels_anew(up.local(), txg);
+        }
+        fx.flush(up.local(), 13);
+        let newest = up.local().cuts().newest.expect("a cut");
+        assert_eq!(
+            (newest.number, newest.group, newest.itself),
+            (2, 13, true),
+            "{case}"
+        );
+        assert_eq!(up.local().cuts().rewound, 2, "{case}: the mark");
+        up.run().await.expect("cut 2");
+        fx.assert_uploaded(13, &case).await;
+        assert!(published(&fx, "t", &case).await.is_none(), "{case}");
+        assert_eq!(
+            up.publishes().progress("t"),
+            Progress::Refused(Refusal::Rewound),
+            "{case}"
+        );
+    }
+}

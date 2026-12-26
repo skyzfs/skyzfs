@@ -784,10 +784,7 @@ impl<D: Dir> InPlace<D> {
         if self.cache.is_none() || self.evict_mutants().has(EvictMutants::MISMATCH_UNNAMED) {
             return;
         }
-        let blocks = self.geometry.size_bytes() / BLOCK_SIZE;
-        if let Some(intent) = &mut self.intent {
-            intent.map.set(0, blocks);
-        }
+        self.name_every_region();
     }
 
     /// The free-space timer's turn wakes the pass while a write is held

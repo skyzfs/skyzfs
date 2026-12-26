@@ -2113,6 +2113,14 @@ impl<R: Region> CutState<R> {
         self.hold(number).is_some_and(|h| self.is_whole(&h.cut))
     }
 
+    /// Whether the next cut, made now, would hold the whole volume. Not
+    /// the same as that anything may have changed since some cut before
+    /// ([`CutState::changed_after`]), which a whole cut still held makes
+    /// true too, with the next one a delta onto it.
+    pub(crate) fn next_is_whole(&self) -> bool {
+        self.whole() > self.next_lo()
+    }
+
     /// The held cut that counts the whole volume, if one is held (the
     /// first, where more do), or the newest held where only the open
     /// epoch does; `None` where neither does, or no cut is held. While
@@ -2123,7 +2131,7 @@ impl<R: Region> CutState<R> {
     /// for it, `hydrate.rs`).
     pub(crate) fn whole_held(&self) -> Option<u64> {
         let held = self.held();
-        let open = self.whole() > self.next_lo();
+        let open = self.next_is_whole();
         held.iter()
             .find(|cut| self.is_whole(cut))
             .or(held.last().filter(|_| open))
@@ -2139,7 +2147,7 @@ impl<R: Region> CutState<R> {
     /// would keep a later write from making that cut's copy. A death in
     /// between leaves a superset of the changes.
     pub(crate) fn hold_every_block_if_whole(&mut self) {
-        if self.held().is_empty() && self.whole() > self.next_lo() {
+        if self.held().is_empty() && self.next_is_whole() {
             let open = self.open().first;
             self.maps
                 .insert_range(&mut self.region, open, 0, self.blocks);
