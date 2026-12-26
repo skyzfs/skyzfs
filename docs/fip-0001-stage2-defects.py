@@ -637,13 +637,20 @@ def plant(files, x):
         found = [m.start() for m in re.finditer(pat, text, re.M)]
         assert found, f"{ident}: no {fn}"
         done = False
+        olds = [old]
+        if fn == "hold_every_block_if_whole":
+            # Since skyzfs#407 the question is asked through a helper.
+            olds.append(old.replace("self.whole() > self.next_lo()", "self.next_is_whole()"))
         for start in found:
             ends = [e for e in (text.find("\n    }\n", start), text.find("\n}\n", start)) if e >= 0]
             end = min(ends) + 7
-            i = text.find(old, start, end)
-            if i >= 0:
-                text = text[:i] + new + text[i + len(old):]
-                done = True
+            for want in olds:
+                i = text.find(want, start, end)
+                if i >= 0:
+                    text = text[:i] + new + text[i + len(want):]
+                    done = True
+                    break
+            if done:
                 break
         assert done, f"{ident}: {fn}: not found: {old!r}"
     assert text != files[file], f"{ident}: changes nothing"
