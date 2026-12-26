@@ -36,7 +36,10 @@
 //!      bound, or its read or its sync failed) is followed by a wait of
 //!      its own before the next cut's check: one minute, doubling to
 //!      fifteen ([`crate::backoff::WHOLE_FIRST`]; the lead's decision
-//!      for M2.4f). It is reset only when a cut is committed or found
+//!      for M2.4f). One that a rewind of the pool took, or a return to
+//!      the history one abandoned, is not (`Step::Lost`'s `rewound`): no
+//!      load made it go, and each such loss needs another rewind, so the
+//!      next cut goes up at once. The wait is reset only when a cut is committed or found
 //!      committed. Under a load that fills the bound of copies before a
 //!      whole cut can be read, every attempt is abandoned and leaves the
 //!      segments it PUT in object storage, in no commit; the wait bounds
@@ -1191,6 +1194,7 @@ where
             Ok(Step::Lost {
                 number,
                 rule: Rule::Whole,
+                rewound: false,
                 why,
             }) => {
                 let wait = self.whole_lost.failed();
@@ -1202,6 +1206,10 @@ where
                 self.next_wait(now, self.step_at)
             }
             Ok(step) => {
+                // A whole cut that a rewind took is here too: the next is
+                // taken at once, and it counts neither as a whole cut lost
+                // nor as one committed.
+                //
                 // Only a cut committed, or found committed, ends the wait
                 // of a refusal or of a whole cut lost: a read that goes on
                 // after a refused commit is not a success, or the whole

@@ -1038,6 +1038,7 @@ enum Heard {
         group: u64,
     },
     AbandonAll,
+    RewindDrops,
     BeginChangeBase(BaseChange),
     BaseChanged(bool),
     BaseRecorded,
@@ -1058,6 +1059,7 @@ const OFFERED: Uploadable = Uploadable {
     base: None,
     cache: None,
     rewound: 4,
+    rewind_drops: 2,
 };
 
 /// The base a [`Recording`] store records.
@@ -1155,6 +1157,11 @@ impl Store for Recording {
         Some(Ok(()))
     }
 
+    fn rewind_drops(&mut self) -> u64 {
+        self.heard.push(Heard::RewindDrops);
+        5
+    }
+
     fn base_recorded(&mut self) -> Option<CacheBase> {
         self.heard.push(Heard::BaseRecorded);
         Some(RECORDED)
@@ -1243,6 +1250,9 @@ async fn every_call_through_the_desk_reaches_its_method_of_the_store() {
     assert_eq!(asked(&desk, &mut store, up.abandon_all()).await, [3, 4]);
     assert_eq!(store.heard(), [Heard::AbandonAll]);
 
+    assert_eq!(asked(&desk, &mut store, up.rewind_drops()).await, 5);
+    assert_eq!(store.heard(), [Heard::RewindDrops]);
+
     let change = BaseChange::Advance(ADVANCED);
     asked(&desk, &mut store, up.change_base(change))
         .await
@@ -1268,7 +1278,7 @@ async fn every_call_through_the_desk_reaches_its_method_of_the_store() {
         asked(&desk, &mut store, up.check_pending(word)).await;
         assert_eq!(store.heard(), [Heard::CheckPending(word)], "pending {word}");
     }
-    assert_eq!(desk.answered(), 12, "each call answered once");
+    assert_eq!(desk.answered(), 13, "each call answered once");
 }
 
 /// The driver's word that a check is to come, and the eviction allowed,

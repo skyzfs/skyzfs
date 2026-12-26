@@ -2,7 +2,7 @@
 """Plants the defects of stage2-defects.md, one at a time.
 
     stage2-defects.py list
-    stage2-defects.py check REPO          every edit applies, to code as at 319ce00f
+    stage2-defects.py check REPO          every edit applies, to code as at 319ce00f (68ec2671 from CS312)
     stage2-defects.py plant REPO ID       edit REPO's files in place
 
 An edit is (function, old text, new text): the text must occur in that
@@ -12,6 +12,8 @@ one defect where two places change.
 import re, sys
 S = "crates/skyzfs-local/src/inplace/state.rs"
 P = "crates/skyzfs-local/src/inplace/state/discard.rs"
+H = "crates/skyzfs-local/src/inplace/hydrate.rs"
+I = "crates/skyzfs-local/src/inplace.rs"
 D = []  # (id, section, file, label, edits, words)
 
 def sec(name):
@@ -493,11 +495,138 @@ d("discard", "the first discard makes a plane, a later one makes it anew", "let 
 sec("e")
 add("weight's use, `finish`", "the first part is always the larger (cost)", ("finish", "<= self.maps.weight(&self.region, parts.first)", "<= u64::MAX"))
 
+# ---------------------------------------------------------------- the promotion, code as at 68ec2671
+sec("n")
+add('whole_held', 'the open epoch is not looked at',
+    ('whole_held', '.or(held.last().filter(|_| open))\n            ', ''), file=S)
+add('whole_held', 'with only the open epoch whole, the oldest held cut is named',
+    ('whole_held', 'held.last()', 'held.first()'), file=S)
+add('whole_held', 'a held cut is named though nothing is whole',
+    ('whole_held', '.filter(|_| open)', ''), file=S)
+add('whole_held', 'asks `counts_every_block`: no cut of a `cache` volume is found',
+    ('whole_held', 'self.is_whole(cut)', 'self.counts_every_block(cut)'), file=S)
+add('whole_held', 'only the newest held cut is looked at',
+    ('whole_held', 'held.iter()\n            .find(', 'held.iter()\n            .rev()\n            .take(1)\n            .find('), file=S)
+add('whole_held', 'only the oldest held cut is looked at',
+    ('whole_held', 'held.iter()\n            .find(', 'held.iter()\n            .take(1)\n            .find('), file=S)
+add('whole_held', 'only the cut being uploaded is looked at',
+    ('whole_held', 'self.is_whole(cut)', 'cut.phase == Phase::Uploading && self.is_whole(cut)'), file=S)
+add('whole_held', 'a cut whose flush is under way is passed over',
+    ('whole_held', 'self.is_whole(cut)', 'cut.phase != Phase::Flushing && self.is_whole(cut)'), file=S)
+add('whole_held', 'only a cut of `lo` 0 is found (the first cut of the state)',
+    ('whole_held', 'self.is_whole(cut)', 'cut.lo == 0 && self.is_whole(cut)'), file=S)
+add('whole_held', "only a cut of the very epoch marked is found, not one that took such a cut's map",
+    ('whole_held', 'self.is_whole(cut)', 'cut.number == self.whole()'), file=S)
+add('whole_held', 'every cut of `lo` 0 is found, whether marked or not',
+    ('whole_held', 'self.is_whole(cut)', 'cut.lo == 0 || self.is_whole(cut)'), file=S)
+add('whole_held', "the cut's `lo` is given, not its number",
+    ('whole_held', '|cut| cut.number', '|cut| cut.lo'), file=S)
+add('hold_every_block_if_whole', 'not asked whether a cut is held',
+    ('hold_every_block_if_whole', 'self.held().is_empty() && ', ''), file=S)
+add('hold_every_block_if_whole', 'only a cut being uploaded counts as held',
+    ('hold_every_block_if_whole', 'self.held().is_empty()', '!self.held().iter().any(|c| c.phase == Phase::Uploading)'), file=S)
+add('hold_every_block_if_whole', 'not asked whether the open epoch is whole',
+    ('hold_every_block_if_whole', ' && self.whole() > self.next_lo()', ''), file=S)
+add('hold_every_block_if_whole', '`whole >= lo`: also after the whole cut is uploaded',
+    ('hold_every_block_if_whole', 'self.whole() > self.next_lo()', 'self.whole() >= self.next_lo()'), file=S)
+add('hold_every_block_if_whole', 'only where the mark is of the open epoch itself, not of a whole cut let go into it',
+    ('hold_every_block_if_whole', 'self.whole() > self.next_lo()', 'self.whole() == self.epoch()'), file=S)
+add('hold_every_block_if_whole', "only in a state's first epochs (`lo` 0), not after a mismatch",
+    ('hold_every_block_if_whole', 'self.whole() > self.next_lo()', 'self.whole() > 0 && self.next_lo() == 0'), file=S)
+add('hold_every_block_if_whole', "never on a `cache` volume's state",
+    ('hold_every_block_if_whole', 'if self.held()', 'if !self.present_only && self.held()'), file=S)
+add('hold_every_block_if_whole', 'the first block is left out',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks)', 'open, 1, self.blocks - 1)'), file=S)
+add('hold_every_block_if_whole', 'the last block is left out',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks)', 'open, 0, self.blocks - 1)'), file=S)
+add('hold_every_block_if_whole', 'the second half of the blocks is left out',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks)', 'open, 0, self.blocks / 2)'), file=S)
+add('hold_every_block_if_whole', 'the blocks go to map 0, whichever the open map is',
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = 0;'), file=S)
+add('hold_every_block_if_whole', 'the blocks go to a map nothing names',
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.free_map().unwrap_or(0);'), file=S)
+add('hold_every_block_if_whole', 'the whole mark is cleared once the map is filled',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks);\n', 'open, 0, self.blocks);\n            self.store(at::WHOLE, 0);\n'), file=S)
+add('hold_every_block_if_whole', 'the whole mark is cleared before the map is filled',
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.open().first; self.store(at::WHOLE, 0);'), file=S)
+add('hold_every_block_if_whole', "the open map's `lo` moves to the count",
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.open().first; let count = self.count(); self.store(at::OPEN_LO, count);'), file=S)
+add('hold_every_block_if_whole', "the state's cuts are held to count every block from here on (`present_only` cleared)",
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.open().first; self.present_only = false;'), file=S)
+add('whole_cuts_vouched', 'a state of version 2 is vouched for',
+    ('whole_cuts_vouched', '.is_some_and(', '.is_none_or('), file=S)
+add('whole_cuts_vouched', 'always',
+    ('whole_cuts_vouched', 'self.holes_base.is_some_and(|base| self.load(base) != 0)', 'true'), file=S)
+add('whole_cuts_vouched', 'never',
+    ('whole_cuts_vouched', 'self.holes_base.is_some_and(|base| self.load(base) != 0)', 'false'), file=S)
+add('whole_cuts_vouched', 'only by the new value: a state with a hole set is not',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.load(base) == NO_HOLES_VOUCHED'), file=S)
+add('whole_cuts_vouched', 'a dropped hole set does not vouch',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.load(base) & 1 == 1'), file=S)
+add('whole_cuts_vouched', 'only by a hole set, held or dropped',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.holes() != Holes::None'), file=S)
+add('whole_cuts_vouched', 'the word beside it is read (the chunks the set named)',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.load(base + 1) != 0'), file=S)
+add('vouch_whole_cuts', 'not stored when told true',
+    ('vouch_whole_cuts', '(true, 0) => self.store(base, NO_HOLES_VOUCHED)', '(true, 0) => {}'), file=S)
+add('vouch_whole_cuts', 'never withdrawn',
+    ('vouch_whole_cuts', '(false, NO_HOLES_VOUCHED) => self.store(base, 0)', '(false, NO_HOLES_VOUCHED) => {}'), file=S)
+add('vouch_whole_cuts', 'stored over a hole set that holds',
+    ('vouch_whole_cuts', '(true, 0) =>', '(true, word) if word != NO_HOLES_VOUCHED =>'), file=S)
+add('vouch_whole_cuts', 'withdrawn whatever the word is, a hole set with it',
+    ('vouch_whole_cuts', '(false, NO_HOLES_VOUCHED) =>', '(false, word) if word != 0 =>'), file=S)
+add('vouch_whole_cuts', 'stored as a dropped hole set',
+    ('vouch_whole_cuts', 'NO_HOLES_VOUCHED),', 'Holes::Dropped.code()),'), file=S)
+add('vouch_whole_cuts', 'stored as a hole set that holds',
+    ('vouch_whole_cuts', 'NO_HOLES_VOUCHED),', 'Holes::Held.code()),'), file=S)
+add('vouch_whole_cuts', 'kept in memory, not in the region',
+    ('vouch_whole_cuts', '(true, 0) => self.store(base, NO_HOLES_VOUCHED)', '(true, 0) => { self.volatile.insert(base, NO_HOLES_VOUCHED); }'), file=S)
+add('vouch_whole_cuts', 'stored in the word beside it as well',
+    ('vouch_whole_cuts', 'NO_HOLES_VOUCHED),\n            (false', 'NO_HOLES_VOUCHED).max(self.store(base + 1, NO_HOLES_VOUCHED)),\n            (false'), file=S)
+add('vouch_whole_cuts', 'a state of version 2 is told in the word past its records',
+    ('vouch_whole_cuts', 'let Some(base) = self.holes_base else {\n            return;\n        };', 'let base = self.holes_base.unwrap_or(self.records_base + (self.capacity - 1) * RECORD_WORDS);'), file=S)
+add('vouch_whole_cuts', 'stored at every call',
+    ('vouch_whole_cuts', '(true, 0) =>', '(true, 0 | NO_HOLES_VOUCHED) =>'), file=S)
+add('drop_unneeded_holes', 'a state with no set is marked as if one was dropped, which vouches',
+    ('drop_unneeded_holes', 'self.holes() != Holes::Held', 'self.holes() == Holes::Dropped'), file=S)
+sec("o")
+add('promote_when_synced', 'the wait is not asked for (flag `PROMOTES_OVER_WHOLE_CUT`)',
+    ('promote_when_synced', 'if self.waits_for_a_whole_cut() {', 'if self.waits_for_a_whole_cut() && false {'), file=H)
+add('promote_when_synced', 'the open map is not filled (flag `OPEN_WHOLE_LEFT`)',
+    ('promote_when_synced', 'state.hold_every_block_if_whole();', ''), file=H)
+add('promote_when_synced', 'the state is not vouched for (flag `UNVOUCHED`)',
+    ('promote_when_synced', 'state.vouch_whole_cuts(true);', ''), file=H)
+add('promote_when_synced', 'the state is vouched for before the wait',
+    ('promote_when_synced', 'if self.waits_for_a_whole_cut() {', 'if let Some(state) = &mut self.state { state.vouch_whole_cuts(true); }\n        if self.waits_for_a_whole_cut() {'), file=H)
+add('waits_for_a_whole_cut', 'the wait ends once it was said',
+    ('waits_for_a_whole_cut', 'if !self.hydrate.wait_said {', 'if self.hydrate.wait_said { return false; }\n        if !self.hydrate.wait_said {'), file=H)
+add('waits_for_a_whole_cut', 'the line is said at every turn',
+    ('waits_for_a_whole_cut', 'self.hydrate.wait_said = true;', ''), file=H)
+add('take_up_cut_state', 'the start vouches before it looks',
+    ('take_up_cut_state', 'self.let_go_unvouched(&mut cut_state);', 'cut_state.vouch_whole_cuts(true); self.let_go_unvouched(&mut cut_state);'), file=I)
+add('take_up_cut_state', 'the start does not look',
+    ('take_up_cut_state', 'self.let_go_unvouched(&mut cut_state);', ''), file=I)
+add('take_up_cut_state', 'the start looks on a `cache` volume too',
+    ('take_up_cut_state', 'if self.cache.is_none() {\n                    self.let_go', '{\n                    self.let_go'), file=I)
+add('take_up_cut_state', 'the start looks only on a device it took over',
+    ('take_up_cut_state', 'if self.cache.is_none() {\n                    self.let_go', 'if self.cache.is_none() && taken_over {\n                    self.let_go'), file=I)
+add('take_up_cut_state', 'the start looks only on a device it created',
+    ('take_up_cut_state', 'if self.cache.is_none() {\n                    self.let_go', 'if self.cache.is_none() && !taken_over {\n                    self.let_go'), file=I)
+add('take_up_cut_state', "the start vouches for a `cache` volume's state too",
+    ('take_up_cut_state', 'cut_state.vouch_whole_cuts(self.cache.is_none());', 'cut_state.vouch_whole_cuts(true);'), file=I)
+add('take_up_cut_state', 'the start does not vouch',
+    ('take_up_cut_state', 'cut_state.vouch_whole_cuts(self.cache.is_none());', ''), file=I)
+add('take_up_cut_state', 'the start withdraws nothing on a `cache` volume',
+    ('take_up_cut_state', 'cut_state.vouch_whole_cuts(self.cache.is_none());', 'if self.cache.is_none() { cut_state.vouch_whole_cuts(true); }'), file=I)
+add('let_go_unvouched', 'only the oldest cut goes, its map to the next',
+    ('let_go_unvouched', 'let gone = state.abandon_all();', 'let gone: Vec<u64> = state.held().first().map(|c| c.number).filter(|&n| state.abandon_uploading(n)).into_iter().collect();'), file=I)
+
 SECTIONS = {
  "a": "The layout and its sizes", "b": "Beginning a state", "c": "Checking and taking up a state",
  "d": "Epochs, the whole mark, the mark and the newest cut", "e": "Held cuts, maps and takings",
  "f": "Freeze and flush", "g": "Release", "h": "Abandoning", "i": "Settling after a death", "j": "Records of copies",
- "k": "A change", "l": "Reading a held cut", "m": "Discards, `state/discard.rs`",
+ "k": "A change", "l": "Reading a held cut", "m": "Discards, `state/discard.rs`", "n": "The promotion's functions",
+ "o": "Their callers, `hydrate.rs` and `inplace.rs`",
 }
 
 def plant(files, x):
@@ -508,13 +637,20 @@ def plant(files, x):
         found = [m.start() for m in re.finditer(pat, text, re.M)]
         assert found, f"{ident}: no {fn}"
         done = False
+        olds = [old]
+        if fn == "hold_every_block_if_whole":
+            # Since skyzfs#407 the question is asked through a helper.
+            olds.append(old.replace("self.whole() > self.next_lo()", "self.next_is_whole()"))
         for start in found:
             ends = [e for e in (text.find("\n    }\n", start), text.find("\n}\n", start)) if e >= 0]
             end = min(ends) + 7
-            i = text.find(old, start, end)
-            if i >= 0:
-                text = text[:i] + new + text[i + len(old):]
-                done = True
+            for want in olds:
+                i = text.find(want, start, end)
+                if i >= 0:
+                    text = text[:i] + new + text[i + len(want):]
+                    done = True
+                    break
+            if done:
                 break
         assert done, f"{ident}: {fn}: not found: {old!r}"
     assert text != files[file], f"{ident}: changes nothing"
@@ -525,7 +661,7 @@ def main():
         for x in D: print(x[0], x[3], "|", x[5])
         return
     repo = sys.argv[2]
-    files = {f: open(f"{repo}/{f}").read() for f in (S, P)}
+    files = {f: open(f"{repo}/{f}").read() for f in (S, P, H, I)}
     if sys.argv[1] == "check":
         bad = 0
         for x in D:

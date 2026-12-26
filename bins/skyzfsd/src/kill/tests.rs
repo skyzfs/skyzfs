@@ -535,6 +535,7 @@ fn offered(number: u64, group: u64, itself: bool) -> Uploadable {
         base: None,
         cache: None,
         rewound: 0,
+        rewind_drops: 0,
     }
 }
 
@@ -1578,6 +1579,9 @@ impl Local for Bases {
     async fn abandon_all(&mut self) -> Vec<u64> {
         Vec::new()
     }
+    async fn rewind_drops(&mut self) -> u64 {
+        7
+    }
     async fn change_base(&mut self, _: BaseChange) -> std::io::Result<()> {
         if self.fail {
             Err(std::io::Error::other("the header's sync failed"))
@@ -1670,6 +1674,9 @@ impl Local for Flags {
     async fn abandon_all(&mut self) -> Vec<u64> {
         Vec::new()
     }
+    async fn rewind_drops(&mut self) -> u64 {
+        7
+    }
     async fn base_recorded(&mut self) -> Option<CacheBase> {
         self.told.push(("recorded", true));
         Some(RECORDED)
@@ -1720,7 +1727,8 @@ const TOLD: [(&str, bool); 5] = [
 ///
 /// Mutants: [`KillLocal`]'s or [`BaseLocal`]'s `allow_eviction` or
 /// `check_pending` drops the word, or passes it to the other; their
-/// `base_recorded` is the trait's default.
+/// `base_recorded` is the trait's default; their `rewind_drops` answers
+/// without asking.
 #[test]
 fn the_hooks_wrappers_pass_on_the_eviction_and_the_drivers_word() {
     let said = Said::default();
@@ -1729,9 +1737,11 @@ fn the_hooks_wrappers_pass_on_the_eviction_and_the_drivers_word() {
     let mut local = KillLocal::new(Flags::default(), carry);
     assert_eq!(tell(&mut local), Some(RECORDED));
     assert_eq!(local.inner_mut().told, TOLD);
+    assert_eq!(block_on(local.rewind_drops()), 7);
     let hook = KillBases::new(Some(KillAt::Pending(1)), noted(&said)).expect("a hook");
     let mut local = BaseLocal::new(Flags::default(), hook);
     assert_eq!(tell(&mut local), Some(RECORDED));
     assert_eq!(local.inner.told, TOLD);
+    assert_eq!(block_on(local.rewind_drops()), 7);
     assert!(taken(&said).is_empty(), "nothing fell");
 }
