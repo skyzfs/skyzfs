@@ -312,7 +312,7 @@ COURSES = {
 # blocks as written; uploaded_whole passes its value before the rewind.
 PHASE_B = [('m', 'b-down'), ('m', 'b-begin'), ('w', 200, 4), ('c', 8, 16), ('m', 'b-end'), ('m', 'b-freed'),
            ('c', 9, 17), ('t', 200 * 4096, 4 * 4096), ('m', 'b-trimmed'), ('c', 10, 18), ('m', 'b-rewind'),
-           ('c', 11, 16, False), ('c', 12, 19), ('m', 'session-3-ready'), ('c', 13, 20)]
+           ('c', 11, 16, False), ('m', 'session-3-ready'), ('c', 12, 19), ('m', 'b-up'), ('c', 13, 20)]
 PLANT_LINE = 'skyzfsd: test hook --plant {}: planted, the store breaks this rule on purpose\n'
 TRIM_A = {'a-holed-row.txt': node_b_row(4, 13), 'a-top.txt': '13\n', 'a-txg': '9\n',
           'a-labels.txt': zdb_labels(8, 9, 12, 13),
@@ -1356,14 +1356,21 @@ class Trim(unittest.TestCase):
                 ('ptrim', 'premise_q1_imported_at_t', write('a-labels.txt', zdb_labels(8, 12, 41))),
                 ('ptrimkd', 'premise_q2_imported_at_t', write('b-labels.txt', zdb_labels(17))),
                 ('ptrimkd', 'premise_q2_imported_at_t', write('b-txg', '15\n')),
-                # The import back before the cut past the top: that cut
+                # The store back before the cut past the top: that cut
                 # passed over the abandoned 17 and 18.
                 ('ptrimkd', 'premise_q2_no_group_passed_over',
-                 marks(PHASE_B[:12] + [PHASE_B[13], PHASE_B[12]] + PHASE_B[14:]))):
+                 marks(PHASE_B[:13] + [PHASE_B[14], PHASE_B[13]] + PHASE_B[15:])),
+                # In phase a the store is up from the import on.
+                ('ptrimnw', 'premise_q1_no_group_passed_over',
+                 marks(PHASE_A[:12] + [PHASE_A[13], PHASE_A[12]] + PHASE_A[14:]))):
             rc, lines = run_course(course, change)
             self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
             # The lines judged before it stay in the table.
             self.assertTrue([k for k in lines if k.startswith(('pin_', 'ctl_'))], (course, key))
+        # No mark of the store's return.
+        rc, lines = run_course('ptrimkd', marks([e for e in PHASE_B if e != ('m', 'b-up')]))
+        self.assertEqual(rc, 2)
+        self.assertIn("no mark b-up after b's rewind", lines['rig_error'][1])
 
 
 if __name__ == '__main__':

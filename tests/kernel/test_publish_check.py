@@ -1011,7 +1011,7 @@ class Trim(unittest.TestCase):
         before the store stopped."""
         st = {'uploaded': '5', 'cuts_held': '3'}
         self.assertEqual(pc.stall_held(st, st, st, 10, 20), [])
-        self.assertIn('uploaded at the stop, the export and the import: 5, 5, 6',
+        self.assertIn('uploaded at the stop, the export and the abandoned top: 5, 5, 6',
                       pc.stall_held(st, st, dict(st, uploaded='6'), 10, 20)[0])
         self.assertIn('none', pc.stall_held({}, st, st, 10, 20)[0])
         self.assertEqual(pc.stall_held(st, dict(st, cuts_held='0'), st, 10, 20), ['cuts held at the export: 0'])

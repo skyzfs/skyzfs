@@ -1653,10 +1653,11 @@ rc 0 looks=3" ] && echo missed || echo caught)" "1 caught"
 ph_true=$(printf '%s\n' "$ph_fn" | sed 's/^        || rig_error "premise_q1_hole_committed: node B.*$/        || true/')
 is "planted: the bound's passing swallowed is caught" \
     "$(grep -c '^        || true$' <<< "$ph_true") $(ptrim_hole_trace "$ph_true" 9 "10" | grep -c '^rig_error premise_q1_hole_committed')" "1 0"
-is "ptrim_stall: the store down before the files, held through the import, then back, then q2" \
-    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_clear|ptrim_ring|ptrim_rewind|rm -f|ptrim_publish)')" \
-    "touch bash mark ustatus ptrim_write ptrim_free ptrim_clear ptrim_clear ptrim_ring ustatus ptrim_rewind ustatus bash rm ptrim_publish "
-is "ptrim_stall's statuses: at the stop, at the export, after the import" \
+is "ptrim_stall: the store down before the files, held through the import and up to the top, then back, then q2" \
+    "$(order_of ptrim_stall '^    (touch|bash -c|mark|ustatus|ptrim_write|ptrim_free|ptrim_clear|ptrim_ring|ptrim_rewind|ptrim_climb|rm -f|ptrim_publish)')" \
+    "touch bash mark ustatus ptrim_write ptrim_free ptrim_clear ptrim_clear ptrim_ring ustatus ptrim_rewind ptrim_climb ustatus mark bash rm ptrim_publish "
+is "ptrim_stall's marks around the outage" "$(steps_of ptrim_stall '^    mark ' | tr '\n' ' ')" "mark b-down mark b-up "
+is "ptrim_stall's statuses: at the stop, at the export, at the abandoned top" \
     "$(steps_of ptrim_stall '^    ustatus ')" 'ustatus b-down-status.txt
 ustatus b-status.txt
 ustatus b-rewound-status.txt'
@@ -1694,6 +1695,9 @@ is "ptrim_climb: three groups below the top, three sets" "$(climb_trace 52 55 1)
 60 zfs set skz:climb=3 p"
 is "ptrim_climb: at the top, or above it, nothing" "$(climb_trace 55 55 1) $(climb_trace 60 55 1)" "rc=0 at 55 rc=0 at 60"
 is "ptrim_climb: no group that wrote yet counts as below" "$(climb_trace "" 1 1 | head -n 1)" "rc=0 at 1"
+is "ptrim_climb: at the top with the 200th set, not one set later" \
+    "$(climb_trace 13 213 1 | sed -n '1p;$p') $(climb_trace 13 214 1)" "rc=0 at 213
+60 zfs set skz:climb=200 p rig_error the pool is at group 213 after 200 groups, below the abandoned top 214"
 is "ptrim_climb: a pool that does not move is the rig's error" "$(climb_trace 11 55 0)" \
     "rig_error the pool is at group 11 after 200 groups, below the abandoned top 55"
 is "PTRIM_NUDGES is 20: the walk's 16 metaslabs, its last wait, and the defer's; PTRIM_KICKS 5, a metaslab's" \

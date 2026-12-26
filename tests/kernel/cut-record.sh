@@ -2284,10 +2284,11 @@ rec_prewindc() {
 #   second later in DIR/b-down-status.txt), files B written, deleted and
 #   trimmed as A were, one more group synced so that a cut holds the
 #   trim's discards, the status (DIR/b-status.txt), the export, `-T`
-#   with the store still down (DIR/b-rewound-status.txt: nothing was
-#   committed since b-down, so the discards were never let go, the
-#   check's premise_q2_held_through_the_rewind), then the store back and
-#   q2 published as q1. `rewind-keeps-d` is caught here: the whole cut
+#   and the way up to the abandoned top with the store still down
+#   (DIR/b-rewound-status.txt: nothing was committed since b-down, so the
+#   discards were never let go, the check's
+#   premise_q2_held_through_the_rewind), then the store back (mark b-up)
+#   and q2 published as q1. `rewind-keeps-d` is caught here: the whole cut
 #   keeps the discards as holes.
 #
 # ptrim runs both phases on the daemon as built; ptrimnw runs a with
@@ -2460,6 +2461,9 @@ ptrim_climb() {
         [ "${n:-0}" -lt "$top" ] || return 0
         z 60 zfs set "skz:climb=$_k" "$POOL"
     done
+    # What the last of them left.
+    n=$(groups_written | tail -n 1)
+    [ "${n:-0}" -lt "$top" ] || return 0
     rig_error "the pool is at group ${n:-none} after 200 groups, below the abandoned top $top"
 }
 # PHASE T: past the abandoned top, T published with a sync at each look;
@@ -2523,7 +2527,15 @@ ptrim_stall() {
     ptrim_ring b
     ustatus b-status.txt
     ptrim_rewind b
+    # Up to the abandoned top before the store is back: a cut that passes
+    # over an abandoned group is whole again, and once the rewind's own
+    # whole cut is committed and let go, the daemon has let go of the
+    # discards it held too, so such a cut would mend what that one left
+    # out. With nothing committed until no group is left to pass over, the
+    # discards stay held through every such cut.
+    ptrim_climb b
     ustatus b-rewound-status.txt
+    mark b-up
     bash -c "$S3_UP" > "$RDIR/s3-up.log" 2>&1 || rig_error "CUT_S3_UP failed: $(tail -n 2 "$RDIR/s3-up.log")"
     S3_IS_DOWN=""
     for _i in $(seq 1 60); do nodeb row > /dev/null 2>&1 && break; sleep 1; done
