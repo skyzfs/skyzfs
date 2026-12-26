@@ -83,6 +83,16 @@
 //! the start after a power cut, as the last write before the discard
 //! left it: in a region the map names if that write came after the
 //! base, and otherwise as the base holds it.
+//!
+//! A discard that a cut committed is a hole in the base while the image
+//! keeps the bytes, and its region's bit is cleared with the cut's: the
+//! invariant above is about what the pool can reach, and no pool that
+//! goes on from the base reaches the block. **A rewound pool may.** So
+//! every region is named, durably, before the uberblock that begins a
+//! rewind is written, and stays named until the whole cut after the
+//! rewind is committed (`InPlace::blocks_to_name`). Without that, a state
+//! begun anew in between counted the regions written since and no
+//! others, and its first cut left such a block a hole in object storage.
 
 use skyzfs_blk::Buf;
 use skyzfs_proved::intent as proved;

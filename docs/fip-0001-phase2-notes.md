@@ -29,7 +29,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | done: approved by the owner 2026-12-25 |
 | 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25 |
 | 8a | The rig check of A5 (note §7, question 5) | testing | before 11 |
-| 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | asked for |
+| 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | done: CS312 to CS372 in `fip-0001-stage2-defects.md`; 14 caught by no test, 7 of them harmful, with three tests there for coding to add |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
 | 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | after 8 |
 | 11 | Gate 2 table | lead | after 9 and 10 |
@@ -95,3 +95,10 @@ group of §5.3 needs a refactoring and a proposal of its own.
   the change to stage 1's `Region` trait approved (§4.6.1), and the cut
   that is lost without need on a full disk left as it is. The proof may
   start.
+- 2026-12-26: **the owner approved the statement** `skyzfs-proved/src/cuts/spec.rs`
+  of the model proof (skyzfs/skyzfs#408, §4.6.1) and the change to the model
+  note that skyzfs/skyzfs#409 makes: rule P70, P66 and P67 in every state,
+  18 accepted defects ("Approve all three").
+- 2026-12-26: the dates stand, and the size limit stays 5.00 lines a line; it
+  goes back to the owner if the move shows it will be passed. Task 8a is
+  in skyzfs/skyzfs#402, in the merge queue.
