@@ -99,6 +99,11 @@ for v in $DELAYS; do [[ $v =~ ^(0|[1-9][0-9]{0,2})$ ]] || die "RS_DELAYS: '$v'";
 [ "$FILL_PCT" -le 85 ] || die "RS_FILL_PCT is at most 85"
 [ "$REPS" -ge 1 ] && [ "$REPS" -le 9 ] || die "RS_REPS is 1 to 9"
 
+# A run begins with nothing of an earlier one: a WORK whose restore could
+# not be undone may still hold mounts, and an OUT its measurements.
+[ -z "$(ls -A "$WORK" 2> /dev/null)" ] || die "$WORK is not empty: what an earlier run left there is not touched"
+[ ! -e "$OUT/plan.tsv" ] && [ ! -e "$OUT/legs" ] || die "$OUT holds an earlier run's results"
+
 ENDPOINT=${RS_ENDPOINT:-http://127.0.0.1:9000}
 export AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-minioadmin}
 export AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-minioadmin}
@@ -120,7 +125,6 @@ chmod 0755 "$WORK"
 id -u "$PGU" > /dev/null 2>&1 || die "no user $PGU (the postgresql package makes it)"
 mkdir -p "$RUN" "$CRUN" "$SOCK" "$MNT" "$WORK/pglog"
 chown "$PGU" "$SOCK" "$WORK/pglog"
-rm -rf -- "$ALTS"
 mkdir -m 0700 "$ALTS"
 for f in log.txt phases.tsv phase-errors.tsv limits.tsv free.tsv; do : > "$OUT/$f"; done
 printf '%s\t%s\n' cell "$CELL" image "${RS_IMAGE:-here}" size_gib "$SIZE_GB" datasets "$DATASETS" snapshots "$SNAPSHOTS" files "$FILES" \
@@ -402,9 +406,10 @@ pool_gone() {
     names=$(lim 60 zpool list -H -o name 2> /dev/null) || return 1
     ! grep -qxF -- "$1" <<< "$names"
 }
-# POOL ALTROOT: something of the pool or under the altroot is mounted.
+# POOL ALTROOT: something of the pool, or at or under the altroot, is
+# mounted.
 still_mounted() {
-    awk -v p="$1" -v a="$2/" '$1 == p || index($1, p "/") == 1 || index($2, a) == 1 { n = 1 } END { exit !n }' "$MOUNTS"
+    awk -v p="$1" -v a="$2" '$1 == p || index($1, p "/") == 1 || index($2 "/", a "/") == 1 { n = 1 } END { exit !n }' "$MOUNTS"
 }
 MOUNTS=/proc/self/mounts
 # LABEL [keep]: what the restore left, undone; with keep, the clone's

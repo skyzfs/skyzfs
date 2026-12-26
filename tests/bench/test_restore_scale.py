@@ -370,21 +370,42 @@ zpool() {{ case $1 in list) {listing} ;; export) echo gone > {self.top}/exported
         self.assertEqual((out[-1], left), ('rc 1 left l10a', ['alts/l10a', 'rw-l10a']))
 
     def test_a_mount_under_the_altroot_is_not_removed_through(self):
-        out, left = self.clean('return 0', 0, 'other/fs {top}/alts/l10a/mnt zfs rw 0 0\n')
-        self.assertEqual((out, left), (['phase_fail clean-l10a', 'rc 1 left l10a'], ['alts/l10a', 'rw-l10a']))
+        for at in ('/mnt', ''):
+            out, left = self.clean('return 0', 0, 'other/fs {top}/alts/l10a' + at + ' zfs rw 0 0\n')
+            self.assertEqual((out, left), (['phase_fail clean-l10a', 'rc 1 left l10a'], ['alts/l10a', 'rw-l10a']))
+        out, left = self.clean('return 0', 0, 'other/fs {top}/alts/l10ab zfs rw 0 0\n')
+        self.assertEqual((out, left), (['rc 0 left none'], []))
 
-    def test_a_delay_named_twice_is_refused(self):
-        env = dict(os.environ, RS_BUCKET='b', RS_DELAYS='10,10', **{k: '/bin/true' for k in
-                                                                    ('SKYZFSD', 'AGENT', 'LAUNCHER', 'REGUID')})
+    def start(self, delays='10,100'):
+        """The script up to its checks' end: its status and words."""
+        env = dict(os.environ, RS_BUCKET='b', RS_DELAYS=delays,
+                   **{k: '/bin/true' for k in ('SKYZFSD', 'AGENT', 'LAUNCHER', 'REGUID')})
         with open(self.SH, encoding='utf-8') as f:
             sh = f.read().replace('"$(id -u)" = 0', '0 = 0')
         sh = sh[:sh.index('ENDPOINT=')].replace('$(dirname "$0")', os.path.dirname(self.SH))
-        r = subprocess.run(['bash', '-c', sh, 'x', '/tmp/o', '/tmp/w'], env=env, capture_output=True, text=True, check=False)
-        self.assertEqual(r.returncode, 64)
-        self.assertIn('names a delay twice', r.stderr)
-        env['RS_DELAYS'] = '10,100'
-        r = subprocess.run(['bash', '-c', sh, 'x', '/tmp/o', '/tmp/w'], env=env, capture_output=True, text=True, check=False)
-        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        r = subprocess.run(['bash', '-c', sh, 'x', self.top + '/out', self.top + '/work'], env=env, capture_output=True,
+                           text=True, check=False)
+        return r.returncode, r.stderr
+
+    def test_a_delay_named_twice_is_refused(self):
+        rc, err = self.start('10,10')
+        self.assertEqual(rc, 64)
+        self.assertIn('names a delay twice', err)
+
+    def test_what_an_earlier_run_left_is_refused_and_kept(self):
+        # The workflow's own files in OUT are no run's results.
+        write(self.top + '/out/facts-of-the-machine.txt', '')
+        os.makedirs(self.top + '/work')
+        self.assertEqual(self.start(), (0, ''))
+        write(self.top + '/out/legs/l10a/leg.json', '{}')
+        self.assertIn("earlier run's results", self.start()[1])
+        os.remove(self.top + '/out/legs/l10a/leg.json')
+        os.removedirs(self.top + '/out/legs/l10a')
+        write(self.top + '/work/alts/l10a/x', '')
+        rc, err = self.start()
+        self.assertEqual(rc, 64)
+        self.assertIn('is not empty', err)
+        self.assertTrue(os.path.exists(self.top + '/work/alts/l10a/x'))
 
 
 if __name__ == '__main__':
