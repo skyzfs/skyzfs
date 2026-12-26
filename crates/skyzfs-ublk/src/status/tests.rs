@@ -261,8 +261,8 @@ fn sample_publish() -> PublishShown {
 #[test]
 fn the_file_has_the_documented_layout() {
     let bytes = encode(&sample());
-    assert_eq!(bytes.len(), 2488);
-    assert_eq!(&bytes[..8], b"SKYZST32");
+    assert_eq!(bytes.len(), 2520);
+    assert_eq!(&bytes[..8], b"SKYZST33");
     assert_eq!(bytes[8..12], 0x0102_0304u32.to_le_bytes());
     assert_eq!(bytes[12..14], 0x1112u16.to_le_bytes());
     assert_eq!(bytes[14..16], 0x2122u16.to_le_bytes());
@@ -1614,7 +1614,7 @@ fn a_file_of_the_twenty_third_version_is_read_without_the_cache() {
     );
 
     let current = decode(&encode(&sample())).expect("a status");
-    assert_eq!(current.version, 32);
+    assert_eq!(current.version, 33);
     let lines = lines_of(&current);
     let keys: Vec<&str> = lines
         .iter()
