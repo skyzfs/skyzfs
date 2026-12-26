@@ -1441,6 +1441,63 @@ fn a_whole_cut_in_a_state_of_version_2_is_let_go_at_the_start() {
     cut_reads(&mut store, 2, &at_instant, "the next cut").unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// A volume promoted by an older daemon with two cuts held, the second
+/// taken after the whole one: this daemon's start lets both go, and the
+/// next cut holds every block as at its instant. Left, the second takes
+/// the whole cut's map, counts the whole volume in its place, and reads a
+/// write from after its instant.
+///
+/// CS372: only the cut being uploaded is let go.
+#[test]
+fn every_cut_an_older_daemon_promoted_over_is_let_go_at_the_start() {
+    let mut rig = Rig::with_cuts(350);
+    let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+    store.plant_hydration(HydrateMutants::PROMOTES_AS_BEFORE);
+    rig.write(&mut store, 300, 1, 0x30);
+    super::cuts::group(&mut store, 100, 7, 70);
+    rig.write(&mut store, 301, 1, 0x31);
+    super::cuts::group(&mut store, 200, 8, 80);
+    assert_eq!(store.held_cuts().len(), 2);
+    assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+    hydrate_out(&mut store, &mut Instant::now()).expect("no wait");
+    assert!(promoted(&store));
+    rig.write(&mut store, 400, 1, 0x40);
+    let (mut store, _control, _) = rig.taken_over(store).expect("this start");
+    assert!(store.held_cuts().is_empty(), "{:?}", store.held_cuts());
+    assert_eq!(store.cut_figures().abandoned, 2);
+    super::cuts::group(&mut store, 300, 9, 90);
+    let at_instant = rig.model.clone();
+    rig.write(&mut store, 401, 1, 0x41);
+    assert!(store.cut_is_whole(3));
+    cut_reads(&mut store, 3, &at_instant, "the next cut").unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A promotion killed after it has said in the cut state that its whole
+/// cuts hold every block, and before the volume file says `complete`: the
+/// next start finds a `cache` volume, whose whole cuts leave the absent
+/// blocks to their base, and takes the word back.
+///
+/// CS371: the word stays, so a daemon from before it could promote over a
+/// later whole cut, and this one would then keep that cut.
+#[test]
+fn a_start_that_finds_the_volume_still_cache_takes_the_word_back() {
+    let vouched = |store: &InPlace<SimDisk>| {
+        let state = store.state.as_ref().expect("a state");
+        state.whole_cuts_vouched()
+    };
+    let rig = Rig::with_cuts(360);
+    let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+    assert!(!vouched(&store), "as begun");
+    let disk = rig.disk.clone();
+    store.kill_at_promote(PromotePoint::New, Box::new(move |_| disk.halt_after(0)));
+    assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+    hydrate_out(&mut store, &mut Instant::now()).expect("no wait");
+    assert!(vouched(&store), "at the kill");
+    let (store, _control, _) = rig.taken_over(store).expect("the next start");
+    assert!(store.cache_figures().is_some(), "still a `cache` volume");
+    assert!(!vouched(&store), "after the start");
+}
+
 /// Once a whole cut is let go the state still holds the epoch that
 /// counted the whole volume. A cut taken after it holds only its
 /// changes, so the promotion does not wait for that one, and it reads
