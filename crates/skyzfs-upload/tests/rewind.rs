@@ -554,7 +554,7 @@ async fn a_return_to_the_abandoned_history_uploads_every_block_it_reaches() {
 /// A rewind of one group, from 12 to 11, writes group 13, above every group
 /// seen, and an import back to group 12 before the pool has written another
 /// writes group 14. The groups' numbers show neither (`inplace/cuts.rs`,
-/// "What (R) does not see"); what each import reads does
+/// "What the groups' numbers do not show"); what each import reads does
 /// (`inplace/imports.rs`), so each makes the next cut whole, and object
 /// storage holds the block that a trim made in the new history took from
 /// group 12, which reaches it.

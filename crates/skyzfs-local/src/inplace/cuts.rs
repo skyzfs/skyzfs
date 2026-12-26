@@ -149,7 +149,7 @@
 //!   groups above it. (It writes its first uberblock soon after: this
 //!   takes an import that goes back to group *X* to write one by *X*+2,
 //!   as the recorded pools do, 39 after `-T 37`. That is above the
-//!   newest cut's group, and so not seen, where that cut is of *X*+1.
+//!   newest cut's group, and so not seen here, where that cut is of *X*+1.
 //!   The wait of two groups before ZFS trims what a group freed does not
 //!   make this safe: blocks that only an abandoned history has are free
 //!   in the new one from its first group, and can be trimmed at once.
@@ -157,7 +157,7 @@
 //!   history, passed over *X* and so is whole: it holds every block as
 //!   content, with no hole from before it. Where *X*+1 followed *X* in
 //!   one history, what it freed is not trimmed before *X*+3. The case
-//!   left is under "What (R) does not see", the rewind of one group.) The
+//!   left is the rewind of one group, below.) The
 //!   abandoned groups are those in the rings, and the top seen when the
 //!   newest cut was counted, whose place in this volume's rings may be
 //!   written over while the node's log device, which has labels too,
@@ -182,7 +182,10 @@
 //!   sees that in the rings, and makes the next cut whole and marks it
 //!   (`InPlace::check_rewind_at_start`).
 //!
-//!   What (R) does not see:
+//!   What the groups' numbers do not show. Each of these is seen by what
+//!   the import reads (`imports.rs`, design §5.2, "An import that goes back
+//!   is known by what it reads"), and does what a rewind does; with the
+//!   check planted off (`no-import-check`) each is missed:
 //!   - **A return whose group is the one after the newest cut's**: an
 //!     import that finds the abandoned top at that group, cannot open
 //!     it, and goes back past the newest cut of the new history to
@@ -193,46 +196,22 @@
 //!     two groups below the first, and not the next one, so where the
 //!     rings skip groups it can load one well below, from before a trim.
 //!     The new history writes that group too, at each step of every
-//!     fall, and nothing in the uberblock tells the two apart. For the
-//!     top's group alone the store could fire there always, for one
-//!     whole cut more at each `-T` whose new history reaches it; for the
-//!     groups below, one for each.
+//!     fall, and nothing in the uberblock tells the two apart.
 //!   - **A rewind of one group, and the import back.** `-T` to the group
 //!     before the newest cut's, *N*, writes *N*+1, above every group
-//!     seen, and moves neither the trigger nor the mark. An import back
-//!     to *N* before the pool has written another group then writes
-//!     *N*+2 and is not seen either. Object storage would keep, or get,
-//!     holes that the pool needs in two ways: the cut of *N*+1 held a trim
-//!     of blocks that only *N* reaches and was committed, whether the cut
-//!     state is lost after it or not; or the trim came after that cut and
-//!     the daemon lives on, so that the next cut, the import's, carries
-//!     it. One more group written closes both, since *N*+2 is then a
-//!     group already seen.
-//!
-//!     The simulated disk does both where the discard is put there by
-//!     hand (`a_rewind_of_one_group_and_the_import_back_are_not_seen` in
-//!     `skyzfs-upload/tests/rewind.rs`). OpenZFS mostly should not: by
-//!     the source of 2.4.1, a `zpool trim` that an import resumes first
-//!     waits for groups after the open one to sync (`vdev_trim_thread`),
-//!     autotrim trims only what was freed since the import, and a plain
-//!     `zpool export` writes a group. `zpool export -F` does not make it
-//!     write one (`spa_export_common`, `hardforce`), and autotrim goes on
-//!     over the groups of an idle pool, which write no uberblock: a pool
-//!     rewound by one group, idle long enough for autotrim to trim what
-//!     *N*+1 freed, exported by `-F` and imported at *N* is a way there.
-//!     That is analysis and was not run. The default is to accept this
-//!     limit; the decision is with the project's owner
-//!     (`docs/skyzfs-m4-notes.md` has what a fix would take, which closes
-//!     the case of a lost state alone).
-//!
-//!     The mark that stays is the channel's gap too: a publish of a
-//!     snapshot taken in *N*, asked before the rewind and not yet
-//!     carried, can be carried by the cut of *N*+1, which lacks it
-//!     (`a_publish_asked_with_no_hold_is_carried_over_a_rewind_of_one_group`
-//!     in `skyzfs-upload/tests/publish.rs`). The agent does not get
-//!     there: it asks only once its hold is placed, which is a group
-//!     after the snapshot's, so a rewind of one group from there still
-//!     has the snapshot.
+//!     seen. An import back to *N* before the pool has written another
+//!     group then writes *N*+2. With a trim between of blocks that only
+//!     *N* reaches, object storage would keep, or get, holes that the
+//!     pool needs; and a publish of a snapshot taken in *N*, asked before
+//!     the rewind with no hold and not yet carried, could be carried by
+//!     the cut of *N*+1, which lacks it
+//!     (`a_rewind_of_one_group_is_missed_with_no_check_of_the_imports`
+//!     in `skyzfs-upload/tests/rewind.rs`). By the source of OpenZFS
+//!     2.4.1 the trim can come there: a plain `zpool export` writes a
+//!     group, `zpool export -F` does not make it write one
+//!     (`spa_export_common`, `hardforce`), and autotrim goes on over the
+//!     groups of an idle pool, which write no uberblock. That is analysis;
+//!     the publish rig has the course.
 //!   - **A return to a group that only the log device's labels hold**,
 //!     after a restart: the start reads this volume's rings alone. It
 //!     takes a new history that wrote over that group's slot here, so 32
@@ -241,16 +220,17 @@
 //!     --rewind-to-checkpoint` writes the checkpointed uberblock as the
 //!     group after the last (OpenZFS 2.4.1, `spa_ld_checkpoint_rewind`:
 //!     `checkpoint.ub_txg = spa->spa_uberblock.ub_txg + 1`), above every
-//!     group before it, so no cut is marked. The agent guards it: its
-//!     premise refuses a pool with a checkpoint, and every check reads
-//!     that again (M2.6b; the lead's decision D1 on #140). A checkpoint
-//!     taken after `pool@t` holds `pool@t`, so a rewind to it publishes
-//!     the snapshot asked for. One taken before `pool@t` exists when the
-//!     snapshot is taken and is caught by the agent's premise check at
-//!     Taken, after the snapshot (S1 of the review of #140; D4 of
-//!     #142's). Nothing is left for a publish under way (design §5.2):
-//!     a checkpoint taken while the agent is down comes after its
-//!     snapshot, so a rewind to it keeps `pool@t`.
+//!     group before it. The uberblock says so itself, in its checkpoint
+//!     field. The agent guards it besides: its premise refuses a pool with
+//!     a checkpoint, and every check reads that again (M2.6b; the lead's
+//!     decision D1 on #140).
+//!
+//! - **A cut counted while the pool goes back does not open as itself.**
+//!   From the read that shows an import going back to the next state's
+//!   first uberblock the volume may be whole in neither history, so such a
+//!   cut says so and carries no publish. What waits then is refused
+//!   `rewound` at that uberblock's own cut, or ends at its own deadline where none
+//!   comes.
 //!
 //! Each rule has a defect among [`Mutants`] and a test that fails with
 //! it (`tests/cuts.rs`). The recorded pools of M2.T1 hold the parser,
@@ -381,8 +361,9 @@ pub struct Cuts {
     /// The number of the newest cut that may follow a rewind: whose
     /// group is not above the highest group the store has seen since its
     /// start in another state, or that may be a return to the history a
-    /// rewind abandoned, or that is the first since the uberblock of
-    /// either was written, or the count the store started with if
+    /// rewind abandoned, or that follows an import that went back by what
+    /// it read (`imports.rs`), or that is the first since the uberblock of
+    /// any of these was written, or the count the store started with if
     /// that is higher; 0 where neither is, so that no request is below
     /// it (work package M2.6a). A publish asked after a lower count is
     /// refused `rewound`.

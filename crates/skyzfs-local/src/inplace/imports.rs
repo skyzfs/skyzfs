@@ -2,8 +2,8 @@
 //! back is known by what it reads").
 //!
 //! The numbers of the pool's groups cannot show every import that takes
-//! the pool back to an earlier state (`cuts.rs`, "What (R) does not
-//! see"). The import's own reads can. An import reads every slot of the
+//! the pool back to an earlier state (`cuts.rs`, "What the groups'
+//! numbers do not show"). The import's own reads can. An import reads every slot of the
 //! uberblock rings in all four labels (*a pass*), then the root block of
 //! the state it opens, and only then writes outside the labels. No cache
 //! of ZFS's answers that read, since its cache is keyed anew at each
@@ -53,8 +53,8 @@
 //!   ([`Imports::went_back`]), so no publish is given it. It can be made
 //!   in an import, of a mark left from before: the import may have written
 //!   over blocks of the mark's group, and the volume is then whole in
-//!   neither history. A publish that waits goes on waiting. The uberblock
-//!   refuses it `rewound`; where none follows, as after `zdb -e -t` on an
+//!   neither history. A publish that waits goes on waiting. The cut
+//!   of that uberblock refuses it `rewound`; where none follows, as after `zdb -e -t` on an
 //!   exported pool, it ends at its own deadline (`Request::expiry` in
 //!   `skyzfs-upload`), as it would with no cut coming.
 //!
@@ -82,6 +82,9 @@
 //!   not know what they hold (`InPlace::read_rings`), so the first import
 //!   counts as going back. It costs little there: the cut state counts
 //!   every present block as changed already.
+//! - A cut state of version 2, or one with no room for the note, keeps
+//!   none: each take-over of it costs one whole cut until a state is begun
+//!   anew.
 //! - A state whose root block is in a gang block counts as not known.
 //! - Multihost, which the product does not use (design §6.2): a stale
 //!   uberblock counts as the last one written.
