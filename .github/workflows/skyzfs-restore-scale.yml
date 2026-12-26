@@ -1,0 +1,188 @@
+name: skyzfs-restore-scale
+
+# What in a restore up to its first read grows with the volume's size or
+# with the pool's metadata. A measurement: figures and the limits met, no
+# pin on a time. One job per cell and image runs
+# tests/bench/restore-scale.sh (its header lists the cells): the pool made
+# once with no origin delay, then `skyzfs-agent restore` (the product
+# restore path) 3 times each at a 10 ms and a 100 ms origin (netem on
+# MinIO, tests/bench/minio.sh delay) on a cold cache.
+# tests/bench/restore_scale.py gives, for each restore, the time to the
+# first read of a file and to the mount of all datasets, its split (clone,
+# serve start, labels, GUID rewrite, import, the steps between, mount), the
+# blocks and fetches and the daemon's peak and locked memory, and for each
+# cell the time and bytes of present.map's load. The job `all cells` puts
+# the cells side by side. Each cell has a runner of its own: compare the
+# counts freely and the times with that in mind.
+#
+# Exit 1: a restore ended non-zero, its file was not read or a dataset was
+# not mounted; exit 2: a step of the rig failed or a restore did not run.
+# The table `Limits` says what was met either way.
+#
+# Dispatch, and a push of this file to skyzfs-testing-restore-scale (a
+# workflow that has never run needs a run from a push before it can be
+# dispatched from a branch), which runs the cell `base` alone.
+# Nothing cancels a run: each is a group of its own.
+on:
+  push:
+    branches: [skyzfs-testing-restore-scale]
+    paths:
+      - .github/workflows/skyzfs-restore-scale.yml
+  workflow_dispatch:
+    inputs:
+      cells:
+        description: "a JSON list of base v1t v4t d1000 s1000 f2m frag"
+        default: '["base","v1t","v4t","d1000","s1000","f2m","frag"]'
+      images:
+        description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
+        default: '["ubuntu-26.04"]'
+      env:
+        description: "variables for the script, NAME=VALUE separated by spaces (RS_REPS=3 RS_DELAYS=10,100 RS_SCALE=100 RS_LEG_LIMIT_S=5400 RS_BUDGET_S=14400 ...)"
+        default: ""
+
+concurrency:
+  group: restore-scale-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: the summary's rules (no kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 tests/bench/test_restore_scale.py -v
+      - run: shellcheck tests/bench/restore-scale.sh
+
+  cell:
+    name: ${{ matrix.cell }}, ${{ matrix.image }}
+    needs: unit
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: ${{ fromJSON(inputs.cells || '["base"]') }}
+        image: ${{ fromJSON(inputs.images || '["ubuntu-26.04"]') }}
+    env:
+      RIG_ENV: ${{ inputs.env || '' }}
+      OUT: ${{ github.workspace }}/scale-out
+      BUCKET: skyzfs-scale-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the inputs, the machine as it came
+        run: |
+          [[ $RIG_ENV =~ ^([A-Z][A-Z0-9_]*=[0-9A-Za-z.,_-]+( |$))*$ ]] || { echo "::error::env is NAME=VALUE separated by spaces: '$RIG_ENV'"; exit 64; }
+          mkdir -p "$OUT"
+          { echo "## as it came"; nproc; free -b; df -B1 /; df -B1 /mnt 2>/dev/null || true; lsblk 2>/dev/null || true; } > "$OUT/machine-start.txt"
+          cat "$OUT/machine-start.txt"
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          { echo "## after the reclaim"; df -B1 /; } | tee -a "$OUT/machine-start.txt"
+      - name: Install ZFS, the ublk driver, postgres and the tool's build packages
+        run: |
+          . tests/lib/net-try.sh
+          if ! net_try sudo sh -c 'apt-get update && apt-get install -y --no-install-recommends zfsutils-linux dmsetup postgresql postgresql-contrib libdevmapper-dev libudev-dev libclang-dev build-essential libblkid-dev uuid-dev libtirpc-dev zlib1g-dev libssl-dev curl file iproute2 strace' > "$OUT/setup-apt.log" 2>&1; then
+            tail -n 40 "$OUT/setup-apt.log"
+            echo "**Exit 2**: installing the packages failed in $NET_TRIES tries: $(net_why "$OUT/setup-apt.log")" >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo systemctl stop postgresql 2>/dev/null || true
+          sudo modprobe zfs
+          if ! sudo modprobe ublk_drv; then
+            echo "**Exit 2**: no ublk driver on this kernel ($(uname -r))." >> "$GITHUB_STEP_SUMMARY"; exit 2
+          fi
+          if ! sudo modprobe sch_netem; then
+            echo "**Exit 2**: no sch_netem on this kernel ($(uname -r)): no origin delay." >> "$GITHUB_STEP_SUMMARY"; exit 2
+          fi
+          uname -r; sudo zfs version
+      - name: Build the GUID tool
+        run: |
+          b="$RUNNER_TEMP/reguid-build"
+          if ! bash contrib/skyzfs-reguid/build.sh "$b" > "$OUT/tool-build.txt" 2>&1 || [ ! -x "$b/skyzfs-reguid" ]; then
+            tail -n 40 "$OUT/tool-build.txt"
+            echo "**Exit 2**: the GUID tool did not build (tool-build.txt)." >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          echo "REGUID=$b/skyzfs-reguid" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cut-daemon-${{ matrix.image }}
+          save-if: false
+      - name: Build skyzfsd, the agent and the launcher
+        run: |
+          cargo build --release --locked -p skyzfsd
+          cargo build --release --locked -p skyzfs-agent-cli
+          cargo build --release --locked -p skyzfs-reguid-launch
+          { echo "SKYZFSD=$PWD/target/release/skyzfsd"
+            echo "AGENT_BIN=$PWD/target/release/skyzfs-agent"
+            echo "LAUNCHER=$PWD/target/release/skyzfs-reguid-launch"; } >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$OUT/commit.txt"
+          # The build's own files, which nothing below needs.
+          rm -rf target/release/deps target/release/build target/release/.fingerprint ~/.cargo/registry
+      - name: MinIO image
+        run: bash tests/lib/minio-image.sh
+      - name: MinIO
+        run: |
+          bash tests/bench/minio.sh up "$RUNNER_TEMP/minio-data" "$BUCKET" || {
+            echo "**Exit 2**: MinIO did not come up (the rig's own error)." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
+      - name: The cell
+        timeout-minutes: 325
+        run: |
+          # shellcheck disable=SC2086  # NAME=VALUE words
+          sudo env SKYZFSD="$SKYZFSD" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \
+            RS_BUCKET="$BUCKET" RS_MINIO_DIR="$RUNNER_TEMP/minio-data" RS_CELL="${{ matrix.cell }}" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
+            $RIG_ENV bash tests/bench/restore-scale.sh "$OUT" /var/lib/skz-scale
+      - name: Summary
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$OUT" 2>/dev/null || true
+          {
+            echo "Image ${{ matrix.image }}, commit $(cat "$OUT/commit.txt" 2>/dev/null), env \`${RIG_ENV:-none}\`"
+            echo
+            grep -E '^(nproc|MemTotal|df|machine|kernel|cpu|arc_max)' "$OUT/facts.txt" 2>/dev/null | sed 's/^/    /'
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 -I tests/bench/restore_scale.py summary "$OUT" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Stop MinIO
+        if: always()
+        run: bash tests/bench/minio.sh down "$RUNNER_TEMP/minio-data" || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: restore-scale-${{ matrix.image }}-${{ matrix.cell }}
+          path: scale-out/
+          retention-days: 90
+
+  compare:
+    name: all cells
+    needs: cell
+    if: always() && needs.unit.result != 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: restore-scale-*
+          path: cells
+      - name: The cells side by side
+        run: |
+          shopt -s nullglob
+          for image in $(for d in cells/restore-scale-*/; do sed -E 's/^cells\/restore-scale-(.*)-[^-]+\/$/\1/' <<< "$d"; done | sort -u); do
+            mkdir -p "by-image/$image"
+            for d in cells/restore-scale-"$image"-*/; do
+              # An image's name can begin another's (ubuntu-26.04, -arm).
+              [[ $d =~ ^cells/restore-scale-${image}-[^-]+/$ ]] && mv "$d" "by-image/$image/"
+            done
+            echo "Image $image" >> "$GITHUB_STEP_SUMMARY"
+            python3 -I tests/bench/restore_scale.py compare "by-image/$image" --summary "$GITHUB_STEP_SUMMARY"
+          done

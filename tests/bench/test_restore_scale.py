@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Tests of restore_scale.py on made-up results (no kernel, no store).
+
+Each has a planted fault the summary has to show: a failed or a missing
+restore, a dataset not mounted, a file not read, a limit's words, a poll
+later than the step it lies in, a trace whose read is cut in two.
+"""
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import restore_scale as rs  # noqa: E402
+
+MIB = 1 << 20
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+
+
+def good(delay=10, scale=1.0, **over):
+    """A leg that ended: the steps of 1 s each from t=0.5, the serve
+    ready 0.6 s into the step clone."""
+    steps, t = {}, 0.5
+    for n in rs.STEPS:
+        steps[n] = [t * scale, (t + 1) * scale]
+        t += 1
+    end = steps['mount'][1]
+    g = {'delay_ms': delay, 'rep': 1, 'datasets': 11, 'rc': 0, 'read_ok': True, 'err': '',
+         'agent_s': end + 0.1, 'read_s': end + 0.3, 'mounted': 10, 'steps': steps,
+         'seen': {'ready': steps['clone'][0] + 0.6, 'first_mount': end - 0.5},
+         'samples': [{'at': 'ready', 't': 2.0, 'store_bytes': 100, 'cache_fetches': 1, 'cache_filled': 64},
+                     {'at': 'end', 't': end + 1, 'store_bytes': 5 * MIB, 'cache_fetches': 22, 'cache_filled': 1472}],
+         'serve_mem': {'VmHWM': 300 * MIB, 'VmLck': 200 * MIB}, 'clone_mem': {'VmHWM': 50 * MIB}, 'files': {}}
+    g.update(over)
+    return g
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.top = self.tmp.name
+
+    def cell(self, name='base', legs=None, reps=1, delays='10 100', errors='', limits=''):
+        out = os.path.join(self.top, name)
+        write(os.path.join(out, 'plan.tsv'), f'cell\t{name}\nsize_gib\t64\nreps\t{reps}\ndelays\t{delays}\nfiles\t0\n')
+        write(os.path.join(out, 'phases.tsv'), 'load\t41000\n')
+        write(os.path.join(out, 'phase-errors.tsv'), errors)
+        write(os.path.join(out, 'limits.tsv'), limits)
+        if legs is None:
+            legs = {'l10a': good(), 'l100a': good(100, 3.0)}
+        for label, g in legs.items():
+            write(os.path.join(out, 'legs', label, 'leg.json'), json.dumps(g))
+        return out
+
+    def summary(self, out):
+        return rs.summary(out)
+
+
+class Split(Base):
+    def test_the_parts_sum_to_the_first_read(self):
+        g = good()
+        s = rs.split(g)
+        self.assertAlmostEqual(sum(s.values()), g['read_s'])
+        self.assertAlmostEqual(s['start'], 0.6)
+        self.assertAlmostEqual(s['labels'], 0.4)
+        self.assertAlmostEqual(s['clone'], 1.0)
+        self.assertAlmostEqual(s['between'], 8.0)
+        self.assertAlmostEqual(s['read'], 0.2)
+        self.assertAlmostEqual(s['other'], 0.6)
+
+    def test_a_late_poll_stays_in_its_step(self):
+        g = good()
+        g['seen']['ready'] = g['steps']['clone'][1] + 0.05
+        s = rs.split(g)
+        self.assertAlmostEqual(s['start'], 1.0)
+        self.assertAlmostEqual(s['labels'], 0.0)
+
+    def test_a_step_that_was_not_seen_is_no_split(self):
+        g = good()
+        del g['steps']['rollback']
+        self.assertIsNone(rs.split(g))
+        self.assertEqual(rs.word_of(g)[0], 'ERROR')
+
+    def test_steps_are_those_of_the_agent(self):
+        run = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../crates/skyzfs-agent/src/restore/run.rs')
+        with open(run, encoding='utf-8') as f:
+            named = re.search(r"A restore's steps, in order: (.*?)\. A browse's", f.read(), re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'`(\w+)`', named)), rs.STEPS)
+
+
+class Words(Base):
+    def test_a_sound_cell_ends_0(self):
+        rc, text = self.summary(self.cell())
+        self.assertEqual(rc, 0)
+        self.assertIn('No limit was met', text)
+        self.assertIn('| l10a | 10 | 13.80 | 13.50 |', text)
+
+    def test_a_failed_restore_ends_1_and_names_the_limit(self):
+        err = 'skyzfsd serve of the clone (pid 7) gave no device within 120 s; it is left running'
+        rc, text = self.summary(self.cell(legs={'l10a': good(), 'l100a': good(100, rc=1, err=err)}))
+        self.assertEqual(rc, 1)
+        self.assertIn("the agent's limit for the serve's start (120 s)", text)
+        self.assertIn(err, text)
+
+    def test_a_failure_with_no_known_limit_says_so(self):
+        rc, text = self.summary(self.cell(legs={'l10a': good(rc=1, err='cannot open pool'), 'l100a': good(100)}))
+        self.assertEqual(rc, 1)
+        self.assertIn('no known limit: a failure', text)
+
+    def test_a_file_not_read_and_a_dataset_not_mounted_are_failures(self):
+        self.assertEqual(rs.word_of(good(read_ok=False))[0], 'FAILED')
+        self.assertEqual(rs.word_of(good(mounted=9))[0], 'FAILED')
+        self.assertIn('9 datasets mounted of 10', rs.word_of(good(mounted=9))[1])
+
+    def test_a_missing_restore_is_not_run_and_ends_2(self):
+        out = self.cell(legs={'l10a': good()}, limits='time\tthe restores\' 60 s were used up before l100a\n')
+        rc, text = self.summary(out)
+        self.assertEqual(rc, 2)
+        self.assertIn('| base | l100a | not run |', text)
+        self.assertIn('were used up', text)
+
+    def test_a_leg_with_no_result_is_the_rigs_error(self):
+        out = self.cell(legs={'l10a': good()})
+        os.makedirs(os.path.join(out, 'legs', 'l100a'))
+        rc, text = self.summary(out)
+        self.assertEqual(rc, 2)
+        self.assertIn('no leg.json', text)
+
+    def test_a_source_that_failed_shows_its_words(self):
+        out = self.cell(legs={}, errors="publish\tthe agent's publish ended 1: the manifest: 1300000 bytes; at most 1048576\n")
+        rc, text = self.summary(out)
+        self.assertEqual(rc, 2)
+        self.assertIn("the manifest's size (1 MiB)", text)
+        self.assertIn('1300000 bytes', text)
+
+    def test_the_rigs_own_stop_is_named(self):
+        self.assertEqual(rs.limit_of('the rig stopped the restore after 5400 s, its last step done members'),
+                         "the rig's limit for one restore")
+
+
+class Figures(Base):
+    def test_a_failed_leg_is_in_no_median(self):
+        legs = {'l10a': good(), 'l10b': good(rc=1, read_s=999.0), 'l10c': good(scale=2.0)}
+        c = rs.load_cell(self.cell(legs=legs, reps=3, delays='10'))
+        v = rs.figures(c, 10)
+        self.assertEqual(v['n'], 2)
+        self.assertAlmostEqual(v['max'], 27.3)
+        self.assertAlmostEqual(v['first_read'], (13.8 + 27.3) / 2)
+
+    def test_the_peak_is_the_most_and_not_the_median(self):
+        legs = {'l10a': good(), 'l10b': good(serve_mem={'VmHWM': 900 * MIB, 'VmLck': 1}), 'l10c': good()}
+        c = rs.load_cell(self.cell(legs=legs, reps=3, delays='10'))
+        self.assertEqual(rs.figures(c, 10)['hwm'], 900 * MIB)
+
+    def test_compare_puts_base_first_and_names_what_is_missing(self):
+        self.cell()
+        self.cell('v4t', legs={'l10a': good(scale=2.0)}, delays='10')
+        self.cell('d1000', legs={'l10a': good(rc=1, err='x')}, delays='10')
+        text = rs.compare(self.top)
+        at = [text.index(f'| {n} |') for n in ('base', 'v4t', 'd1000')]
+        self.assertEqual(at, sorted(at))
+        self.assertIn('| v4t | 1 | 27.30 (27.30 to 27.30) | 1.98 |', text)
+        self.assertIn('| d1000 | 0 | none measured (Limits) |', text)
+        self.assertIn('Not in this run: v1t, s1000, f2m, frag', text)
+
+    def test_every_table_row_has_its_heads_columns(self):
+        self.cell()
+        self.cell('v4t', legs={'l10a': good(rc=1, err='a | b')}, delays='10')
+        texts = [rs.compare(self.top)] + [rs.summary(os.path.join(self.top, n))[1] for n in ('base', 'v4t')]
+        for text in texts:
+            head = None
+            for ln in text.splitlines():
+                if not ln.startswith('|'):
+                    head = None
+                    continue
+                n = len(re.findall(r'(?<!\\)\|', ln))
+                head = head or n
+                self.assertEqual(n, head, ln)
+
+
+class Readers(Base):
+    def test_present_load_joins_a_read_cut_in_two(self):
+        t = ['10  100.000000 mmap(NULL, 24576, PROT_READ, MAP_PRIVATE, -1, 0) = 0x7f0000000000 <0.000010>',
+             '10  100.100000 pread64(9</w/vol/present.map>, "ab"..., 12288, 0) = 8192 <0.200000>',
+             '10  100.300000 pread64(9</w/vol/present.map>,  <unfinished ...>',
+             '11  100.310000 pread64(7</w/vol/intent.map>, "x"..., 4096, 0) = 4096 <0.001000>',
+             '10  100.400000 <... pread64 resumed>"cd"..., 4096, 8192) = 4096 <0.100000>',
+             '11  100.450000 munmap(0x7f0000000000, 4096) = 0 <0.000010>',
+             '10  100.900000 munmap(0x7f0000000000, 24576) = 0 <0.000010>',
+             '10  101.000000 pwrite64(9</w/vol/present.map>, "ab"..., 4096, 4096) = 4096 <0.000100>']
+        r = rs.present_load(t)
+        self.assertEqual((r['read_bytes'], r['reads'], r['written_bytes']), (12288, 2, 4096))
+        self.assertAlmostEqual(r['read_s'], 0.3)
+        # From the last read's end (100.3 + 0.1), by the same thread.
+        self.assertAlmostEqual(r['check_s'], 0.5, places=5)
+
+    def test_present_load_of_another_file_is_nothing(self):
+        r = rs.present_load(['10  1.0 pread64(9</w/present.map.d/x>, "/present.map>", 4096, 0) = 4096 <0.1>'])
+        self.assertEqual(r['read_bytes'], 0)
+        self.assertIsNone(r['check_s'])
+
+    def test_store_bytes_are_the_sent_ones(self):
+        text = ('Inter-|   Receive  |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n'
+                '    lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n  eth0: 111 2 0 0 0 0 0 0 777 5 0 0 0 0 0 0\n')
+        self.assertEqual(rs.store_bytes(text), 777)
+
+    def test_memory_in_bytes(self):
+        self.assertEqual(rs.mem_of('VmPeak:\t 9 kB\nVmLck:\t  2 kB\nVmHWM:\t 1024 kB\n'), {'VmLck': 2048, 'VmHWM': MIB})
+
+
+class Leg(Base):
+    def test_a_restore_is_polled_and_read(self):
+        """A made-up agent: a clone, a serve, the steps, no pool."""
+        w, d = os.path.join(self.top, 'w'), os.path.join(self.top, 'd')
+        os.makedirs(d)
+        write(os.path.join(self.top, 'file'), '18\n')
+        steps = ' '.join(rs.STEPS[1:])
+        write(os.path.join(self.top, 'agent'), f'''#!/bin/bash
+mono() {{ awk '{{printf "%d", $1 * 1e9}}' /proc/uptime; }}
+mkdir -p {w}/vol
+a=$(mono); sleep 0.1; echo "step resolve $a $(mono)"
+sleep 30 > /dev/null 2>&1 & echo $! > {w}/serve.pid; : > {w}/serve.out
+sleep 0.2; echo "ready /dev/ublkb0" > {w}/serve.out; sleep 0.1
+for s in {steps}; do echo "step $s $a $(mono)"; done
+kill $(cat {w}/serve.pid)
+''')
+        write(os.path.join(self.top, 'skyzfsd'), '#!/bin/sh\necho "cache_fetches 7"\necho "cache_filled 99"\n')
+        for n in ('agent', 'skyzfsd'):
+            os.chmod(os.path.join(self.top, n), 0o755)
+        rc = rs.main(['leg', '--dir', d, '--work', w, '--run-dir', w, '--skyzfsd', os.path.join(self.top, 'skyzfsd'),
+                      '--pool', 'nopool', '--read', os.path.join(self.top, 'file'), '--delay', '10', '--rep', '1',
+                      '--limit', '20', '--datasets', '1', '--', os.path.join(self.top, 'agent')])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(d, 'leg.json'), encoding='utf-8') as f:
+            g = json.load(f)
+        self.assertEqual((g['rc'], g['read_ok']), (0, True))
+        self.assertEqual(rs.word_of(g)[0], 'MEASURED')
+        self.assertEqual(sorted(s['at'] for s in g['samples']), sorted(['ready', *rs.STEPS, 'end']))
+        self.assertIn('ready', g['seen'])
+        self.assertGreater(g['serve_mem']['VmHWM'], 0)
+        self.assertEqual(rs.end_sample(g, 'cache_filled'), 99)
+
+    def test_a_restore_past_the_rigs_limit_is_stopped_and_said(self):
+        d = os.path.join(self.top, 'd')
+        os.makedirs(d)
+        rs.main(['leg', '--dir', d, '--work', self.top, '--run-dir', self.top, '--skyzfsd', '/bin/false', '--pool', 'p',
+                 '--read', '/nonexistent', '--delay', '10', '--rep', '1', '--limit', '1', '--datasets', '1', '--',
+                 '/bin/sleep', '60'])
+        with open(os.path.join(d, 'leg.json'), encoding='utf-8') as f:
+            g = json.load(f)
+        self.assertEqual(rs.word_of(g)[0], 'FAILED')
+        self.assertEqual(rs.limit_of(rs.word_of(g)[1]), "the rig's limit for one restore")
+
+    def test_files_are_made_whole(self):
+        roots = [os.path.join(self.top, x) for x in 'ab']
+        with redirect_stdout(io.StringIO()):
+            rs.main(['mkfiles', '--count', '2500', *roots])
+        sizes = [os.path.getsize(os.path.join(d, n)) for r in roots for d, _s, ns in os.walk(r) for n in ns]
+        self.assertEqual((len(sizes), set(sizes)), (2500, {64}))
+
+
+if __name__ == '__main__':
+    unittest.main()
