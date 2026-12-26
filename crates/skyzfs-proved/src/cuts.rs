@@ -2,8 +2,8 @@
 //! it (`docs/fip-0001-stage2-model.md`, "the note").
 //!
 //! **Nothing here runs, and nothing here is about words.** The cut state
-//! itself is still `skyzfs-local`'s `inplace/state.rs`. This module was
-//! written before it moves, to find out whether the theorem can be proved:
+//! itself is [`crate::state`], of which nothing is proved yet. This module
+//! was written before it moved here, to find out whether the theorem can be proved:
 //!
 //! > after a death at any store, and in the middle of any write, every
 //! > held cut reads as the volume was at its instant.
@@ -12,7 +12,7 @@
 //! |---|---|---|
 //! | [`spec`] | What a held cut reads, and what is right: the statement. And what it takes for granted: what a state begins as, and what the store sees to | Whoever approves the theorem |
 //! | [`model`] | What the code does, store by store, and a death | Whoever knows `state.rs`: the two are compared by reading alone |
-//! | [`rule`] | The rule of the region that every store keeps | Whoever moves `state.rs` |
+//! | [`rule`] | The rule of the region that every store keeps | Whoever proves `state.rs` |
 //! | [`proof`] | The theorem, `held_cuts_always_read_right`, and each operation | The verifier |
 //! | `stores`, `takings` | Each store, and a map that is taken over | The verifier |
 //! | `example` | A run in which a cut is held and reads a copy: the model is not empty | The verifier |

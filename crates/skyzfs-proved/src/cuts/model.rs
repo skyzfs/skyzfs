@@ -2,7 +2,7 @@
 //! the image and a death do to a [`State`], store by store.
 //!
 //! It is a specification and has no code that runs. Each function here is
-//! named after the one of `skyzfs-local`'s `inplace/state.rs` that it
+//! named after the one of `src/state.rs` that it
 //! stands for, and makes that one's stores in its order. **So this file is
 //! to be read beside `state.rs`: a difference between the two is a
 //! difference that no proof sees.** `cuts.rs` lists those that are known.
