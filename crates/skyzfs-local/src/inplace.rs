@@ -452,6 +452,9 @@ impl Mutants {
     pub(crate) const MAP_NOT_CLEARED: u128 = 1 << 55;
     /// A cut state begun in another boot is taken up.
     pub(crate) const BOOT_UNCHECKED: u128 = 1 << 56;
+    /// A cut state that has made more cuts than a start takes up
+    /// ([`state::MOST_CUTS_AT_START`]) is taken up.
+    pub(crate) const COUNT_UNCHECKED: u128 = 1 << 53;
     /// A cut state kept under another start token is taken up: the
     /// volume was opened after the instance that kept it. A token has
     /// no order, so this is also the state trusted on the token of a
@@ -3045,6 +3048,12 @@ impl<D: Dir> InPlace<D> {
     ///   copies the state names, which no daemon death can (the
     ///   daemon's region is on tmpfs, which a reboot empties; the boot
     ///   id guards a region kept elsewhere);
+    /// - the state has made at most [`state::MOST_CUTS_AT_START`] cuts,
+    ///   since a record keeps a cut's number in 32 bits (FIP-0001 stage
+    ///   2, question 1). Only a start looks: the state begun here has
+    ///   this start's token as its name, and one begun anew inside a
+    ///   serve would have the same name and number its cuts from 1
+    ///   again, so that they were taken for cuts already committed;
     /// - the copies file was synced by this start, and the sync
     ///   succeeded. A copy is not synced while the volume is served (the
     ///   lead's decision 6). The daemon writes it by direct I/O

@@ -70,7 +70,7 @@ pub(super) fn slot_write(offset: u64, mut data: Buf) -> Op {
 }
 
 /// A ring's 4 KiB slots.
-const RING_SLOTS: u64 = skyzfs_uberblock::RING_SIZE / SLOT;
+pub(super) const RING_SLOTS: u64 = skyzfs_uberblock::RING_SIZE / SLOT;
 
 /// A write that reaches no ring: label 0's configuration.
 fn other_write() -> Op {
@@ -3175,6 +3175,41 @@ fn a_held_cut_reads_as_the_volume_at_its_instant_after_a_write_zeroes() {
     }
 }
 
+/// A cut whose flush failed is held no more: it was not synced, so it
+/// must not count as ready for upload, neither as the cut to upload nor
+/// as the one that waits behind another. The cut before it stays as it
+/// was. The defect (C2 of `docs/fip-0001-stage2-model.md`, §3.4): the
+/// failed flush is told to the cut state as one that ended well.
+#[test]
+fn a_cut_whose_flush_failed_is_not_ready_for_upload() {
+    for io in [IoMode::default()].into_iter().chain(OTHER_IO) {
+        for before in [vec![], vec![(1, CutPhase::Uploading)]] {
+            let case = format!("{io:?}, held before: {before:?}");
+            let disk = created(37, 0);
+            let region = region();
+            let mut store = start_on(&disk, 0, &region, io);
+            group(&mut store, 100, 7, 70);
+            if before.is_empty() {
+                assert!(store.release_cut(1), "{case}");
+            }
+            assert_eq!(phases(&store), before);
+            for label in 0..LABELS {
+                let done = run(
+                    &mut store,
+                    200 + label as u64,
+                    uberblock_write(label, 8, 80),
+                );
+                assert!(done.result.is_ok(), "{case}");
+            }
+            disk.fail_sync_of(HOME_NAME);
+            let flushed = run(&mut store, 210, Op::Flush);
+            assert_eq!(flushed.result, Err(BlkError::Failed), "{case}");
+            assert_eq!(store.cuts().count, 2, "{case}: the flush carried a cut");
+            assert_eq!(phases(&store), before, "{case}");
+        }
+    }
+}
+
 /// After the newest cut is let go, released or abandoned at the bound,
 /// the next instance still says whether it opens as itself: the flag is
 /// kept beside the newest cut's state, not only in the held cut. Fails
@@ -4172,6 +4207,97 @@ fn a_request_deferred_behind_a_write_that_waits_for_the_map_is_answered_at_a_fai
             Ok(()),
             "{case}: the drop did not end"
         );
+    }
+}
+
+/// A start refuses a cut state that has made more than 2^31 cuts and
+/// begins a new one, as after a restart of the machine, though the boot
+/// is the same and the device is taken over (FIP-0001 stage 2, question
+/// 1). A serve that passes the number goes on: its cuts count on in the
+/// same state, and only the next start looks. That start says why and
+/// how many, and holds no cut. The new state has a name of its own, so
+/// its cut 1 is not the old state's, which is committed. The intent map
+/// is taken up (the groups' labels lie in every region, so it names
+/// them all), and the next cut holds what the lost cuts held and what
+/// was written after them. Not checking the count is noticed.
+#[test]
+fn a_start_begins_a_new_state_where_the_old_one_has_made_too_many_cuts() {
+    const MOST: u64 = 1 << 31;
+    for io in [IoMode::default()].into_iter().chain(OTHER_IO) {
+        for mutants in [0, Mutants::COUNT_UNCHECKED] {
+            let case = format!("{io:?}, mutants {mutants:#x}");
+            let disk = created(84, 0);
+            let region = region();
+            let mut store = start_on(&disk, mutants, &region, io);
+            write(&mut store, 5, 0x55).unwrap();
+            group(&mut store, 100, 7, 70);
+            assert!(store.release_cut(1), "{case}");
+            let old = store.cut_state_id().expect("a cut state");
+            let committed = store.committed_cut();
+            assert_eq!(intent_of(&store).named, 0, "{case}");
+            drop(store);
+            disk.kill();
+
+            state::tests::count_as_made(&region, MOST - 1);
+            let mut store = start_on(&disk, mutants, &region, io);
+            assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp), "{case}");
+            write(&mut store, 150, 0x66).unwrap();
+            group(&mut store, 200, 8, 80);
+            assert_eq!(phases(&store), [(MOST, CutPhase::Uploading)], "{case}");
+            drop(store);
+            disk.kill();
+
+            // At the most a start takes up, and then past it.
+            let mut store = start_on(&disk, mutants, &region, io);
+            assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp), "{case}");
+            write(&mut store, 150, 0x77).unwrap();
+            group(&mut store, 300, 9, 90);
+            let held = [(MOST, CutPhase::Uploading), (MOST + 1, CutPhase::Waiting)];
+            assert_eq!(phases(&store), held, "{case}: the serve goes on");
+            assert_eq!(store.cut_state_id(), Some(old), "{case}");
+            assert_eq!(cut_block(&mut store, MOST, 150), vec![0x66; BLOCK_USIZE]);
+            write(&mut store, 151, 0x88).unwrap();
+            drop(store);
+            disk.kill();
+
+            let mut store = start_on(&disk, mutants, &region, io);
+            if mutants != 0 {
+                assert_eq!(
+                    store.cuts_at_start(),
+                    Some(&CutsTakenUp::TakenUp),
+                    "{case}: a count not checked is not noticed"
+                );
+                assert_eq!(phases(&store), held, "{case}");
+                continue;
+            }
+            match store.cuts_at_start() {
+                Some(CutsTakenUp::Begun(why)) => {
+                    assert!(why.contains("made 2147483649 cuts"), "{case}: {why}");
+                    assert!(why.contains("at most 2147483648"), "{case}: {why}");
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+            assert_eq!(phases(&store), [], "{case}");
+            let new = store.cut_state_id().expect("a cut state");
+            assert_ne!(new, old, "{case}");
+            assert!(
+                matches!(store.intent_at_start(), Some(IntentAtStart::TakenUp { .. })),
+                "{case}: {:?}",
+                store.intent_at_start()
+            );
+            assert_eq!(store.committed_cut(), committed, "{case}");
+            group(&mut store, 400, 10, 100);
+            assert_eq!(phases(&store), [(1, CutPhase::Uploading)], "{case}");
+            let map = store.cut_map(1);
+            assert!(map.contains(&150) && map.contains(&151), "{case}: {map:?}");
+            assert_eq!(cut_block(&mut store, 1, 150), vec![0x77; BLOCK_USIZE]);
+            assert_eq!(cut_block(&mut store, 1, 151), vec![0x88; BLOCK_USIZE]);
+            drop(store);
+            disk.kill();
+            let store = start_on(&disk, 0, &region, io);
+            assert_eq!(store.cuts_at_start(), Some(&CutsTakenUp::TakenUp), "{case}");
+            assert_eq!(store.cut_state_id(), Some(new), "{case}");
+        }
     }
 }
 

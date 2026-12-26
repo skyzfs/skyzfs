@@ -27,6 +27,8 @@ impl Words for Plain {
 }
 
 impl Region for Plain {
+    type Rest = ();
+
     fn store(&mut self, at: usize, value: u64) {
         self.words[at] = value;
         self.stores += 1;
