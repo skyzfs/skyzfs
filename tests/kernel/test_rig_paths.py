@@ -271,7 +271,10 @@ class RigPaths(unittest.TestCase):
         job `plan` chooses by a pattern of its own. The control: a list
         without the crate's line does not match a file of the crate."""
         for local, proved in (
-            ('crates/skyzfs-local/src/inplace/state/maps.rs', 'crates/skyzfs-proved/src/maps.rs'),
+            ('crates/skyzfs-local/src/inplace/state/tests.rs', 'crates/skyzfs-proved/src/maps.rs'),
+            ('crates/skyzfs-local/src/inplace/state.rs', 'crates/skyzfs-proved/src/state.rs'),
+            ('crates/skyzfs-local/src/inplace/state.rs', 'crates/skyzfs-proved/src/state/discard.rs'),
+            ('crates/skyzfs-local/src/inplace/state.rs', 'crates/skyzfs-proved/src/state/maps.rs'),
             ('crates/skyzfs-local/src/inplace/intent.rs', 'crates/skyzfs-proved/src/intent/format.rs'),
         ):
             self.starts_what_it_starts(local, proved)

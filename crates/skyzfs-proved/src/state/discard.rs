@@ -49,8 +49,8 @@
 //! Every pass over the plane walks the plane's own summary: most `D`
 //! blocks lie in words where `C` has no bit.
 
+use super::planted::MoreMutants;
 use super::{CutState, Held, Parts, Region, Slice, MAPS};
-use crate::inplace::MoreMutants;
 
 /// A plane of words in memory, laid out as the region's maps: the
 /// discard bits ([module docs](self)).
@@ -75,16 +75,17 @@ impl Region for Plane {
 
 impl<R: Region> CutState<R> {
     /// Plant the defects of discard tracking (the tests', and the test
-    /// build's `serve --plant`).
-    pub(crate) fn plant_more(&mut self, more: MoreMutants) {
+    /// build's `serve --plant`): nothing in a build that has none
+    /// ([`super::planted`]).
+    pub fn plant_more(&mut self, more: MoreMutants) {
         self.more = more;
     }
 
     /// Whether this state notes discards: not a `cache` volume's (the
     /// lead's decision N5 for M4.2; the store gates it on the volume's
     /// policy at its start too).
-    pub(crate) fn notes_discards(&self) -> bool {
-        !self.present_only || self.more.has(MoreMutants::DISCARD_ON_CACHE)
+    fn notes_discards(&self) -> bool {
+        !self.present_only
     }
 
     /// The plane, made at its first use.
@@ -94,7 +95,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// Blocks `first` to `first + count` are discarded: their `D` is set
-    /// in the open map ([module docs](self)). The blocks noted, 0 on a
+    /// in the open map (the module's documentation). The blocks noted, 0 on a
     /// state that notes none.
     pub fn discard(&mut self, first: u64, count: u64) -> u64 {
         if !self.notes_discards() {
@@ -213,13 +214,13 @@ impl<R: Region> CutState<R> {
     }
 
     /// Every `D` goes: a rewind's, and every `abandon_all`'s.
-    pub(crate) fn clear_discards(&mut self) {
+    pub fn clear_discards(&mut self) {
         self.discards = None;
     }
 
     /// Whether the state holds a `D` anywhere: for the tests.
-    #[cfg(test)]
-    pub(crate) fn holds_discards(&self) -> bool {
+    #[cfg(feature = "planted-defects")]
+    pub fn holds_discards(&self) -> bool {
         self.discards.as_ref().is_some_and(|plane| {
             (0..MAPS).any(|map| {
                 self.dmaps

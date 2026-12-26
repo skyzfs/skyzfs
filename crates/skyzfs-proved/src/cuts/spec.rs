@@ -5,8 +5,8 @@
 //! It states §2.1 of `docs/fip-0001-stage2-model.md`, "the note" from
 //! here on: after a death at any store, and in the middle of any write,
 //! every held cut reads as the volume was at its instant. The code is
-//! `skyzfs-local`'s `inplace/state.rs`, which has not moved here yet, so
-//! this speaks of values and not of words (`cuts.rs` says what that
+//! `state.rs` of this crate, which is not proved yet, so this speaks of
+//! values and not of words (`cuts.rs` says what that
 //! leaves out).
 //!
 //! # How to read it
