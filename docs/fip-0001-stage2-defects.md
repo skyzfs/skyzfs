@@ -606,3 +606,403 @@ P: `inplace::state::tests`. Q: other modules of `inplace`.
 | Q16 | `tests::discard::a_discard_across_a_word_and_of_the_last_block_is_noted_whole` |
 
 **Tests of the module that no defect here failed:** `a_death_at_any_store_leaves_every_held_cut_whole_over_forty_programs`, `the_tests_notice_each_defect_of_the_cut_state`, `the_tests_notice_each_defect_of_discard_tracking`, `the_words_set_in_several_maps_are_those_not_zero_in_order`, `the_weight_of_a_map_is_the_words_a_pass_visits`, `a_slice_of_no_blocks_holds_one`, `a_bit_past_the_end_of_the_volume_is_not_listed`, `the_first_block_in_a_range_is_found_over_several_words_of_the_summary`. The first is ignored by default, the two `the_tests_notice_...` are controls and were not run, and the rest hold the maps' helpers, which stage 1's list covers.
+
+---
+
+## Additions to docs/fip-0001-stage2-defects.md: the promotion's functions
+
+For `whole_held`, `hold_every_block_if_whole`, `whole_cuts_vouched` and `vouch_whole_cuts`, which skyzfs/skyzfs#392 added, and their callers. Code: `main` at 68ec2671. Ids go on after CS311.
+
+**61 defects** (46 in `state.rs`, 15 in the callers), each planted alone: 47 caught, 14 not. Of those, 7 are class A, 3 B, 4 C (classes as in the list; B and C by reading).
+
+- **Independence.** `fip-0001-stage2-model.md` was not read. The comments of the module's tests were, and those of the three tests that #392's follow-up (1bd760bd) added name rules P66, P67 and P69 of that note and the defects they were written for. CS312, CS313, CS314, CS324, CS326 and CS340 are such defects, so that they are caught says little.
+- **Tests run**, in this order, until one failed: `inplace::state` and `inplace::tests::hydrate`; the rest of `inplace::`; all of `skyzfs-upload`. Left out by name: tests with `notice` or `conformance` in it, and the ignored one. Not run: the rigs. All passed on the shipped code. "+n" as in the list; "hangs": the step was stopped after 15 minutes.
+- **Each class A defect is shown by a test below**, which passes on the shipped code and fails under the defect. That the wrong state then gives a wrong cut is by reading, but for CS372, where it was seen.
+
+## Class A
+
+| Id | Function | Change | Why it matters |
+|---|---|---|---|
+| CS321 | `whole_held` | only a cut of the very epoch marked is found, not one that took such a cut's map | the bound abandons the whole cut while a newer one waits, which takes its map; the volume is promoted over it, and after a start it reads later writes from the image |
+| CS328 | `hold_every_block_if_whole` | only where the mark is of the open epoch itself, not of a whole cut let go into it | the whole cut is let go into the open epoch (at the bound, or a failed upload) and none is held at the promotion: the next cut leaves the absent-then blocks out, and after a start reads later writes for them |
+| CS329 | `hold_every_block_if_whole` | only in a state's first epochs (`lo` 0), not after a mismatch | as CS328, after a mismatch once a cut was committed |
+| CS331 | `hold_every_block_if_whole` | the first block is left out | block 0 has no copy: after a start the cut reads a later write |
+| CS332 | `hold_every_block_if_whole` | the last block is left out | as CS331, for the last block |
+| CS334 | `hold_every_block_if_whole` | the blocks go to map 0, whichever the open map is | once a cut has been frozen the open map is another: the open map is not filled (as CS328), and a map nothing names is left with bits |
+| CS372 | `let_go_unvouched` | only the oldest cut goes, its map to the next | after an older daemon's promotion with two cuts held: the newer takes the whole cut's map and is then vouched for. Seen: it reads block 400 as the write made after it |
+
+## What the tests of today do not see
+
+- `the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole` ends with `state.map(cut)` equal to every block. Its state is not a `cache` volume's, so a whole cut's map is every block whatever the open map holds: that assertion cannot fail for a map filled wrongly (CS331, CS332, CS334).
+- The hydration tests compare blocks from 256 on (`PAST_LABELS`), and fill the open map only in the state's first epoch (CS328, CS329, CS331).
+- CS336, CS337 and CS368 are noticed by `skyzfs-upload`'s tests alone.
+
+## (n) The promotion's functions
+
+| Id | Function | Change | Caught by | The specification must say |
+|---|---|---|---|---|
+| CS312 | `whole_held` | the open epoch is not looked at (`.or(held.last().filter(\|_\| open))` → removed) | P50 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS313 | `whole_held` | with only the open epoch whole, the oldest held cut is named (`held.last()` → `held.first()`) | P50 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS314 | `whole_held` | a held cut is named though nothing is whole (`.filter(\|_\| open)` → removed) | P50 +1 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS315 | `whole_held` | asks `counts_every_block`: no cut of a `cache` volume is found (`self.is_whole(cut)` → `self.counts_every_block(cut)`) | Q17 +1 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS316 | `whole_held` | only the newest held cut is looked at (`held.iter() .find(` → `held.iter() .rev() .take(1) .find(`) | P50 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS317 | `whole_held` | only the oldest held cut is looked at (`held.iter() .find(` → `held.iter() .take(1) .find(`) | **none** (C) | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS318 | `whole_held` | only the cut being uploaded is looked at (`self.is_whole(cut)` → `cut.phase == Phase::Uploading && self.is_whole(cut)`) | P50 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS319 | `whole_held` | a cut whose flush is under way is passed over (`self.is_whole(cut)` → `cut.phase != Phase::Flushing && self.is_whole(cut)`) | P50 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS320 | `whole_held` | only a cut of `lo` 0 is found (the first cut of the state) (`self.is_whole(cut)` → `cut.lo == 0 && self.is_whole(cut)`) | P50 | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS321 | `whole_held` | only a cut of the very epoch marked is found, not one that took such a cut's map (`self.is_whole(cut)` → `cut.number == self.whole()`) | **none** (A) | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS322 | `whole_held` | every cut of `lo` 0 is found, whether marked or not (`self.is_whole(cut)` → `cut.lo == 0 \|\| self.is_whole(cut)`) | **none** (B) | H: the oldest held cut that counts the whole volume; else the newest held where the open epoch does; else none |
+| CS323 | `whole_held` | the cut's `lo` is given, not its number (`\|cut\| cut.number` → `\|cut\| cut.lo`) | P50 +1 | N |
+| CS324 | `hold_every_block_if_whole` | not asked whether a cut is held (`self.held().is_empty() &&` → removed) | P51 | R: a bit set under a held cut keeps its copy from being made |
+| CS325 | `hold_every_block_if_whole` | only a cut being uploaded counts as held (`self.held().is_empty()` → `!self.held().iter().any(\|c\| c.phase == Phase::Uploading)`) | **none** (C) | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS326 | `hold_every_block_if_whole` | not asked whether the open epoch is whole (`&& self.whole() > self.next_lo()` → removed) | P51 +1 | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS327 | `hold_every_block_if_whole` | `whole >= lo`: also after the whole cut is uploaded (`self.whole() > self.next_lo()` → `self.whole() >= self.next_lo()`) | P51 +1 | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS328 | `hold_every_block_if_whole` | only where the mark is of the open epoch itself, not of a whole cut let go into it (`self.whole() > self.next_lo()` → `self.whole() == self.epoch()`) | **none** (A) | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS329 | `hold_every_block_if_whole` | only in a state's first epochs (`lo` 0), not after a mismatch (`self.whole() > self.next_lo()` → `self.whole() > 0 && self.next_lo() == 0`) | **none** (A) | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS330 | `hold_every_block_if_whole` | never on a `cache` volume's state (`if self.held()` → `if !self.present_only && self.held()`) | Q18 | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS331 | `hold_every_block_if_whole` | the first block is left out (`open, 0, self.blocks)` → `open, 1, self.blocks - 1)`) | **none** (A) | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS332 | `hold_every_block_if_whole` | the last block is left out (`open, 0, self.blocks)` → `open, 0, self.blocks - 1)`) | **none** (A) | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS333 | `hold_every_block_if_whole` | the second half of the blocks is left out (`open, 0, self.blocks)` → `open, 0, self.blocks / 2)`) | Q18 | M: with no cut held and the open epoch whole, the open map is every block, and nothing else changes; otherwise nothing changes |
+| CS334 | `hold_every_block_if_whole` | the blocks go to map 0, whichever the open map is (`let open = self.open().first;` → `let open = 0;`) | **none** (A) | M, F: in the open map |
+| CS335 | `hold_every_block_if_whole` | the blocks go to a map nothing names (`let open = self.open().first;` → `let open = self.free_map().unwrap_or(0);`) | Q18 | F |
+| CS336 | `hold_every_block_if_whole` | the whole mark is cleared once the map is filled (`open, 0, self.blocks);` → `open, 0, self.blocks); self.store(at::WHOLE, 0);`) | V01 | M: the mark stays |
+| CS337 | `hold_every_block_if_whole` | the whole mark is cleared before the map is filled (`let open = self.open().first;` → `let open = self.open().first; self.store(at::WHOLE, 0);`) | V01 | M: the mark stays |
+| CS338 | `hold_every_block_if_whole` | the open map's `lo` moves to the count (`let open = self.open().first;` → `let open = self.open().first; let count = self.count(); self.store(at::OPEN_LO, count);`) | **none** (B) | M: the open epoch's `lo` stays |
+| CS339 | `hold_every_block_if_whole` | the state's cuts are held to count every block from here on (`present_only` cleared) (`let open = self.open().first;` → `let open = self.open().first; self.present_only = false;`) | **none** (C) | M: nothing else changes |
+| CS340 | `whole_cuts_vouched` | a state of version 2 is vouched for (`.is_some_and(` → `.is_none_or(`) | P52 +1 | T: true exactly where the state has the word and it is not 0 |
+| CS341 | `whole_cuts_vouched` | always (`self.holes_base.is_some_and(\|base\| self.load(base) != 0)` → `true`) | P52 +2 | T: true exactly where the state has the word and it is not 0 |
+| CS342 | `whole_cuts_vouched` | never (`self.holes_base.is_some_and(\|base\| self.load(base) != 0)` → `false`) | P52 +2 | T: true exactly where the state has the word and it is not 0 |
+| CS343 | `whole_cuts_vouched` | only by the new value: a state with a hole set is not (`self.load(base) != 0` → `self.load(base) == NO_HOLES_VOUCHED`) | Q19 +14 | T: true exactly where the state has the word and it is not 0 |
+| CS344 | `whole_cuts_vouched` | a dropped hole set does not vouch (`self.load(base) != 0` → `self.load(base) & 1 == 1`) | **none** (B) | T: true exactly where the state has the word and it is not 0 |
+| CS345 | `whole_cuts_vouched` | only by a hole set, held or dropped (`self.load(base) != 0` → `self.holes() != Holes::None`) | P52 +2 | T: true exactly where the state has the word and it is not 0 |
+| CS346 | `whole_cuts_vouched` | the word beside it is read (the chunks the set named) (`self.load(base) != 0` → `self.load(base + 1) != 0`) | P52 +2 | T: true exactly where the state has the word and it is not 0 |
+| CS347 | `vouch_whole_cuts` | not stored when told true (`(true, 0) => self.store(base, NO_HOLES_VOUCHED)` → `(true, 0) => {}`) | P52 +2 | O: a set that holds stays |
+| CS348 | `vouch_whole_cuts` | never withdrawn (`(false, NO_HOLES_VOUCHED) => self.store(base, 0)` → `(false, NO_HOLES_VOUCHED) => {}`) | P52 +1 | O: a set stays |
+| CS349 | `vouch_whole_cuts` | stored over a hole set that holds (`(true, 0) =>` → `(true, word) if word != NO_HOLES_VOUCHED =>`) | Q20 +2, hangs | O: a set that holds stays |
+| CS350 | `vouch_whole_cuts` | withdrawn whatever the word is, a hole set with it (`(false, NO_HOLES_VOUCHED) =>` → `(false, word) if word != 0 =>`) | Q05 | O: a set stays |
+| CS351 | `vouch_whole_cuts` | stored as a dropped hole set (`NO_HOLES_VOUCHED),` → `Holes::Dropped.code()),`) | P52 +1 | T: with the word, 0 becomes vouched when told true and only the vouching value becomes 0 when told false; a hole set stays |
+| CS352 | `vouch_whole_cuts` | stored as a hole set that holds (`NO_HOLES_VOUCHED),` → `Holes::Held.code()),`) | P52 +1 | T: with the word, 0 becomes vouched when told true and only the vouching value becomes 0 when told false; a hole set stays |
+| CS353 | `vouch_whole_cuts` | kept in memory, not in the region (`(true, 0) => self.store(base, NO_HOLES_VOUCHED)` → `(true, 0) => { self.volatile.insert(base, NO_HOLES_VOUCHED); }`) | P52 +2 | T: with the word, 0 becomes vouched when told true and only the vouching value becomes 0 when told false; a hole set stays |
+| CS354 | `vouch_whole_cuts` | stored in the word beside it as well (`NO_HOLES_VOUCHED), (false` → `NO_HOLES_VOUCHED).max(self.store(base + 1, NO_HOLES_VOUCHED)), (false`) | P52 | N: `hole_chunks` |
+| CS355 | `vouch_whole_cuts` | a state of version 2 is told in the word past its records (`let Some(base) = self.holes_base else { return; };` → `let base = self.holes_base.unwrap_or(self.records_base + (self.capacity - 1) * RECORD_WORDS);`) | P52 +1 | K: no record's word is written |
+| CS356 | `vouch_whole_cuts` | stored at every call (`(true, 0) =>` → `(true, 0 \| NO_HOLES_VOUCHED) =>`) | P52 | W |
+| CS357 | `drop_unneeded_holes` | a state with no set is marked as if one was dropped, which vouches (`self.holes() != Holes::Held` → `self.holes() == Holes::Dropped`) | P11 +8 | O: only a set that holds is dropped |
+
+## (o) Their callers, `hydrate.rs` and `inplace.rs`
+
+The proof of the state does not reject these; the test named has to stay.
+
+| Id | Function | Change | Caught by | What the caller owes |
+|---|---|---|---|---|
+| CS358 | `promote_when_synced` | the wait is not asked for (flag `PROMOTES_OVER_WHOLE_CUT`) (`if self.waits_for_a_whole_cut() {` → `if self.waits_for_a_whole_cut() && false {`) | Q17 +1 | no promotion while a whole cut is held |
+| CS359 | `promote_when_synced` | the open map is not filled (flag `OPEN_WHOLE_LEFT`) (`state.hold_every_block_if_whole();` → removed) | Q18 | the open map is filled before the promotion |
+| CS360 | `promote_when_synced` | the state is not vouched for (flag `UNVOUCHED`) (`state.vouch_whole_cuts(true);` → removed) | Q18 | a promoted state is vouched for |
+| CS361 | `promote_when_synced` | the state is vouched for before the wait (`if self.waits_for_a_whole_cut() {` → `if let Some(state) = &mut self.state { state.vouch_whole_cuts(true); } if self.waits_for_a_whole_cut() {`) | Q21 | as CS360, and only once no whole cut is held |
+| CS362 | `waits_for_a_whole_cut` | the wait ends once it was said (`if !self.hydrate.wait_said {` → `if self.hydrate.wait_said { return false; } if !self.hydrate.wait_said {`) | Q17 +1 | the wait lasts while the cut is held |
+| CS363 | `waits_for_a_whole_cut` | the line is said at every turn (`self.hydrate.wait_said = true;` → removed) | Q18 | nothing to the state: N |
+| CS364 | `take_up_cut_state` | the start vouches before it looks (`self.let_go_unvouched(&mut cut_state);` → `cut_state.vouch_whole_cuts(true); self.let_go_unvouched(&mut cut_state);`) | Q21 | the look comes before the vouching |
+| CS365 | `take_up_cut_state` | the start does not look (`self.let_go_unvouched(&mut cut_state);` → removed) | Q21 +1 | an unvouched whole cut goes at a `complete` volume's start |
+| CS366 | `take_up_cut_state` | the start looks on a `cache` volume too (`if self.cache.is_none() { self.let_go` → `{ self.let_go`) | Q18 | only at a `complete` volume's: W |
+| CS367 | `take_up_cut_state` | the start looks only on a device it took over (`if self.cache.is_none() { self.let_go` → `if self.cache.is_none() && taken_over { self.let_go`) | Q21 +1 | on a created device too |
+| CS368 | `take_up_cut_state` | the start looks only on a device it created (`if self.cache.is_none() { self.let_go` → `if self.cache.is_none() && !taken_over { self.let_go`) | V02 | on a created device and one taken over |
+| CS369 | `take_up_cut_state` | the start vouches for a `cache` volume's state too (`cut_state.vouch_whole_cuts(self.cache.is_none());` → `cut_state.vouch_whole_cuts(true);`) | Q21 | a `cache` volume's state is not vouched for |
+| CS370 | `take_up_cut_state` | the start does not vouch (`cut_state.vouch_whole_cuts(self.cache.is_none());` → removed) | Q21 | a `complete` volume's state is |
+| CS371 | `take_up_cut_state` | the start withdraws nothing on a `cache` volume (`cut_state.vouch_whole_cuts(self.cache.is_none());` → `if self.cache.is_none() { cut_state.vouch_whole_cuts(true); }`) | **none** (C) | a `cache` volume's start withdraws it |
+| CS372 | `let_go_unvouched` | only the oldest cut goes, its map to the next (`let gone = state.abandon_all();` → `let gone: Vec<u64> = state.held().first().map(\|c\| c.number).filter(\|&n\| state.abandon_uploading(n)).into_iter().collect();`) | **none** (A) | every held cut goes, not the whole one alone |
+
+## For "Why the others that nothing catches are B or C"
+
+| Id | | |
+|---|---|---|
+| CS322 | B | a state begun from an intent map has `lo` 0 and no mark: the promotion waits for a cut that need not hold it |
+| CS338 | B | the next cut has every block and is not a whole one: with no matching base in object storage the uploader's check finds a mismatch, and the next cut goes up whole |
+| CS344 | B | a `complete` volume whose set was dropped, then a mismatch: each start lets the held whole cut go, and it is taken again |
+| CS317 | C | the epoch is marked only with no cut held, so the whole cut is the oldest held |
+| CS325 | C | a cut held with the open epoch whole: no call leaves that state. The proof should reject it all the same; CS324 is caught by a state made by hand |
+| CS339 | C | every block is present by then and eviction is off until the next start, which sets the field anew |
+| CS371 | C | this daemon's promotion looks at the cuts itself. It takes a promotion killed before its rename, then an older daemon that promotes over a later whole cut |
+
+## For "Not defects"
+
+- `whole_held` with `>=` for `>`: with a cut held, the mark equal to the newest cut's number makes that cut whole, so it is found first. By reading.
+- `promote_when_synced` with the filling and the vouching after `promote()`: no cut can be frozen between, and after a death there the start finds no whole cut held and vouches itself. Planted: every test above passes.
+
+## For "Tests named above"
+
+V: `skyzfs-upload`'s tests.
+
+| | |
+|---|---|
+| P50 | `the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole` |
+| P51 | `the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole` |
+| P52 | `a_state_of_version_2_vouches_for_no_whole_cut` |
+| Q17 | `tests::hydrate::a_volume_that_commits_no_cut_is_promoted_by_a_later_serve` |
+| Q18 | `tests::hydrate::a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion` |
+| Q19 | `tests::cuts::a_death_after_the_commit_leaves_the_cut_to_release_or_named_as_committed` |
+| Q20 | `tests::cuts::a_take_over_before_the_first_commit_keeps_the_hole_set` |
+| Q21 | `tests::hydrate::a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start` |
+| V01 | `a_whole_cut_not_committed_when_hydration_ends_is_uploaded_as_it_was` |
+| V02 | `a_volume_an_older_daemon_promoted_over_a_whole_cut_uploads_the_next_one` |
+
+## Tests for class A
+
+They pass on the shipped code, and `cargo fmt` and clippy (`-D warnings`, this crate) are clean with them. The second also fails under CS335 to CS338.
+
+At the end of `crates/skyzfs-local/src/inplace/state/tests.rs`:
+
+```rust
+// ---- stage 2's list of defects, the promotion's functions ----
+
+/// A cut that took the map of the abandoned whole one counts the whole
+/// volume in its place, though it is not the cut of the epoch marked: a
+/// promotion waits for it too. CS321: only the cut of that very epoch is
+/// found, so the promotion goes over a cut that leaves absent blocks to
+/// its base.
+#[test]
+fn a_cut_that_took_the_whole_cuts_map_is_the_whole_one_held() {
+    let region = refusing_region();
+    let mut state = CutState::begin_present(
+        region.clone(),
+        SIZE,
+        REFUSING_BOUND,
+        OWNER,
+        Mutants(0),
+        &[(3, 2)],
+    );
+    let mut io = refusing_disk();
+    for number in 1..=2 {
+        write_block(&mut state, &mut io, 6 + number, number);
+        assert_eq!(state.freeze(&marked(number), true), number);
+        state.flushed(number);
+        assert_eq!(named_whole(&state, &region), Some(1));
+    }
+    assert!(state.abandon_uploading(1));
+    assert!(state.is_whole_cut(2));
+    assert_eq!(named_whole(&state, &region), Some(2));
+}
+
+/// Once the open map is filled the next cut is still a whole one, names
+/// every block under a `cache` volume's rules, and reads as at its
+/// instant when the state is taken up as a `complete` volume's: in the
+/// state's first epoch, after the whole cut was let go into the open
+/// epoch, and after a mismatch with other cuts before it.
+///
+/// CS328: not filled after a whole cut was let go into the open epoch.
+/// CS329: not filled after a mismatch. CS331, CS332: the first or the
+/// last block left out. CS334: the blocks put in map 0.
+#[test]
+fn the_cut_after_the_open_map_is_filled_holds_every_block() {
+    let present = [(3, 2)];
+    for case in ["first epoch", "whole cut let go", "mismatch"] {
+        let region = refusing_region();
+        let mut state = CutState::begin_present(
+            region.clone(),
+            SIZE,
+            REFUSING_BOUND,
+            OWNER,
+            Mutants(0),
+            &present,
+        );
+        let mut io = refusing_disk();
+        if case != "first epoch" {
+            assert_eq!(state.freeze(&marked(1), true), 1);
+            state.flushed(1);
+        }
+        match case {
+            "whole cut let go" => assert!(state.abandon_uploading(1)),
+            "mismatch" => {
+                assert!(state.release(1));
+                assert!(state.abandon_all_present(&present).is_empty());
+            }
+            _ => {}
+        }
+        for block in 0..BLOCKS {
+            io.disk.image[block as usize] = 1000 + block;
+        }
+        state.hold_every_block_if_whole();
+        let number = state.count() + 1;
+        assert_eq!(state.freeze(&marked(number), true), number, "{case}");
+        state.flushed(number);
+        assert!(state.is_whole_cut(number), "{case}");
+        assert_eq!(state.map(number), (0..BLOCKS).collect::<Vec<_>>(), "{case}");
+        // Writes under the `cache` volume's rules, then the start as a
+        // `complete` volume.
+        for block in [0, 1, 5, BLOCKS - 1] {
+            write_block(&mut state, &mut io, block, 1);
+        }
+        drop(state);
+        let state = CutState::restore(region, SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state");
+        for block in 0..BLOCKS {
+            assert_eq!(
+                content_of(&state, &io, number, block),
+                1000 + block,
+                "{case}, block {block}"
+            );
+        }
+    }
+}
+```
+
+At the end of `crates/skyzfs-local/src/inplace/tests/hydrate.rs`:
+
+```rust
+/// The same with a second cut held, taken by the older daemon after the
+/// whole one: it goes too. Left, it takes the whole cut's map, counts the
+/// whole volume in its place, and reads a write from after its instant.
+///
+/// CS372: only the cut being uploaded is let go.
+#[test]
+fn every_cut_an_older_daemon_promoted_over_is_let_go_at_the_start() {
+    let mut rig = Rig::with_cuts(350);
+    let (mut store, _control, _) = rig.start(BOOT, 0).expect("started");
+    store.plant_hydration(HydrateMutants::PROMOTES_AS_BEFORE);
+    rig.write(&mut store, 300, 1, 0x30);
+    super::cuts::group(&mut store, 100, 7, 70);
+    rig.write(&mut store, 301, 1, 0x31);
+    super::cuts::group(&mut store, 200, 8, 80);
+    assert_eq!(store.held_cuts().len(), 2);
+    assert_eq!(store.hydrate(0), Ok(Hydrating::Begun));
+    hydrate_out(&mut store, &mut Instant::now()).expect("no wait");
+    assert!(promoted(&store));
+    rig.write(&mut store, 400, 1, 0x40);
+    let (mut store, _control, _) = rig.taken_over(store).expect("this start");
+    assert!(store.held_cuts().is_empty(), "{:?}", store.held_cuts());
+    assert_eq!(store.cut_figures().abandoned, 2);
+    super::cuts::group(&mut store, 300, 9, 90);
+    let at_instant = rig.model.clone();
+    rig.write(&mut store, 401, 1, 0x41);
+    assert!(store.cut_is_whole(3));
+    cut_reads(&mut store, 3, &at_instant, "the next cut").unwrap_or_else(|e| panic!("{e}"));
+}
+```
+
+## Edits for `fip-0001-stage2-defects.py`
+
+`H` is `crates/skyzfs-local/src/inplace/hydrate.rs` and `I` is `crates/skyzfs-local/src/inplace.rs`; `main` must read both beside `S` and `P`. Function name first in each edit.
+
+```python
+add('whole_held', 'the open epoch is not looked at',
+    ('whole_held', '.or(held.last().filter(|_| open))\n            ', ''), file=S)
+add('whole_held', 'with only the open epoch whole, the oldest held cut is named',
+    ('whole_held', 'held.last()', 'held.first()'), file=S)
+add('whole_held', 'a held cut is named though nothing is whole',
+    ('whole_held', '.filter(|_| open)', ''), file=S)
+add('whole_held', 'asks `counts_every_block`: no cut of a `cache` volume is found',
+    ('whole_held', 'self.is_whole(cut)', 'self.counts_every_block(cut)'), file=S)
+add('whole_held', 'only the newest held cut is looked at',
+    ('whole_held', 'held.iter()\n            .find(', 'held.iter()\n            .rev()\n            .take(1)\n            .find('), file=S)
+add('whole_held', 'only the oldest held cut is looked at',
+    ('whole_held', 'held.iter()\n            .find(', 'held.iter()\n            .take(1)\n            .find('), file=S)
+add('whole_held', 'only the cut being uploaded is looked at',
+    ('whole_held', 'self.is_whole(cut)', 'cut.phase == Phase::Uploading && self.is_whole(cut)'), file=S)
+add('whole_held', 'a cut whose flush is under way is passed over',
+    ('whole_held', 'self.is_whole(cut)', 'cut.phase != Phase::Flushing && self.is_whole(cut)'), file=S)
+add('whole_held', 'only a cut of `lo` 0 is found (the first cut of the state)',
+    ('whole_held', 'self.is_whole(cut)', 'cut.lo == 0 && self.is_whole(cut)'), file=S)
+add('whole_held', "only a cut of the very epoch marked is found, not one that took such a cut's map",
+    ('whole_held', 'self.is_whole(cut)', 'cut.number == self.whole()'), file=S)
+add('whole_held', 'every cut of `lo` 0 is found, whether marked or not',
+    ('whole_held', 'self.is_whole(cut)', 'cut.lo == 0 || self.is_whole(cut)'), file=S)
+add('whole_held', "the cut's `lo` is given, not its number",
+    ('whole_held', '|cut| cut.number', '|cut| cut.lo'), file=S)
+add('hold_every_block_if_whole', 'not asked whether a cut is held',
+    ('hold_every_block_if_whole', 'self.held().is_empty() && ', ''), file=S)
+add('hold_every_block_if_whole', 'only a cut being uploaded counts as held',
+    ('hold_every_block_if_whole', 'self.held().is_empty()', '!self.held().iter().any(|c| c.phase == Phase::Uploading)'), file=S)
+add('hold_every_block_if_whole', 'not asked whether the open epoch is whole',
+    ('hold_every_block_if_whole', ' && self.whole() > self.next_lo()', ''), file=S)
+add('hold_every_block_if_whole', '`whole >= lo`: also after the whole cut is uploaded',
+    ('hold_every_block_if_whole', 'self.whole() > self.next_lo()', 'self.whole() >= self.next_lo()'), file=S)
+add('hold_every_block_if_whole', 'only where the mark is of the open epoch itself, not of a whole cut let go into it',
+    ('hold_every_block_if_whole', 'self.whole() > self.next_lo()', 'self.whole() == self.epoch()'), file=S)
+add('hold_every_block_if_whole', "only in a state's first epochs (`lo` 0), not after a mismatch",
+    ('hold_every_block_if_whole', 'self.whole() > self.next_lo()', 'self.whole() > 0 && self.next_lo() == 0'), file=S)
+add('hold_every_block_if_whole', "never on a `cache` volume's state",
+    ('hold_every_block_if_whole', 'if self.held()', 'if !self.present_only && self.held()'), file=S)
+add('hold_every_block_if_whole', 'the first block is left out',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks)', 'open, 1, self.blocks - 1)'), file=S)
+add('hold_every_block_if_whole', 'the last block is left out',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks)', 'open, 0, self.blocks - 1)'), file=S)
+add('hold_every_block_if_whole', 'the second half of the blocks is left out',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks)', 'open, 0, self.blocks / 2)'), file=S)
+add('hold_every_block_if_whole', 'the blocks go to map 0, whichever the open map is',
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = 0;'), file=S)
+add('hold_every_block_if_whole', 'the blocks go to a map nothing names',
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.free_map().unwrap_or(0);'), file=S)
+add('hold_every_block_if_whole', 'the whole mark is cleared once the map is filled',
+    ('hold_every_block_if_whole', 'open, 0, self.blocks);\n', 'open, 0, self.blocks);\n            self.store(at::WHOLE, 0);\n'), file=S)
+add('hold_every_block_if_whole', 'the whole mark is cleared before the map is filled',
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.open().first; self.store(at::WHOLE, 0);'), file=S)
+add('hold_every_block_if_whole', "the open map's `lo` moves to the count",
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.open().first; let count = self.count(); self.store(at::OPEN_LO, count);'), file=S)
+add('hold_every_block_if_whole', "the state's cuts are held to count every block from here on (`present_only` cleared)",
+    ('hold_every_block_if_whole', 'let open = self.open().first;', 'let open = self.open().first; self.present_only = false;'), file=S)
+add('whole_cuts_vouched', 'a state of version 2 is vouched for',
+    ('whole_cuts_vouched', '.is_some_and(', '.is_none_or('), file=S)
+add('whole_cuts_vouched', 'always',
+    ('whole_cuts_vouched', 'self.holes_base.is_some_and(|base| self.load(base) != 0)', 'true'), file=S)
+add('whole_cuts_vouched', 'never',
+    ('whole_cuts_vouched', 'self.holes_base.is_some_and(|base| self.load(base) != 0)', 'false'), file=S)
+add('whole_cuts_vouched', 'only by the new value: a state with a hole set is not',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.load(base) == NO_HOLES_VOUCHED'), file=S)
+add('whole_cuts_vouched', 'a dropped hole set does not vouch',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.load(base) & 1 == 1'), file=S)
+add('whole_cuts_vouched', 'only by a hole set, held or dropped',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.holes() != Holes::None'), file=S)
+add('whole_cuts_vouched', 'the word beside it is read (the chunks the set named)',
+    ('whole_cuts_vouched', 'self.load(base) != 0', 'self.load(base + 1) != 0'), file=S)
+add('vouch_whole_cuts', 'not stored when told true',
+    ('vouch_whole_cuts', '(true, 0) => self.store(base, NO_HOLES_VOUCHED)', '(true, 0) => {}'), file=S)
+add('vouch_whole_cuts', 'never withdrawn',
+    ('vouch_whole_cuts', '(false, NO_HOLES_VOUCHED) => self.store(base, 0)', '(false, NO_HOLES_VOUCHED) => {}'), file=S)
+add('vouch_whole_cuts', 'stored over a hole set that holds',
+    ('vouch_whole_cuts', '(true, 0) =>', '(true, word) if word != NO_HOLES_VOUCHED =>'), file=S)
+add('vouch_whole_cuts', 'withdrawn whatever the word is, a hole set with it',
+    ('vouch_whole_cuts', '(false, NO_HOLES_VOUCHED) =>', '(false, word) if word != 0 =>'), file=S)
+add('vouch_whole_cuts', 'stored as a dropped hole set',
+    ('vouch_whole_cuts', 'NO_HOLES_VOUCHED),', 'Holes::Dropped.code()),'), file=S)
+add('vouch_whole_cuts', 'stored as a hole set that holds',
+    ('vouch_whole_cuts', 'NO_HOLES_VOUCHED),', 'Holes::Held.code()),'), file=S)
+add('vouch_whole_cuts', 'kept in memory, not in the region',
+    ('vouch_whole_cuts', '(true, 0) => self.store(base, NO_HOLES_VOUCHED)', '(true, 0) => { self.volatile.insert(base, NO_HOLES_VOUCHED); }'), file=S)
+add('vouch_whole_cuts', 'stored in the word beside it as well',
+    ('vouch_whole_cuts', 'NO_HOLES_VOUCHED),\n            (false', 'NO_HOLES_VOUCHED).max(self.store(base + 1, NO_HOLES_VOUCHED)),\n            (false'), file=S)
+add('vouch_whole_cuts', 'a state of version 2 is told in the word past its records',
+    ('vouch_whole_cuts', 'let Some(base) = self.holes_base else {\n            return;\n        };', 'let base = self.holes_base.unwrap_or(self.records_base + (self.capacity - 1) * RECORD_WORDS);'), file=S)
+add('vouch_whole_cuts', 'stored at every call',
+    ('vouch_whole_cuts', '(true, 0) =>', '(true, 0 | NO_HOLES_VOUCHED) =>'), file=S)
+add('drop_unneeded_holes', 'a state with no set is marked as if one was dropped, which vouches',
+    ('drop_unneeded_holes', 'self.holes() != Holes::Held', 'self.holes() == Holes::Dropped'), file=S)
+add('promote_when_synced', 'the wait is not asked for (flag `PROMOTES_OVER_WHOLE_CUT`)',
+    ('promote_when_synced', 'if self.waits_for_a_whole_cut() {', 'if self.waits_for_a_whole_cut() && false {'), file=H)
+add('promote_when_synced', 'the open map is not filled (flag `OPEN_WHOLE_LEFT`)',
+    ('promote_when_synced', 'state.hold_every_block_if_whole();', ''), file=H)
+add('promote_when_synced', 'the state is not vouched for (flag `UNVOUCHED`)',
+    ('promote_when_synced', 'state.vouch_whole_cuts(true);', ''), file=H)
+add('promote_when_synced', 'the state is vouched for before the wait',
+    ('promote_when_synced', 'if self.waits_for_a_whole_cut() {', 'if let Some(state) = &mut self.state { state.vouch_whole_cuts(true); }\n        if self.waits_for_a_whole_cut() {'), file=H)
+add('waits_for_a_whole_cut', 'the wait ends once it was said',
+    ('waits_for_a_whole_cut', 'if !self.hydrate.wait_said {', 'if self.hydrate.wait_said { return false; }\n        if !self.hydrate.wait_said {'), file=H)
+add('waits_for_a_whole_cut', 'the line is said at every turn',
+    ('waits_for_a_whole_cut', 'self.hydrate.wait_said = true;', ''), file=H)
+add('take_up_cut_state', 'the start vouches before it looks',
+    ('take_up_cut_state', 'self.let_go_unvouched(&mut cut_state);', 'cut_state.vouch_whole_cuts(true); self.let_go_unvouched(&mut cut_state);'), file=I)
+add('take_up_cut_state', 'the start does not look',
+    ('take_up_cut_state', 'self.let_go_unvouched(&mut cut_state);', ''), file=I)
+add('take_up_cut_state', 'the start looks on a `cache` volume too',
+    ('take_up_cut_state', 'if self.cache.is_none() {\n                    self.let_go', '{\n                    self.let_go'), file=I)
+add('take_up_cut_state', 'the start looks only on a device it took over',
+    ('take_up_cut_state', 'if self.cache.is_none() {\n                    self.let_go', 'if self.cache.is_none() && taken_over {\n                    self.let_go'), file=I)
+add('take_up_cut_state', 'the start looks only on a device it created',
+    ('take_up_cut_state', 'if self.cache.is_none() {\n                    self.let_go', 'if self.cache.is_none() && !taken_over {\n                    self.let_go'), file=I)
+add('take_up_cut_state', "the start vouches for a `cache` volume's state too",
+    ('take_up_cut_state', 'cut_state.vouch_whole_cuts(self.cache.is_none());', 'cut_state.vouch_whole_cuts(true);'), file=I)
+add('take_up_cut_state', 'the start does not vouch',
+    ('take_up_cut_state', 'cut_state.vouch_whole_cuts(self.cache.is_none());', ''), file=I)
+add('take_up_cut_state', 'the start withdraws nothing on a `cache` volume',
+    ('take_up_cut_state', 'cut_state.vouch_whole_cuts(self.cache.is_none());', 'if self.cache.is_none() { cut_state.vouch_whole_cuts(true); }'), file=I)
+add('let_go_unvouched', 'only the oldest cut goes, its map to the next',
+    ('let_go_unvouched', 'let gone = state.abandon_all();', 'let gone: Vec<u64> = state.held().first().map(|c| c.number).filter(|&n| state.abandon_uploading(n)).into_iter().collect();'), file=I)
+```
