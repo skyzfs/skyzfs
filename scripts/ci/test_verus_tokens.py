@@ -423,9 +423,9 @@ class Crate(unittest.TestCase):
         for head, result in (
             ("type Storage = Plane;\nimpl CutState<Plane>", "&Storage"),
             ("use self::Plane as Storage;\nimpl CutState<Plane>", "&Storage"),
-            ("type Storage = Plane;\nimpl CutState<Storage>", "&Storage"),
-            ("use self::Plane as Storage;\nimpl CutState<Storage>", "&Storage"),
-            ("impl<> CutState<Plane>", "&Storage"),
+            ("type Storage = Plane;\nimpl CutState<Storage>", "&Plane"),
+            ("use self::Plane as Storage;\nimpl CutState<Storage>", "&Plane"),
+            ("type Storage = Plane;\nimpl<> CutState<Plane>", "&Storage"),
         ):
             with self.subTest(head):
                 method = f"pub(super) fn forge(&self) -> {result} {{ &self.region }}"
