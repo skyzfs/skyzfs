@@ -1,0 +1,29 @@
+The defect: a record's block is stored before the cuts that it is for, so
+that a death between the two leaves a record with the cuts of an older
+one (the note, docs/fip-0001-stage2-model.md, P8).
+
+This is of the model of the cut state, which no test runs. The patch
+exchanges the two stores of a record in what a death can leave; with the
+same conditions and the cuts first, it is proved.
+
+Proof: skyzfs_proved::cuts::proof::recording_keeps
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..02002324 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -605,9 +605,9 @@ impl State {
+                 let old = self.region.records[r];
+                 match self.copied_to(from, to, slot, r) {
+                     Some(b) if b < fail && reached(r) >= 1 => Record {
+-                        block: if reached(r) >= 2 { Some(b) } else { old.block },
+-                        lo: self.wanted(b, lo(b))->0,
+-                        hi: self.region.count + 1,
++                        block: Some(b),
++                        lo: if reached(r) >= 2 { self.wanted(b, lo(b))->0 } else { old.lo },
++                        hi: if reached(r) >= 2 { self.region.count + 1 } else { old.hi },
+                     },
+                     _ => old,
+                 }

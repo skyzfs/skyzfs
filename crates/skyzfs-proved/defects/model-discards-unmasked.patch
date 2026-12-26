@@ -1,0 +1,25 @@
+The defect: an heir takes every discard of the map that it takes over, one
+of a block that it wrote itself included, and reads zeros there (the note,
+docs/fip-0001-stage2-model.md, P35).
+
+This is of the model of the cut state, which no test runs. The patch
+takes away one condition; with the two conditions the other way round it
+is proved.
+
+Proof: skyzfs_proved::cuts::takings::moved_keeps
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..c9b0c425 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -347,7 +347,7 @@ impl World {
+     /// changes leave, and all of `first`'s, are in `large`.
+     pub open spec fn take_discards(self, first: int, also: int, small: int, large: int) -> World {
+         let d = self.state.discards;
+-        let both = d[first].union(ISet::new(|b: int| d[also].contains(b) && !self.region().has(first, b)));
++        let both = d[first].union(ISet::new(|b: int| d[also].contains(b)));
+         self.note(d.update(large, both).update(small, ISet::empty()))
+     }
+ 

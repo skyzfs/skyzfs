@@ -27,7 +27,9 @@
 //! Each function that stores also requires that the region's rule
 //! ([`crate::region`]) allows every state that `spec` gives it between
 //! two stores. That asks nothing of a caller that is not verified: it has
-//! no rule of its own, and the function is proved for them all.
+//! no rule of its own, and the function is proved for them all. And each
+//! promises that what the region keeps beside its words
+//! ([`Region::Rest`]) is as it was.
 //!
 //! Three obligations are not preconditions, and no proof covers them
 //! (`TRUSTED.md`): a map that is cleared is one that nothing names;
@@ -175,6 +177,7 @@ impl Maps {
             forall|v: Seq<u64>| #[trigger] self.noting(old(region).view(), v, map as int, word as int) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.noting(old(region).view(), final(region).view(), map as int, word as int),
     {
         proof { use_type_invariant(self); self.set_name(region.view(), map as int, word as int); }
@@ -195,6 +198,7 @@ impl Maps {
                 self.with(old(region).view(), map as int, only_word(word as int, mask))) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.changed(old(region).view(), final(region).view(), map as int,
                 self.with(old(region).view(), map as int, only_word(word as int, mask))),
     {
@@ -227,6 +231,7 @@ impl Maps {
             forall|v: Seq<u64>| #[trigger] self.inserting(old(region).view(), v, map as int, block as int) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.inserted(old(region).view(), final(region).view(), map as int, block as int),
     {
         proof { use_type_invariant(self); or_zero(); }
@@ -261,6 +266,7 @@ impl Maps {
                 self.up_to(first + count)) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.inserted_range(old(region).view(), final(region).view(), map as int, first as int,
                 self.up_to(first + count)),
     {
@@ -275,6 +281,7 @@ impl Maps {
             invariant
                 self.wf(), map < MAPS, m == map, f == first, self.fits(region.view().len()), end == self.up_to(first + count),
                 region.rule() == old(region).rule(),
+                region.rest() == old(region).rest(),
                 forall|v: Seq<u64>| #[trigger] self.inserting_range(v0, v, m, f, end as int) ==> (region.rule())(v),
                 first <= block, block <= end || block == first, block == first || block % 64 == 0 || block == end,
                 self.changed(v0, region.view(), m, self.with(v0, m, |i: int| range_mask(i, f, block as int))),
@@ -298,6 +305,7 @@ impl Maps {
                 self.up_to(first + count)) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.removed_range(old(region).view(), final(region).view(), map as int, first as int,
                 self.up_to(first + count)),
     {
@@ -312,6 +320,7 @@ impl Maps {
             invariant
                 self.wf(), map < MAPS, m == map, f == first, self.fits(region.view().len()), end == self.up_to(first + count),
                 region.rule() == old(region).rule(),
+                region.rest() == old(region).rest(),
                 forall|v: Seq<u64>| #[trigger] self.removing_range(v0, v, m, f, end as int) ==> (region.rule())(v),
                 first <= block, block <= end || block == first, block == first || block % 64 == 0 || block == end,
                 self.changed(v0, region.view(), m, self.without(v0, m, f, block as int)),
@@ -339,6 +348,7 @@ impl Maps {
                 self.putting(old(region).view(), map as int, word as int, value)) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.put(old(region).view(), final(region).view(), map as int, word as int, value),
     {
         if map >= MAPS || word >= self.bits {
@@ -415,6 +425,7 @@ impl Maps {
                 ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.cleared(old(region).view(), final(region).view(), map as int, self.named_by(old(region).view(), map as int)),
     {
         if map >= MAPS {
@@ -439,6 +450,7 @@ impl Maps {
             forall|v: Seq<u64>| #[trigger] self.clearing(old(region).view(), v, map as int, given(words@)) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.cleared(old(region).view(), final(region).view(), map as int, given(words@)),
     {
         if map >= MAPS {
@@ -453,6 +465,7 @@ impl Maps {
                 self.wf(), m == map, map < MAPS, self.fits(region.view().len()), base == self.at(m, self.summary as int),
                 base + self.bits + 64 <= usize::MAX, base + self.bits <= region.view().len(),
                 region.rule() == old(region).rule(),
+                region.rest() == old(region).rest(),
                 forall|v: Seq<u64>| #[trigger] self.clearing(v0, v, m, given(words@)) ==> (region.rule())(v),
                 j <= words.len(), self.partly_cleared(v0, region.view(), m, given(words@.take(j as int))),
             decreases words.len() - j,
@@ -482,6 +495,7 @@ impl Maps {
             forall|v: Seq<u64>| #[trigger] self.unnaming(old(region).view(), v, map as int, 0) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.unnaming(old(region).view(), final(region).view(), map as int, self.summary as int),
     {
         let ghost (v0, m) = (region.view(), map as int);
@@ -493,6 +507,7 @@ impl Maps {
                 self.wf(), m == map, map < MAPS, self.fits(region.view().len()), base == self.at(m, 0),
                 base + self.stride() + 64 <= usize::MAX, base + self.stride() <= region.view().len(),
                 region.rule() == old(region).rule(),
+                region.rest() == old(region).rest(),
                 forall|v: Seq<u64>| #[trigger] self.unnaming(v0, v, m, 0) ==> (region.rule())(v),
                 i <= self.summary, self.unnaming(v0, region.view(), m, i as int),
             decreases self.summary - i,
@@ -519,6 +534,7 @@ impl Maps {
                 self.named_by(old(region).view(), from as int)) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.moved(old(region).view(), final(region).view(), from as int, to as int,
                 self.named_by(old(region).view(), from as int)),
     {
@@ -545,6 +561,7 @@ impl Maps {
             forall|v: Seq<u64>| #[trigger] self.moving(old(region).view(), v, from as int, to as int, given(words@)) ==> (old(region).rule())(v),
         ensures
             final(region).rule() == old(region).rule(),
+            final(region).rest() == old(region).rest(),
             self.moved(old(region).view(), final(region).view(), from as int, to as int, given(words@)),
     {
         if from >= MAPS || to >= MAPS || from == to {
@@ -560,6 +577,7 @@ impl Maps {
                 self.fits(region.view().len()), base == self.at(f, self.summary as int),
                 base + self.bits + 64 <= usize::MAX, base + self.bits <= region.view().len(),
                 region.rule() == old(region).rule(),
+                region.rest() == old(region).rest(),
                 forall|v: Seq<u64>| #[trigger] self.moving(v0, v, f, t, given(words@)) ==> (region.rule())(v),
                 j <= words.len(), self.partly_moved(v0, region.view(), f, t, given(words@.take(j as int))),
             decreases words.len() - j,

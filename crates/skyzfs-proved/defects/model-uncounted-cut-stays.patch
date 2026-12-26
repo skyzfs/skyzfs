@@ -1,0 +1,25 @@
+The defect: a start leaves the entry of a cut that a death kept from being
+counted. The next freeze counts to its number, and it would be a held cut
+that was never made (the note, docs/fip-0001-stage2-model.md, P28).
+
+This is of the model of the cut state, which no test runs. The patch
+leaves one store out; with the store in a statement of its own it is
+proved.
+
+Proof: skyzfs_proved::cuts::proof::forget_keeps
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..168ef45f 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -799,7 +799,7 @@ impl World {
+     /// The first step of `settle`: an entry that was not counted is none.
+     pub open spec fn forget_uncounted(self, i: int) -> World {
+         if self.region().cuts[i].number > self.region().count {
+-            self.store(self.region().without_cut(i))
++            self
+         } else {
+             self
+         }

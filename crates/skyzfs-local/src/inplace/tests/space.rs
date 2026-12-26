@@ -702,6 +702,74 @@ fn a_release_runs_the_held_writes_again() {
     }
 }
 
+/// A cut is frozen while `op`, a change of block 9 to `content`, is held
+/// in `hold`. When the change goes on, the cut state is told of it again,
+/// in the new epoch: cut 2 reads what it read while the change was held,
+/// and cut 3 holds the change, though cut 2 was let go without it.
+fn frozen_during_a_hold(hold: Hold, op: Op, content: u8, io: IoMode) {
+    let case = format!("{hold:?}, {op:?}, {io:?}");
+    let nine = |store: &mut InPlace<SimDisk>, cut: u64| {
+        let mut buf = Buf::filled(1, 0xEE);
+        let held = store.read_cut(cut, 9, &mut buf).expect("reads");
+        held.then(|| buf.to_vec())
+    };
+    let disk = created(89, 0);
+    let region = super::cuts::region();
+    let mut store = super::cuts::start_on(&disk, 0, &region, io);
+    // The groups' uberblocks go to one slot, which has its space now.
+    let group = |store: &mut InPlace<SimDisk>, number: u64| {
+        let txg = 7 + number * super::cuts::RING_SLOTS;
+        super::cuts::group(store, 100 * number, txg, 70 + number);
+        assert_eq!(store.cuts().count, number, "{case}");
+    };
+    group(&mut store, 1);
+    assert!(store.release_cut(1), "{case}");
+    match hold {
+        Hold::Enospc => disk.fill_up(HOME_NAME),
+        _ => {
+            store.set_dirty_data_max(Some(DIRTY));
+            disk.set_free(Some(RESERVE - 1));
+            store.space_timer();
+        }
+    }
+    let mut done = Vec::new();
+    submit(&mut store, 1, op);
+    until_held(&mut store, &mut done, 1);
+    group(&mut store, 2);
+    assert_eq!(store.space_figures().hold, Some(hold), "{case}");
+    let at_the_instant = nine(&mut store, 2);
+
+    disk.make_room();
+    disk.set_free(Some(RESERVE));
+    store.space_timer();
+    assert!(until_done(&mut store, &mut done, 1), "{case}");
+    assert!(done.iter().all(|c| c.result.is_ok()), "{case}: {done:?}");
+    assert_eq!(nine(&mut store, 2), at_the_instant, "{case}: cut 2");
+    assert!(store.release_cut(2), "{case}");
+    group(&mut store, 3);
+    let changed = Some(vec![content; BLOCK_USIZE]);
+    assert_eq!(nine(&mut store, 3), changed, "{case}: cut 3");
+}
+
+/// A write or a write-zeroes held for space, with a cut frozen
+/// meanwhile, passes through the cut state again before it begins. The
+/// defect (A7 of `docs/fip-0001-stage2-model.md`, §3.4): it is tried
+/// again without that, so cut 2 reads content written after its instant,
+/// and cut 3 lacks the change.
+#[test]
+fn a_change_held_across_a_cut_is_told_to_the_cut_state_again() {
+    for hold in [Hold::FreeSpace, Hold::Enospc] {
+        for io in each_io() {
+            frozen_during_a_hold(hold, write_op(9, 0x99), 0x99, io);
+            // Through the cache zeros are a deallocation, never held.
+            if io.direct {
+                let (offset, len) = (9 * BLOCK, BLOCK);
+                frozen_during_a_hold(hold, Op::WriteZeroes { offset, len }, 0, io);
+            }
+        }
+    }
+}
+
 /// A failed volume fails its held writes with it, and a drop with
 /// writes held, and a write waiting behind one, ends: both are left
 /// undone, as a kill leaves them, for the kernel to hand to the next
