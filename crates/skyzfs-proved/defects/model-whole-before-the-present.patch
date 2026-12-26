@@ -1,0 +1,28 @@
+The defect: on a `cache` volume the whole volume counts as changed before
+the present blocks are in the open map, so that a death between the two
+leaves blocks that the next cut would leave to the base, and the base does
+not hold them (the note, docs/fip-0001-stage2-model.md, P26).
+
+This is of the model of the cut state, which no test runs. The patch
+exchanges the two steps; with the same shape of code after the blocks, and
+the mark last, it is proved.
+
+Proof: skyzfs_proved::cuts::proof::abandon_all_keeps
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..91808e6c 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -539,8 +539,8 @@ impl World {
+     pub open spec fn abandon_all(self) -> World {
+         let w = self.abandon_oldest(most_held() as nat);
+         let w = w.note(Seq::new(map_count() as nat, |m: int| ISet::empty()));
+-        let w = if w.state.cache { w.set_bits(w.state.files.present) } else { w };
+-        w.store(Region { whole: w.region().count + 1, ..w.region() })
++        let w = w.store(Region { whole: w.region().count + 1, ..w.region() });
++        if w.state.cache { w.set_bits(w.state.files.present) } else { w }
+     }
+ }
+ 

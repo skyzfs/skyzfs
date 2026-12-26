@@ -15,11 +15,17 @@
 #                      apply it, require that the proof of the function it
 #                      names fails and that each test it names fails, and
 #                      take it back
+#   verus.sh heads PATCH...
+#                      check the patches' heads alone, with no verifier
 #
 # The head of a patch has one line `Proof: ` with the function, one line
 # `Package: `, and a line `Test: ` for each test. `Proof: none` is for a
 # defect in code that has no theorem, and for nothing else: the patch may
 # touch only the files in $unproved, and its tests alone must fail.
+# `Test: none` is for a defect in the model of the cut state or in what
+# its theorem takes for granted. Neither has code that runs, so no test can
+# notice it: the patch may touch only one of $models, and the proof alone
+# must fail.
 #
 # A patch is a control only if the same edit in the right order, or with
 # the right value, is still proved. Otherwise the proof fails because the
@@ -42,6 +48,9 @@ tmp=$(mktemp -d)
 applied=""
 # The files of the crate that the verifier does not look at.
 unproved="crates/skyzfs-proved/src/intent/format.rs"
+# The files that are a model, or what is stated of it, and no code.
+models="crates/skyzfs-proved/src/cuts/model.rs
+crates/skyzfs-proved/src/cuts/spec.rs"
 
 clean_up() {
     if [ -n "$applied" ]; then
@@ -112,6 +121,10 @@ header() {
     local value
     value=$(sed -n "s/^$1: //p" "$2")
     [ -n "$value" ] || error "$2 has no line '$1: '"
+    # A padded value would pass the checks below and be read as `none`.
+    if grep -qE '^[[:space:]]|[[:space:]]$' <<<"$value"; then
+        error "$2 has spaces around the value of '$1: '"
+    fi
     echo "$value"
 }
 
@@ -127,8 +140,10 @@ proof_fails() {
     return 1
 }
 
-defect() {
-    local patch=$1 proof package tests test touched
+# Read the head of patch $1 into proof, package, tests and touched, and
+# stop where it asks for less than it may.
+heads() {
+    local patch=$1
     proof=$(header Proof "$patch") || exit 2
     package=$(header Package "$patch") || exit 2
     tests=$(header Test "$patch") || exit 2
@@ -137,6 +152,20 @@ defect() {
     if [ "$proof" = none ] && [ "$touched" != "$unproved" ]; then
         error "$patch asks for no proof, and touches more than $unproved"
     fi
+    if grep -qx none <<<"$tests" \
+        && { [ "$tests" != none ] || [ "$(wc -l <<<"$touched")" -ne 1 ] \
+            || ! grep -qxF "$touched" <<<"$models"; }; then
+        error "$patch asks for no test, and touches more than one of:
+$models"
+    fi
+    if [ "$proof $tests" = "none none" ]; then
+        error "$patch asks for no proof and for no test"
+    fi
+}
+
+defect() {
+    local patch=$1 proof package tests test touched
+    heads "$patch"
     git -C "$root" apply "$patch" || {
         echo "it no longer applies: write it again for the code as it is" >&2
         return 1
@@ -144,7 +173,11 @@ defect() {
     applied=$patch
     local ok=0
     proof_fails "$proof" || ok=1
-    while read -r test; do
+    while IFS= read -r test; do
+        if [ "$test" = none ]; then
+            echo "no test is asked: $touched has no code that runs"
+            continue
+        fi
         (cd "$root" && cargo test --locked -p "$package" --lib "$test" -- --exact) >"$tmp/test" 2>&1 </dev/null || true
         if grep -qxF "test $test ... FAILED" "$tmp/test"; then
             echo "the test $test fails on it"
@@ -179,6 +212,13 @@ defects)
     shift
     get
     defects "$@"
+    ;;
+heads)
+    # The checks of the patches' heads alone: no verifier is needed.
+    shift
+    for patch; do
+        heads "$(realpath "$patch")"
+    done
     ;;
 *) error "say get, verify or defects (see the head of this file)" ;;
 esac

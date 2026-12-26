@@ -4,6 +4,8 @@
 //!
 //! It holds [`maps`], the maps of changed blocks of a held cut, and
 //! [`mod@intent`], the intent map (`docs/skyzfs-design.md` §5.2 has both).
+//! [`cuts`] is no code: it has the theorem of the held cuts and a model of
+//! the cut state, which has not moved here yet.
 //!
 //! A function is proved when it is in this crate, but for the module
 //! [`intent::format`], which says so itself. What is proved of a function
@@ -17,6 +19,7 @@
 //! [Verus]: https://github.com/verus-lang/verus
 #![forbid(unsafe_code)]
 
+pub mod cuts;
 pub mod intent;
 pub mod maps;
 pub mod region;
