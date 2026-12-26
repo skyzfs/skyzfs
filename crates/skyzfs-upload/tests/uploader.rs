@@ -2674,7 +2674,9 @@ where
 /// ask ([`a_rewind_and_an_ask_with_an_older_count`]): with the store's
 /// mark given with it, the request is refused `rewound` at once, though
 /// the uploader's own mark is still 0. Asked again with the count read
-/// anew, it is published on the next cut above the abandoned group.
+/// anew, it is refused at the next cut, which passes over the abandoned
+/// group 51 and may be of its history; asked once more, it is published
+/// on the cut after.
 ///
 /// Mutant: the mark given with the request not taken (the uploader's
 /// own is 0 until its check of cut 3): the request is accepted, its
@@ -2707,32 +2709,39 @@ async fn a_publish_asked_after_a_rewind_with_an_older_count_is_refused_beside_a_
     assert_eq!(snap(&fx, "t").await.0, None, "no cut carries it");
 
     // Asked again with the count read anew (the agent checks `pool@t`
-    // first, M2.6): the next cut above the abandoned group 51 carries it.
-    // The cuts of groups 41 to 51 would each be marked, the cost of rule
-    // (R) after `-T`.
-    let (count, rewound) = counted(&mut up);
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    up.control(Control::Ask {
-        request: asked(state, "t", count, 40),
-        rewound,
-        reply,
-    });
-    assert_eq!(answer.await.ok(), Some(Answer::Accepted));
-    {
-        let store = up.driver().expect("the driver").local();
-        fx.write(store, 13, 0x13);
-        fx.group(store, 52);
-    }
-    for _ in 0..100 {
-        let wait = up.turn().await;
-        if up.publishing().progress("t") != Progress::Pending {
-            break;
+    // first, M2.6). The cuts of groups 41 to 51 would each be marked, the
+    // cost of rule (R) after `-T`, and so is group 52's, which passes over
+    // the abandoned group 51; the cut after it carries the publish.
+    for txg in [52, 53] {
+        let (count, rewound) = counted(&mut up);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        up.control(Control::Ask {
+            request: asked(state, "t", count, 40),
+            rewound,
+            reply,
+        });
+        assert_eq!(answer.await.ok(), Some(Answer::Accepted));
+        {
+            let store = up.driver().expect("the driver").local();
+            fx.write(store, 13, txg as u8);
+            fx.group(store, txg);
         }
-        tokio::time::advance(wait).await;
+        for _ in 0..100 {
+            let wait = up.turn().await;
+            if up.publishing().progress("t") != Progress::Pending {
+                break;
+            }
+            tokio::time::advance(wait).await;
+        }
+        let wanted = if txg == 52 {
+            Progress::Refused(Refusal::Rewound)
+        } else {
+            Progress::Done(head_of(&fx).await)
+        };
+        assert_eq!(up.publishing().progress("t"), wanted, "group {txg}");
+        until_idle(&mut up, 100).await;
+        fx.assert_uploaded(txg, "the cut").await;
     }
-    let head = head_of(&fx).await;
-    assert_eq!(up.publishing().progress("t"), Progress::Done(head));
-    fx.assert_uploaded(52, "cut 4").await;
 }
 
 /// B3 of the review of #140 (work package M2.6a), a cut of the old

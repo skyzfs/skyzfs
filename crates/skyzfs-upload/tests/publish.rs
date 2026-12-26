@@ -217,9 +217,12 @@ async fn head(fx: &Fixture) -> CommitHash {
 /// it is whole. Cut 3 (group 41), inside the fall, is a delta and does
 /// not open as itself either. `t` ends refused `rewound` at cut 2's
 /// check, and asked again with the count read anew, as the agent does
-/// (M2.6), it goes on cut 4 (group 52), the first that carries it. The cut that does not open as
-/// itself with no rewind counted, where its opening alone keeps the
-/// publish off it, is
+/// (M2.6), it ends so once more at cut 4 (group 52): that cut opens as
+/// itself, but it passes over the abandoned group 51, so the pool may
+/// have been imported back to the history that lacks the snapshot, and
+/// it is whole. Asked a third time, it goes on cut 5 (group 53), the
+/// first that carries it. The cut that does not open as itself with no
+/// rewind counted, where its opening alone keeps the publish off it, is
 /// [`a_cut_below_a_group_left_on_the_labels_in_a_new_cut_state_marks_a_rewind`].
 #[tokio::test]
 async fn a_cut_before_c_or_not_opening_as_itself_is_not_published() {
@@ -287,44 +290,58 @@ async fn a_cut_before_c_or_not_opening_as_itself_is_not_published() {
 
     fx.write(up.local(), 102, 0x52);
     fx.group(up.local(), 52);
-    let steps = up.run().await.expect("cut 4");
+    assert!(up.local().cut_is_whole(4), "it may be the history of 51");
+    up.run().await.expect("cut 4");
+    fx.assert_uploaded(52, "cut 4").await;
+    assert!(published(&fx, "t", "cut 4").await.is_none());
+    assert_eq!(
+        up.publishes().progress("t"),
+        Progress::Refused(Refusal::Rewound)
+    );
+    assert_eq!(ask_now(&mut up, "t", 40), Answer::Accepted);
+    let steps = up.run().await.expect("the third lookup");
+    assert_eq!(steps, [Step::PublishLooked { name: "t".into() }]);
+
+    fx.write(up.local(), 104, 0x53);
+    fx.group(up.local(), 53);
+    let steps = up.run().await.expect("cut 5");
     let commit = head(&fx).await;
     assert_eq!(
         told(&steps),
         [
             Step::Began {
-                number: 4,
+                number: 5,
                 rule: Rule::Delta
             },
             Step::Uploaded {
-                number: 4,
+                number: 5,
                 rule: Rule::Delta,
                 blocks: 5
             },
             Step::Published {
                 name: "t".into(),
-                number: 4,
+                number: 5,
                 commit,
                 found: false
             },
         ]
     );
-    let snapshot = published(&fx, "t", "cut 4").await.expect("published");
+    let snapshot = published(&fx, "t", "cut 5").await.expect("published");
     assert_eq!(snapshot.commit, commit);
-    assert_eq!(snapshot.row.cut.number, 4);
-    assert_eq!(snapshot.row.cut.group, 52);
+    assert_eq!(snapshot.row.cut.number, 5);
+    assert_eq!(snapshot.row.cut.group, 53);
     assert_eq!(up.publishes().progress("t"), Progress::Done(commit));
     let figures = up.publishes().figures();
-    assert_eq!((figures.accepted, figures.published), (2, 1));
+    assert_eq!((figures.accepted, figures.published), (3, 1));
     assert_eq!(
         figures
             .last
             .as_ref()
             .map(|(name, cut, _)| (name.as_str(), cut.number)),
-        Some(("t", 4))
+        Some(("t", 5))
     );
     // The volume and its refs pass fsck: the snapshot's closure is whole.
-    fx.assert_uploaded(52, "after the publish").await;
+    fx.assert_uploaded(53, "after the publish").await;
 }
 
 /// After a reboot the cut state begins anew, with no cut before its
@@ -338,8 +355,9 @@ async fn a_cut_before_c_or_not_opening_as_itself_is_not_published() {
 /// 41), inside the fall, is a delta and does not open as itself. `t`,
 /// asked at the new state's count 0 for group 40, ends refused
 /// `rewound` at cut 1's check, and no cut carries it. Asked again at
-/// count 2, it is carried by cut 3 (group 52), above 51, which opens as
-/// itself.
+/// count 2, it is refused at cut 3 (group 52), which opens as itself and
+/// passes over 51, so that it may be of the history before; asked at
+/// count 3, it is carried by cut 4 (group 53).
 ///
 /// M2.5's rule that a cut opens as itself is kept beside (R). With (R) as
 /// built, a cut that (R) does not mark is above every group the store
@@ -405,8 +423,17 @@ async fn a_cut_below_a_group_left_on_the_labels_in_a_new_cut_state_marks_a_rewin
     fx.write(up.local(), 102, 0x52);
     fx.group(up.local(), 52);
     up.run().await.expect("cut 3");
-    let snapshot = published(&fx, "t", "cut 3").await.expect("published");
-    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (3, 52));
+    assert!(published(&fx, "t", "cut 3").await.is_none());
+    assert_eq!(
+        up.publishes().progress("t"),
+        Progress::Refused(Refusal::Rewound)
+    );
+    assert_eq!(ask_now(&mut up, "t", 40), Answer::Accepted);
+    fx.write(up.local(), 104, 0x53);
+    fx.group(up.local(), 53);
+    up.run().await.expect("cut 4");
+    let snapshot = published(&fx, "t", "cut 4").await.expect("published");
+    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (4, 53));
     assert_eq!(snapshot.commit, head(&fx).await);
 }
 

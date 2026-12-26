@@ -299,6 +299,93 @@ fn a_rewind_on_a_pool_made_anew_fires() {
     assert_eq!(rewinds, [0, 0, 0, 1, 1, 1, 2]);
 }
 
+/// Whether each cut of a pool that writes `groups`, each `(txg, root)`,
+/// fires the rewind trigger, with `mutants` planted. A cut that fires
+/// must be whole and held alone.
+fn fired_over(groups: &[(u64, u64)], mutants: u128) -> Vec<bool> {
+    let disk = created(75, 0);
+    let mut store = start_on(&disk, mutants, &region(), ON_CALLER);
+    let mut fired = Vec::new();
+    for (step, &(txg, root)) in groups.iter().enumerate() {
+        let before = store.discard_figures().rewinds;
+        group(&mut store, 100 * (step as u64 + 1), txg, root);
+        let fires = store.discard_figures().rewinds > before;
+        if fires {
+            let number = step as u64 + 1;
+            let held: Vec<u64> = store.held_cuts().iter().map(|c| c.number).collect();
+            assert_eq!(held, [number], "{groups:?}: every cut before it abandoned");
+            assert!(store.cut_is_whole(number), "{groups:?}: cut {number}");
+        }
+        fired.push(fires);
+    }
+    fired
+}
+
+/// The pool rewound by `-T`, going on, and then imported back to the
+/// history the rewind abandoned: the first cut there fires the trigger
+/// again. Blocks trimmed since the rewind, whose holes are committed, are
+/// blocks that history reaches. A plain import takes the abandoned top
+/// and writes above every group seen; `-T` to a lower group of it writes
+/// below the top; and the top can be on the pool's log device alone, its
+/// slot in this volume's rings written over by the group 32 below it.
+/// Each test of where it can go back to has a defect that is noticed.
+#[test]
+fn a_return_to_the_abandoned_history_makes_the_next_cut_whole() {
+    let plain = [(10, 1), (12, 2), (14, 3), (8, 4), (9, 5), (15, 6), (16, 7)];
+    let lower = [(10, 1), (12, 2), (14, 3), (8, 4), (9, 5), (13, 6), (14, 7)];
+    let covered = [(77, 1), (110, 2), (78, 3), (79, 4), (111, 5), (112, 6)];
+    let (yes, no) = (true, false);
+    let seven = [no, no, no, yes, no, yes, no];
+    assert_eq!(fired_over(&plain, 0), seven);
+    assert_eq!(fired_over(&lower, 0), seven);
+    assert_eq!(fired_over(&covered, 0), [no, no, yes, no, yes, no]);
+
+    let missed = [no, no, no, yes, no, no, no];
+    for groups in [&plain, &lower] {
+        assert_eq!(
+            fired_over(groups, Mutants::RETURN_UNSEEN),
+            missed,
+            "{groups:?}: a return not seen: not noticed"
+        );
+    }
+    assert_eq!(
+        fired_over(&lower, Mutants::RETURN_BY_TOP_ONLY),
+        missed,
+        "a return below the top: not noticed"
+    );
+    assert_eq!(
+        fired_over(&covered, Mutants::RETURN_BY_RINGS_ONLY),
+        [no, no, yes, no, no, no],
+        "a return to a top not in the rings: not noticed"
+    );
+}
+
+/// The new history after a `-T`, going on past the abandoned top, fires
+/// nothing after its first cut, whether it writes every group or, as a
+/// pool that is idle at times, passes over some that the abandoned
+/// history did not write either. Where it passes over one that is still
+/// in the rings (12, then 14) the cut cannot be told from a return, and
+/// fires: the price, once for each. Nor does a pool that never was
+/// rewound fire where it passes over groups.
+#[test]
+fn a_pool_that_goes_on_after_a_rewind_fires_no_more() {
+    let first = |groups: &[(u64, u64)]| -> Vec<u64> {
+        let fired = fired_over(groups, 0);
+        let all = groups.iter().zip(fired);
+        all.filter(|(_, fires)| *fires).map(|(g, _)| g.0).collect()
+    };
+    let old = [(10, 1), (12, 2), (14, 3)];
+    let then = |new: &[u64]| -> Vec<(u64, u64)> {
+        let new = new.iter().map(|&txg| (txg, 100 + txg));
+        old.into_iter().chain(new).collect()
+    };
+    let every: Vec<u64> = (8..18).collect();
+    assert_eq!(first(&then(&every)), [8]);
+    assert_eq!(first(&then(&[7, 9, 10, 12, 14, 17, 20])), [7]);
+    assert_eq!(first(&then(&[8, 10, 11, 13, 15, 19])), [8, 13, 15]);
+    assert_eq!(first(&[(10, 1), (12, 2), (20, 3), (33, 4)]), []);
+}
+
 /// The start after a daemon was lost, on the device taken over where
 /// `taken_over`, else on a device created anew, with `more` planted for
 /// it.
@@ -624,6 +711,95 @@ fn a_rewinds_first_uberblock_abandons_the_cuts_from_before_it() {
         names(MoreMutants::REWIND_NOT_STORED),
         ((4, 1), (true, 1), 0)
     );
+}
+
+/// While the newest cut is in a fall no release clears a region: a
+/// state begun anew there, as after a reboot, is told by the map alone
+/// that a cut of it must hold every block, since the pool's next group
+/// may be the abandoned history's, above every group before it. After a
+/// `-T` from group 12 the cuts of groups 8 to 11 are released, and
+/// every region stays named, also where a reboot or a power cut that
+/// loses what no sync covered comes then.
+/// The release of group 12's, where the new history has written over the
+/// abandoned top, clears them. The defect that clears them in the fall is
+/// noticed; with it a return's first uberblock names every region again
+/// before it is on the disk, and lets the cut held go, as any rewind's
+/// does; the next cut is whole after three starts in between. One that
+/// sees no return does neither.
+#[test]
+fn a_release_in_a_fall_clears_no_region() {
+    let names = |more: u32| {
+        let disk = created(76, 0);
+        let mut store = committed_two(&disk, &region(), more);
+        let mut seen = Vec::new();
+        for (cut, txg) in [(3, 8), (4, 9), (5, 10), (6, 11), (7, 12)] {
+            group(&mut store, 100 * cut, txg, 100 + cut);
+            assert!(store.release_cut(cut));
+            seen.push(named(&store));
+        }
+        seen
+    };
+    assert_eq!(names(0), [4, 4, 4, 4, 0]);
+    assert_eq!(
+        names(MoreMutants::FALL_NAMES_CLEARED),
+        [0, 0, 0, 0, 0],
+        "cleared in the fall: not noticed"
+    );
+
+    let lost = |more: u32, power_cut: bool| {
+        let disk = created(77, 0);
+        let mut store = committed_two(&disk, &region(), more);
+        group(&mut store, 300, 8, 9);
+        assert!(store.release_cut(3));
+        drop(store);
+        if power_cut {
+            disk.power_cut(crate::sim::LoseAll);
+        } else {
+            disk.kill();
+        }
+        named(&start_on(&disk, 0, &super::cuts::region(), ON_CALLER))
+    };
+    assert_eq!((lost(0, false), lost(0, true)), (4, 4));
+    assert!(
+        lost(MoreMutants::FALL_NAMES_CLEARED, false) < 4,
+        "not noticed"
+    );
+
+    let named_again = |mutants: u128, hold: bool| {
+        let disk = created(78, 0);
+        let cuts = region();
+        let mut store = start_on(&disk, mutants, &cuts, ON_CALLER);
+        store.plant_more(MoreMutants::FALL_NAMES_CLEARED);
+        for (cut, txg) in [(1, 11), (2, 12), (3, 8)] {
+            group(&mut store, 100 * cut, txg, cut);
+            assert!(store.release_cut(cut));
+        }
+        assert_eq!(named(&store), 0);
+        // The next cut held, or not: its labels name every region.
+        if hold {
+            group(&mut store, 400, 9, 4);
+        }
+        assert!(run(&mut store, 500, label_0_anew(13, 9)).result.is_ok());
+        let regions = named(&store);
+        let held = store.held_cuts().len();
+        drop(store);
+        disk.kill();
+        // Killed before a mark says so: the next start is told by the cut
+        // state, on a created device too.
+        for _ in 0..2 {
+            let store = start_planted(&disk, &cuts, 0, false);
+            drop(store);
+            disk.kill();
+        }
+        let mut store = start_planted(&disk, &cuts, 0, false);
+        group(&mut store, 600, 14, 9);
+        (regions, held, store.cut_is_whole(store.cuts().count))
+    };
+    assert_eq!(named_again(0, false), (4, 0, true));
+    assert_eq!(named_again(0, true), (4, 0, true));
+    let unseen = Mutants::RETURN_UNSEEN;
+    assert_eq!(named_again(unseen, false).0, 1, "not named: not noticed");
+    assert_eq!(named_again(unseen, true).1, 1, "a cut held: not noticed");
 }
 
 /// A rewind by `-T` whose groups pass the abandoned top before a flush

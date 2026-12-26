@@ -133,7 +133,54 @@
 //!   group. A start that finds a rewind begun and not cut goes on so
 //!   (`InPlace::check_rewind_at_start`).
 //!
+//! - **The pool can go back to the history a rewind abandoned.** The
+//!   uberblocks of that history stay in the rings until the new one
+//!   writes over them, and a plain import takes the highest: the
+//!   abandoned top, group *T*, however many cuts the new history has
+//!   made since. It then writes a group above *T* and every group seen, so
+//!   the comparison with the top alone takes it for the pool going on.
+//!   `zpool import -T` to a lower group of that history does the same
+//!   below the top, inside the run of cuts that (R) marks already.
+//!
+//!   While the newest cut follows a rewind (*a fall*), a state whose
+//!   group is above the newest cut's *and* above an uberblock of an
+//!   abandoned group between the two may be such a return
+//!   ([`CutRule::returns`]): a pool that opens at a group writes only
+//!   groups above it. The abandoned groups are those in the rings, and
+//!   the top seen when the newest cut was counted, whose place in this
+//!   volume's rings may be written over while the node's log device,
+//!   which has labels too, still holds it. Such a cut moves the mark
+//!   and fires the trigger that makes it whole (M4.2), and the store acts
+//!   before it writes the uberblock, as for any rewind
+//!   ([`CutRule::begins_a_rewind`]).
+//!
+//!   It cannot be told from the new history passing over that group's
+//!   number with nothing written, as ZFS does while a pool is idle
+//!   (2.4.1 commits such groups and writes no uberblock for them). The
+//!   price is one whole cut and one mark more for each abandoned group
+//!   passed over so, at most as many as the rings hold, and none once
+//!   the pool is past the top.
+//!
+//!   The cut state, which holds the newest cut, can be lost in a fall (a
+//!   reboot). A state begun anew cannot tell a return from the pool going
+//!   on after its last commit, so the store clears no region of the
+//!   intent map in a fall ([`CutRule::falls`]). A start that takes the
+//!   state up in a fall sees that in the rings, and makes the next cut
+//!   whole and marks it (`InPlace::check_rewind_at_start`).
+//!
 //!   What (R) does not see:
+//!   - **A return whose group is the one after the newest cut's**: an
+//!     import that finds the abandoned top at that group, cannot open
+//!     it, and goes back past the newest cut of the new history to
+//!     write that group again (`-FX`, or `-T` with that group; `-F`
+//!     alone goes back two groups at the most, and ZFS trims nothing
+//!     freed in those). It takes the newest groups of the new history to
+//!     be damaged. The new history writes that group too, at each step
+//!     of every fall, and nothing in the uberblock tells the two apart.
+//!   - **A return to a group that only the log device's labels hold**,
+//!     after a restart: the start reads this volume's rings alone. It
+//!     takes a new history that wrote over that group's slot here, so 32
+//!     groups or a multiple below it, and has not reached it yet.
 //!   - **A rewind to a checkpoint.** `zpool import
 //!     --rewind-to-checkpoint` writes the checkpointed uberblock as the
 //!     group after the last (OpenZFS 2.4.1, `spa_ld_checkpoint_rewind`:
@@ -274,8 +321,9 @@ pub struct Cuts {
     pub newest: Option<Cut>,
     /// The number of the newest cut that may follow a rewind: whose
     /// group is not above the highest group the store has seen since its
-    /// start in another state, or that is the first since such a group's
-    /// uberblock was written, or the count the store started with if
+    /// start in another state, or that may be a return to the history a
+    /// rewind abandoned, or that is the first since the uberblock of
+    /// either was written, or the count the store started with if
     /// that is higher; 0 where neither is, so that no request is below
     /// it (work package M2.6a). A publish asked after a lower count is
     /// refused `rewound`.
@@ -337,7 +385,8 @@ pub(crate) enum Event {
     /// is whole): it follows a
     /// rewind by rule (R) and is the first of its fall (`.1`, true), or
     /// only its group is not above the cut before it, or is that group in
-    /// another state, or a rewind began before it whose groups have passed
+    /// another state, or it may be a return to the history a rewind
+    /// abandoned, or a rewind began before it whose groups have passed
     /// the top since (`.1`, false).
     Rewind(u64, bool),
 }
@@ -392,6 +441,10 @@ pub(crate) struct CutRule {
     /// trigger fires at the first cut of a fall, not at each cut below
     /// the top (M4.2).
     falling: bool,
+    /// The top's group when the newest cut was counted, where it is above
+    /// that cut's: the pool can be imported back to it
+    /// ([`CutRule::returns`]).
+    abandoned: Option<u64>,
     /// The store began a write that begins a rewind
     /// ([`CutRule::begins_a_rewind`]), or an instance before it did, and no
     /// cut has been counted since: the next one is marked as a rewind's
@@ -426,6 +479,7 @@ impl CutRule {
             carrying: BTreeMap::new(),
             top: None,
             falling: false,
+            abandoned: None,
             rewinding: false,
             cuts: Cuts::default(),
             watching: Watching::default(),
@@ -657,7 +711,9 @@ impl CutRule {
     /// is applied to every label and not cut, the top and the mark are
     /// that group's new state, as after any uberblock applied and not
     /// cut. The fall the newest cut is in is the one the next cut is
-    /// compared with.
+    /// compared with. Where the newest cut follows a rewind the store marks
+    /// the next one whole at the start, so whether that may be a return
+    /// ([`CutRule::returns`]) is not asked.
     pub(crate) fn start_follows_a_rewind(&mut self) -> bool {
         let Some(newest) = self.newest else {
             return false;
@@ -667,17 +723,47 @@ impl CutRule {
         follows
     }
 
+    /// Whether the newest cut is in a fall that has something above it:
+    /// the pool may be imported back to the history a rewind abandoned.
+    /// What this instance commits meanwhile, a state begun after it could
+    /// not tell from that history's.
+    pub(crate) fn falls(&self) -> bool {
+        self.abandoned.is_some()
+    }
+
+    /// Whether `state`, above the newest cut's group, may be of the
+    /// history that a rewind abandoned: whether an abandoned group, one
+    /// in the rings or the top the newest cut was counted under, lies
+    /// between the two.
+    fn returns(&self, state: &State) -> bool {
+        let (Some(top), Some(newest)) = (self.abandoned, self.newest) else {
+            return false;
+        };
+        if self.mutants.has(Mutants::RETURN_UNSEEN) {
+            return false;
+        }
+        let between = |txg: u64| newest.txg < txg && txg < state.txg;
+        let in_the_rings = || {
+            // A place not known may hold any group.
+            (!self.view.is_known() && between(newest.txg + 1))
+                || self.view.uberblocks().any(|held| between(held.state.txg))
+        };
+        (between(top) && !self.mutants.has(Mutants::RETURN_BY_RINGS_ONLY))
+            || (!self.mutants.has(Mutants::RETURN_BY_TOP_ONLY) && in_the_rings())
+    }
+
     /// How a cut marked by `state` would fire the rewind trigger (M4.2),
     /// were it counted now: as the first cut of a fall below the top,
     /// and as one whose group is not above the newest cut's (or is that
     /// group in another state), which a second rewind inside a fall and a
-    /// rewind on a pool made anew make.
+    /// rewind on a pool made anew make, or that may be a return to the
+    /// abandoned history ([`CutRule::returns`]).
     fn fires(&self, state: &State) -> (bool, bool) {
         let first_of_fall = self.follows_a_rewind(state) && !self.falling;
         let below_newest = self.newest.is_some_and(|newest| {
             state.txg < newest.txg || (state.txg == newest.txg && *state != newest)
         });
-        (first_of_fall, below_newest)
+        (first_of_fall, below_newest || self.returns(state))
     }
 
     /// Whether write `id`, received and not yet applied, carries an
@@ -715,8 +801,8 @@ impl CutRule {
     /// made no cut to compare it with, always, since after `-F` the rings
     /// hold that group's new state alone, as after any other uberblock.
     pub(crate) fn mark_may_begin_a_rewind(&self, mark: &State) -> bool {
-        let (first_of_fall, below_newest) = self.fires(mark);
-        first_of_fall || below_newest || self.newest.is_none()
+        let (first_of_fall, inside_or_after) = self.fires(mark);
+        first_of_fall || inside_or_after || self.newest.is_none()
     }
 
     /// Whether an applied uberblock naming `state` marks: whether it is
@@ -749,7 +835,8 @@ impl CutRule {
         let state = uberblock.state;
         let rewinding = std::mem::take(&mut self.rewinding);
         // The rewind trigger (M4.2), against the cut before this one.
-        let (first_of_fall, below_newest) = self.fires(&state);
+        let returns = self.returns(&state);
+        let (first_of_fall, inside_or_after) = self.fires(&state);
         self.newest = Some(state);
         self.cuts.count += 1;
         let by_group = self.mutants.has(Mutants::ORDER_BY_GROUP);
@@ -776,7 +863,7 @@ impl CutRule {
         } else {
             // Also where the pool's groups have passed the top since the
             // rewind began, with no flush between.
-            follows || rewinding
+            follows || rewinding || (returns && !self.mutants.has(Mutants::RETURN_UNMARKED))
         };
         if rewound && !self.mutants.has(Mutants::REWIND_UNSEEN) {
             self.cuts.rewound = cut.number;
@@ -787,11 +874,12 @@ impl CutRule {
         // passed the top with no flush between. Its event comes before
         // the cut's, so the store acts on it before the cut's freeze
         // stores the cut as the newest.
-        if first_of_fall || below_newest || rewinding {
+        if first_of_fall || inside_or_after || rewinding {
             self.events.push(Event::Rewind(cut.number, first_of_fall));
         }
         self.events.push(Event::Cut(id, cut, state));
         self.falling = follows;
+        self.abandoned = self.top.map(|top| top.txg).filter(|&top| state.txg < top);
         self.watching.tell(Seen::Cut(id, cut));
     }
 }

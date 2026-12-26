@@ -672,6 +672,29 @@ fn candidates(ev: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A `cache` volume whose pool was rewound: the release of the rewind's
+/// whole cut clears the regions, though the newest cut is in a fall, so
+/// that eviction goes on. Kept named until the pool is past the abandoned
+/// top, as on a `complete` volume, no chunk could be evicted, and a
+/// volume at its bound would hold the very writes that take it there.
+#[test]
+fn a_rewound_cache_volume_evicts_after_its_whole_cut() {
+    let (rig, mut store, _control) = committed(406, 0);
+    super::cuts::group(&mut store, 10, 12, 120);
+    assert!(store.release_cut(2));
+    super::cuts::group(&mut store, 20, 8, 81);
+    assert_eq!(store.discard_figures().rewinds, 1);
+    let regions = store.intent_figures().expect("an intent map").named;
+    assert!(regions > 1, "every region is named at the rewind");
+    assert!(store.release_cut(3));
+    let figures = store.intent_figures().expect("an intent map");
+    assert_eq!(figures.named, 0, "cleared at the release");
+    set_share(&mut store, 0);
+    store.allow_cache_eviction(true);
+    assert_eq!(present_of(&store, WRITTEN), []);
+    rig.check(&mut store, "rewound").expect("as written");
+}
+
 #[test]
 fn only_a_candidate_is_evicted() {
     candidates(0).unwrap_or_else(|e| panic!("{e}"));
