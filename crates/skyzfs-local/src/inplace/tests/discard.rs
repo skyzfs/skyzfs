@@ -802,6 +802,56 @@ fn a_release_in_a_fall_clears_no_region() {
     assert_eq!(named_again(unseen, true).1, 1, "a cut held: not noticed");
 }
 
+/// The fall ends at the release of a cut out of it, whose flush has
+/// ended, and not when such a cut is counted. After a `-T` from group 12
+/// the cut of group 11 is let go while the flush of group 12 anew is at
+/// its sync: every region stays named, and a power cut that loses what no
+/// sync covered leaves the abandoned group 12 the highest. The defect
+/// that asks the newest cut clears them. A cut of group 12 counted while
+/// only one label had it, with a time no later than the abandoned one's,
+/// is no way out either: an import may take the one still in the other
+/// labels.
+#[test]
+fn a_fall_ends_with_a_cut_whose_flush_has_ended() {
+    let held = |more: u32| {
+        let disk = created(79, 0);
+        let mut store = committed_two(&disk, &region(), more);
+        group(&mut store, 300, 11, 9);
+        disk.hold_syncs_of("home.img");
+        assert!(run(&mut store, 400, label_0_anew(12, 9)).result.is_ok());
+        submit(&mut store, 401, Op::Flush);
+        let mut done = Vec::new();
+        store.poll(&mut done);
+        assert_eq!((done.len(), store.cuts().count), (0, 4), "not ended");
+        assert!(store.release_cut(3));
+        let names = named(&store);
+        disk.release_syncs();
+        names
+    };
+    assert_eq!(held(0), 4);
+    assert!(
+        held(MoreMutants::FALL_ENDS_AT_THE_COUNT) < 4,
+        "ended at the count: not noticed"
+    );
+
+    let disk = created(80, 0);
+    let mut store = committed_two(&disk, &region(), 0);
+    group(&mut store, 300, 11, 9);
+    let no_later = super::cuts::uberblock_write(1, 12, 9);
+    assert!(run(&mut store, 400, no_later).result.is_ok());
+    assert!(run(&mut store, 401, Op::Flush).result.is_ok());
+    assert!(store.release_cut(3));
+    assert!(store.release_cut(4));
+    assert_eq!(
+        named(&store),
+        4,
+        "the abandoned group 12 is in the other labels"
+    );
+    group(&mut store, 500, 13, 9);
+    assert!(store.release_cut(5));
+    assert_eq!(named(&store), 0);
+}
+
 /// A rewind by `-T` whose groups pass the abandoned top before a flush
 /// is received: the first cut after it is whole all the same, though its
 /// group is above every group seen. Before the fix its mark hid the

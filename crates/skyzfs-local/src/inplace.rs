@@ -813,6 +813,10 @@ impl MoreMutants {
     /// any other does: a state begun anew takes a return to the abandoned
     /// history for the pool going on.
     pub(crate) const FALL_NAMES_CLEARED: u32 = 1 << 26;
+    /// A release asks whether the newest cut counted is out of the fall,
+    /// not whether the cut let go is: the uberblock over the abandoned top
+    /// need not be on the disk.
+    pub(crate) const FALL_ENDS_AT_THE_COUNT: u32 = 1 << 27;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -4642,14 +4646,19 @@ impl<D: Dir> InPlace<D> {
         let Some(state) = self.state.as_ref() else {
             return true;
         };
-        // Until the newest cut is out of the fall no region is cleared: an
-        // import can take the pool back to the abandoned history, which
-        // reaches blocks whose discard the new one has committed, and a
-        // state begun in between knows nothing of the fall. Not on a
-        // `cache` volume: it commits no discard as a hole, and it evicts
-        // no block of a named region.
+        // Until a cut out of the fall is let go, whose flush has ended, no
+        // region is cleared: an import can take the pool back to the
+        // abandoned history, which reaches blocks whose discard the new
+        // one has committed, and a state begun in between knows nothing
+        // of the fall. Not on a `cache` volume: it commits no discard as a
+        // hole, and it evicts no block of a named region.
+        let durable = if self.more.has(MoreMutants::FALL_ENDS_AT_THE_COUNT) {
+            self.cuts.cuts().count
+        } else {
+            number
+        };
         let falls = self.discards_on
-            && self.cuts.falls()
+            && self.cuts.falls(durable)
             && !self.more.has(MoreMutants::FALL_NAMES_CLEARED);
         let changed = state.changed_after(number).filter(|_| !falls);
         let id = state.id();

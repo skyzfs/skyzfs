@@ -541,3 +541,52 @@ async fn a_return_to_the_abandoned_history_uploads_every_block_it_reaches() {
     }
     assert_eq!(wrong, []);
 }
+
+/// The new history reaches the abandoned top, group 12, or passes it,
+/// and its uberblock is not on the disk yet: the flush that cuts it has
+/// not ended. Meanwhile the cut before it is uploaded and let go. A power
+/// cut then loses that uberblock and keeps what was written to the
+/// intent map, so the rings hold the abandoned group 12 as their highest
+/// again, and a plain import takes it. The map must still name every
+/// region: only a cut that is out of the abandoned history's reach *and*
+/// whose flush has ended may clear one, and that is the cut let go, not
+/// the newest counted.
+#[tokio::test]
+async fn a_power_cut_before_the_new_top_is_durable_does_not_forget_the_abandoned_one() {
+    let mut wrong = Vec::new();
+    for top in [12, 14] {
+        let case = format!("group {top} not durable");
+        let mut fx = Fixture::sized(92, MIB).await;
+        let mut up = fx.driver(fx.start(), 16);
+        fx.write(up.local(), DATA, BYTE);
+        for txg in 7..13 {
+            fx.group(up.local(), txg);
+            up.run().await.expect("an upload before the rewind");
+        }
+        for txg in 8..11 {
+            if txg == 10 {
+                fx.discard(up.local(), DATA, 1);
+            }
+            fx.group_anew(up.local(), txg);
+            up.run().await.expect("the new history");
+        }
+        assert_eq!(data_uploaded(&fx).await, 0, "{case}: the hole");
+        fx.group_anew(up.local(), 11);
+        fx.group_anew_not_synced(up.local(), top);
+        up.run().await.expect("the cut of group 11");
+        fx.power_cut_of_the_image(up);
+
+        let mut up = fx.driver(fx.start(), 16);
+        fx.now = fx.read_all(up.local());
+        assert_eq!(fx.now[(DATA * BLOCK) as usize], BYTE, "{case}: kept");
+        fx.group_anew(up.local(), 13);
+        up.run().await.expect("the upload after the plain import");
+        let block = data_uploaded(&fx).await;
+        if block == BYTE {
+            fx.assert_uploaded(13, &case).await;
+        } else {
+            wrong.push((top, block));
+        }
+    }
+    assert_eq!(wrong, []);
+}

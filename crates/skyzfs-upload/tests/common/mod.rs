@@ -389,6 +389,51 @@ impl Fixture {
         self.region = MemRegion::new(words_for(self.size / BLOCK, records_for(BOUND)));
     }
 
+    /// The host lost power as the disk had taken every write but those
+    /// to the image that no sync covered: the worst it can leave where the
+    /// map relies on a flush of the image that has not ended.
+    #[allow(dead_code)] // not in every test program
+    pub fn power_cut_of_the_image(&mut self, driver: Up) {
+        struct ImageLost;
+        impl Cut for ImageLost {
+            fn sector(&mut self, name: Option<&str>, _: u64, _: usize) -> Fate {
+                if name == Some("home.img") {
+                    return Fate::Durable;
+                }
+                Fate::Latest
+            }
+            fn name(&mut self, _: usize, _: usize) -> bool {
+                true
+            }
+            fn length(&mut self, _: Option<&str>) -> bool {
+                true
+            }
+        }
+        drop(driver);
+        self.disk.power_cut(ImageLost);
+        self.disk.release_syncs();
+        self.region = MemRegion::new(words_for(self.size / BLOCK, records_for(BOUND)));
+    }
+
+    /// Group `txg` anew ([`Fixture::group_anew`]), its flush at its
+    /// barrier, where the cut is counted, and its sync of the image not
+    /// ended: the disk holds it until the power goes.
+    #[allow(dead_code)] // not in every test program
+    pub fn group_anew_not_synced(&mut self, store: &mut InPlace<SimDisk>, txg: u64) {
+        self.labels_anew(store, txg);
+        self.disk.hold_syncs_of("home.img");
+        let before = store.cuts().count;
+        let id = RequestId(self.next_id);
+        self.next_id += 1;
+        store
+            .submit(Request { id, op: Op::Flush })
+            .expect("submitted");
+        let mut done = Vec::new();
+        store.poll(&mut done);
+        assert!(done.is_empty(), "the flush waits for its sync");
+        assert_eq!(store.cuts().count, before + 1, "its cut is counted");
+    }
+
     fn run(&mut self, store: &mut InPlace<SimDisk>, op: Op) {
         let id = RequestId(self.next_id);
         self.next_id += 1;
