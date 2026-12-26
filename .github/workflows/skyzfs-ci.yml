@@ -102,9 +102,9 @@ jobs:
       - run: python3 tests/lib/test_encryption_choice_guard.py
       - run: bash tests/lib/test_skz_plain.sh
       # The lists of what the proofs of crates/skyzfs-proved assume and
-      # of what hands out a token or an intent map, and the judge of the
-      # verifier's report (FIP-0001 §4.4). The proofs
-      # run in ci.yml's job `verify`.
+      # of what hands out a token, an intent map, or a cut state or its
+      # region, and the judge of the verifier's report (FIP-0001 §4.4).
+      # The proofs run in ci.yml's job `verify`.
       - run: python3 scripts/ci/verus_trusted.py
       - run: python3 scripts/ci/test_verus_trusted.py
       - run: python3 scripts/ci/verus_tokens.py
@@ -173,6 +173,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: skyzfs-lint
+      # No program has what the tests plant in the cut state (FIP-0001).
+      - run: bash scripts/ci/planted_off.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The control test program and its tests are behind a feature, so

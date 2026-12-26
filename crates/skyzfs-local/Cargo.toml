@@ -8,8 +8,9 @@ repository.workspace = true
 
 [features]
 # For test rigs only: lets the owner of a served store fail its log on
-# demand (`Served::fail_now`). Never on in a build that serves data.
-test-hooks = []
+# demand (`Served::fail_now`), and plants defects (`serve --plant`), those
+# inside the cut state too. Never on in a build that serves data.
+test-hooks = ["skyzfs-proved/planted-defects"]
 
 [dependencies]
 thiserror = { workspace = true }
@@ -17,12 +18,15 @@ crc32c = { workspace = true }
 getrandom = { workspace = true }
 skyzfs-blk = { workspace = true }
 skyzfs-uberblock = { workspace = true }
-# The maps of changed blocks and the intent map, proved (FIP-0001).
+# The maps of changed blocks and the intent map, proved, and the cut
+# state, to be proved (FIP-0001).
 skyzfs-proved = { workspace = true }
 # The region the cut state lives in, mapped and locked (M2.2b).
 skyzfs-mapped = { workspace = true }
 
 [dev-dependencies]
+# The tests plant defects inside the cut state.
+skyzfs-proved = { workspace = true, features = ["planted-defects"] }
 # For the recorded pools' records (`tests/fixtures/pools`), which are
 # gzipped.
 flate2 = { workspace = true }

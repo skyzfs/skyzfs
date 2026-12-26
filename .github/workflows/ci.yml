@@ -49,8 +49,9 @@ jobs:
               - "!LICENSE"
               - "!contrib/**"
       # What the proofs of crates/skyzfs-proved rest on (FIP-0001 §4.5):
-      # the crate, the pin (in it, and Cargo.lock for the packages that
-      # vstd brings), the scripts and this workflow. The planted defects
+      # the crate, the two of ours that it uses (the verifier compiles
+      # them), the pin (in it, and Cargo.lock for the packages that vstd
+      # brings), the scripts and this workflow. The planted defects
       # also need the tests of skyzfs-local that must notice them.
       - uses: dorny/paths-filter@v4
         if: github.event_name == 'pull_request'
@@ -59,6 +60,8 @@ jobs:
           filters: |
             proved: &proved
               - "crates/skyzfs-proved/**"
+              - "crates/skyzfs-blk/**"
+              - "crates/skyzfs-uberblock/**"
               - "scripts/ci/*verus*"
               - "Cargo.toml"
               - "Cargo.lock"
@@ -120,9 +123,9 @@ jobs:
       # judge of the verifier's report. The proofs: the job `verify`.
       - run: python3 scripts/ci/verus_trusted.py
       - run: python3 scripts/ci/test_verus_trusted.py
-      # And each function that can hand out a token or an intent map
-      # (the defect T17, which neither the proofs nor a test of the
-      # crate can notice).
+      # And each function that can hand out a token, an intent map or a
+      # cut state or its region (the defect T17 and rule C9, which
+      # neither the proofs nor a test of the crate can notice).
       - run: python3 scripts/ci/verus_tokens.py
       - run: python3 scripts/ci/test_verus_tokens.py
       - run: python3 scripts/ci/test_verus_report.py
@@ -186,6 +189,8 @@ jobs:
       - name: dm build headers (skynbd-agent "dm" feature)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdevmapper-dev libudev-dev libclang-dev
       - uses: Swatinem/rust-cache@v2
+      # No program has what the tests plant in the cut state (FIP-0001).
+      - run: bash scripts/ci/planted_off.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The control test program and its tests are behind a feature, so
