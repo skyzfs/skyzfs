@@ -185,7 +185,8 @@
 //! its owner ([`Owner`]): the volume's identity, the machine's boot,
 //! and the start token of the open under which it was kept
 //! ([`crate::volume::START_NAME`]), without which a start does not take
-//! it up. Every change is ordered
+//! it up; nor does it take up a state that has made more than
+//! [`MOST_CUTS_AT_START`] cuts. Every change is ordered
 //! so that a death after any store leaves a state that the next
 //! instance can take up ([`CutState::view`], [`CutState::take_up`]), finishing what a death
 //! interrupted: a cut whose flush was under way takes the start's sync
@@ -524,6 +525,13 @@ const STATE_WORDS: usize = 1 + ROOT_WORDS;
 pub const HELD: usize = 3;
 /// Maps: one for each held cut, and the open map.
 pub const MAPS: usize = HELD + 1;
+/// The most cuts a state may have made for a start to take it up. A
+/// record keeps the numbers of cuts in 32 bits ([`RECORD_WORDS`]), so a
+/// start refuses a state past half of them and begins a new one, and the
+/// cuts of the serve have the other half (FIP-0001 stage 2, question 1).
+/// The last cut that reads right is 2^32 - 2: a copy made after cut
+/// 2^32 - 1 is recorded in an epoch that does not fit.
+pub(crate) const MOST_CUTS_AT_START: u64 = 1 << 31;
 /// No map, in a word that names maps.
 const NO_MAP: u64 = 0xff;
 /// Where the open map's number lies in the word of the count.
@@ -1036,6 +1044,13 @@ pub enum RegionError {
     /// copies, the state does not know.
     #[error("the volume was opened after the instance that kept the cut state")]
     Start,
+    /// The state has made more cuts than a start takes up
+    /// ([`MOST_CUTS_AT_START`]): so many.
+    #[error(
+        "the cut state has made {0} cuts, and a start takes up one of at most \
+         {MOST_CUTS_AT_START}"
+    )]
+    Count(u64),
 }
 
 /// Whose a state is: the volume's identity, the machine's boot, and
@@ -1291,6 +1306,10 @@ impl<R: Region> CutState<R> {
         if words(at::START) != id_words(owner.start) && !mutants.has(Mutants::START_UNCHECKED) {
             return Err(RegionError::Start);
         }
+        let made = Self::count_in(region);
+        if made > MOST_CUTS_AT_START && !mutants.has(Mutants::COUNT_UNCHECKED) {
+            return Err(RegionError::Count(made));
+        }
         Ok((blocks, capacity, version))
     }
 
@@ -1408,7 +1427,13 @@ impl<R: Region> CutState<R> {
 
     /// The count of cuts.
     pub fn count(&self) -> u64 {
-        self.load(at::COUNT) & ((1 << OPEN_SHIFT) - 1)
+        Self::count_in(&self.region)
+    }
+
+    /// The count of cuts of the state in `region`, without the open map's
+    /// number above it.
+    fn count_in(region: &R) -> u64 {
+        region.load(at::COUNT) & ((1 << OPEN_SHIFT) - 1)
     }
 
     /// The open epoch.
@@ -2088,6 +2113,14 @@ impl<R: Region> CutState<R> {
         self.hold(number).is_some_and(|h| self.is_whole(&h.cut))
     }
 
+    /// Whether the next cut, made now, would hold the whole volume. Not
+    /// the same as that anything may have changed since some cut before
+    /// ([`CutState::changed_after`]), which a whole cut still held makes
+    /// true too, with the next one a delta onto it.
+    pub(crate) fn next_is_whole(&self) -> bool {
+        self.whole() > self.next_lo()
+    }
+
     /// The held cut that counts the whole volume, if one is held (the
     /// first, where more do), or the newest held where only the open
     /// epoch does; `None` where neither does, or no cut is held. While
@@ -2098,7 +2131,7 @@ impl<R: Region> CutState<R> {
     /// for it, `hydrate.rs`).
     pub(crate) fn whole_held(&self) -> Option<u64> {
         let held = self.held();
-        let open = self.whole() > self.next_lo();
+        let open = self.next_is_whole();
         held.iter()
             .find(|cut| self.is_whole(cut))
             .or(held.last().filter(|_| open))
@@ -2114,7 +2147,7 @@ impl<R: Region> CutState<R> {
     /// would keep a later write from making that cut's copy. A death in
     /// between leaves a superset of the changes.
     pub(crate) fn hold_every_block_if_whole(&mut self) {
-        if self.held().is_empty() && self.whole() > self.next_lo() {
+        if self.held().is_empty() && self.next_is_whole() {
             let open = self.open().first;
             self.maps
                 .insert_range(&mut self.region, open, 0, self.blocks);
