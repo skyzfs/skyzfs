@@ -510,7 +510,7 @@ impl Mutants {
     pub(crate) const REWIND_BY_PREVIOUS: u128 = 1 << 75;
     /// A cut above every group seen is the pool going on, also in a fall:
     /// a return to the history that a rewind abandoned is not seen.
-    pub(crate) const RETURN_UNSEEN: u128 = 1 << 53;
+    pub(crate) const RETURN_UNSEEN: u128 = 1 << 70;
     /// A return to the abandoned history is told by the abandoned top
     /// alone, not by the other groups in the rings: one to a lower group
     /// of it, by `-T`, is missed.
