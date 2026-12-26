@@ -709,6 +709,10 @@ impl<L: Local> Local for KillLocal<L> {
         self.inner.abandon_all().await
     }
 
+    async fn rewind_drops(&mut self) -> u64 {
+        self.inner.rewind_drops().await
+    }
+
     async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
         self.inner.change_base(change).await
     }
@@ -1190,6 +1194,10 @@ impl<L: Local> Local for BaseLocal<L> {
 
     async fn abandon_all(&mut self) -> Vec<u64> {
         self.inner.abandon_all().await
+    }
+
+    async fn rewind_drops(&mut self) -> u64 {
+        self.inner.rewind_drops().await
     }
 
     async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {

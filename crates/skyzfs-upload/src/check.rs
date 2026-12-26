@@ -297,6 +297,7 @@ mod tests {
             base: Some(BASE),
             cache: None,
             rewound: 0,
+            rewind_drops: 0,
         }
     }
 

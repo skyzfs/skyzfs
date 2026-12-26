@@ -98,6 +98,8 @@ pub enum Call {
     },
     /// [`Local::abandon_all`].
     AbandonAll,
+    /// [`Local::rewind_drops`].
+    RewindDrops,
     /// [`Local::change_base`].
     ChangeBase(BaseChange),
     /// [`Local::base_recorded`].
@@ -123,6 +125,8 @@ pub enum Answer {
     NameCommitted(bool),
     /// To [`Call::AbandonAll`].
     AbandonAll(Vec<u64>),
+    /// To [`Call::RewindDrops`].
+    RewindDrops(u64),
     /// To [`Call::ChangeBase`].
     ChangeBase(io::Result<()>),
     /// To [`Call::BaseRecorded`].
@@ -187,6 +191,7 @@ pub fn answer_from(store: &mut impl Store, call: Call) -> Answer {
             Answer::NameCommitted(store.name_committed(number, group))
         }
         Call::AbandonAll => Answer::AbandonAll(store.abandon_all()),
+        Call::RewindDrops => Answer::RewindDrops(store.rewind_drops()),
         Call::ChangeBase(change) => Answer::ChangeBase(
             store
                 .begin_change_base(change)
@@ -608,6 +613,13 @@ impl Local for Queued {
         match self.desk.ask(Call::AbandonAll).await {
             Some(Answer::AbandonAll(abandoned)) => abandoned,
             _ => Vec::new(),
+        }
+    }
+
+    async fn rewind_drops(&mut self) -> u64 {
+        match self.desk.ask(Call::RewindDrops).await {
+            Some(Answer::RewindDrops(drops)) => drops,
+            _ => 0,
         }
     }
 

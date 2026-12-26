@@ -899,6 +899,10 @@ impl Local for Racing {
         self.store.abandon_all().await
     }
 
+    async fn rewind_drops(&mut self) -> u64 {
+        Local::rewind_drops(&mut self.store).await
+    }
+
     async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
         Local::change_base(&mut self.store, change).await
     }

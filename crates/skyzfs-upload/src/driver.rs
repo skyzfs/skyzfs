@@ -303,12 +303,16 @@ pub enum Step {
     /// cut that took its map is uploaded next. What it PUT stays in
     /// object storage, in no commit (M4's collection). After a whole
     /// cut, the uploader waits before the next ([`crate::backoff`],
-    /// M2.4f).
+    /// M2.4f), unless a rewind took it.
     Lost {
         /// The cut.
         number: u64,
         /// How it was being uploaded.
         rule: Rule,
+        /// Whether the held cuts went at a rewind of the pool, or at a
+        /// return to the history one abandoned, during its upload
+        /// ([`Local::rewind_drops`]).
+        rewound: bool,
         /// Why.
         why: String,
     },
@@ -1257,7 +1261,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         self.buf = buf;
         let slice = match read {
             Ok(slice) => slice,
-            Err(e) => return (Stage::Check, Ok(self.lost(&upload, e.to_string()))),
+            Err(e) => return (Stage::Check, Ok(self.lost(&upload, e.to_string()).await)),
         };
         let holes = [&slice.zeroes[..], &slice.discards[..]];
         if let Err(e) = write_slice(&mut self.remote, &slice.blocks, &holes, &self.buf) {
@@ -1309,7 +1313,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
                 },
                 Ok(Step::CopiesSynced { number }),
             ),
-            Err(e) => (Stage::Check, Ok(self.lost(&upload, e.to_string()))),
+            Err(e) => (Stage::Check, Ok(self.lost(&upload, e.to_string()).await)),
         }
     }
 
@@ -1353,7 +1357,9 @@ impl<L: Local, R: Remote> Driver<L, R> {
         if held.map(|cut| cut.row()) != Some(upload.cut.row()) {
             return (
                 Stage::Check,
-                Ok(self.lost(&upload, "the store no longer held it at its commit".into())),
+                Ok(self
+                    .lost(&upload, "the store no longer held it at its commit".into())
+                    .await),
             );
         }
         let mut upload = upload;
@@ -1466,7 +1472,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
     }
 
     /// `upload`'s cut went before its commit: drop its writes.
-    fn lost(&mut self, upload: &Upload, why: String) -> Step {
+    async fn lost(&mut self, upload: &Upload, why: String) -> Step {
         self.remote.discard();
         self.figures.lost += 1;
         if upload.rule == Rule::Whole {
@@ -1475,6 +1481,7 @@ impl<L: Local, R: Remote> Driver<L, R> {
         Step::Lost {
             number: upload.cut.number,
             rule: upload.rule,
+            rewound: self.local.rewind_drops().await > upload.cut.rewind_drops,
             why,
         }
     }

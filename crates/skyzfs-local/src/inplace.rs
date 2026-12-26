@@ -1058,6 +1058,8 @@ pub struct InPlace<D: Dir> {
     more: MoreMutants,
     /// Discard tracking's figures (M4.2), since the start.
     discard_figures: DiscardFigures,
+    /// How often a rewind made a held cut go ([`InPlace::rewind_drops`]).
+    rewind_drops: u64,
     /// Whether the store notes discards in the cut state (M4.2): the
     /// volume's policy as the start read it, `complete`. A `cache`
     /// volume notes none, and a promotion to `complete` within a serve
@@ -1663,6 +1665,7 @@ impl<D: Dir> InPlace<D> {
             hydrate: hydrate::Hydrate::default(),
             more: parts.more,
             discard_figures: DiscardFigures::default(),
+            rewind_drops: 0,
             discards_on: parts.cache.is_none(),
             #[cfg(any(test, feature = "test-hooks"))]
             freeze_kill: None,
@@ -3921,7 +3924,9 @@ impl<D: Dir> InPlace<D> {
             }
             return;
         }
-        self.abandon_all_cuts();
+        if !self.abandon_all_cuts().is_empty() {
+            self.rewind_drops += 1;
+        }
     }
 
     /// The start's rewind check (M4.2): where the newest cut the state
@@ -3992,6 +3997,15 @@ impl<D: Dir> InPlace<D> {
         self.committed_cut()
             .filter(|base| Some(base.state) == id)
             .map_or(0, |base| base.number)
+    }
+
+    /// How often since the start a rewind, or a return to the history one
+    /// abandoned, made the held cuts go ([`InPlace::rewind_whole`]), the
+    /// one being uploaded first. The uploader compares it over a cut's
+    /// upload: a whole cut that went that way did not go at the bound, and
+    /// the next is taken at once.
+    pub fn rewind_drops(&self) -> u64 {
+        self.rewind_drops
     }
 
     /// Discard tracking's figures since the start (M4.2).
