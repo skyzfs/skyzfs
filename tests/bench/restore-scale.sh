@@ -122,7 +122,7 @@ chown "$PGU" "$SOCK" "$WORK/pglog"
 rm -rf -- "$ALTS"
 mkdir -m 0700 "$ALTS"
 for f in log.txt phases.tsv phase-errors.tsv limits.tsv free.tsv; do : > "$OUT/$f"; done
-printf '%s\t%s\n' cell "$CELL" size_gib "$SIZE_GB" datasets "$DATASETS" snapshots "$SNAPSHOTS" files "$FILES" \
+printf '%s\t%s\n' cell "$CELL" image "${RS_IMAGE:-here}" size_gib "$SIZE_GB" datasets "$DATASETS" snapshots "$SNAPSHOTS" files "$FILES" \
     fill_pct "$FILL_PCT" churn_gib "$CHURN_GB" scale "$SCALE" reps "$REPS" delays "$DELAYS" leg_limit_s "$LEG_LIMIT_S" \
     budget_s "$BUDGET_S" > "$OUT/plan.tsv"
 

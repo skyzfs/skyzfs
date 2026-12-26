@@ -134,7 +134,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086  # NAME=VALUE words
           sudo env SKYZFSD="$SKYZFSD" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \
-            RS_BUCKET="$BUCKET" RS_MINIO_DIR="$RUNNER_TEMP/minio-data" RS_CELL="${{ matrix.cell }}" \
+            RS_BUCKET="$BUCKET" RS_MINIO_DIR="$RUNNER_TEMP/minio-data" RS_CELL="${{ matrix.cell }}" RS_IMAGE="${{ matrix.image }}" \
             AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
             $RIG_ENV bash tests/bench/restore-scale.sh "$OUT" /var/lib/skz-scale
       - name: Summary
@@ -169,15 +169,6 @@ jobs:
         with:
           pattern: restore-scale-*
           path: cells
-      - name: The cells side by side
-        run: |
-          shopt -s nullglob
-          for image in $(for d in cells/restore-scale-*/; do sed -E 's/^cells\/restore-scale-(.*)-[^-]+\/$/\1/' <<< "$d"; done | sort -u); do
-            mkdir -p "by-image/$image"
-            for d in cells/restore-scale-"$image"-*/; do
-              # An image's name can begin another's (ubuntu-26.04, -arm).
-              [[ $d =~ ^cells/restore-scale-${image}-[^-]+/$ ]] && mv "$d" "by-image/$image/"
-            done
-            echo "Image $image" >> "$GITHUB_STEP_SUMMARY"
-            python3 -I tests/bench/restore_scale.py compare "by-image/$image" --summary "$GITHUB_STEP_SUMMARY"
-          done
+      # One table an image (plan.tsv names it). A run of one cell has one
+      # artifact, which is unpacked into `cells` itself.
+      - run: python3 -I tests/bench/restore_scale.py compare cells --summary "$GITHUB_STEP_SUMMARY"

@@ -34,7 +34,7 @@ file was not read, or a dataset was not mounted (a verdict on the
 restore), 2 where a step of the rig failed or a planned restore is
 missing, else 0. Whatever limit was met is a line of the table `Limits`.
 `compare` puts the cells of a run (the artifacts, one directory each)
-into one table beside the cell `base`. Each cell ran on a runner of its
+into one table an image, beside its cell `base`. Each cell ran on a runner of its
 own, so a ratio of times between cells carries the difference between
 two machines; the counts of blocks and fetches do not.
 """
@@ -582,13 +582,19 @@ def summary(out):
 
 
 def compare(top):
-    found = []
+    images = {}
     for d, _dirs, names in sorted(os.walk(top)):
         if 'plan.tsv' in names:
-            found.append(load_cell(d))
+            c = load_cell(d)
+            images.setdefault(c['plan'].get('image', 'an image not named'), []).append(c)
+    return '\n'.join(compare_image(image, found) for image, found in sorted(images.items())) or 'No cell was found.'
+
+
+def compare_image(image, found):
+    """The cells of one image side by side."""
     found.sort(key=lambda c: (CELLS.index(c['name']) if c['name'] in CELLS else len(CELLS), c['name']))
     base = next((c for c in found if c['name'] == 'base'), None)
-    text = ['### Restore scale, all cells', '',
+    text = [f'### Restore scale, all cells on {image}', '',
             'Medians of the measured restores (n). Each cell is a runner of its own: a ratio of times to `base` carries '
             'the difference between two machines, the counts do not.', '']
     delays = sorted({x['delay'] for c in found for x in c['legs']})

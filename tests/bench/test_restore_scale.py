@@ -50,9 +50,9 @@ class Base(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.top = self.tmp.name
 
-    def cell(self, name='base', legs=None, reps=1, delays='10 100', errors='', limits=''):
-        out = os.path.join(self.top, name)
-        write(os.path.join(out, 'plan.tsv'), f'cell\t{name}\nsize_gib\t64\nreps\t{reps}\ndelays\t{delays}\nfiles\t0\n')
+    def cell(self, name='base', legs=None, reps=1, delays='10 100', errors='', limits='', image='x', at=None):
+        out = self.top if at == 'top' else os.path.join(self.top, name + image)
+        write(os.path.join(out, 'plan.tsv'), f'cell\t{name}\nimage\t{image}\nsize_gib\t64\nreps\t{reps}\ndelays\t{delays}\nfiles\t0\n')
         write(os.path.join(out, 'phases.tsv'), 'load\t41000\n')
         write(os.path.join(out, 'phase-errors.tsv'), errors)
         write(os.path.join(out, 'limits.tsv'), limits)
@@ -173,10 +173,22 @@ class Figures(Base):
         self.assertIn('| d1000 | 0 | none measured (Limits) |', text)
         self.assertIn('Not in this run: v1t, s1000, f2m, frag', text)
 
+    def test_compare_of_one_cell_unpacked_at_the_top(self):
+        self.cell(at='top')
+        self.assertIn('| base | 1 | 13.80', rs.compare(self.top))
+
+    def test_an_images_cells_are_set_beside_its_own_base(self):
+        self.cell()
+        self.cell(image='x-arm', legs={'l10a': good(scale=2.0)}, delays='10')
+        text = rs.compare(self.top)
+        self.assertIn('all cells on x\n', text)
+        self.assertIn('all cells on x-arm\n', text)
+        self.assertIn('| base | 1 | 27.30 (27.30 to 27.30) | 1.00 |', text)
+
     def test_every_table_row_has_its_heads_columns(self):
         self.cell()
         self.cell('v4t', legs={'l10a': good(rc=1, err='a | b')}, delays='10')
-        texts = [rs.compare(self.top)] + [rs.summary(os.path.join(self.top, n))[1] for n in ('base', 'v4t')]
+        texts = [rs.compare(self.top)] + [rs.summary(os.path.join(self.top, n))[1] for n in ('basex', 'v4tx')]
         for text in texts:
             head = None
             for ln in text.splitlines():
