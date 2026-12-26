@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -284,6 +285,35 @@ kill $(cat {w}/serve.pid)
         self.assertGreater(g['serve_mem']['VmHWM'], 0)
         self.assertEqual(rs.end_sample(g, 'cache_filled'), 99)
 
+    def test_the_reads_fetches_are_not_the_last_steps(self):
+        """The agent ends right after its last step's line, so the poll
+        sees that line only once it has ended. `head` here raises the
+        fetches the status gives."""
+        w, d, b = (os.path.join(self.top, x) for x in ('w', 'd', 'bin'))
+        os.makedirs(d)
+        write(os.path.join(self.top, 'file'), '18\n')
+        write(os.path.join(self.top, 'fetches'), '7')
+        write(os.path.join(b, 'head'), f'#!/bin/sh\necho 8 > {self.top}/fetches\nsleep 0.3\necho 18\n')
+        write(os.path.join(b, 'skyzfsd'), f'#!/bin/sh\necho "cache_fetches $(cat {self.top}/fetches)"\n')
+        write(os.path.join(b, 'agent'), f'''#!/bin/bash
+mkdir -p {w}/vol; echo $$ > {w}/serve.pid; echo "ready /dev/ublkb0" > {w}/serve.out; sleep 0.3
+echo "step mount 1 2"
+''')
+        for n in os.listdir(b):
+            os.chmod(os.path.join(b, n), 0o755)
+        path = os.environ['PATH']
+        os.environ['PATH'] = b + ':' + path
+        try:
+            rs.main(['leg', '--dir', d, '--work', w, '--run-dir', w, '--skyzfsd', os.path.join(b, 'skyzfsd'), '--pool', 'p',
+                     '--read', os.path.join(self.top, 'file'), '--delay', '10', '--rep', '1', '--limit', '20',
+                     '--datasets', '1', '--', os.path.join(b, 'agent')])
+        finally:
+            os.environ['PATH'] = path
+        with open(os.path.join(d, 'leg.json'), encoding='utf-8') as f:
+            g = json.load(f)
+        self.assertEqual({s['at']: s['cache_fetches'] for s in g['samples']}, {'ready': 7, 'mount': 7, 'end': 8})
+        self.assertGreater(g['read_s'] - g['agent_s'], 0.3)
+
     def test_a_restore_past_the_rigs_limit_is_stopped_and_said(self):
         d = os.path.join(self.top, 'd')
         os.makedirs(d)
@@ -301,6 +331,60 @@ kill $(cat {w}/serve.pid)
             rs.main(['mkfiles', '--count', '2500', *roots])
         sizes = [os.path.getsize(os.path.join(d, n)) for r in roots for d, _s, ns in os.walk(r) for n in ns]
         self.assertEqual((len(sizes), set(sizes)), (2500, {64}))
+
+
+class Rig(Base):
+    """Functions of restore-scale.sh with the tools made up."""
+
+    SH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'restore-scale.sh')
+
+    def clean(self, listing, export_rc, mounts=''):
+        """leg_clean of l10a: its status and what is left."""
+        with open(self.SH, encoding='utf-8') as f:
+            sh = f.read()
+        parts = [re.search(rf'^{n}\(\) \{{\n.*?^\}}\n', sh, re.S | re.M).group(0)
+                 for n in ('pool_gone', 'still_mounted', 'leg_clean')]
+        for n in ('alts/l10a', 'rw-l10a', 'legs/l10a'):
+            write(os.path.join(self.top, n, 'x'), '')
+        write(os.path.join(self.top, 'mounts'), mounts.format(top=self.top))
+        r = subprocess.run(['bash', '-c', f'''
+WORK={self.top} ALTS={self.top}/alts OUT={self.top} MOUNTS={self.top}/mounts LEFT=l10a
+store_delay() {{ :; }}; log() {{ :; }}; end_pid() {{ :; }}; umount() {{ return 32; }}
+lim() {{ shift; "$@"; }}
+phase_fail() {{ echo "phase_fail $1"; return 1; }}
+zpool() {{ case $1 in list) {listing} ;; export) echo gone > {self.top}/exported; return {export_rc} ;; esac; }}
+''' + '\n'.join(parts) + 'leg_clean l10a; echo "rc $? left ${LEFT:-none}"'], capture_output=True, text=True, check=False)
+        left = [n for n in ('alts/l10a', 'rw-l10a') if os.path.exists(os.path.join(self.top, n))]
+        return r.stdout.split('\n')[:-1], left
+
+    def test_an_exported_pool_is_removed(self):
+        out, left = self.clean(f'[ -e {self.top}/exported ] || echo rl10a', 0)
+        self.assertEqual((out, left), (['rc 0 left none'], []))
+
+    def test_a_pool_that_stays_imported_keeps_its_files(self):
+        out, left = self.clean('echo rl10a', 1)
+        self.assertEqual((out, left), (['phase_fail clean-l10a', 'rc 1 left l10a'], ['alts/l10a', 'rw-l10a']))
+
+    def test_a_list_that_does_not_end_shows_no_pool_gone(self):
+        out, left = self.clean('return 124', 0)
+        self.assertEqual((out[-1], left), ('rc 1 left l10a', ['alts/l10a', 'rw-l10a']))
+
+    def test_a_mount_under_the_altroot_is_not_removed_through(self):
+        out, left = self.clean('return 0', 0, 'other/fs {top}/alts/l10a/mnt zfs rw 0 0\n')
+        self.assertEqual((out, left), (['phase_fail clean-l10a', 'rc 1 left l10a'], ['alts/l10a', 'rw-l10a']))
+
+    def test_a_delay_named_twice_is_refused(self):
+        env = dict(os.environ, RS_BUCKET='b', RS_DELAYS='10,10', **{k: '/bin/true' for k in
+                                                                    ('SKYZFSD', 'AGENT', 'LAUNCHER', 'REGUID')})
+        with open(self.SH, encoding='utf-8') as f:
+            sh = f.read().replace('"$(id -u)" = 0', '0 = 0')
+        sh = sh[:sh.index('ENDPOINT=')].replace('$(dirname "$0")', os.path.dirname(self.SH))
+        r = subprocess.run(['bash', '-c', sh, 'x', '/tmp/o', '/tmp/w'], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 64)
+        self.assertIn('names a delay twice', r.stderr)
+        env['RS_DELAYS'] = '10,100'
+        r = subprocess.run(['bash', '-c', sh, 'x', '/tmp/o', '/tmp/w'], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
 
 
 if __name__ == '__main__':

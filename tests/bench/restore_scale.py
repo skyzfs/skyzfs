@@ -28,6 +28,8 @@ The split of a restore (split()):
   mount      the step `mount`: at its end every dataset is mounted
   read       from the agent's end to the first bytes of the file
   other      what no step covers
+A sample is taken after each step, and one, `end`, after the read: what it
+adds to the step before it is the read's.
 The time to the first read is the end of `read`, as m39-restore.sh takes
 it; the time to the mount of all datasets is the end of the step `mount`; the
 first mount seen is a poll's (every 100 ms), of any of the datasets.
@@ -268,14 +270,17 @@ def leg(a):
         r['agent_s'] = round(p.now(), 4)
         r['rc'] = child.returncode
         r['read_ok'] = False
+        # The last steps' samples come before the read, so that none counts
+        # what the read fetched; what they take is not in the time.
+        p.look(child.pid)
         if child.returncode == 0:
+            begin = time.monotonic_ns()
             try:
                 got = subprocess.run(['head', '-c', '64', a.read], capture_output=True, timeout=600, check=False)
                 r['read_ok'] = got.returncode == 0 and bool(got.stdout)
             except subprocess.SubprocessError as e:
                 why = f'the read of the file: {e}'
-            r['read_s'] = round(p.now(), 4)
-        p.look(child.pid)
+            r['read_s'] = round(r['agent_s'] + (time.monotonic_ns() - begin) / 1e9, 4)
     st = p.sample('end')
     r['mounted'] = p.mounted()
     r['err'] = why or (' '.join(slurp(os.path.join(a.dir, 'restore.err')).split())[-900:] if r['rc'] else '')

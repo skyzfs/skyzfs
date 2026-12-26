@@ -94,6 +94,7 @@ for v in SIZE_GB DATASETS SNAPSHOTS FILES FILL_PCT CHURN_GB SCALE REPS LEG_LIMIT
     [[ ${!v} =~ ^(0|[1-9][0-9]*)$ ]] || die "$v is a whole number: '${!v}'"
 done
 for v in $DELAYS; do [[ $v =~ ^(0|[1-9][0-9]{0,2})$ ]] || die "RS_DELAYS: '$v'"; done
+[ -z "$(tr ' ' '\n' <<< "$DELAYS" | grep . | sort | uniq -d)" ] || die "RS_DELAYS names a delay twice: '$DELAYS' (RS_REPS repeats)"
 [ "$DATASETS" -ge 3 ] && [ "$DATASETS" -le 9999 ] || die "RS_DATASETS is 3 to 9999"
 [ "$FILL_PCT" -le 85 ] || die "RS_FILL_PCT is at most 85"
 [ "$REPS" -ge 1 ] && [ "$REPS" -le 9 ] || die "RS_REPS is 1 to 9"
@@ -394,24 +395,46 @@ leg() {
         --launcher "$LAUNCHER" --reguid "$REGUID" --skyzfsd "$SKYZFSD" --run-dir "$CRUN" "${SKZ_PLAIN_AGENT[@]}" \
         2>> "$OUT/leg.err" || { phase_fail "leg-$label" "restore_scale.py leg: $(tail -n 1 "$OUT/leg.err")"; return 1; }
 }
+# POOL: it is not imported, as far as `zpool list` says; a list that
+# fails or does not end says nothing.
+pool_gone() {
+    local names
+    names=$(lim 60 zpool list -H -o name 2> /dev/null) || return 1
+    ! grep -qxF -- "$1" <<< "$names"
+}
+# POOL ALTROOT: something of the pool or under the altroot is mounted.
+still_mounted() {
+    awk -v p="$1" -v a="$2/" '$1 == p || index($1, p "/") == 1 || index($2, a) == 1 { n = 1 } END { exit !n }' "$MOUNTS"
+}
+MOUNTS=/proc/self/mounts
 # LABEL [keep]: what the restore left, undone; with keep, the clone's
 # volume is left in WORK/rw-LABEL (its pool exported, its serve ended).
+# Where the pool cannot be shown to be exported, nothing under it is
+# stopped or removed, and the caller starts no other restore.
 leg_clean() {
     local label=$1 work=$WORK/rw-$1 pool=r$1 pid mp f
     store_delay 0 > /dev/null 2>&1 || true
-    if lim 60 zpool list -H "$pool" > /dev/null 2>&1; then
+    if ! pool_gone "$pool"; then
         if ! lim 900 zpool export "$pool" > /dev/null 2>&1; then
             while read -r mp; do lim 60 umount "$mp" || true
-            done < <(awk -v p="$pool" '$1 == p || index($1, p "/") == 1 { print $2 }' /proc/self/mounts | sort -r)
+            done < <(awk -v p="$pool" '$1 == p || index($1, p "/") == 1 { print $2 }' "$MOUNTS" | sort -r)
             lim 300 zpool export -f "$pool" > /dev/null 2>&1 || log "the export of $pool failed"
         fi
+        if ! pool_gone "$pool"; then
+            phase_fail "clean-$label" "the pool $pool may still be imported: its files are kept and no other restore is started"
+            return 1
+        fi
+    fi
+    if still_mounted "$pool" "$ALTS/$label"; then
+        phase_fail "clean-$label" "something is still mounted under $ALTS/$label: it is kept and no other restore is started"
+        return 1
     fi
     for f in serve.out serve.err; do [ ! -f "$work/$f" ] || cp "$work/$f" "$OUT/legs/$label/clone-$f"; done
     pid=$(cat "$work/serve.pid" 2> /dev/null) || pid=""
     [[ ! $pid =~ ^[0-9]+$ ]] || end_pid "$pid" 180 || true
     LEFT=""
-    rm -rf -- "${WORK:?}/rlog-$label.img" "${ALTS:?}/$label"
-    [ "${2:-}" = keep ] || rm -rf -- "${work:?}"
+    rm -rf --one-file-system -- "${WORK:?}/rlog-$label.img" "${ALTS:?}/$label"
+    [ "${2:-}" = keep ] || rm -rf --one-file-system -- "${work:?}"
 }
 legs() {
     local rep delay label letters=(a b c d e f g h i) t0=$SECONDS kept="" keep
@@ -429,7 +452,7 @@ legs() {
             leg "$label" "$delay" "$rep" || true
             # The first clone that was restored is kept for the map's load.
             if [ -z "$kept" ] && grep -q '"rc": 0' "$OUT/legs/$label/leg.json" 2> /dev/null; then kept=$label; keep=keep; fi
-            leg_clean "$label" $keep
+            leg_clean "$label" $keep || return 1
             dfline "$label"
         done
     done
@@ -485,7 +508,7 @@ present_load() {
 cleanup() {
     pg_stop
     touch "$WORK/nudge.stop"
-    [ -z "$LEFT" ] || leg_clean "$LEFT"
+    [ -z "$LEFT" ] || leg_clean "$LEFT" || true
     lim 60 zpool list -H "$POOL" > /dev/null 2>&1 && lim 300 zpool export -f "$POOL" > /dev/null 2>&1
     serve_down
     store_delay 0 > /dev/null 2>&1 || true
