@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import nodeb_check  # noqa: E402
 import publish_check as pc  # noqa: E402
-from test_publish_check import PHASE_A, data_of, trim_log, zdb_labels  # noqa: E402
+from test_publish_check import PHASE_A, RINGS, data_of, import_of, trim_log, zdb_labels  # noqa: E402
 
 A = 'a' * 32
 S = 'b' * 32
@@ -345,6 +345,51 @@ COURSES['ptrimnw'] = trim_course(PHASE_A, dict(TRIM_A, **{'a-after-status.txt': 
 COURSES['ptrimkd'] = trim_course(PHASE_B, dict(TRIM_B, **{'serve.log': PLANT_LINE.format('rewind-keeps-d')}),
                                  {'q2': 'done commit=' + commit_of('q2')}, {'q2': (12, 19, 19)}, {'q2': (13, 20)}, {},
                                  fail=('q2',))
+
+
+# Back by one group (design §5.2, "An import that goes back is known by
+# what it reads"), 12 the newest group and 11 the one before it. plist: a
+# listing reads the newest root, the import reads it and then 11's, and
+# the first group it writes, 13, is above all before it.
+def synced(number, group, itself=True):
+    return [('u', group), ('c', number, group, itself)]
+
+
+DOWN = [('m', 'back-rewind')] + import_of(12) + import_of(11) + synced(4, 13) + synced(5, 14)
+PLIST = synced(1, 10) + synced(2, 11) + synced(3, 12) + [('m', 'session-1-end')] + RINGS + import_of(12) + DOWN \
+    + [('m', 'session-2-ready')] + synced(6, 15)
+# pback: files (cut 2) between w1 and that import, then freed, trimmed and
+# their holes committed (cut 7, group 16, the top); back to 12, which
+# reaches them, and q1 past the top.
+PBACK = synced(1, 10) + [('m', 'a-begin'), ('w', 100, 4)] + synced(2, 11) + [('m', 'a-end')] + synced(3, 12) \
+    + [('m', 'session-1-end')] + DOWN + [('m', 'session-2-ready'), ('m', 'a-freed')] + synced(6, 15) \
+    + [('t', 100 * 4096, 4 * 4096), ('m', 'a-trimmed')] + synced(7, 16) + [('m', 'session-2-end'), ('m', 'a-rewind')] \
+    + import_of(16) + import_of(12) + synced(8, 13, False) + synced(9, 17) + [('m', 'session-3-ready')] + synced(10, 18)
+BACK = {'back-top.txt': '12\n', 'back-labels.txt': zdb_labels(9, 10, 11, 12),
+        'back-status.txt': 'uploaded_whole 1\ncut_back_older 0\n',
+        'back-after-status.txt': 'uploaded_whole 2\ncut_back_older 1\n', 'serve.log': 'serving\n'}
+LIST = dict(BACK, **{'back-list.txt': '   pool: skzcut\n     id: 1\n  state: ONLINE\n'})
+PBACK_A = dict(BACK, **{'a-holed-row.txt': node_b_row(7, 16), 'a-top.txt': '16\n', 'a-txg': '12\n',
+                        'a-labels.txt': zdb_labels(11, 12, 15, 16),
+                        'a-status.txt': 'uploaded_whole 2\ncuts_held 1\ncut_back_older 1\n',
+                        'a-after-status.txt': 'uploaded_whole 3\ncut_back_older 2\n'})
+# With the check of the imports off nothing is counted and the publish
+# waits on; no whole cut in plistnc, and the numbers still show the return
+# in pbacknc.
+UNSEEN = {'back-after-status.txt': 'uploaded_whole 1\ncut_back_older 0\n',
+          'serve.log': PLANT_LINE.format('no-import-check')}
+for course, files, end in (('plist', LIST, 'refused rewound'), ('plistnc', dict(LIST, **UNSEEN), 'pending after 9 s')):
+    COURSES[course] = trim_course(PLIST, files, {'l1': 'pending after 3 s', 'l1-end': end,
+                                                 'l2': 'done commit=' + commit_of('l2')},
+                                  {'l1': (3, 1000012, 12), 'l2': (5, 15, 15)}, {'l2': (6, 15)}, {})
+for course, files, end in (
+        ('pback', PBACK_A, 'refused rewound'),
+        ('pbacknc', dict(PBACK_A, **UNSEEN, **{'a-status.txt': 'uploaded_whole 1\ncuts_held 1\ncut_back_older 0\n',
+                                               'a-after-status.txt': 'uploaded_whole 2\ncut_back_older 0\n'}),
+         'pending after 9 s')):
+    COURSES[course] = trim_course(PBACK, files, {'w1': 'pending after 3 s', 'w1-end': end,
+                                                 'q1': 'done commit=' + commit_of('q1')},
+                                  {'w1': (1, 1000010, 10), 'q1': (9, 17, 17)}, {'q1': (10, 18)}, AS_WRITTEN)
 
 
 def run_course(name, change=None, rows=None, fail=None, miss_files=False, row_only=(), patch=None, images=None,
@@ -1371,6 +1416,105 @@ class Trim(unittest.TestCase):
         rc, lines = run_course('ptrimkd', marks([e for e in PHASE_B if e != ('m', 'b-up')]))
         self.assertEqual(rc, 2)
         self.assertIn("no mark b-up after b's rewind", lines['rig_error'][1])
+
+
+class Back(unittest.TestCase):
+    """The courses that go back by one group (design §5.2): a planted
+    fault per pin ends 1, a control that is not caught ends 1, a premise
+    that does not hold ends 2."""
+    CTL = [f'ctl_no-import-check_{k}' for k in ('refused', 'counted')]
+
+    def test_the_right_courses(self):
+        rc, lines = run_course('plist')
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(verdicts(lines, 'pin_answer_l1-end', 'pin_back_refused', 'pin_back_counted', 'pin_back_whole',
+                                  'pin_l1_absent', 'pin_l2_nodeb', 'premise_plant', 'premise_back_listed',
+                                  'premise_back_listing_read_the_newest_root', 'premise_back_by_one_group',
+                                  'premise_back_read_the_older_root', 'premise_back_numbers_do_not_show_it'),
+                         ['ok'] * 12, lines)
+        self.assertIn('is of group 13, the highest before it 12', lines['premise_back_numbers_do_not_show_it'][1])
+        self.assertIn('root reads of newest 12, older 11', lines['premise_back_read_the_older_root'][1])
+        calls = []
+        rc, lines = run_course('pback', calls=calls)
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(verdicts(lines, 'pin_answer_w1-end', 'pin_back_refused', 'pin_back_counted',
+                                  'pin_back_return_counted', 'pin_w1_absent', *(f'pin_q1_{k}' for k in TRIM_PINS),
+                                  'premise_plant', 'premise_q1_hole_committed', 'premise_q1_imported_at_t'),
+                         ['ok'] * 12, lines)
+        self.assertFalse([k for k in lines if k.startswith('ctl_')])
+        self.assertEqual(calls, [('q1', False)])
+
+    def test_the_controls_as_the_plant_leaves_them(self):
+        rc, lines = run_course('plistnc')
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(verdicts(lines, *self.CTL, 'ctl_no-import-check_whole'), ['CAUGHT'] * 3)
+        calls = []
+        rc, lines = run_course('pbacknc', calls=calls)
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(verdicts(lines, *self.CTL, 'ctl_no-import-check_return_counted'), ['CAUGHT'] * 3)
+        self.assertEqual(verdicts(lines, *(f'ctl_no-import-check_{k}' for k in ('nodeb', 'trimmed', 'whole'))),
+                         ['SAME'] * 3)
+        self.assertEqual(calls, [('q1', False)])
+        self.assertFalse([k for k in lines if k.startswith('pin_back_')])
+
+    def test_a_fault_per_pin_ends_1(self):
+        for course, pin, change in (
+                ('plist', 'pin_back_refused', answer('l1-end', 'pending after 9 s')),
+                ('plist', 'pin_answer_l1-end', answer('l1-end', 'expired')),
+                ('plist', 'pin_back_counted', write('back-after-status.txt', 'uploaded_whole 2\ncut_back_older 0\n')),
+                ('plist', 'pin_back_whole', write('back-after-status.txt', 'uploaded_whole 1\ncut_back_older 1\n')),
+                ('pback', 'pin_back_refused', answer('w1-end', 'pending after 9 s')),
+                ('pback', 'pin_back_counted', write('back-after-status.txt', 'cut_back_older 0\n')),
+                ('pback', 'pin_back_return_counted',
+                 write('a-after-status.txt', 'uploaded_whole 3\ncut_back_older 1\n'))):
+            rc, lines = run_course(course, change)
+            self.assertEqual((rc, lines[pin][0]), (1, 'FAILED'), (course, pin, lines[pin]))
+        rc, lines = run_course('pback', images={})
+        self.assertEqual((rc, lines['pin_q1_trimmed_as_written'][0]), (1, 'FAILED'))
+
+    def test_a_control_that_is_not_caught_ends_1(self):
+        for course, t in (('plistnc', 'l1'), ('pbacknc', 'w1')):
+            for key, change in (('refused', answer(f'{t}-end', 'refused rewound')),
+                                ('counted', write('back-after-status.txt', 'uploaded_whole 1\ncut_back_older 1\n'))):
+                rc, lines = run_course(course, change)
+                self.assertEqual((rc, lines[f'ctl_no-import-check_{key}'][0]), (1, 'SAME'), (course, key))
+                self.assertIn('expected: CAUGHT; DIFFERS', lines[f'ctl_no-import-check_{key}'][1])
+        rc, lines = run_course('pbacknc', images={})
+        self.assertEqual((rc, lines['ctl_no-import-check_trimmed'][0]), (1, 'CAUGHT'))
+
+    def test_each_premise_that_does_not_hold_ends_2(self):
+        def log(events):
+            requests, text = trim_log(events, PID)
+            return both(write('requests.tsv', requests), write('marks.tsv', text))
+        at = PLIST.index(('m', 'back-rewind'))
+        for course, key, change in (
+                ('plist', 'premise_plant', write('serve.log', PLANT_LINE.format('no-import-check'))),
+                ('plistnc', 'premise_plant', write('serve.log', 'serving\n')),
+                ('pbacknc', 'premise_plant', write('serve.log', 'serving\n')),
+                ('plist', 'premise_back_listed', write('back-list.txt', 'no pools available to import\n')),
+                ('plist', 'premise_back_listing_read_the_newest_root',
+                 log(PLIST[:at - len(import_of(12))] + PLIST[at:])),
+                ('plist', 'premise_back_by_one_group', write('back-labels.txt', zdb_labels(10, 12))),
+                ('pback', 'premise_back_by_one_group', write('back-labels.txt', zdb_labels(11, 12, 13))),
+                # The import opened the newest state after all, or a third.
+                ('plist', 'premise_back_read_the_older_root',
+                 log(PLIST[:at + 1] + import_of(12) + PLIST[at + 1 + 2 * len(import_of(12)):])),
+                ('plist', 'premise_back_read_the_older_root',
+                 log(PLIST[:at + 1] + import_of(10) + PLIST[at + 1 + 2 * len(import_of(12)):])),
+                # Its first group was one that had been.
+                ('plist', 'premise_back_numbers_do_not_show_it',
+                 log([('c', 4, 12, False) if e == ('c', 4, 13, True) else e for e in PLIST]))):
+            rc, lines = run_course(course, change)
+            self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
+            self.assertTrue([k for k in lines if k.startswith(('pin_back_', 'ctl_'))], (course, key))
+
+    def test_what_the_rig_cannot_read_is_its_error(self):
+        for change, why in ((write('back-status.txt', 'uploaded_whole 1\n'), 'a daemon from before status version 33'),
+                            (write('back-top.txt', 'none\n'), 'back-top.txt: not a group'),
+                            (write('marks.tsv', ''), 'no mark back-rewind')):
+            rc, lines = run_course('plist', change)
+            self.assertEqual(rc, 2)
+            self.assertIn(why, lines['rig_error'][1])
 
 
 if __name__ == '__main__':

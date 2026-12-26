@@ -103,7 +103,8 @@
 # The publish courses (the channel rig, skyzfs-publish-rig.yml; below
 # rec_ufailed) are made then too, by name only: pplain, prewind,
 # prewindf, prewindc, pkill, pkillman, pkillpub, pchannel, passist,
-# ptrim, ptrimnw, ptrimkd, pretire and pkillret. An agent
+# ptrim, ptrimnw, ptrimkd, plist, plistnc, pback, pbacknc, pretire and
+# pkillret. An agent
 # (publish_agent.py) asks the daemon through its channel to publish
 # snapshots of the pool, and
 # DIR/ends.tsv gets each answer under the course's label for it, for
@@ -208,7 +209,7 @@ UPLOAD_ONLY="umoved urow ukill ulease ulost uv1 uv1moved"
 # start, a kill inside an upload, a failed volume.
 UPLOAD_NAMED="unostore ukillput ufailed"
 # The channel rig's (skyzfs-publish-rig.yml), by name only.
-PUBLISH_NAMED="pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist ptrim ptrimnw ptrimkd pretire pkillret"
+PUBLISH_NAMED="pplain prewind prewindf prewindc pkill pkillman pkillpub pchannel passist ptrim ptrimnw ptrimkd plist plistnc pback pbacknc pretire pkillret"
 # The agent rig's (skyzfs-agent-rig.yml; agent-record.sh), by name only.
 AGENT_NAMED="aplain adaemon arare arun afail aretain"
 # The restore rig's (skyzfs-restore-rig.yml; restore-record.sh), by name only.
@@ -436,6 +437,10 @@ session_begin() { SESSION=$((SESSION + 1)); mark "session-$SESSION-begin"; }
 # EXPORT_WAITS, #33). What held the pool at each refusal is kept in
 # RDIR/export-busy.tsv.
 EXPORT_WAITS="1 2 4 8"
+# The export's options: `-F` in the pback courses, whose export then
+# writes no group of its own (back_rewind). An import after it is given
+# `-f`, as the labels go on saying that the pool is in use.
+EXPORT_FLAGS=()
 export_pool() {
     session_end
     export_retry "$RDIR/export.err"
@@ -452,7 +457,7 @@ export_retry() {
         EXPORT_TRY_AT=$(date +%s.%N)
         # In C, so that the refusal's words are zpool's own (the review
         # of #222, N2).
-        lim 120 env LC_ALL=C zpool export "$POOL" 2> "$err" || rc=$?
+        lim 120 env LC_ALL=C zpool export ${EXPORT_FLAGS[@]+"${EXPORT_FLAGS[@]}"} "$POOL" 2> "$err" || rc=$?
         # And when it returned: a try begun while the pool was held can
         # meet the export ioctl after the clear (Codex on 5ff5d74).
         EXPORT_RETURNED_AT=$(date +%s.%N)
@@ -545,6 +550,7 @@ export_held() {
 # publish).
 import_pool() {
     session_begin
+    [ -z "${EXPORT_FLAGS[*]:-}" ] || set -- -f "$@"
     z 120 zpool import -d "$DEV" -o cachefile=none "$@" "$POOL"
     mark "session-$SESSION-ready"
 }
@@ -2478,9 +2484,13 @@ ptrim_publish() {
     [[ $w =~ ^[0-9]+$ ]] || rig_error "no uploaded_whole in $1-status.txt"
     status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true
 }
+# BACK, where given: what pback does once a's files are there, before they
+# are deleted; it leaves the group that the rewind goes back to in
+# DIR/a-txg.
 ptrim_hole() {
     local out c was now
     ptrim_write a
+    [ -z "${1:-}" ] || "$1"
     ptrim_free a
     ptrim_rest a
     ptrim_clear a 8
@@ -2564,6 +2574,92 @@ rec_ptrimkd() {
     export_pool
     zfs_untune
 }
+
+# plist and pback (design §5.2, "An import that goes back is known by what
+# it reads"): the pool taken back by one group, which the groups' numbers
+# do not show: the first group that the import writes is above every group
+# before it. Both begin alike (back_rewind): a publish waits, asked with G
+# far above its snapshot's, so that no cut can carry it; three `zfs set`,
+# each a group, so that the two newest groups follow each other; `zpool
+# export -F`, which writes no state of its own over the labels; the labels
+# read (DIR/back-labels.txt), whose highest group N goes to
+# DIR/back-top.txt; and `zpool import -T N-1` (the mark back-rewind). No
+# sync follows: the import's own first cut must end the publish `refused
+# rewound`, and the daemon must say in its status that an import read an
+# older state's root (cut_back_older, DIR/back-status.txt before and
+# DIR/back-after-status.txt after).
+#
+# - plist: `zpool import` with no name just before (DIR/back-list.txt): it
+#   reads the rings and the newest root and writes nothing, and must not
+#   hide the import that follows. Then l2 is published by the pool as
+#   rewound, and node B imports it.
+# - pback: files A are written before (ptrim_write) and deleted and
+#   trimmed in the history that begins at N-1, their holes committed
+#   (ptrim_hole, ptrim's phase a), and the pool goes
+#   back once more, `zpool export -F` and `zpool import -T N`. Group N
+#   reaches A's blocks, so q1, published from it, must have them.
+#
+# plistnc and pbacknc are their controls, each its own setup and serve
+# with `--plant no-import-check`: the publish waits on and nothing is
+# counted. pbacknc's return is a rewind by the numbers too, since a trim
+# takes more groups than the one that the numbers do not show, so there
+# node B finds A's blocks with the check off as well.
+back_rewind() {
+    local k top
+    for k in 1 2 3; do z 60 zfs set "skz:back=$k" "$POOL"; done
+    EXPORT_FLAGS=(-F)
+    export_pool
+    z 60 zdb -lu "$DEV" > "$RDIR/back-labels.txt"
+    top=$(sed -n 's/^[[:space:]]*txg = \([0-9][0-9]*\)[[:space:]]*$/\1/p' "$RDIR/back-labels.txt" | sort -n | tail -n 1)
+    [[ $top =~ ^[0-9]+$ ]] || rig_error "no uberblock in the labels after the export: $(tail -n 1 "$RDIR/back-labels.txt")"
+    grep -qE "^[[:space:]]*txg = $((top - 1))[[:space:]]*\$" "$RDIR/back-labels.txt" \
+        || rig_error "no uberblock of group $((top - 1)) in the labels, the one before the newest, $top: the course goes back by one group"
+    echo "$top" > "$RDIR/back-top.txt"
+    ustatus back-status.txt
+    if [ "${1:-}" = list ]; then
+        z 120 zpool import -d "$DEV" > "$RDIR/back-list.txt"
+    fi
+    mark back-rewind
+    log "$NAME: importing at group $((top - 1)), one before the newest"
+    import_pool -T $((top - 1))
+}
+rec_plist() {
+    local w
+    create_pool
+    load 2
+    pflow l1 l1 --group-plus 1000000 --expiry-s 900 --limit-s 3
+    back_rewind list
+    EXPORT_FLAGS=()
+    pwait l1-end l1 60
+    pflow l2 l2 --sync --limit-s 300
+    w=$(skey back-status.txt uploaded_whole)
+    [[ $w =~ ^[0-9]+$ ]] || rig_error "no uploaded_whole in back-status.txt"
+    status_until back-after-status.txt uploaded_whole $((w + 1)) 30 || true
+    load 1
+    export_pool
+}
+rec_plistnc() { rec_plist; }
+# Between the files and their trim (ptrim_hole): the pool back by one
+# group, and DIR/a-txg the group that this left, which the pool then goes
+# back to.
+pback_down() {
+    back_rewind
+    pwait w1-end w1 60
+    ustatus back-after-status.txt
+    cp "$RDIR/back-top.txt" "$RDIR/a-txg"
+}
+rec_pback() {
+    zfs_tune zfs_trim_txg_batch 1
+    create_pool -o autotrim=on
+    # w1's snapshot before A's files: one that held them would keep their
+    # blocks from the trim.
+    pflow w1 w1 --group-plus 1000000 --expiry-s 900 --limit-s 3
+    ptrim_hole pback_down
+    EXPORT_FLAGS=()
+    export_pool
+    zfs_untune
+}
+rec_pbacknc() { rec_pback; }
 
 # pkill (P3): tw pends with G 30 above its snapshot's and is withdrawn.
 # Then the instance that knew it is synced, a group at a time, until
@@ -3051,6 +3147,7 @@ record() {
         ptrim) SERVE_ARGS=(--lease-ttl-s 900) ;;
         ptrimnw) SERVE_ARGS=(--lease-ttl-s 900 --plant rewind-not-whole) ;;
         ptrimkd) SERVE_ARGS=(--lease-ttl-s 900 --plant rewind-keeps-d) ;;
+        plistnc|pbacknc) SERVE_ARGS=(--plant no-import-check) ;;
         pkillman) SERVE_ARGS=(--kill-at-upload manifest:1) ;;
         pkillpub) SERVE_ARGS=(--kill-at-upload publish:1) ;;
         pkillret) SERVE_ARGS=(--kill-at-upload retire:1) ;;
