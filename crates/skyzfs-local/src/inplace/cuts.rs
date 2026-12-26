@@ -199,21 +199,31 @@
 //!     groups below, one for each.
 //!   - **A rewind of one group, and the import back.** `-T` to the group
 //!     before the newest cut's, *N*, writes *N*+1, above every group
-//!     seen. If the cut of *N*+1 already held a trim of blocks that only
-//!     *N* reaches, was committed, and the pool went down before it wrote
-//!     another group, an import back to *N* would write *N*+2 and not be
-//!     seen either: object storage would keep the holes. A trim in a
-//!     later cut is safe, since *N*+2 is then a group already seen. The
-//!     simulated disk does this where the discard is put into that cut by
-//!     hand. OpenZFS should not trim there: by the source of 2.4.1, a
-//!     `zpool trim` that an import resumes first waits for groups after
-//!     the open one to sync (`vdev_trim_thread`), and autotrim trims only
-//!     what was freed since the import. That is analysis and was not run.
-//!     The default is to accept this limit; the decision is with the
-//!     project's owner. To close it, the store would keep the regions
-//!     with a discard in the newest committed cut named, durably before
-//!     the commit, until the next cut is let go (see
-//!     `docs/skyzfs-m4-notes.md` for the cost).
+//!     seen, and moves neither the trigger nor the mark. An import back
+//!     to *N* before the pool has written another group then writes
+//!     *N*+2 and is not seen either. Object storage would keep, or get,
+//!     holes that the pool needs in two ways: the cut of *N*+1 held a trim
+//!     of blocks that only *N* reaches and was committed, whether the cut
+//!     state is lost after it or not; or the trim came after that cut and
+//!     the daemon lives on, so that the next cut, the import's, carries
+//!     it. One more group written closes both, since *N*+2 is then a
+//!     group already seen.
+//!
+//!     The simulated disk does both where the discard is put there by
+//!     hand. OpenZFS should not: by the source of 2.4.1, a `zpool trim`
+//!     that an import resumes first waits for groups after the open one
+//!     to sync (`vdev_trim_thread`), autotrim trims only what was freed
+//!     since the import, and an export writes a group. That is analysis
+//!     and was not run. The default is to accept this limit; the decision
+//!     is with the project's owner (`docs/skyzfs-m4-notes.md` has what a
+//!     fix would take, which closes the case of a lost state alone).
+//!
+//!     The mark that stays is the channel's gap too: a publish of a
+//!     snapshot taken in *N*, asked before the rewind and not yet
+//!     carried, can be carried by the cut of *N*+1, which lacks it. The
+//!     agent does not get there: it asks only once its hold is placed,
+//!     which is a group after the snapshot's, so a rewind of one group
+//!     from there still has the snapshot.
 //!   - **A return to a group that only the log device's labels hold**,
 //!     after a restart: the start reads this volume's rings alone. It
 //!     takes a new history that wrote over that group's slot here, so 32
