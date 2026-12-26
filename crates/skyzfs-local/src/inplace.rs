@@ -508,6 +508,21 @@ impl Mutants {
     /// highest group seen: M2.6a's first form, which a cut whose group
     /// errs low followed by a rewind by `-F` gets past.
     pub(crate) const REWIND_BY_PREVIOUS: u128 = 1 << 75;
+    /// A cut above every group seen is the pool going on, also in a fall:
+    /// a return to the history that a rewind abandoned is not seen.
+    pub(crate) const RETURN_UNSEEN: u128 = 1 << 70;
+    /// A return to the abandoned history is told by the abandoned top
+    /// alone, not by the other groups in the rings: one to a lower group
+    /// of it, by `-T`, is missed.
+    pub(crate) const RETURN_BY_TOP_ONLY: u128 = 1 << 54;
+    /// A return to the abandoned history is told by the groups in the
+    /// rings alone: one to an abandoned top that the new history has
+    /// written over on this volume, and the pool's log device still
+    /// holds, is missed.
+    pub(crate) const RETURN_BY_RINGS_ONLY: u128 = 1 << 69;
+    /// A cut that may be a return to the abandoned history fires the
+    /// rewind trigger and does not move the rewind mark (rule (R)).
+    pub(crate) const RETURN_UNMARKED: u128 = 1 << 68;
     /// A read of the volume for the channel (`read_volume`) is made
     /// beside an overlapping write on the I/O threads, which it may see
     /// in part (work package M3.3).
@@ -797,6 +812,14 @@ impl MoreMutants {
     /// in the cut state, which says so only at the rewind's first cut: a
     /// start in between has the mark alone to go by.
     pub(crate) const REWIND_NOT_STORED: u32 = 1 << 25;
+    /// A release while the newest cut is in a fall clears the regions as
+    /// any other does: a state begun anew takes a return to the abandoned
+    /// history for the pool going on.
+    pub(crate) const FALL_NAMES_CLEARED: u32 = 1 << 26;
+    /// A release asks whether the newest cut counted is out of the fall,
+    /// not whether the cut let go is: the uberblock over the abandoned top
+    /// need not be on the disk.
+    pub(crate) const FALL_ENDS_AT_THE_COUNT: u32 = 1 << 27;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -1035,6 +1058,8 @@ pub struct InPlace<D: Dir> {
     more: MoreMutants,
     /// Discard tracking's figures (M4.2), since the start.
     discard_figures: DiscardFigures,
+    /// How often a rewind made a held cut go ([`InPlace::rewind_drops`]).
+    rewind_drops: u64,
     /// Whether the store notes discards in the cut state (M4.2): the
     /// volume's policy as the start read it, `complete`. A `cache`
     /// volume notes none, and a promotion to `complete` within a serve
@@ -1640,6 +1665,7 @@ impl<D: Dir> InPlace<D> {
             hydrate: hydrate::Hydrate::default(),
             more: parts.more,
             discard_figures: DiscardFigures::default(),
+            rewind_drops: 0,
             discards_on: parts.cache.is_none(),
             #[cfg(any(test, feature = "test-hooks"))]
             freeze_kill: None,
@@ -3519,6 +3545,11 @@ impl<D: Dir> InPlace<D> {
     /// whole volume counts as changed after every cut before. A cut from
     /// before the rewind is of no more use: the rewind's first cut would
     /// abandon it.
+    ///
+    /// An import that goes back to the history the rewind abandoned is a
+    /// rewind here too, and until the pool is out of its reach no release
+    /// clears a region ([`cuts::CutRule::falls`]): a state begun after
+    /// the loss of this one could not tell it from the pool going on.
     fn blocks_to_name(&mut self, id: RequestId, offset: u64, len: u64) -> (u64, u64) {
         if self.intent.is_none()
             || self.more.has(MoreMutants::REWIND_NOT_NAMED)
@@ -3855,8 +3886,9 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// Cut `cut`, counted and not yet frozen, follows a rewind and is the
-    /// first of its fall, or its group is not above the cut before it
-    /// (M4.2, the plan's "A rewind makes the next cut whole"): the
+    /// first of its fall, or its group is not above the cut before it, or
+    /// it may be a return to the history a rewind abandoned (M4.2, the
+    /// plan's "A rewind makes the next cut whole"): the
     /// rewound pool may need blocks trimmed before the rewind, and holes
     /// of them may be in cuts already committed. Every held cut is
     /// abandoned, the open epoch is marked whole (every present block,
@@ -3892,7 +3924,9 @@ impl<D: Dir> InPlace<D> {
             }
             return;
         }
-        self.abandon_all_cuts();
+        if !self.abandon_all_cuts().is_empty() {
+            self.rewind_drops += 1;
+        }
     }
 
     /// The start's rewind check (M4.2): where the newest cut the state
@@ -3963,6 +3997,15 @@ impl<D: Dir> InPlace<D> {
         self.committed_cut()
             .filter(|base| Some(base.state) == id)
             .map_or(0, |base| base.number)
+    }
+
+    /// How often since the start a rewind, or a return to the history one
+    /// abandoned, made the held cuts go (`InPlace::rewind_whole`), the
+    /// one being uploaded first. The uploader compares it over a cut's
+    /// upload: a whole cut that went that way did not go at the bound, and
+    /// the next is taken at once.
+    pub fn rewind_drops(&self) -> u64 {
+        self.rewind_drops
     }
 
     /// Discard tracking's figures since the start (M4.2).
@@ -4626,7 +4669,21 @@ impl<D: Dir> InPlace<D> {
         let Some(state) = self.state.as_ref() else {
             return true;
         };
-        let changed = state.changed_after(number);
+        // Until a cut out of the fall is let go, whose flush has ended, no
+        // region is cleared: an import can take the pool back to the
+        // abandoned history, which reaches blocks whose discard the new
+        // one has committed, and a state begun in between knows nothing
+        // of the fall. Not on a `cache` volume: it commits no discard as a
+        // hole, and it evicts no block of a named region.
+        let durable = if self.more.has(MoreMutants::FALL_ENDS_AT_THE_COUNT) {
+            self.cuts.cuts().count
+        } else {
+            number
+        };
+        let falls = self.discards_on
+            && self.cuts.falls(durable)
+            && !self.more.has(MoreMutants::FALL_NAMES_CLEARED);
+        let changed = state.changed_after(number).filter(|_| !falls);
         let id = state.id();
         let Some(intent) = &mut self.intent else {
             return true;

@@ -15,7 +15,10 @@
 //! read, every attempt is abandoned, and each leaves the segments it PUT
 //! in object storage for M4's collection. In the bench's run 44412222348,
 //! 33 whole cuts were abandoned in 356 s and left 22.7 GiB. One attempt
-//! per wait bounds that, and a commit that lands ends the wait.
+//! per wait bounds that, and a commit that lands ends the wait. A whole
+//! cut that a rewind of the pool took begins no wait: each such loss
+//! needs another rewind, or another abandoned group passed over, which
+//! bounds them by itself.
 
 use std::time::Duration;
 
