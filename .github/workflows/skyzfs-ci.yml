@@ -110,6 +110,7 @@ jobs:
       - run: python3 scripts/ci/verus_tokens.py
       - run: python3 scripts/ci/test_verus_tokens.py
       - run: python3 scripts/ci/test_verus_report.py
+      - run: python3 scripts/ci/test_verus_heads.py
       - run: bash tests/bench/test_copy_limit.sh
       - run: bash tests/bench/test_agent_beside.sh
       - run: bash tests/kernel/test_zfs_stuck.sh
