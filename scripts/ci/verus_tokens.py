@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
-"""Hold the list of who can hand out a `SyncToken` or an `IntentMap` of
-crates/skyzfs-proved against the crate's source (FIP-0001 §4.2, the
-defect T17 of docs/fip-0001-phase1-defects.md).
+"""Hold the list of who can hand out a `SyncToken`, an `IntentMap` or a
+`CutState` of crates/skyzfs-proved, or a cut state's region, against the
+crate's source (FIP-0001 §4.2, the defect T17 of
+docs/fip-0001-phase1-defects.md; and rule C9 of
+docs/fip-0001-stage2-model.md §3.3).
 
     verus_tokens.py [CRATE]
 
-A token stands for one sync that has begun, and a map for one that
-`intent` made. The compiler keeps the rest of the world from making
-either, but not a new function inside the module: that one verifies, and
-no test can name a function that is not there yet. So each of these, in
-the crate's src/, must have its row in the section "What hands out a
-token or a map" of TRUSTED.md, and each row must be there in the source:
+A token stands for one sync that has begun, a map for one that `intent`
+made, and a cut state for a region that `state` began or checked and that
+nothing else stores into. The compiler keeps the rest of the world from
+making any of them, but not a new function inside the module: that one
+verifies, and no test can name a function that is not there yet. So each
+of these, in the crate's src/, must have its row in the section "What
+hands out a token, a map or a cut state" of TRUSTED.md, and each row must
+be there in the source:
 
 - a function that is not private (`pub`, `pub(...)`, or in a trait or in
-  the `impl` of one) and has one of the two types in its signature or in
-  its body, whatever is around it, or takes `&mut self` of one: who has
-  it by `&mut` can put another in its place. A function that has `dyn` in
-  its signature or gives back an `impl` counts too: the type is hidden;
+  the `impl` of one) and has one of the three types in its signature or
+  in its body, whatever is around it, or takes `&mut self` of one: who
+  has it by `&mut` can put another in its place. A function that has
+  `dyn` in its signature or gives back an `impl` counts too: the type is
+  hidden;
+- a function that is not private, in an `impl` of a cut state, and can
+  hand out its region: one that names a type of the `impl`'s `<...>`, or
+  is generic itself, or takes an `impl` or a `fn`, and uses the field
+  `region` or a function that names such a type;
 - a constant, a static or a trait that has one, and is not private;
 - the `impl` of a trait for one, or with one in its header;
 - a field of one that is not private, and an attribute on one that is not
@@ -25,10 +34,10 @@ token or a map" of TRUSTED.md, and each row must be there in the source:
   that stands for items (but `verus!`), `include`, `#[path]`, an `extern`
   block, and an `impl`, a trait or a module inside a function.
 
-One of the two types is meant by its name, by `Self` in an `impl` of it,
+One of the three types is meant by its name, by `Self` in an `impl` of it,
 and by each name that stands for it: a type alias, a `use ... as`, a type
 that has it in a field, and a function or constant that has it in its
-signature or body, but for the functions of the two types themselves.
+signature or body, but for the functions of the three types themselves.
 
 A function of the proofs (`spec`, `proof`) does not count, nor a `ghost`
 or `tracked` type: none is in the product. Source that the script does
@@ -37,8 +46,8 @@ not know how to read is an error, not a pass.
 What it does not notice: a change in the body of a function that is
 listed (its contract and the proof speak for that); a function of `&self`
 that changes a field of the type `Cell` or its like; and what a macro of
-another crate, or its attribute on something else than the two types,
-makes up out of nothing. `unsafe` could make either type from its bytes,
+another crate, or its attribute on something else than the three types,
+makes up out of nothing. `unsafe` could make any of them from its bytes,
 so the crate must forbid it.
 
 Exit 0 when they agree, 1 when they do not, 2 when the list or the source
@@ -52,10 +61,12 @@ import sys
 
 import verus_trusted
 
-HEADING = "## What hands out a token or a map"
-TYPES = {"SyncToken", "IntentMap"}
+HEADING = "## What hands out a token, a map or a cut state"
+# The type that has a region, and the field that it is in.
+STATE, REGION = "CutState", "region"
+TYPES = {"SyncToken", "IntentMap", STATE}
 FORBID = "#![forbid(unsafe_code)]"
-# The attributes that a definition of the two types may have unlisted.
+# The attributes that a definition of the three types may have unlisted.
 PLAIN = re.compile(r"#\[(?:must_use\b.*|derive\(Debug,?\)|(?:allow|warn|deny|expect|doc)\b.*)\]")
 
 TOKEN = re.compile(r"(?:r#)?(?P<word>\w+)|'\w+|->|==|=>|\S")
@@ -286,6 +297,27 @@ def means(item, part, names):
     return any(word in names or own and word == "Self" for word in item.words(part)), own
 
 
+def region_types(item):
+    """What an `impl` of a cut state has inside `<...>` in its header: the
+    names that the type of the region has in it. Nothing elsewhere."""
+    words = item.block.words(item.block.head) if item.block and item.block.kind == "impl" else []
+    depth, found = 0, set()
+    for word in words if STATE in words else []:
+        depth += (word == "<") - (word == ">")
+        if depth > 0 and re.fullmatch(r"[A-Za-z_]\w*", word):
+            found.add(word)
+    return found - TYPES
+
+
+def opens(item, whole, lent):
+    """Whether a function of a cut state can give out its region."""
+    if not region_types(item).isdisjoint(item.words(whole)):
+        return True
+    head = item.words(item.head)
+    generic = head[head.index("fn") + 2] == "<" or not {"impl", "fn"}.isdisjoint(head[head.index("fn") + 2 :])
+    return generic and bool(region_types(item)) and not lent.isdisjoint(item.words(item.body))
+
+
 def hands_out(items):
     """What must be listed, as (file, block, item)."""
     names = set(TYPES)
@@ -299,6 +331,12 @@ def hands_out(items):
 
 def judge(items, names):
     found, more = [], set()
+    # What a function of a cut state reaches the region by.
+    lent = {REGION} | {
+        item.name
+        for item in items
+        if item.kind == "fn" and not item.erased and not region_types(item).isdisjoint(item.words(item.head))
+    }
 
     def add(item, text=None, block=None):
         block = block or (item.block.source.text(item.block.head) if item.block else "-")
@@ -319,7 +357,7 @@ def judge(items, names):
             hidden = "dyn" in item.words(item.head)
             changes = False
             if item.kind == "fn":
-                hidden |= "impl" in item.words(item.back)
+                hidden |= "impl" in item.words(item.back) or opens(item, whole, lent)
                 changes = own and {"&", "mut", "self"} <= set(item.receiver)
             inside = item.words(item.body if item.kind == "fn" else item.head)
             if public and (named or changes or hidden) or not INSIDE.isdisjoint(inside):
@@ -380,7 +418,7 @@ def main():
     there, named = collections.Counter(hands_out(items)), collections.Counter(rows)
     for file, block, text in (there - named).elements():
         cells = " | ".join(f"`{cell.replace('|', chr(92) + '|')}`" for cell in (file, block, text))
-        print(f"{file}: `{text}` in `{block}` can hand out a token or a map, and is not in TRUSTED.md.")
+        print(f"{file}: `{text}` in `{block}` can hand out a token, a map or a cut state, and is not in TRUSTED.md.")
         print(f"  Make it private, or have it reviewed and add its row: | {cells} | why it may |")
     for file, block, text in (named - there).elements():
         print(f"TRUSTED.md: `{text}` in `{block}` is not in {file}: take the row out")
@@ -389,7 +427,7 @@ def main():
         print(f"src/lib.rs has no `{FORBID}`: unsafe code can make a token out of its bytes")
     if there != named or not safe:
         return 1
-    print(f"TRUSTED.md names each of the {there.total()} places that can hand out a token or a map")
+    print(f"TRUSTED.md names each of the {there.total()} places that can hand out a token, a map or a cut state")
     return 0
 
 

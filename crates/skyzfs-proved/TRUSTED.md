@@ -69,23 +69,28 @@ line that it is on), and why it is there.
 | `src/state/planted.rs` | `const PLANTED: bool = cfg!(feature = );` | Whether the defects that the tests and the rigs plant in the cut state are there. They are only with the feature `planted-defects`, and each of the two `has` is `false` without it. The verifier sees the crate without it, as it ships; `scripts/ci/planted_off.sh` checks that a build of the daemon leaves it out. It is in the module `state`, which the verifier does not look at yet |
 | `src/state/discard.rs` | `#[cfg(feature = )] pub fn holds_discards(&self) -> bool {` | For the tests alone, under the same feature: it reads and changes nothing |
 
-## What hands out a token or a map
+## What hands out a token, a map or a cut state
 
-A `SyncToken` says that a sync has begun, and an `IntentMap` is one that
-`intent` made. A new function that gives one out is proved like any other,
+A `SyncToken` says that a sync has begun, an `IntentMap` is one that
+`intent` made, and a `CutState` has a region that `state` began or
+checked, which nothing else stores into while it lives (rule C9 of
+`docs/fip-0001-stage2-model.md`). A new function that gives one out is proved like any other,
 and no test can name it before it exists (the defect T17 of
 `docs/fip-0001-phase1-defects.md`). So each place that can is here: a
-function that is not private and has one of the two in its signature or
-body, or takes a map or a token by `&mut self`; a constant or static that
+function that is not private and has one of the three in its signature or
+body, or takes one by `&mut self`, or can hand out a cut state's region; a
+constant or static that
 holds one; a trait implemented for one; a field that is not private; an
 attribute that could make one. `scripts/ci/verus_tokens.py` says at its
 head what counts, and what it cannot see.
 
 **A row is a review.** It says why the function gives out no token
 without a sync, and no map but one that keeps the invariant
-(`IntentMap::wf`). A change of the signature needs its row again; a change
+(`IntentMap::wf`). Of the cut state nothing is proved yet: a row of
+`src/state.rs` or `src/state/` says what was read, and gets its theorem
+where another row has "Proved". A change of the signature needs its row again; a change
 of the body does not, so what the row rests on is the contract or, for
-`format.rs`, the review.
+`format.rs` and `src/state/`, the review.
 
 | File | In | What | Why it may |
 |---|---|---|---|
@@ -100,3 +105,28 @@ of the body does not, so what the row rests on is the contract or, for
 | `src/intent.rs` | `impl IntentMap` | `pub fn clear(&mut self, changed: impl Fn(u64, u64) -> bool) -> (cleared: u64)` | Changes the map. Proved: `State::cleared` |
 | `src/intent/format.rs` | `impl IntentMap` | `pub fn read(bytes: &[u8], shape: Shape) -> Result<Self, Distrust>` | A map made through `IntentMap::found` alone, from a file's bytes. Not proved: the row above on `format.rs` |
 | `src/intent/spec.rs` | `-` | `impl View for IntentMap` | The value that the proofs speak of. Its one function is a `spec` function, so nothing of it is in the product |
+| `src/state/discard.rs` | `impl<R: Region> CutState<R>` | `pub fn plant_more(&mut self, more: MoreMutants)` | Sets which defects of the discards are planted, and stores nothing. With no feature `planted-defects` it has no effect |
+| `src/state/discard.rs` | `impl<R: Region> CutState<R>` | `pub fn discard(&mut self, first: u64, count: u64) -> u64` | Notes blocks as discarded, in memory alone: no store into the region |
+| `src/state/discard.rs` | `impl<R: Region> CutState<R>` | `pub(super) fn clear_written(&mut self, first: u64, end: u64)` | Clears the discard bits of blocks that are written, in memory alone |
+| `src/state/discard.rs` | `impl<R: Region> CutState<R>` | `pub(super) fn take_discards(&mut self, first: usize, also: usize, small: usize, large: usize)` | Gives the discard bits of a cut to the one that takes its map, in memory alone |
+| `src/state/discard.rs` | `impl<R: Region> CutState<R>` | `pub(super) fn move_discards(&mut self, from: usize, to: usize)` | Moves a map's discard bits into another's, in memory alone |
+| `src/state/discard.rs` | `impl<R: Region> CutState<R>` | `pub(super) fn let_go_discards(&mut self, map: usize)` | Clears a map's discard bits, in memory alone |
+| `src/state/discard.rs` | `impl<R: Region> CutState<R>` | `pub fn clear_discards(&mut self)` | Forgets every discard bit, in memory alone |
+| `src/state.rs` | `-` | `impl<R: Region> std::fmt::Debug for CutState<R>` | Prints figures of the state, and has it by `&self`. No word of the region, and not the region |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn begin_with( region: R, size: u64, bound: u64, owner: Owner, mutants: Mutants, changed: Option<&[(u64, u64)]>, holes: Option<&[(u64, u64)]>, ) -> Self` | **Makes a cut state**, from a region that it takes whole: it clears the region and writes its header, the magic last |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn begin_present( region: R, size: u64, bound: u64, owner: Owner, mutants: Mutants, present: &[(u64, u64)], ) -> Self` | **Makes a cut state**, as `begin_with` does, for a `cache` volume: the open map has the present blocks |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn view( region: R, size: u64, bound: u64, owner: Owner, mutants: Mutants, ) -> Result<Self, (RegionError, R)>` | **Makes a cut state**, from a region that it takes whole and has checked: the version, the size, the bound and the three words of the owner. Where a check fails it gives the region back, and there is no state. It stores nothing |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn into_region(self) -> R` | **The one that hands out the region.** It takes the state by value, so the state is gone. What the region holds becomes a state again only by one of the three above |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn take_up(mut self, start: [u8; 16]) -> Self` | Takes a state and gives the same one back, with what a death interrupted finished and the new start token stored |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn hold_present_only(&mut self, present_only: bool)` | Sets, in memory, whether the volume is a `cache` one |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn set_mark(&mut self, state: Option<&State>)` | Changes the state: the mark of the next cut |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn freeze(&mut self, state: &State, itself: bool) -> u64` | Changes the state: a new cut |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn flushed(&mut self, number: u64)` | Changes the state: the cut's flush came back |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn flush_failed(&mut self, number: u64)` | Changes the state: the cut's flush failed, and what it held goes to the next cut or the open epoch |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn release(&mut self, number: u64) -> bool` | Changes the state: a committed cut is let go |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn abandon_uploading(&mut self, number: u64) -> bool` | Changes the state: the cut being uploaded is let go, and what it held goes to the next cut or the open epoch |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn abandon_all(&mut self) -> Vec<u64>` | Changes the state: every cut is let go, and the whole volume counts as changed |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn abandon_all_present(&mut self, present: &[(u64, u64)]) -> Vec<u64>` | Changes the state: every cut is let go, and the present blocks count as changed |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn hold_every_block_if_whole(&mut self)` | Changes the state: the open map gets every block, where the open epoch is whole and no cut is held |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn vouch_whole_cuts(&mut self, vouched: bool)` | Changes one word of the state: whether its whole cuts hold every block |
+| `src/state.rs` | `impl<R: Region> CutState<R>` | `pub fn change(&mut self, first: u64, count: u64, io: &mut dyn Copier) -> io::Result<()>` | Changes the state: the copies' records and the open map. The `Copier` is given blocks and slots to copy, and neither the state nor the region |

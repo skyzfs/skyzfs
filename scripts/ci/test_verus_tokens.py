@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests of verus_tokens.py: each way out of the module `intent` for a
-token or a map, planted in the crate as it is, is noticed; and the list
-and the source must agree in both directions."""
+token or a map, and out of `state` for a cut state or its region, planted
+in the crate as it is, is noticed; and the list and the source must agree
+in both directions."""
 
 import pathlib
 import shutil
@@ -15,9 +16,12 @@ import verus_tokens as tokens
 CRATE = pathlib.Path(__file__).resolve().parents[2] / "crates/skyzfs-proved"
 INTENT, FORMAT = "src/intent.rs", "src/intent/format.rs"
 MAPS = "src/maps.rs"
+STATE, DISCARD = "src/state.rs", "src/state/discard.rs"
 # Where a plant goes in: before the functions of a map, which is inside
 # the macro `verus!`.
 HERE = "impl IntentMap {\n    /// A new map"
+# And before those of a cut state.
+HERE_TOO = "impl<R: Region> CutState<R> {\n"
 TOKEN = "SyncToken { map: [0; 16], id: 1 }"
 
 
@@ -139,6 +143,96 @@ PLANTS = {
     ),
 }
 
+
+def of_a_state(text):
+    return f"impl<R: Region> CutState<R> {{\n    {text}\n}}\n"
+
+
+# Each hands out a cut state made another way, or the region of one
+# (rule C9).
+STATE_PLANTS = {
+    "a second way to make one": (
+        of_a_state("pub fn forge(region: R, blocks: u64) -> Self { todo!() }"),
+        "pub fn forge(region: R, blocks: u64) -> Self",
+    ),
+    "in the crate": (of_a_state("pub(crate) fn forge(region: R) -> Self { todo!() }"), "pub(crate) fn forge("),
+    "in the module above": (of_a_state("pub(super) fn forge(r: R) -> Self { todo!() }"), "pub(super) fn forge("),
+    "free": ("pub fn forge<S: Region>(region: S) -> CutState<S> { todo!() }", "pub fn forge<S: Region>(region: S)"),
+    "from a file, checked by nobody": (
+        "pub fn forge(at: &str) -> Result<CutState<Plane>, String> { todo!() }",
+        "pub fn forge(at: &str)",
+    ),
+    "the region": (of_a_state("pub fn forge(self) -> R { self.region }"), "pub fn forge(self) -> R"),
+    "the region, lent": (of_a_state("pub fn forge(&self) -> &R { &self.region }"), "pub fn forge(&self) -> &R"),
+    "the region, lent to be changed": (
+        of_a_state("pub fn forge(&mut self) -> &mut R { &mut self.region }"),
+        "pub fn forge(&mut self) -> &mut R",
+    ),
+    "a copy of the region": (
+        of_a_state("pub fn forge(&self) -> R where R: Clone { self.region.clone() }"),
+        "pub fn forge(&self) -> R where R: Clone",
+    ),
+    "the region of an Option": (of_a_state("pub fn forge(&self) -> Option<&R> { todo!() }"), "pub fn forge(&self)"),
+    "the region under another name": (
+        "impl<S: Region> CutState<S> { pub fn forge(&self) -> &S { &self.region } }",
+        "pub fn forge(&self) -> &S",
+    ),
+    "the region of one type": (
+        "impl CutState<Plane> { pub fn forge(&self) -> &Plane { &self.region } }",
+        "pub fn forge(&self) -> &Plane",
+    ),
+    "the region, to a function given": (
+        of_a_state("pub fn forge(&self, f: impl FnOnce(&R)) { f(&self.region) }"),
+        "pub fn forge(&self, f: impl FnOnce(&R))",
+    ),
+    "the region, to a function pointer": (
+        of_a_state("pub fn forge(&self, f: fn(&R)) { f(&self.region) }"),
+        "pub fn forge(&self, f: fn(&R))",
+    ),
+    "the region, to anything that takes one": (
+        of_a_state("pub fn forge<T: Takes>(&self, t: &T) { t.take(&self.region) }"),
+        "pub fn forge<T: Takes>(&self, t: &T)",
+    ),
+    "the same, by impl": (
+        of_a_state("pub fn forge(&self, t: &impl Takes) { t.take(&self.region) }"),
+        "pub fn forge(&self, t: &impl Takes)",
+    ),
+    "the same, by a private function": (
+        of_a_state(
+            "fn lent(&self) -> &R { &self.region }\n    pub fn forge(&self, t: &impl Takes) { t.take(self.lent()) }"
+        ),
+        "pub fn forge(&self, t: &impl Takes)",
+    ),
+    "the region, as one that is hidden": (
+        of_a_state("pub fn forge(&self) -> impl Region + '_ { todo!() }"),
+        "pub fn forge(&self) -> impl Region",
+    ),
+    "the region, as dyn": (of_a_state("pub fn forge(&self) -> &dyn Region { &self.region }"), "pub fn forge(&self)"),
+    "a word stored": (
+        of_a_state("pub fn forge(&mut self, at: usize) { self.region.store(at, 0); }"),
+        "pub fn forge(&mut self, at: usize)",
+    ),
+    "Deref": (
+        "impl<R: Region> core::ops::Deref for CutState<R> { type Target = R; fn deref(&self) -> &R { todo!() } }",
+        "impl<R: Region> core::ops::Deref for CutState<R>",
+    ),
+    "AsRef": (
+        "impl<R: Region> AsRef<R> for CutState<R> { fn as_ref(&self) -> &R { &self.region } }",
+        "fn as_ref(&self) -> &R",
+    ),
+    "Clone": ("impl<R: Region> Clone for CutState<R> { fn clone(&self) -> Self { todo!() } }", "impl<R: Region> Clone"),
+    "Default": ("impl Default for CutState<Plane> { fn default() -> Self { todo!() } }", "impl Default for CutState"),
+    "From": (
+        "impl<R: Region> From<R> for CutState<R> { fn from(region: R) -> Self { todo!() } }",
+        "impl<R: Region> From<R> for CutState<R>",
+    ),
+    "an alias": ("type Cuts = CutState<Plane>;\npub fn forge() -> Cuts { todo!() }", "pub fn forge() -> Cuts"),
+    "a type around it": (
+        "pub struct Holder<R: Region>(CutState<R>);\npub fn forge<R: Region>(r: R) -> Holder<R> { todo!() }",
+        "pub fn forge<R: Region>(r: R) -> Holder<R>",
+    ),
+}
+
 # The same for a change in what is there: file, from, to.
 CHANGES = {
     "the number is public": (
@@ -169,6 +263,33 @@ CHANGES = {
         "pub(super) fn header_into(map: &mut IntentMap, shape: &Shape,",
         "pub(super) fn header_into(map: &mut IntentMap,",
     ),
+    "the region is public": (
+        STATE,
+        "    region: R,\n    blocks: u64,",
+        "    pub region: R,\n    blocks: u64,",
+        "`pub region: R` in",
+    ),
+    "the region, in the crate": (
+        STATE,
+        "    region: R,\n    blocks: u64,",
+        "    pub(crate) region: R,\n    blocks: u64,",
+        "`pub(crate) region: R` in",
+    ),
+    "a cut state is made without a check": (
+        STATE, "    fn over(\n", "    pub fn over(\n", "`pub fn over(",
+    ),
+    "a word is stored from outside": (
+        STATE,
+        "    fn store(&mut self, at: usize, value: u64) {\n        self",
+        "    pub fn store(&mut self, at: usize, value: u64) {\n        self",
+        "`pub fn store(&mut self,",
+    ),
+    "a listed function is generic now": (
+        STATE,
+        "    pub fn flushed(&mut self, number: u64)",
+        "    pub fn flushed<T: Takes>(&mut self, number: u64, t: &T)",
+        "`pub fn flushed<T: Takes>(",
+    ),
     "unsafe code is allowed": (
         "src/lib.rs", "#![forbid(unsafe_code)]", "#![deny(unsafe_code)]",
         "unsafe code can make",
@@ -188,9 +309,23 @@ HARMLESS = [
     "pub proof fn of(tracked map: &mut IntentMap) ensures true { }",
     "pub ghost struct Ends { token: SyncToken }\npub fn ends(e: Ghost<Ends>) {}",
     "type Tok = SyncToken;",
-    "struct Held { token: SyncToken }",
+    # A name of its own: the check goes by names, and `state.rs` has a `Held`.
+    "struct Holder { token: SyncToken }",
     "pub use self::SyncToken as Tok;",
     "pub fn largest(a: u64) -> (b: u64)\n    ensures b == if a > 1 { a } else { 1 }, a >= 1,\n    decreases a,\n{ a }",
+]
+
+# Nor of these: what a cut state says, its private functions, and what has
+# a region that is no cut state's.
+STATE_HARMLESS = [
+    of_a_state("fn forge(region: R) -> Self { todo!() }"),
+    of_a_state("fn forge(&mut self) -> &mut R { &mut self.region }"),
+    of_a_state("pub fn number(&self) -> u64 { self.region.load(3) }"),
+    of_a_state("pub fn numbers(&self, limit: usize) -> Vec<u64> { vec![self.region.load(limit)] }"),
+    of_a_state("pub fn first(&self, of: impl Fn(u64) -> bool) -> bool { of(self.blocks) }"),
+    "pub fn sum<S: Region>(region: &S) -> u64 { region.load(0) + region.load(1) }",
+    "impl Clone for Plane { fn clone(&self) -> Self { todo!() } }",
+    'pub fn said() -> &\'static str { "a CutState and its region" }',
 ]
 
 # What the script cannot follow is an error and not a pass.
@@ -234,6 +369,9 @@ class Crate(unittest.TestCase):
     def planted(self, text):
         return self.changed(INTENT, HERE, f"{text}\n\n{HERE}")
 
+    def planted_in_state(self, text):
+        return self.changed(STATE, HERE_TOO, f"{text}\n\n{HERE_TOO}")
+
     def test_the_crate_as_it_is_agrees(self):
         self.assertEqual(self.check()[0], 0)
 
@@ -248,6 +386,32 @@ class Crate(unittest.TestCase):
                 status, said = self.planted(text)
                 self.assertEqual(status, 1, said)
                 self.assertTrue(any(noticed in line for line in said.splitlines() if "can hand out" in line), said)
+
+    def test_each_way_out_for_a_cut_state_or_its_region_fails(self):
+        for name, (text, noticed) in STATE_PLANTS.items():
+            with self.subTest(name):
+                status, said = self.planted_in_state(text)
+                self.assertEqual(status, 1, said)
+                self.assertTrue(any(noticed in line for line in said.splitlines() if "can hand out" in line), said)
+
+    def test_a_way_out_in_the_module_of_the_discards_fails(self):
+        # Another file, whose `impl` sees the state's private fields.
+        status, said = self.changed(DISCARD, HERE_TOO, f"{HERE_TOO}    pub fn forge(self) -> R {{ self.region }}\n")
+        self.assertEqual(status, 1, said)
+        self.assertIn("src/state/discard.rs: `pub fn forge(self) -> R` in `impl<R: Region> CutState<R>`", said)
+
+    def test_what_hands_out_no_cut_state_passes(self):
+        for text in STATE_HARMLESS:
+            with self.subTest(text):
+                status, said = self.planted_in_state(text)
+                self.assertEqual(status, 0, said)
+
+    def test_the_region_of_a_type_that_is_no_cut_state_is_left_alone(self):
+        # The rule on regions is the cut state's: the two types of
+        # `intent` have none, and are watched as before.
+        text = "struct Kept<R> { region: R }\nimpl<R> Kept<R> { pub fn all(&self) -> &R { &self.region } }"
+        status, said = self.planted(text)
+        self.assertEqual(status, 0, said)
 
     def test_a_function_that_only_the_second_name_gives_away_fails(self):
         # The name is made in one file and used in another.
@@ -280,9 +444,12 @@ class Crate(unittest.TestCase):
                 self.assertEqual(status, 2, said)
                 self.assertIn("src/intent.rs:", said)
 
-    def test_the_two_types_must_be_there(self):
+    def test_the_three_types_must_be_there(self):
         # Under another name each would go unwatched.
         status, said = self.changed(INTENT, "pub struct SyncToken {", "pub struct Ticket {")
+        self.assertEqual(status, 2)
+        self.assertIn("one each of", said)
+        status, said = self.changed(STATE, "pub struct CutState<R: Region> {", "pub struct Cuts<R: Region> {")
         self.assertEqual(status, 2)
         self.assertIn("one each of", said)
 
