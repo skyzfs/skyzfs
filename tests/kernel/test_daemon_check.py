@@ -471,6 +471,19 @@ class CheckG(unittest.TestCase):
         self.assertEqual(len(differs), 1)
         self.assertEqual(errors, [])
 
+    def test_a_start_not_refused_beside_a_dead_write_differs(self):
+        # g.5 (FIP-0001 stage 2, A5): each of its lines alone differs, and
+        # a premise that did not happen is the rig's error.
+        for name, wrong in (('pin_start_locked_while_dead_write_in_flight', 'FAIL'),
+                            ('pin_start_serves_once_disk_resumed', 'FAIL'), ('ctl_g_lock_name_replaced', 'PASS')):
+            r = as_expected('daemon')
+            r[name] = f'{wrong}: seen'
+            _, differs, errors = dc.judge(r, ALL, impl='daemon')
+            self.assertEqual((len(differs), errors), (1, []), name)
+            r[name] = 'ERROR: the premise did not happen'
+            _, differs, errors = dc.judge(r, ALL, impl='daemon')
+            self.assertEqual((differs, len(errors)), ([], 1), name)
+
     def test_a_control_that_passes_differs(self):
         r = as_expected('daemon')
         r['ctl_g_old_content_after_good_sync'] = 'PASS: the start served 0x11'

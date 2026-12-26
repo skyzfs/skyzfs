@@ -134,7 +134,8 @@ pub struct Limits {
     /// What `read` and `change` grow by for each dataset of the count
     /// ([`Ops::scale`]; the lead's ruling on M3.5b's plan, point 3).
     pub per_dataset: Duration,
-    /// The most `read` grows to.
+    /// The most `read` grows to, and the limit of the list of the pool's
+    /// snapshots, whose count nothing has read (`System::snapshots_limit`).
     pub read_most: Duration,
     /// The most `change` grows to.
     pub change_most: Duration,
@@ -332,6 +333,17 @@ impl<H: Host> System<H> {
             l.read_most.max(l.read),
             self.datasets,
         )
+    }
+
+    /// The limit of the list of the pool's snapshots ([`Ops::snapshots`]):
+    /// the most of a command that reads. The list walks every snapshot,
+    /// fetching from object storage on a cold cache, and nothing the run
+    /// has read says how many there are; a count of them is the same walk.
+    /// The publisher's count has its longest limit for the same reason
+    /// (`Zfs::count` of [`crate::zfs::cli`]). With 11 011 snapshots at a
+    /// 100 ms origin the list passed 302.2 s in 3 restores of 4 (#412).
+    fn snapshots_limit(&self) -> Duration {
+        self.limits.read_most.max(self.limits.read)
     }
 
     /// The limit of a command that changes the pool, grown with the count.
@@ -1583,7 +1595,8 @@ impl<H: Host> Ops for System<H> {
     }
 
     fn snapshots(&mut self, pool: &str) -> Result<Vec<Snap>, Error> {
-        let out = self.read(
+        let limit = self.snapshots_limit();
+        let out = self.must(
             "zfs",
             &[
                 "list",
@@ -1596,6 +1609,7 @@ impl<H: Host> Ops for System<H> {
                 "-r",
                 pool,
             ],
+            limit,
         )?;
         snapshot_lines(&out).map_err(Error::Failed)
     }
@@ -3094,6 +3108,50 @@ mod tests {
             (sys.read_limit(), sys.change_limit()),
             (l.read_most, l.change_most)
         );
+    }
+
+    /// The list of snapshots walks every snapshot in the pool, and no
+    /// count the run has read says how many there are: it is let run the
+    /// longest limit of a read, whatever the count of datasets. (With a
+    /// read's limit, 302.2 s for 11 datasets, a restore of 11 011
+    /// snapshots at a 100 ms origin failed in it; #412.) The limit is an
+    /// end all the same, and the other reads keep theirs.
+    #[test]
+    fn the_list_of_snapshots_has_the_longest_limit_of_a_read() {
+        let snaps = "zfs list -H -p -t snapshot -o name,guid,createtxg -r new";
+        let datasets = "zfs list -H -p -o name,guid,origin -t filesystem,volume -r new";
+        let holds = "zfs holds -H new@t";
+        let l = Limits::default();
+        for count in [0, 11, 1_000_000] {
+            let mut host = crate::host::fake::Fake::default();
+            host.ok(snaps, "new@t\t17\t40\n");
+            host.ok(datasets, "new\t5\t-\n");
+            host.ok(holds, "");
+            let mut sys = quiet(host);
+            Ops::scale(&mut sys, count);
+            sys.snapshots("new").expect("snapshots");
+            sys.datasets("new").expect("datasets");
+            sys.holds(&["new@t".to_string()]).expect("holds");
+            let read = sys.read_limit();
+            assert_eq!(sys.host.words(), [snaps, datasets, holds]);
+            let limits: Vec<Duration> = sys.host.ran.iter().map(|c| c.limit).collect();
+            assert_eq!(limits, [l.read_most, read, read], "{count} datasets");
+        }
+        // The list that takes its whole limit is given up, by name.
+        let mut host = crate::host::fake::Fake::default();
+        host.hangs.insert(snaps.into(), 0);
+        let e = quiet(host).snapshots("new").expect_err("hung");
+        assert!(
+            matches!(&e, Error::Failed(why) if why.starts_with(snaps)),
+            "{e:?}"
+        );
+        // Limits whose most is below their read's never shorten it.
+        let mut host = crate::host::fake::Fake::default();
+        host.ok(snaps, "");
+        let mut sys = quiet(host);
+        sys.limits.read_most = Duration::from_secs(1);
+        sys.snapshots("new").expect("snapshots");
+        assert_eq!(sys.host.ran[0].limit, l.read);
     }
 
     /// The `skyzfsd serve` a restore starts (M3.7): `serve --dir VOL

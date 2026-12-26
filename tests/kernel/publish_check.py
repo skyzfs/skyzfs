@@ -76,7 +76,9 @@ Rule (R) (M2.6a): a request asked with a count from before a take-over
 (pkill, pkillman, pkillpub) or from below the top of a rewind's
 abandoned groups (prewind) is answered `refused rewound`, and the
 courses pin it; asked anew with a count read then, as the agent's
-AskAnew asks, it is published. p1 asked anew is refused `taken` (what
+AskAnew asks, it is published. After a kill that ask may be refused
+`rewound` once more, by the kill's timing (MARKED), and is then asked
+anew once, never twice. p1 asked anew is refused `taken` (what
 landed before the kill was carried by a cut counted before the new
 count), and `look p1` then names the commit of snap/p1: for p1 the
 `snap` answer of the look stands in for `done` above.
@@ -121,13 +123,16 @@ first cut after the rewind must be whole and carry them. Phase a commits
 the trim's holes before the rewind (premise_q1_hole_committed: node B's
 row, read before the export, at or past the first cut after the trim);
 phase b holds the trim's discards through it, object storage down from
-before the trim through the import (premise_q2_held_through_the_rewind:
-`uploaded` the same in the three statuses, a cut held). The case's
-blocks (trim_case, premise_T_trimmed_blocks) are those the request log
-shows written while the phase's files were (marks PHASE-begin and
-PHASE-end, the `applied` lines' hashes), discarded whole before the
+before the trim until the rewound pool is at the abandoned top
+(premise_q2_held_through_the_rewind: `uploaded` the same in the three
+statuses, a cut held). The case's blocks (trim_case,
+premise_T_trimmed_blocks) are those the request log shows written while
+the phase's files were (marks PHASE-begin and PHASE-end, the `applied` lines' hashes), discarded whole before the
 rewind (PHASE-rewind) and not written or discarded again up to the
-published cut. For each name T published after a rewind: node B's
+published cut. The rewound pool goes up to the abandoned top a group at
+a time (premise_T_no_group_passed_over), since a cut that passes over an
+abandoned group is whole again and would mend what the rewind's own whole
+cut left out. For each name T published after a rewind: node B's
 stages with zdb first (pin_T_nodeb), the case's blocks as written in
 node B's image (pin_T_trimmed_as_written), a whole cut uploaded after
 the rewind (pin_T_whole_after_rewind, `uploaded_whole` in PHASE-status.txt
@@ -296,6 +301,13 @@ from cut_check import RigError  # noqa: E402
 COURSES = ('pplain', 'prewind', 'prewindf', 'prewindc', 'pkill', 'pkillman', 'pkillpub', 'pchannel', 'passist',
            'ptrim', 'ptrimnw', 'ptrimkd', 'pretire', 'pkillret')
 
+# How the first try at asking T anew after a kill ended (cut-record.sh's
+# pland), where that was not T's end: a kill between an uberblock and its
+# flush makes the next instance mark the first cut it counts, and an ask
+# made before that cut is refused `rewound` once. Asked anew once more, it
+# must end as the table says: a second refusal is T's end, and a failure.
+MARKED = ('none', 'refused rewound')
+
 # label -> the answers allowed, each a prefix of the answer line.
 EXPECTED = {
     'pplain': {
@@ -351,6 +363,7 @@ EXPECTED = {
         'tk-after': ('unknown',),             # pending publishes are in memory
         'tk-again': ('refused rewound',),     # the new instance's count at its start is a mark
         'tk-anew': ('accepted',),
+        'tk-marked': MARKED,
         'tk-end': ('done ',),
         'tw-last': ('withdrawn', 'unknown'),
     },
@@ -361,6 +374,7 @@ EXPECTED = {
         'm1-after': ('unknown',),
         'm1-again': ('refused rewound',),
         'm1-anew': ('accepted',),
+        'm1-marked': MARKED,
         'm1-end': ('done ',),
     },
     'pkillpub': {
@@ -368,6 +382,7 @@ EXPECTED = {
         'p1-after': ('unknown',),
         'p1-again': ('refused rewound',),
         'p1-anew': ('accepted',),
+        'p1-marked': MARKED,
         # The lookup finds what landed, on a cut counted before the new
         # count: not this request's, so `taken`; the look reads the row.
         'p1-end': ('refused taken',),
@@ -1248,20 +1263,52 @@ def hole_committed(dcuts, last, rewind_at, row):
 def stall_held(down, export, rewound, down_at, first):
     """Phase b's premise: the trim's discards never let go before the
     rewind. Nothing was committed from the store's stop (the statuses'
-    `uploaded` at the stop DOWN, at the export EXPORT and after the import
-    REWOUND are one and the same), a cut was held at the export, and the
-    case's first discard (the record FIRST) came after the stop (the mark
-    b-down, the record DOWN_AT) -> [what does not hold]."""
+    `uploaded` at the stop DOWN, at the export EXPORT and once the rewound
+    pool was at the abandoned top, REWOUND, are one and the same), a cut
+    was held at the export, and the case's first discard (the record
+    FIRST) came after the stop (the mark b-down, the record DOWN_AT) ->
+    [what does not hold]."""
     bad = []
     ups = [s.get('uploaded', '') for s in (down, export, rewound)]
     if not all(u.isdigit() for u in ups) or len(set(ups)) != 1:
-        bad.append(f"uploaded at the stop, the export and the import: {', '.join(u or 'none' for u in ups)}, "
+        bad.append(f"uploaded at the stop, the export and the abandoned top: {', '.join(u or 'none' for u in ups)}, "
                    'not one and the same')
     held = export.get('cuts_held', '')
     if not (held.isdigit() and int(held) > 0):
         bad.append(f'cuts held at the export: {held or "none"}')
     if down_at is None or first < down_at:
         bad.append('a discard of the case before the store stopped')
+    return bad
+
+
+def passed_over(dcuts, t, rewind, since, number):
+    """The premise that the rewind's own whole cut is the one judged. A
+    cut that passes over the number of a group the rewind abandoned may be
+    of an import back to that history, so the daemon makes it whole again
+    (design §5.2), which mends what the first whole cut left out: a
+    planted defect of that one would read SAME, and a real one would pass.
+    Whether a cut from the record SINCE up to cut NUMBER passed over a
+    group above T that was cut before the rewind (the record REWIND) ->
+    [each that did]. SINCE is when a cut could be committed again: while
+    none can, the daemon hands what it holds, a planted defect's discards
+    too, from each whole cut to the next. In phase b that is the store's
+    return (the mark b-up; stall_held shows that none was committed
+    before). In phase a the store is up, and it is the import's return (a
+    mark session-K-ready): the import's own groups skip some (T+2 and T+4,
+    run 51878011270: 11 and 13 over 12), milliseconds apart, before a
+    whole cut can be committed."""
+    abandoned = sorted({c['txg'] for c in dcuts if c['prefix'] < rewind and c['txg'] > t})
+    bad, newest = [], None
+    for c in dcuts:
+        if c['prefix'] < rewind:
+            continue
+        over = [g for g in abandoned if newest is not None and newest < g < c['txg']]
+        if over and c['prefix'] > since:
+            bad.append(f"cut {c['number']} of group {c['txg']}, after group {newest}, passed over "
+                       f"{', '.join(map(str, over))} of the abandoned history: it is whole again")
+        newest = c['txg']
+        if c['number'] == str(number):
+            break
     return bad
 
 
@@ -1341,7 +1388,9 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
     The premises: the plant serve.log names (none on ptrim); `-T` loaded
     T itself (imported_at_t: T's uberblock in zdb -lu's labels after the
     export, PHASE-labels.txt; else a control would differ on an older
-    pool, exit 1 for the rig's fault); the case's blocks are there; phase a committed their holes before the rewind
+    pool, exit 1 for the rig's fault); no cut passed over an abandoned
+    group once one could be committed after the rewind (passed_over); the
+    case's blocks are there; phase a committed their holes before the rewind
     (hole_committed), phase b held their discards through it (stall_held).
     Lines first, then the premises, so that a premise that fails leaves
     the lines in the table."""
@@ -1403,6 +1452,15 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
                 f"group {g}'s uberblock in the labels before `import -T {g}`: the pool imported is {phase}'s T")
     for phase, t, blocks, trims, cut in checks:
         upto = f"cut {cut['number']}" if cut else "the log's end"
+        if cut is not None:
+            which, back = ('session-K-ready', r'session-\d+-ready') if phase == 'a' else ('b-up', 'b-up')
+            since = min((i for m, i in at.items() if re.fullmatch(back, m) and i > at[f'{phase}-rewind']), default=None)
+            if since is None:
+                raise RigError(f"no mark {which} after {phase}'s rewind in marks.tsv")
+            bad = passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], since, cut['number'])
+            premise(f'premise_{t}_no_group_passed_over', not bad, '; '.join(bad) or
+                    f"no cut from {'the import' if phase == 'a' else 'the store'}'s return to cut {cut['number']} passed "
+                    "over an abandoned group: no later whole cut mended the rewind's")
         premise(f'premise_{t}_trimmed_blocks', bool(blocks),
                 f"{len(blocks)} blocks written while {phase}'s files were, discarded after and before the rewind, "
                 f'and not written or discarded again up to {upto}')
@@ -1416,8 +1474,8 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
             bad = stall_held(status_of(text_of('b-down-status.txt')), status_of(text_of('b-status.txt')),
                              status_of(text_of('b-rewound-status.txt')), at.get('b-down'), min(trims.values()))
             premise(f'premise_{t}_held_through_the_rewind', not bad, '; '.join(bad) or
-                    'nothing committed from the store\'s stop through the import, cuts held at the export, and the '
-                    'trim after the stop: its discards were never let go before the rewind')
+                    'nothing committed from the store\'s stop until the rewound pool was at the abandoned top, cuts held '
+                    'at the export, and the trim after the stop: its discards were never let go before the rewind')
     return rc
 
 

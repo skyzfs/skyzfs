@@ -888,8 +888,11 @@ fn rewound(store: &InPlace<SimDisk>) -> (u64, u64) {
 /// by `-F` writes it, and a lower group, as an import by `-T` or a stale
 /// write makes it. A higher group does not move it; the first cut of a
 /// store on an empty volume, with nothing seen before it, does not
-/// either. A cut that does not move the mark (the defect
-/// `REWIND_UNSEEN`) is noticed.
+/// either. After the low group 9, group 13 moves it though it is above
+/// every group: it passes over groups 11 and 12, which the pool can have
+/// been imported back to
+/// ([`a_return_to_the_abandoned_history_is_marked`]). A cut that does not
+/// move the mark (the defect `REWIND_UNSEEN`) is noticed.
 #[test]
 fn a_cut_whose_group_is_not_above_the_one_before_marks_a_rewind() {
     let marks = |mutants: u128| {
@@ -905,7 +908,7 @@ fn a_cut_whose_group_is_not_above_the_one_before_marks_a_rewind() {
         }
         seen
     };
-    let wanted = [(1, 0), (2, 0), (3, 3), (4, 3), (5, 5), (6, 5)];
+    let wanted = [(1, 0), (2, 0), (3, 3), (4, 3), (5, 5), (6, 6)];
     assert_eq!(marks(0), wanted);
     assert_eq!(
         marks(Mutants::REWIND_UNSEEN),
@@ -1058,7 +1061,8 @@ fn after_a_rewind_by_t_each_cut_up_to_the_abandoned_top_is_marked() {
 /// A start takes the highest group from the rings it reads: a store
 /// started on a volume whose rings hold group 12, as an import by `-T`
 /// to a lower group leaves them, marks a cut of group 10, the new
-/// history's, though no cut was counted before it. A cut compared with
+/// history's, though no cut was counted before it, and the cut of group
+/// 13 after it, which passes over the abandoned 11 and 12. A cut compared with
 /// the cut before it alone (the defect `REWIND_BY_PREVIOUS`) marks
 /// nothing here.
 #[test]
@@ -1077,12 +1081,55 @@ fn a_start_compares_the_cuts_with_the_groups_in_its_rings() {
         seen.push(rewound(&store));
         seen
     };
-    assert_eq!(marks(0), [(0, 0), (1, 1), (2, 1)]);
+    assert_eq!(marks(0), [(0, 0), (1, 1), (2, 2)]);
     assert_eq!(
         marks(Mutants::REWIND_BY_PREVIOUS),
         [(0, 0), (1, 0), (2, 0)],
         "the rings read at the start not compared with is not noticed"
     );
+}
+
+/// The pool imported back to the history that a rewind abandoned: groups
+/// 10 and 12, a `-T` that writes 8 and 9, and a plain import, which takes
+/// group 12, the highest in the rings, and writes 13 and 14. The cut of
+/// group 13 is above every group seen and opens as itself, and a publish
+/// asked in the new history, whose snapshot the old one lacks, must not
+/// be carried by it: it moves the mark. One after it does not. Not seen
+/// as a return (the defect `RETURN_UNSEEN`), or seen and not marked
+/// (`RETURN_UNMARKED`), it would carry the publish.
+#[test]
+fn a_return_to_the_abandoned_history_is_marked() {
+    let marks = |mutants: u128| {
+        let disk = created(27, 0);
+        let mut store = start(&disk, mutants, false).unwrap();
+        let mut seen = Vec::new();
+        let groups = [(10, 1), (12, 2), (8, 3), (9, 4), (13, 5), (14, 6)];
+        for (step, (txg, root)) in groups.into_iter().enumerate() {
+            group(&mut store, 10 * step as u64 + 1, txg, root);
+            seen.push((
+                rewound(&store).1,
+                newest(&store).is_some_and(|(_, itself)| itself),
+            ));
+        }
+        seen
+    };
+    let seen = |returned: u64| {
+        [
+            (0, true),
+            (0, true),
+            (3, false),
+            (4, false),
+            (returned, true),
+            (returned, true),
+        ]
+    };
+    assert_eq!(marks(0), seen(5));
+    for (defect, mutants) in [
+        ("not seen", Mutants::RETURN_UNSEEN),
+        ("not marked", Mutants::RETURN_UNMARKED),
+    ] {
+        assert_eq!(marks(mutants), seen(4), "a return {defect}: not noticed");
+    }
 }
 
 /// What rule (R) does not see (the module docs): a rewind to a
