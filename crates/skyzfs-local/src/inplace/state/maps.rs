@@ -97,6 +97,10 @@ impl<R: Region> Words for Stores<'_, R> {
 }
 
 impl<R: Region> skyzfs_proved::region::Region for Stores<'_, R> {
+    /// Nothing: no proof reaches the code here, so none asks what the
+    /// store keeps beside the words.
+    type Rest = ();
+
     fn store(&mut self, at: usize, value: u64) {
         self.0.store(at, value);
     }
