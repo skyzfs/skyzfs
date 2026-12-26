@@ -462,6 +462,8 @@ present_load() {
             sleep 0.05
         done
         printf '%s_ready\t%s\n%s_ms\t%s\n' "$kind" "${dev:-none}" "$kind" $((($(date +%s%N) - t0) / 1000000)) >> "$d/files.tsv"
+        # Only the start is read: the calls up to the ready line.
+        [ "$kind" = plain ] || head -n "$(wc -l < "$d/strace.txt")" "$d/strace.txt" > "$d/start.txt"
         pid=$sp
         [ "$kind" = plain ] || pid=$(cat "/proc/$sp/task/$sp/children" 2> /dev/null | tr -d ' ')
         if [[ $pid =~ ^[0-9]+$ ]]; then
@@ -471,8 +473,11 @@ present_load() {
         wait "$sp" 2> /dev/null || true
         [ -n "$dev" ] || { phase_fail present "the clone's serve ($kind) gave no device: $(tail -n 1 "$d/$kind.err")"; break; }
     done
-    # Only the start: what came before the first request of the device.
-    [ ! -f "$d/strace.txt" ] || { python3 -I "$SCALE_PY" present "$d/strace.txt" > "$d/load.tsv"; gzip -f "$d/strace.txt"; }
+    if [ -f "$d/start.txt" ]; then
+        python3 -I "$SCALE_PY" present "$d/start.txt" > "$d/load.tsv"
+        gzip -f "$d/start.txt"
+        rm -f "$d/strace.txt"
+    fi
     rm -rf -- "${WORK:?}/rw-$1"
 }
 

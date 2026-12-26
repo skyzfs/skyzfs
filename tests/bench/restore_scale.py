@@ -323,10 +323,10 @@ RESULT = re.compile(r'= (-?\d+|0x[0-9a-f]+)[^<]*(?:<(\d+\.\d+)>)?\s*$')
 
 def present_load(trace):
     """The load of present.map in the lines of `strace -f -y -ttt -T`:
-    the bytes and seconds of its reads, the seconds from the last read's
-    end to that thread's next traced call (the check of every page's
-    checksum and the map built: the next call gives the buffer back), and
-    the bytes written to it at the start."""
+    the bytes and seconds of its reads; `check_s`, the seconds from the
+    last read's end to that thread giving a mapping of the buffer's size
+    back (every page's checksum checked and the map built); `load_s`, from
+    the first call on the file to there; and the bytes written to it."""
     begun = {}
     calls = []
     for ln in trace:
@@ -347,14 +347,18 @@ def present_load(trace):
         if res:
             calls.append((pid, t, name, rest, int(res.group(1), 0), float(res.group(2) or 0)))
     calls.sort(key=lambda c: c[1])
-    r = {'read_bytes': 0, 'read_s': 0.0, 'reads': 0, 'check_s': None, 'written_bytes': 0}
-    last = None
+    r = {'read_bytes': 0, 'read_s': 0.0, 'reads': 0, 'check_s': None, 'load_s': None, 'written_bytes': 0}
+    first = last = None
     for pid, t, name, rest, res, took in calls:
-        if last and pid == last[0]:
-            r['check_s'] = t - last[1]
-            last = None
-        if '/present.map>' not in rest.split(',', 1)[0]:
+        if last and pid == last[0] and name == 'munmap':
+            size = re.match(r'0x[0-9a-f]+, (\d+)\)', rest)
+            if size and int(size.group(1)) >= r['read_bytes']:
+                r['check_s'] = t - last[1]
+                r['load_s'] = t + took - first
+                last = None
+        if '/present.map>' not in re.split(r'[,)]', rest, maxsplit=1)[0]:
             continue
+        first = t if first is None else first
         if name == 'pread64' and res > 0:
             r['read_bytes'] += res
             r['read_s'] += took
@@ -500,6 +504,9 @@ def cell_text(words):
     return ' '.join(str(words).split()).replace('|', '\\|')[:500]
 
 
+VMLCK = 'VmLck is locked address space (locked as it is touched), so it is more than what is resident (VmHWM).'
+
+
 def limits_table(cells):
     body = [[c['name'], w, cell_text(name), cell_text(words)] for c in cells for w, name, words in limits_met(c)]
     if not body:
@@ -515,13 +522,13 @@ def present_table(cells):
             continue
         body.append([c['name'], c['plan'].get('size_gib', '-'), mib(num(p.get('present.map.bytes'))),
                      mib(num(p.get('present.map.allocated'))), mib(num(p.get('intent.map.bytes'))),
-                     mib(num(ld.get('read_bytes'))), ld.get('read_s', '-'), ld.get('check_s', '-'),
+                     mib(num(ld.get('read_bytes'))), ld.get('read_s', '-'), ld.get('check_s', '-'), ld.get('load_s', '-'),
                      mib(num(ld.get('written_bytes'))), secs((num(p['plain_ms']) or 0) / 1000) if 'plain_ms' in p else '-',
                      mib(c['mem']['plain'].get('VmHWM')), mib(c['mem']['plain'].get('VmLck'))])
     return ['present.map\'s load: a kept clone served again on a cold page cache (one start each; the read and the '
-            'check from a start under strace, the start and the memory from one without).', ''] + table(
-        ('cell', 'GiB', 'map MiB', 'on disk MiB', 'intent.map MiB', 'read MiB', 'read s', 'check s', 'written MiB',
-         'start s', 'peak MiB', 'locked MiB'), body)
+            'check from a start under strace, the start and the memory from one without). ' + VMLCK, ''] + table(
+        ('cell', 'GiB', 'map MiB', 'on disk MiB', 'intent.map MiB', 'read MiB', 'read s', 'check s', 'load s', 'written MiB',
+         'start s', 'VmHWM MiB', 'VmLck MiB'), body)
 
 
 def leg_table(c):
@@ -537,7 +544,7 @@ def leg_table(c):
                        mib(end_sample(g, 'store_bytes')), mib(g['serve_mem'].get('VmHWM')),
                        mib(g['serve_mem'].get('VmLck'))])
     return table(('restore', 'delay ms', 'first read s', 'all mounted s') + SPLIT
-                 + ('fetches', 'blocks', 'store MiB', 'peak MiB', 'locked MiB'), body)
+                 + ('fetches', 'blocks', 'store MiB', 'VmHWM MiB', 'VmLck MiB'), body)
 
 
 def step_table(c):
@@ -601,7 +608,7 @@ def compare(top):
             more.append([c['name']] + [secs(v['step_' + k]) for k in BETWEEN])
         text += [f'At {delay} ms:', '']
         text += table(('cell', 'n', 'first read s (range)', '/ base', 'first mount s', 'all mounted s') + SPLIT
-                      + ('fetches', 'blocks', 'store MiB', 'peak MiB', 'locked MiB', 'clone peak MiB'), body)
+                      + ('fetches', 'blocks', 'store MiB', 'VmHWM MiB', 'VmLck MiB', 'clone peak MiB'), body)
         text += ['The steps of `between`, s:', ''] + table(('cell',) + BETWEEN, more)
     text += present_table(found) + ['Limits', ''] + limits_table(found)
     missing = [n for n in CELLS if n not in [c['name'] for c in found]]

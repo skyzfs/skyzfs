@@ -19,15 +19,10 @@ name: skyzfs-restore-scale
 # not mounted; exit 2: a step of the rig failed or a restore did not run.
 # The table `Limits` says what was met either way.
 #
-# Dispatch, and a push of this file to skyzfs-testing-restore-scale (a
-# workflow that has never run needs a run from a push before it can be
-# dispatched from a branch), which runs the cell `base` alone.
+# Dispatch only (its first run came from a push, which a workflow that
+# has never run needs before it can be dispatched from a branch).
 # Nothing cancels a run: each is a group of its own.
 on:
-  push:
-    branches: [skyzfs-testing-restore-scale]
-    paths:
-      - .github/workflows/skyzfs-restore-scale.yml
   workflow_dispatch:
     inputs:
       cells:

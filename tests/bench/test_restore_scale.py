@@ -195,14 +195,18 @@ class Readers(Base):
              '10  100.300000 pread64(9</w/vol/present.map>,  <unfinished ...>',
              '11  100.310000 pread64(7</w/vol/intent.map>, "x"..., 4096, 0) = 4096 <0.001000>',
              '10  100.400000 <... pread64 resumed>"cd"..., 4096, 8192) = 4096 <0.100000>',
+             '10  100.500000 mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, -1, 0) = 0x7f0000100000 <0.000010>',
+             '10  100.600000 munmap(0x7f0000100000, 8192) = 0 <0.000010>',
              '11  100.450000 munmap(0x7f0000000000, 4096) = 0 <0.000010>',
              '10  100.900000 munmap(0x7f0000000000, 24576) = 0 <0.000010>',
              '10  101.000000 pwrite64(9</w/vol/present.map>, "ab"..., 4096, 4096) = 4096 <0.000100>']
         r = rs.present_load(t)
         self.assertEqual((r['read_bytes'], r['reads'], r['written_bytes']), (12288, 2, 4096))
         self.assertAlmostEqual(r['read_s'], 0.3)
-        # From the last read's end (100.3 + 0.1), by the same thread.
+        # From the last read's end (100.3 + 0.1) to the same thread's
+        # munmap of the whole buffer: not the smaller one before it.
         self.assertAlmostEqual(r['check_s'], 0.5, places=5)
+        self.assertAlmostEqual(r['load_s'], 0.8, places=4)
 
     def test_present_load_of_another_file_is_nothing(self):
         r = rs.present_load(['10  1.0 pread64(9</w/present.map.d/x>, "/present.map>", 4096, 0) = 4096 <0.1>'])
