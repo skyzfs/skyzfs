@@ -312,7 +312,7 @@ COURSES = {
 # blocks as written; uploaded_whole passes its value before the rewind.
 PHASE_B = [('m', 'b-down'), ('m', 'b-begin'), ('w', 200, 4), ('c', 8, 16), ('m', 'b-end'), ('m', 'b-freed'),
            ('c', 9, 17), ('t', 200 * 4096, 4 * 4096), ('m', 'b-trimmed'), ('c', 10, 18), ('m', 'b-rewind'),
-           ('c', 11, 16, False), ('c', 12, 19), ('c', 13, 20)]
+           ('c', 11, 16, False), ('c', 12, 19), ('m', 'session-3-ready'), ('c', 13, 20)]
 PLANT_LINE = 'skyzfsd: test hook --plant {}: planted, the store breaks this rule on purpose\n'
 TRIM_A = {'a-holed-row.txt': node_b_row(4, 13), 'a-top.txt': '13\n', 'a-txg': '9\n',
           'a-labels.txt': zdb_labels(8, 9, 12, 13),
@@ -1336,6 +1336,13 @@ class Trim(unittest.TestCase):
         self.assertIn('-T 9 loads the best one below it', lines['premise_q1_imported_at_t'][1])
 
     def test_each_premise_that_does_not_hold_ends_2(self):
+        def marks(events):
+            log, text = trim_log(events, PID)
+
+            def change(d):
+                write('requests.tsv', log)(d)
+                write('marks.tsv', text)(d)
+            return change
         notrim = trim_log([e for e in PHASE_A + PHASE_B if e[0] != 't'], PID)[0]
         for course, key, change in (
                 ('ptrim', 'premise_plant', write('serve.log', PLANT_LINE.format('rewind-keeps-d'))),
@@ -1348,7 +1355,11 @@ class Trim(unittest.TestCase):
                  write('b-status.txt', 'uploaded 6\nuploaded_whole 2\ncuts_held 0\n')),
                 ('ptrim', 'premise_q1_imported_at_t', write('a-labels.txt', zdb_labels(8, 12, 41))),
                 ('ptrimkd', 'premise_q2_imported_at_t', write('b-labels.txt', zdb_labels(17))),
-                ('ptrimkd', 'premise_q2_imported_at_t', write('b-txg', '15\n'))):
+                ('ptrimkd', 'premise_q2_imported_at_t', write('b-txg', '15\n')),
+                # The import back before the cut past the top: that cut
+                # passed over the abandoned 17 and 18.
+                ('ptrimkd', 'premise_q2_no_group_passed_over',
+                 marks(PHASE_B[:12] + [PHASE_B[13], PHASE_B[12]] + PHASE_B[14:]))):
             rc, lines = run_course(course, change)
             self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
             # The lines judged before it stay in the table.

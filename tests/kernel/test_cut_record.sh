@@ -1663,8 +1663,9 @@ ustatus b-rewound-status.txt'
 is "ptrim_rewind: exports, reads the top, marks, imports at T" \
     "$(order_of ptrim_rewind '^    (export_pool|out=|top=|echo|mark|import_pool)')" \
     "export_pool out=\$(pagent top=\$(sed echo mark import_pool "
-is "ptrim_publish: past the top, then the publish with a sync at each look, then uploaded_whole" \
-    "$(steps_of ptrim_publish '^    (past_top|pflow|status_until)')" 'past_top 600 above
+is "ptrim_publish: up to the top a group at a time, past it, then the publish with a sync at each look, then uploaded_whole" \
+    "$(steps_of ptrim_publish '^    (ptrim_climb|past_top|pflow|status_until)')" 'ptrim_climb "$1"
+past_top 600 above
 pflow "$2" "$2" --sync --limit-s 900
 status_until "$1-after-status.txt" uploaded_whole $((w + 1)) 30 || true'
 is "ptrim_write marks around the files and their sync" \
@@ -1673,6 +1674,28 @@ is "ptrim_free: the status, marked, deleted, groups until the discards, marked" 
     "$(order_of ptrim_free '^    (ustatus|mark|rm|for|echo|z )')" "ustatus mark rm for echo mark "
 is "ptrim_free: no manual trim (it writes a group a metaslab, run 49938682463)" \
     "$(sed -n '/^PTRIM_MB=/,/^rec_ptrimkd() {$/p' "$SCRIPT" | grep -cE '^ +(z [0-9]+ )?zpool trim')" 0
+# ptrim_climb: a property set at a time until the newest group that wrote
+# is the abandoned top.
+pc_fn=$(sed -n '/^ptrim_climb() {$/,/^}$/p' "$SCRIPT")
+is "ptrim_climb is in the script" "$([ -n "$pc_fn" ] && echo yes)" yes
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+climb_trace() { ( # the group the import left ("" for none), the top, what a set adds
+    RDIR=$(mktemp -d); POOL=p
+    echo "$1" > "$RDIR/g"; echo "$2" > "$RDIR/b-top.txt"; step=$3
+    groups_written() { cat "$RDIR/g"; }
+    z() { echo "$*" >> "$RDIR/sets"; echo $(($(cat "$RDIR/g") + step)) > "$RDIR/g"; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$pc_fn"
+    ptrim_climb b; echo "rc=$? at $(cat "$RDIR/g")"; cat "$RDIR/sets" 2>/dev/null; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "ptrim_climb: three groups below the top, three sets" "$(climb_trace 52 55 1)" "rc=0 at 55
+60 zfs set skz:climb=1 p
+60 zfs set skz:climb=2 p
+60 zfs set skz:climb=3 p"
+is "ptrim_climb: at the top, or above it, nothing" "$(climb_trace 55 55 1) $(climb_trace 60 55 1)" "rc=0 at 55 rc=0 at 60"
+is "ptrim_climb: no group that wrote yet counts as below" "$(climb_trace "" 1 1 | head -n 1)" "rc=0 at 1"
+is "ptrim_climb: a pool that does not move is the rig's error" "$(climb_trace 11 55 0)" \
+    "rig_error the pool is at group 11 after 200 groups, below the abandoned top 55"
 is "PTRIM_NUDGES is 20: the walk's 16 metaslabs, its last wait, and the defer's; PTRIM_KICKS 5, a metaslab's" \
     "$(grep -cE '^(PTRIM_NUDGES=20|PTRIM_KICKS=5)$' "$SCRIPT")" 2
 # ptrim_free: a nudge at a time until discard_blocks has grown by the

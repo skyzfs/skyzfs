@@ -2274,8 +2274,9 @@ rec_prewindc() {
 #   before the rewind (the check's premise_q1_hole_committed). The pool
 #   imported at T has autotrim on again: T is from before it went off.
 #   Then the status (DIR/a-status.txt), the export, the abandoned top
-#   (DIR/a-top.txt, as prewind's), the mark a-rewind, `-T`, past the top
-#   (past_top, with the count above the rewind mark), and q1 published
+#   (DIR/a-top.txt, as prewind's), the mark a-rewind, `-T`, a group at a
+#   time up to the top (ptrim_climb) and past it (past_top, with the
+#   count above the rewind mark), and q1 published
 #   with a sync at each look; the status
 #   once uploaded_whole has passed a-status's (DIR/a-after-status.txt).
 #   `rewind-not-whole` is caught here: the holes stay in the chain.
@@ -2440,11 +2441,33 @@ ptrim_rewind() {
     log "$NAME: importing at group $t, below the top $top"
     import_pool -T "$t"
 }
+# PHASE: the rewound pool up to the abandoned top (DIR/PHASE-top.txt) in
+# groups that follow each other, each with a write: `zfs set` writes the
+# open group and waits for that one, where a write and `zpool sync` go
+# three groups on. A new history that passes over an abandoned group's
+# number cannot be told from an import back to that history, and its cut
+# there is whole again (design §5.2). The course is about the rewind's own
+# whole cut: a second one, of the image's content, mends whatever the
+# first left out, and hid the plant rewind-keeps-d (run 51878011270: cuts
+# 13 to 25 held 2083 holes of 2083 blocks, 57 passed over 55, and the next
+# cut committed had none). The check reads that none was passed over
+# (premise_T_no_group_passed_over).
+ptrim_climb() {
+    local top n _k
+    top=$(cat "$RDIR/$1-top.txt")
+    for _k in $(seq 1 200); do
+        n=$(groups_written | tail -n 1)
+        [ "${n:-0}" -lt "$top" ] || return 0
+        z 60 zfs set "skz:climb=$_k" "$POOL"
+    done
+    rig_error "the pool is at group ${n:-none} after 200 groups, below the abandoned top $top"
+}
 # PHASE T: past the abandoned top, T published with a sync at each look;
 # then the status until uploaded_whole has passed PHASE-status.txt's,
 # for up to 30 s, in DIR/PHASE-after-status.txt (the check judges it).
 ptrim_publish() {
     local w
+    ptrim_climb "$1"
     past_top 600 above
     pflow "$2" "$2" --sync --limit-s 900
     w=$(skey "$1-status.txt" uploaded_whole)

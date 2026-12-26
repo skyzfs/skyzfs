@@ -802,6 +802,40 @@ fn a_release_in_a_fall_clears_no_region() {
     assert_eq!(named_again(unseen, true).1, 1, "a cut held: not noticed");
 }
 
+/// A return's whole cut mends what the rewind's own left out, so a test
+/// of the latter passes over no abandoned group: the defect that keeps
+/// the discard bits at a rewind leaves block 20 a hole in the first cut
+/// after `-T`, committed, and no cut after it carries the block while the
+/// groups follow each other; one that passes over the abandoned 12 is
+/// whole again and carries it (the publish rig's control `ptrimkd`, run
+/// 51878011270). On the store as built the first whole cut carries it.
+#[test]
+fn a_whole_cut_at_a_group_passed_over_mends_the_one_before() {
+    // Each cut after the rewind: whether whole, and with block 20 a hole.
+    let cuts = |more: u32, groups: &[u64]| {
+        let disk = created(81, 0);
+        let mut store = committed_two(&disk, &region(), more);
+        assert!(run(&mut store, 300, write_of(20, 7)).result.is_ok());
+        assert!(run(&mut store, 301, discard(20, 1)).result.is_ok());
+        let mut seen = Vec::new();
+        for (&txg, cut) in groups.iter().zip(3..) {
+            group(&mut store, 200 * cut, txg, 100 + cut);
+            seen.push((store.cut_is_whole(cut), store.cut_discarded(cut) == [20]));
+            assert!(store.release_cut(cut));
+        }
+        seen
+    };
+    let (delta, mends) = ((false, false), (true, false));
+    let keeps = MoreMutants::REWIND_KEEPS_D;
+    let in_turn = [9, 10, 11, 12, 13];
+    let over_12 = [9, 10, 11, 13, 14];
+    assert_eq!(cuts(0, &in_turn), [mends, delta, delta, delta, delta]);
+    assert_eq!(cuts(0, &over_12), [mends, delta, delta, mends, delta]);
+    let hole = (true, true);
+    assert_eq!(cuts(keeps, &in_turn), [hole, delta, delta, delta, delta]);
+    assert_eq!(cuts(keeps, &over_12), [hole, delta, delta, mends, delta]);
+}
+
 /// The fall ends at the release of a cut out of it, whose flush has
 /// ended, and not when such a cut is counted. After a `-T` from group 12
 /// the cut of group 11 is let go while the flush of group 12 anew is at

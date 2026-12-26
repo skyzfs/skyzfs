@@ -129,7 +129,10 @@ blocks (trim_case, premise_T_trimmed_blocks) are those the request log
 shows written while the phase's files were (marks PHASE-begin and
 PHASE-end, the `applied` lines' hashes), discarded whole before the
 rewind (PHASE-rewind) and not written or discarded again up to the
-published cut. For each name T published after a rewind: node B's
+published cut. The rewound pool goes up to the abandoned top a group at
+a time (premise_T_no_group_passed_over), since a cut that passes over an
+abandoned group is whole again and would mend what the rewind's own whole
+cut left out. For each name T published after a rewind: node B's
 stages with zdb first (pin_T_nodeb), the case's blocks as written in
 node B's image (pin_T_trimmed_as_written), a whole cut uploaded after
 the rewind (pin_T_whole_after_rewind, `uploaded_whole` in PHASE-status.txt
@@ -1277,6 +1280,32 @@ def stall_held(down, export, rewound, down_at, first):
     return bad
 
 
+def passed_over(dcuts, t, rewind, ready, number):
+    """The premise that the rewind's own whole cut is the one judged. A
+    cut that passes over the number of a group the rewind abandoned may be
+    of an import back to that history, so the daemon makes it whole again
+    (design §5.2), which mends what the first whole cut left out: a
+    planted defect of that one would read SAME, and a real one would pass.
+    Whether a cut from the import's return (the record READY, a mark
+    session-K-ready) up to cut NUMBER passed over a group above T that was
+    cut before the rewind (the record REWIND) -> [each that did]. The
+    import's own groups skip some (T+2 and T+4, run 51878011270: 11 and 13
+    over 12), milliseconds apart, before a whole cut can be committed."""
+    abandoned = sorted({c['txg'] for c in dcuts if c['prefix'] < rewind and c['txg'] > t})
+    bad, newest = [], None
+    for c in dcuts:
+        if c['prefix'] < rewind:
+            continue
+        over = [g for g in abandoned if newest is not None and newest < g < c['txg']]
+        if over and c['prefix'] > ready:
+            bad.append(f"cut {c['number']} of group {c['txg']}, after group {newest}, passed over "
+                       f"{', '.join(map(str, over))} of the abandoned history: it is whole again")
+        newest = c['txg']
+        if c['number'] == str(number):
+            break
+    return bad
+
+
 def judge_whole(before, after):
     """`uploaded_whole` in the status before the rewind and once the name
     was published -> [what is wrong]: a whole cut uploaded after the
@@ -1353,7 +1382,8 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
     The premises: the plant serve.log names (none on ptrim); `-T` loaded
     T itself (imported_at_t: T's uberblock in zdb -lu's labels after the
     export, PHASE-labels.txt; else a control would differ on an older
-    pool, exit 1 for the rig's fault); the case's blocks are there; phase a committed their holes before the rewind
+    pool, exit 1 for the rig's fault); no cut after the import passed over
+    an abandoned group (passed_over); the case's blocks are there; phase a committed their holes before the rewind
     (hole_committed), phase b held their discards through it (stall_held).
     Lines first, then the premises, so that a premise that fails leaves
     the lines in the table."""
@@ -1415,6 +1445,15 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
                 f"group {g}'s uberblock in the labels before `import -T {g}`: the pool imported is {phase}'s T")
     for phase, t, blocks, trims, cut in checks:
         upto = f"cut {cut['number']}" if cut else "the log's end"
+        if cut is not None:
+            ready = min((i for m, i in at.items() if re.fullmatch(r'session-\d+-ready', m)
+                         and i > at[f'{phase}-rewind']), default=None)
+            if ready is None:
+                raise RigError(f"no mark session-K-ready after {phase}'s rewind in marks.tsv")
+            bad = passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], ready, cut['number'])
+            premise(f'premise_{t}_no_group_passed_over', not bad, '; '.join(bad) or
+                    f"no cut from the import's return to cut {cut['number']} passed over an abandoned group: the whole "
+                    "cut judged is the rewind's own")
         premise(f'premise_{t}_trimmed_blocks', bool(blocks),
                 f"{len(blocks)} blocks written while {phase}'s files were, discarded after and before the rewind, "
                 f'and not written or discarded again up to {upto}')

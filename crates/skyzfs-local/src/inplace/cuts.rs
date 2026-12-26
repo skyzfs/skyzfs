@@ -148,12 +148,16 @@
 //!   ([`CutRule::returns`]): a pool that opens at a group writes only
 //!   groups above it. (It writes its first uberblock soon after: this
 //!   takes an import that goes back to group *X* to write one by *X*+2,
-//!   as the recorded pools do, 39 after `-T 37`. One that first wrote
-//!   above the newest cut's group would be seen here only by an
-//!   abandoned uberblock between the two, and after a plain run, with
-//!   nothing abandoned yet, not at all. Where *X*+2 is above the newest
-//!   cut's group, the import went back one group at the most, and ZFS
-//!   trims what a group freed two groups later at the earliest.) The
+//!   as the recorded pools do, 39 after `-T 37`. That is above the
+//!   newest cut's group, and so not seen, where that cut is of *X*+1.
+//!   The wait of two groups before ZFS trims what a group freed does not
+//!   make this safe: blocks that only an abandoned history has are free
+//!   in the new one from its first group, and can be trimmed at once.
+//!   What does is that the cut of *X*+1, where *X* is of an abandoned
+//!   history, passed over *X* and so is whole: it holds every block as
+//!   content, with no hole from before it. Where *X*+1 followed *X* in
+//!   one history, what it freed is not trimmed before *X*+3. The case
+//!   left is under "What (R) does not see", the rewind of one group.) The
 //!   abandoned groups are those in the rings, and the top seen when the
 //!   newest cut was counted, whose place in this volume's rings may be
 //!   written over while the node's log device, which has labels too,
@@ -193,6 +197,13 @@
 //!     top's group alone the store could fire there always, for one
 //!     whole cut more at each `-T` whose new history reaches it; for the
 //!     groups below, one for each.
+//!   - **A rewind of one group, and the import back.** `-T` to the group
+//!     before the newest cut's, *N*, writes *N*+1, above every group
+//!     seen. If the cut of *N*+1 already holds a trim of blocks that only
+//!     *N* reaches (a trim under way that the import resumes), and the
+//!     pool goes down before it writes another group, an import back to
+//!     *N* writes *N*+2 and is not seen either: object storage keeps the
+//!     holes. An export writes a group, so it takes a crash there.
 //!   - **A return to a group that only the log device's labels hold**,
 //!     after a restart: the start reads this volume's rings alone. It
 //!     takes a new history that wrote over that group's slot here, so 32
