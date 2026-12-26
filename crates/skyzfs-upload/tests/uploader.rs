@@ -3734,6 +3734,43 @@ async fn a_whole_cut_that_a_rewind_takes_is_followed_by_the_next_at_once() {
         .await;
 }
 
+/// A rewind between two whole cuts lost at the bound neither ends the
+/// waits nor counts in them: 60 s, none, then 120 s.
+#[tokio::test(start_paused = true)]
+async fn a_rewind_between_two_whole_cuts_lost_at_the_bound_leaves_the_waits_as_they_were() {
+    let mut fx = Fixture::new(105).await;
+    let mut store = fx.start();
+    for block in 0..OVER {
+        fx.write(&mut store, 100 + block, 0x07);
+    }
+    fx.group(&mut store, 7);
+    let clock = Clock::new();
+    let make: Box<dyn FnMut(u64) -> Fenced> = Box::new(fenced(&fx, &clock));
+    let mut up: Turned = Uploader::with_slices(store, keeper(&fx, &clock), make, 8);
+
+    until_reading(&mut up, 100).await;
+    over_the_bound(&mut fx, &mut up, 0x40, 20);
+    let (wait, waited, _) = a_whole_cut_lost(&mut up).await;
+    assert_eq!((wait, waited), (Duration::from_secs(60), wait));
+
+    // The heir is being read when the pool is rewound.
+    until_reading(&mut up, 100).await;
+    let began = tokio::time::Instant::now();
+    fx.group_anew(up.driver().expect("the driver").local(), 9);
+    until_reading(&mut up, 100).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(1), "no wait: {took:?}");
+    let figures = up.driver().expect("the driver").figures().clone();
+    assert_eq!((figures.lost_whole, figures.uploaded), (2, 0));
+
+    over_the_bound(&mut fx, &mut up, 0x41, 21);
+    let (wait, waited, _) = a_whole_cut_lost(&mut up).await;
+    assert_eq!((wait, waited), (Duration::from_secs(120), wait));
+    until_idle(&mut up, 1000).await;
+    fx.assert_uploaded(21, "the heir of the cut the bound took")
+        .await;
+}
+
 /// A delta cut that goes before its commit does not wait: the next
 /// cut's step comes at once, and its heir goes up onto the same base
 /// (M2.4f's wait is for whole cuts only).

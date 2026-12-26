@@ -4000,7 +4000,7 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// How often since the start a rewind, or a return to the history one
-    /// abandoned, made the held cuts go ([`InPlace::rewind_whole`]), the
+    /// abandoned, made the held cuts go (`InPlace::rewind_whole`), the
     /// one being uploaded first. The uploader compares it over a cut's
     /// upload: a whole cut that went that way did not go at the bound, and
     /// the next is taken at once.
