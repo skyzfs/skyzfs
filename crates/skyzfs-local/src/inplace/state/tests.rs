@@ -3917,77 +3917,114 @@ fn a_chunk_is_a_hole_only_where_all_of_it_is() {
     assert_eq!(hole_words(BLOCKS), 1);
 }
 
+/// A state's region in a file of `state/`, with what the state in it
+/// says: the head of each file has the format.
+struct Recorded {
+    region: MemRegion,
+    /// Each held cut's number, `lo`, phase and whether it opens as itself.
+    cuts: Vec<(u64, u64, String, bool)>,
+    reads: BTreeMap<(u64, u64), Read>,
+    /// The cuts held, the bytes copied, the bound and the cuts abandoned.
+    figures: (u64, u64, u64, u64),
+    count: u64,
+}
+
+impl Recorded {
+    fn of(text: &str) -> Self {
+        let mut region = None;
+        let mut cuts = Vec::new();
+        let mut reads = BTreeMap::new();
+        let (mut figures, mut count) = (None, None);
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let f: Vec<&str> = line.split(' ').collect();
+            let n = |i: usize| f[i].parse::<u64>().expect("a number");
+            match f[0] {
+                "len" => region = Some(MemRegion::new(n(1) as usize)),
+                "w" => {
+                    let value = u64::from_str_radix(f[2], 16).expect("hex");
+                    region
+                        .as_mut()
+                        .expect("len first")
+                        .store(n(1) as usize, value);
+                }
+                "cut" => cuts.push((n(1), n(2), f[3].to_owned(), f[4] == "true")),
+                "r" => {
+                    let read = match f[3] {
+                        "i" => Read::Image,
+                        "z" => Read::Zero,
+                        copy => Read::Copy(copy[1..].parse().expect("a slot")),
+                    };
+                    reads.insert((n(1), n(2)), read);
+                }
+                "figures" => figures = Some((n(1), n(2), n(3), n(4))),
+                "count" => count = Some(n(1)),
+                other => panic!("a line {other}"),
+            }
+        }
+        Self {
+            region: region.expect("a region"),
+            cuts,
+            reads,
+            figures: figures.expect("the figures"),
+            count: count.expect("the count"),
+        }
+    }
+
+    /// The state, read as it is, with nothing finished: the held cuts,
+    /// what each reads for every block, the figures and the count are as
+    /// recorded.
+    fn read_as_written(&self) -> CutState<MemRegion> {
+        let bound = self.figures.2;
+        let state = CutState::view(self.region.clone(), SIZE, bound, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state is read");
+        let held: Vec<(u64, u64, String, bool)> = state
+            .held()
+            .iter()
+            .map(|c| (c.number, c.lo, format!("{:?}", c.phase), c.itself))
+            .collect();
+        assert_eq!(held, self.cuts);
+        for (number, ..) in &self.cuts {
+            for block in 0..BLOCKS {
+                let want = self
+                    .reads
+                    .get(&(*number, block))
+                    .copied()
+                    .unwrap_or(Read::Unchanged);
+                assert_eq!(
+                    state.read(*number, block),
+                    Some(want),
+                    "cut {number}, block {block}"
+                );
+            }
+        }
+        let f = state.figures();
+        assert_eq!((f.held, f.copied, f.bound, f.abandoned), self.figures);
+        assert_eq!(state.count(), self.count);
+        state
+    }
+}
+
 /// A region of version 2, as the code of version 2 wrote it
 /// (`state/region-v2.txt`), is read as it was written: the same held
 /// cuts, the same reads of every block and the same figures, with no
 /// hole set; and it goes on as a state of version 2.
 #[test]
 fn a_region_of_version_2_is_read_as_it_was_written() {
-    let text = include_str!("region-v2.txt");
-    let mut region = None;
-    let mut cuts = Vec::new();
-    let mut reads = BTreeMap::new();
-    let (mut figures, mut count) = (None, None);
-    for line in text
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-    {
-        let f: Vec<&str> = line.split(' ').collect();
-        let n = |i: usize| f[i].parse::<u64>().expect("a number");
-        match f[0] {
-            "len" => region = Some(MemRegion::new(n(1) as usize)),
-            "w" => {
-                let value = u64::from_str_radix(f[2], 16).expect("hex");
-                region
-                    .as_mut()
-                    .expect("len first")
-                    .store(n(1) as usize, value);
-            }
-            "cut" => cuts.push((n(1), n(2), f[3].to_owned(), f[4] == "true")),
-            "r" => {
-                let read = match f[3] {
-                    "i" => Read::Image,
-                    copy => Read::Copy(copy[1..].parse().expect("a slot")),
-                };
-                reads.insert((n(1), n(2)), read);
-            }
-            "figures" => figures = Some((n(1), n(2), n(3), n(4))),
-            "count" => count = Some(n(1)),
-            other => panic!("a line {other}"),
-        }
-    }
-    let region = region.expect("a region");
+    let recorded = Recorded::of(include_str!("region-v2.txt"));
+    let region = recorded.region.clone();
     let bound = 64 * BLOCK_SIZE;
+    assert_eq!(recorded.figures.2, bound);
     assert_eq!(region.words(), words_of(2, BLOCKS, records_for(bound)));
     assert_eq!(region.load(at::VERSION), 2);
     // Read as it is, with nothing finished: as the code of version 2
     // left it.
-    let state = CutState::view(region.clone(), SIZE, bound, OWNER, Mutants(0))
-        .map_err(|(e, _)| e)
-        .expect("version 2 is read");
-    let held: Vec<(u64, u64, String, bool)> = state
-        .held()
-        .iter()
-        .map(|c| (c.number, c.lo, format!("{:?}", c.phase), c.itself))
-        .collect();
-    assert_eq!(held, cuts);
-    for (number, ..) in &cuts {
-        for block in 0..BLOCKS {
-            let want = reads
-                .get(&(*number, block))
-                .copied()
-                .unwrap_or(Read::Unchanged);
-            assert_eq!(
-                state.read(*number, block),
-                Some(want),
-                "cut {number}, block {block}"
-            );
-        }
-    }
+    let state = recorded.read_as_written();
     let f = state.figures();
-    assert_eq!(Some((f.held, f.copied, f.bound, f.abandoned)), figures);
     assert_eq!((f.holes, f.hole_chunks), (Holes::None, 0));
-    assert_eq!(Some(state.count()), count);
     assert_eq!(state.mark(), Some(marked(9)));
     // It goes on: taken up, cut 5's flush is the start's sync; cut 4 is
     // uploaded, and cut 5 is next, with its map.
@@ -4000,6 +4037,66 @@ fn a_region_of_version_2_is_read_as_it_was_written() {
     assert_eq!(state.map(5), vec![1, 129]);
     assert_eq!(region.load(at::VERSION), 2, "still of version 2");
     assert_eq!(state.slice_from(5, 0, 10).map(|s| s.zeroes), Some(vec![]));
+}
+
+/// A region of version 3 (`state/region-v3.txt`) is read as it was
+/// written: the same held cuts, the same reads of every block, holes
+/// among them, and the same figures; and it goes on from there. A daemon
+/// that is replaced leaves such a region to the next, so a change of the
+/// code that moves a word needs a new version, and this file stays. The
+/// defect (C1 of `docs/fip-0001-stage2-model.md`, §3.3): the hole set
+/// put before the records, which every other test of the cut state
+/// passed, as each reads what the same code wrote.
+#[test]
+fn a_region_of_version_3_is_read_as_it_was_written() {
+    let recorded = Recorded::of(include_str!("region-v3.txt"));
+    let region = recorded.region.clone();
+    assert_eq!(recorded.figures.2, REFUSING_BOUND);
+    assert_eq!(
+        region.words(),
+        words_of(3, BLOCKS, records_for(REFUSING_BOUND))
+    );
+    assert_eq!(region.load(at::VERSION), 3);
+    let state = recorded.read_as_written();
+    let holes = |state: &CutState<MemRegion>| {
+        let f = state.figures();
+        (f.holes, f.hole_chunks, state.whole_cuts_vouched())
+    };
+    assert_eq!(holes(&state), (Holes::Held, 8, true));
+    assert_eq!(state.id(), *b"an earlier start");
+    assert_eq!(state.mark(), Some(marked(9)));
+    assert_eq!(state.newest_cut(), Some((marked(4), true)));
+    for cut in state.held() {
+        assert_eq!(cut.state, marked(cut.number));
+    }
+    // Each value of the word that says what the hole set is, and whether
+    // the state vouches for its whole cuts.
+    for (word, says) in [
+        (0, (Holes::None, 8, false)),
+        (2, (Holes::Dropped, 8, true)),
+        (3, (Holes::None, 8, true)),
+    ] {
+        let mut other = region.snapshot();
+        other.store(298, word);
+        let state = CutState::view(other, SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state is read");
+        assert_eq!(holes(&state), says, "the word {word}");
+    }
+    // It goes on: taken up, cut 4's flush is the start's sync, and cut 4
+    // takes the map of cut 3, which waited. Cut 2 is uploaded, cut 4 is
+    // next, and no cut reads by the hole set any more.
+    let mut state = state.take_up(*b"a later start...");
+    assert!(state.release(2));
+    let held: Vec<(u64, u64, Phase)> = state
+        .held()
+        .iter()
+        .map(|c| (c.number, c.lo, c.phase))
+        .collect();
+    assert_eq!(held, [(4, 2, Phase::Uploading)]);
+    assert_eq!(state.map(4), [20, 33, 64, 130, 190]);
+    assert_eq!(holes(&state), (Holes::Dropped, 8, true));
+    assert_eq!((region.load(at::VERSION), region.load(298)), (3, 2));
 }
 
 /// A state begun in a region of a version 2 state's length is of
@@ -4685,6 +4782,138 @@ fn a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right() {
             second_deaths += 1;
         }
     }
+}
+
+// The next four are for defects of the design note's own list
+// (`docs/fip-0001-stage2-model.md`, §3.4), named by the rule that each
+// breaks (P...).
+
+/// A region shorter than the state in it claims is refused, by a word
+/// too, in both versions: past the end a region reads as 0, so copies
+/// and holes would be missing unseen. One of the length claimed is read.
+/// P4: the length not compared.
+#[test]
+fn a_region_shorter_than_its_state_claims_is_refused() {
+    let records = records_for(REFUSING_BOUND);
+    let restored = |region: &MemRegion| {
+        CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map(drop)
+            .map_err(|(e, _)| e)
+    };
+    for version in [OLDEST_READ, VERSION] {
+        let words = words_of(version, BLOCKS, records);
+        let mut whole = MemRegion::new(words);
+        drop(begun_in(&whole));
+        assert_eq!(whole.load(at::VERSION), version);
+        assert_eq!(restored(&whole), Ok(()), "version {version}");
+
+        let mut short = MemRegion::new(words - 1);
+        for at in 0..words - 1 {
+            short.store(at, whole.load(at));
+        }
+        assert!(
+            matches!(restored(&short), Err(RegionError::Shape(_))),
+            "version {version}, a word short"
+        );
+        whole.store(at::RECORDS, records as u64 + 1);
+        assert!(
+            matches!(restored(&whole), Err(RegionError::Shape(_))),
+            "version {version}, a record more than there is room for"
+        );
+    }
+}
+
+/// Only the cut being uploaded is let go as uploaded. For the one that
+/// waits, the one whose flush is under way, one already let go and one
+/// never made, the answer is no, and nothing is stored. P23: any held
+/// cut is let go.
+#[test]
+fn only_the_cut_being_uploaded_is_released() {
+    let region = refusing_region();
+    let (mut state, _) = three_held(&region);
+    let (held, stores) = (state.held(), region.stores());
+    for number in [1, 3, 4, 5] {
+        assert!(!state.release(number), "cut {number}");
+        assert_eq!(state.held(), held, "after the release of cut {number}");
+    }
+    assert_eq!(region.stores(), stores, "a refused release stored a word");
+    assert!(state.release(2));
+}
+
+/// A daemon lost while it lets go the cut being uploaded leaves copies
+/// that no cut needs: the start frees them, so that they do not count
+/// towards the bound, and keeps the one that the other cut reads. P28:
+/// the start frees none.
+#[test]
+fn a_start_after_a_death_in_a_release_frees_the_copies_no_cut_needs() {
+    // Blocks 20 and 21 are copied for cut 2, and block 20 for cut 3 too.
+    let prepare = |region: &MemRegion| {
+        let (mut state, mut io) = first_uploaded(region);
+        for number in 2..=3 {
+            write_block(&mut state, &mut io, 20, number * 10);
+            write_block(&mut state, &mut io, 21 * (3 - number), number);
+            assert_eq!(state.freeze(&marked(number), true), number);
+            state.flushed(number);
+        }
+        for block in [20, 21] {
+            write_block(&mut state, &mut io, block, 99);
+        }
+        assert_eq!(state.figures().copied, 3 * BLOCK_SIZE);
+        (state, io)
+    };
+    lost_at_each_store(
+        prepare,
+        |state, _| assert!(state.release(2)),
+        |death, state, io| {
+            let held: Vec<u64> = state.held().iter().map(|cut| cut.number).collect();
+            let copies = match held[..] {
+                [2, 3] => 3,
+                [3] => 1,
+                _ => panic!("a death at store {death}: {held:?} held"),
+            };
+            assert_eq!(
+                state.figures().copied,
+                copies * BLOCK_SIZE,
+                "a death at store {death}: {held:?} held"
+            );
+            assert_eq!(content_of(&state, &io, 3, 20), 30);
+        },
+    );
+}
+
+/// A daemon lost in a change, and the change made again by the next one,
+/// as the kernel issues a write again: a block whose copy was recorded
+/// before the death is not copied a second time, so each block has one
+/// copy, whatever store the death came at. P6: a block that has its copy
+/// is copied again.
+#[test]
+fn a_change_made_again_after_a_death_copies_each_block_once() {
+    let blocks = [20, 21, 22];
+    let prepare = |region: &MemRegion| {
+        let (mut state, mut io) = first_uploaded(region);
+        for block in blocks {
+            write_block(&mut state, &mut io, block, 1000 + block);
+        }
+        assert_eq!(state.freeze(&marked(2), true), 2);
+        state.flushed(2);
+        (state, io)
+    };
+    lost_at_each_store(
+        prepare,
+        |state, io| state.change(20, 3, io).expect("the change"),
+        |death, mut state, mut io| {
+            state.change(20, 3, &mut io).expect("the change again");
+            assert_eq!(
+                state.figures().copied,
+                3 * BLOCK_SIZE,
+                "a death at store {death}"
+            );
+            for block in blocks {
+                io.disk.image[block as usize] = 7;
+                assert_eq!(content_of(&state, &io, 2, block), 1000 + block);
+            }
+        },
+    );
 }
 
 // ---- the promotion's functions (P66, P67 and P69 of FIP-0001's stage 2) ----

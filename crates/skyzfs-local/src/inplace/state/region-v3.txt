@@ -1,0 +1,411 @@
+# A cut state's region of version 3, as the code of version 3 wrote it
+# (main at 68ec2671, before FIP-0001's stage 2 moved any of it): a volume of
+# 200 blocks, a bound of 64 blocks, and the state tests' owner and hole
+# ranges (`OWNER`, `hole_ranges`). Read by
+# `a_region_of_version_3_is_read_as_it_was_written`. What was done:
+#
+# - begun under the start "an earlier start" with the hole ranges, then
+#   taken up under `OWNER`'s start;
+# - cut 1 frozen, its flush ended, and the cut abandoned;
+# - blocks 5, 20, 21 and 130 written; cut 2 frozen, which does not open
+#   as itself; its flush ended: it is being uploaded;
+# - blocks 20, 33, 130 and 190 written; cut 3 frozen; its flush ended: it
+#   waits;
+# - blocks 20 and 64 written; cut 4 frozen, its flush under way;
+# - blocks 33, 64 and 7 written; the mark set to the state of cut 8, then
+#   to that of cut 9.
+#
+# len N: the region's words. w I V: word I holds V (hex); every other
+# word is zero. cut NUMBER LO PHASE ITSELF: a held cut, oldest first.
+# r CUT BLOCK READ: what the cut reads for the block, i (the image), cS
+# (the copy in slot S) or z (zeros, of a hole); every block not listed
+# reads u (unchanged). figures HELD COPIED BOUND ABANDONED, and count N.
+# The hole set lies in words 298 to 300: what it is, its chunks, its bits.
+len 301
+w 0 315455435a594b53
+w 1 3
+w 2 c8
+w 3 40
+w 4 7473657420656874
+w 5 2e746f6f62202773
+w 6 7473657420656874
+w 7 2e6b736964202773
+w 8 7473657420656874
+w 9 7472617473202773
+w 10 300000000000004
+w 12 1
+w 13 1
+w 14 ff
+w 15 2
+w 16 6c
+w 17 8
+w 18 8
+w 19 8
+w 20 8
+w 21 8
+w 22 8
+w 23 8
+w 24 8
+w 25 8
+w 26 8
+w 27 8
+w 28 8
+w 29 8
+w 30 8
+w 31 8
+w 32 8
+w 33 6d
+w 34 9
+w 35 9
+w 36 9
+w 37 9
+w 38 9
+w 39 9
+w 40 9
+w 41 9
+w 42 9
+w 43 9
+w 44 9
+w 45 9
+w 46 9
+w 47 9
+w 48 9
+w 49 9
+w 50 102
+w 51 67
+w 52 3
+w 53 3
+w 54 3
+w 55 3
+w 56 3
+w 57 3
+w 58 3
+w 59 3
+w 60 3
+w 61 3
+w 62 3
+w 63 3
+w 64 3
+w 65 3
+w 66 3
+w 67 3
+w 68 68
+w 69 4
+w 70 4
+w 71 4
+w 72 4
+w 73 4
+w 74 4
+w 75 4
+w 76 4
+w 77 4
+w 78 4
+w 79 4
+w 80 4
+w 81 4
+w 82 4
+w 83 4
+w 84 4
+w 85 2
+w 86 ff01
+w 87 2
+w 89 66
+w 90 2
+w 91 2
+w 92 2
+w 93 2
+w 94 2
+w 95 2
+w 96 2
+w 97 2
+w 98 2
+w 99 2
+w 100 2
+w 101 2
+w 102 2
+w 103 2
+w 104 2
+w 105 2
+w 106 3
+w 107 2ff00
+w 108 1
+w 109 1
+w 110 67
+w 111 3
+w 112 3
+w 113 3
+w 114 3
+w 115 3
+w 116 3
+w 117 3
+w 118 3
+w 119 3
+w 120 3
+w 121 3
+w 122 3
+w 123 3
+w 124 3
+w 125 3
+w 126 3
+w 127 4
+w 128 3ff02
+w 130 1
+w 131 68
+w 132 4
+w 133 4
+w 134 4
+w 135 4
+w 136 4
+w 137 4
+w 138 4
+w 139 4
+w 140 4
+w 141 4
+w 142 4
+w 143 4
+w 144 4
+w 145 4
+w 146 4
+w 147 4
+w 148 696c726165206e61
+w 149 7472617473207265
+w 150 5
+w 151 200100000
+w 153 4000000000000004
+w 155 5
+w 156 300020
+w 158 4
+w 160 3
+w 161 100000
+w 162 1
+w 165 3
+w 166 200000080
+w 167 1
+w 170 15
+w 171 300000001
+w 172 83
+w 173 300000001
+w 174 bf
+w 175 300000000
+w 176 15
+w 177 400000003
+w 178 41
+w 179 400000000
+w 180 22
+w 181 500000003
+w 182 41
+w 183 500000004
+w 298 1
+w 299 8
+w 300 13ad
+cut 2 0 Uploading false
+cut 3 2 Waiting true
+cut 4 3 Flushing true
+r 2 0 z
+r 2 1 z
+r 2 2 z
+r 2 3 z
+r 2 4 z
+r 2 5 i
+r 2 6 z
+r 2 7 z
+r 2 8 z
+r 2 9 z
+r 2 10 z
+r 2 11 z
+r 2 12 z
+r 2 13 z
+r 2 14 z
+r 2 15 z
+r 2 16 i
+r 2 17 i
+r 2 18 i
+r 2 19 i
+r 2 20 c0
+r 2 21 i
+r 2 22 i
+r 2 23 i
+r 2 24 i
+r 2 25 i
+r 2 26 i
+r 2 27 i
+r 2 28 i
+r 2 29 i
+r 2 30 i
+r 2 31 i
+r 2 32 z
+r 2 33 z
+r 2 34 z
+r 2 35 z
+r 2 36 z
+r 2 37 z
+r 2 38 z
+r 2 39 z
+r 2 40 z
+r 2 41 z
+r 2 42 z
+r 2 43 z
+r 2 44 z
+r 2 45 z
+r 2 46 z
+r 2 47 z
+r 2 48 z
+r 2 49 z
+r 2 50 z
+r 2 51 z
+r 2 52 z
+r 2 53 z
+r 2 54 z
+r 2 55 z
+r 2 56 z
+r 2 57 z
+r 2 58 z
+r 2 59 z
+r 2 60 z
+r 2 61 z
+r 2 62 z
+r 2 63 z
+r 2 64 c4
+r 2 65 i
+r 2 66 i
+r 2 67 i
+r 2 68 i
+r 2 69 i
+r 2 70 i
+r 2 71 i
+r 2 72 i
+r 2 73 i
+r 2 74 i
+r 2 75 i
+r 2 76 i
+r 2 77 i
+r 2 78 i
+r 2 79 i
+r 2 80 z
+r 2 81 z
+r 2 82 z
+r 2 83 z
+r 2 84 z
+r 2 85 z
+r 2 86 z
+r 2 87 z
+r 2 88 z
+r 2 89 z
+r 2 90 z
+r 2 91 z
+r 2 92 z
+r 2 93 z
+r 2 94 z
+r 2 95 z
+r 2 96 i
+r 2 97 i
+r 2 98 i
+r 2 99 i
+r 2 100 i
+r 2 101 i
+r 2 102 i
+r 2 103 i
+r 2 104 i
+r 2 105 i
+r 2 106 i
+r 2 107 i
+r 2 108 i
+r 2 109 i
+r 2 110 i
+r 2 111 i
+r 2 112 z
+r 2 113 z
+r 2 114 z
+r 2 115 z
+r 2 116 z
+r 2 117 z
+r 2 118 z
+r 2 119 z
+r 2 120 z
+r 2 121 z
+r 2 122 z
+r 2 123 z
+r 2 124 z
+r 2 125 z
+r 2 126 z
+r 2 127 z
+r 2 128 z
+r 2 129 z
+r 2 130 c1
+r 2 131 z
+r 2 132 z
+r 2 133 z
+r 2 134 z
+r 2 135 z
+r 2 136 z
+r 2 137 z
+r 2 138 z
+r 2 139 z
+r 2 140 z
+r 2 141 z
+r 2 142 z
+r 2 143 z
+r 2 144 z
+r 2 145 z
+r 2 146 z
+r 2 147 z
+r 2 148 z
+r 2 149 z
+r 2 150 z
+r 2 151 z
+r 2 152 z
+r 2 153 z
+r 2 154 z
+r 2 155 z
+r 2 156 z
+r 2 157 z
+r 2 158 z
+r 2 159 z
+r 2 160 i
+r 2 161 i
+r 2 162 i
+r 2 163 i
+r 2 164 i
+r 2 165 i
+r 2 166 i
+r 2 167 i
+r 2 168 i
+r 2 169 i
+r 2 170 i
+r 2 171 i
+r 2 172 i
+r 2 173 i
+r 2 174 i
+r 2 175 i
+r 2 176 i
+r 2 177 i
+r 2 178 i
+r 2 179 i
+r 2 180 i
+r 2 181 i
+r 2 182 i
+r 2 183 i
+r 2 184 i
+r 2 185 i
+r 2 186 i
+r 2 187 i
+r 2 188 i
+r 2 189 i
+r 2 190 c2
+r 2 191 i
+r 2 192 z
+r 2 193 z
+r 2 194 z
+r 2 195 z
+r 2 196 z
+r 2 197 z
+r 2 198 z
+r 2 199 z
+r 3 20 c3
+r 3 33 c5
+r 3 130 i
+r 3 190 i
+r 4 20 i
+r 4 64 c6
+figures 3 28672 262144 1
+count 4
