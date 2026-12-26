@@ -95,3 +95,10 @@ group of §5.3 needs a refactoring and a proposal of its own.
   the change to stage 1's `Region` trait approved (§4.6.1), and the cut
   that is lost without need on a full disk left as it is. The proof may
   start.
+- 2026-12-26: **the owner approved the statement** `skyzfs-proved/src/cuts/spec.rs`
+  of the model proof (skyzfs/skyzfs#408, §4.6.1) and the change to the model
+  note that skyzfs/skyzfs#409 makes: rule P70, P66 and P67 in every state,
+  18 accepted defects ("Approve all three").
+- 2026-12-26: the dates stand, and the size limit stays 5.00 lines a line; it
+  goes back to the owner if the move shows it will be passed. Task 8a is
+  in skyzfs/skyzfs#402, in the merge queue.
