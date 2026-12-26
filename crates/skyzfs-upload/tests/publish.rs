@@ -1755,3 +1755,32 @@ async fn a_publish_asked_before_a_rewind_that_passes_the_top_is_not_carried() {
         );
     }
 }
+
+/// The known limit beside it, kept in view until it is closed: a rewind
+/// of one group. `t` is asked after cut 1 of group 12, whose pool holds
+/// `pool@t`, by a client that placed no hold; `-T 11` writes group 13 and
+/// nothing below it. That is above every group seen with none between, so
+/// the mark stays where it was and `t` is published on the cut of group
+/// 13, a history without the snapshot (`inplace/cuts.rs`, "What (R) does
+/// not see"). `skyzfs-agent` asks only once its hold is in the pool, a
+/// group after the snapshot's, so a rewind of one group from there still
+/// has the snapshot. This asserts the wrong result: a change that sees
+/// the rewind fails here, and the case then belongs in the test above.
+#[tokio::test]
+async fn a_publish_asked_with_no_hold_is_carried_over_a_rewind_of_one_group() {
+    let mut fx = Fixture::new(66).await;
+    let mut store = fx.start();
+    fx.write(&mut store, 100, 0x12);
+    fx.group(&mut store, 12);
+    let mut up = driver(&fx, store);
+    up.run().await.expect("cut 1");
+    assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted);
+    up.run().await.expect("the lookup");
+    let mark = up.local().cuts().rewound;
+    fx.group_anew(up.local(), 13);
+    assert_eq!(up.local().cuts().rewound, mark, "the mark does not move");
+    up.run().await.expect("cut 2");
+    fx.assert_uploaded(13, "cut 2").await;
+    let snapshot = published(&fx, "t", "cut 2").await.expect("published");
+    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (2, 13));
+}

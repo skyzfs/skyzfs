@@ -211,21 +211,28 @@
 //!
 //!     The simulated disk does both where the discard is put there by
 //!     hand (`a_rewind_of_one_group_and_the_import_back_are_not_seen` in
-//!     `skyzfs-upload/tests/rewind.rs`). OpenZFS should not: by the
-//!     source of 2.4.1, a `zpool trim` that an import resumes first waits
-//!     for groups after the open one to sync (`vdev_trim_thread`),
-//!     autotrim trims only what was freed since the import, and an export
-//!     writes a group. That is analysis and was not run. The default is
-//!     to accept this limit; the decision is with the project's owner
+//!     `skyzfs-upload/tests/rewind.rs`). OpenZFS mostly should not: by
+//!     the source of 2.4.1, a `zpool trim` that an import resumes first
+//!     waits for groups after the open one to sync (`vdev_trim_thread`),
+//!     autotrim trims only what was freed since the import, and a plain
+//!     `zpool export` writes a group. `zpool export -F` does not make it
+//!     write one (`spa_export_common`, `hardforce`), and autotrim goes on
+//!     over the groups of an idle pool, which write no uberblock: a pool
+//!     rewound by one group, idle long enough for autotrim to trim what
+//!     *N*+1 freed, exported by `-F` and imported at *N* is a way there.
+//!     That is analysis and was not run. The default is to accept this
+//!     limit; the decision is with the project's owner
 //!     (`docs/skyzfs-m4-notes.md` has what a fix would take, which closes
 //!     the case of a lost state alone).
 //!
 //!     The mark that stays is the channel's gap too: a publish of a
 //!     snapshot taken in *N*, asked before the rewind and not yet
-//!     carried, can be carried by the cut of *N*+1, which lacks it. The
-//!     agent does not get there: it asks only once its hold is placed,
-//!     which is a group after the snapshot's, so a rewind of one group
-//!     from there still has the snapshot.
+//!     carried, can be carried by the cut of *N*+1, which lacks it
+//!     (`a_publish_asked_with_no_hold_is_carried_over_a_rewind_of_one_group`
+//!     in `skyzfs-upload/tests/publish.rs`). The agent does not get
+//!     there: it asks only once its hold is placed, which is a group
+//!     after the snapshot's, so a rewind of one group from there still
+//!     has the snapshot.
 //!   - **A return to a group that only the log device's labels hold**,
 //!     after a restart: the start reads this volume's rings alone. It
 //!     takes a new history that wrote over that group's slot here, so 32

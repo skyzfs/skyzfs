@@ -567,7 +567,9 @@ async fn a_rewind_of_one_group_and_the_import_back_are_not_seen() {
         if before {
             fx.discard(up.local(), DATA, 1);
         }
+        let mark = up.local().cuts().rewound;
         fx.group_anew(up.local(), 13);
+        let rewind_marked = up.local().cuts().rewound != mark;
         up.run().await.expect("the cut after the rewind");
         if !before {
             fx.discard(up.local(), DATA, 1);
@@ -576,21 +578,26 @@ async fn a_rewind_of_one_group_and_the_import_back_are_not_seen() {
             fx.state_lost(up);
             up = fx.driver(fx.start(), 16);
         }
-        let marked = up.local().cuts().rewound;
+        let mark = up.local().cuts().rewound;
         fx.wrote(DATA, BYTE);
         fx.group_anew(up.local(), 14);
         up.run().await.expect("the cut after the import back");
         let held = fx.read_all(up.local());
         assert!(held == fx.now, "the image keeps the block");
-        let unmarked = up.local().cuts().rewound == marked;
-        read.push((before, lost, data_uploaded(&fx).await, unmarked));
+        let return_marked = up.local().cuts().rewound != mark;
+        // Head is the import's cut, so the byte is that cut's and not left
+        // from the one before.
+        let uploaded = fx.uploaded().await;
+        assert_eq!(uploaded.group, Some(14), "{before}, {lost}: head's group");
+        let byte = uploaded.content[(DATA * BLOCK) as usize];
+        read.push((before, lost, byte, rewind_marked, return_marked));
     }
     assert_eq!(
         read,
         [
-            (true, false, 0, true),
-            (true, true, 0, true),
-            (false, false, 0, true),
+            (true, false, 0, false, false),
+            (true, true, 0, false, false),
+            (false, false, 0, false, false),
         ]
     );
 }
