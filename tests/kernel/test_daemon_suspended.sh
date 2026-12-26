@@ -45,6 +45,7 @@ while [ $# -gt 0 ]; do [ "$1" != --dir ] || dir=$2; shift; done
 echo $$ >> "$T/tries"
 case $SCEN in
     exit1) echo "skyzfsd: opening the store: an error" >&2; exit 1 ;;
+    exit1wrote) echo 0x22 > "$T/disk"; exit 1 ;;
     other5) echo "skyzfsd: device 9 is live" >&2; exit 5 ;;
     unlocked) : > "$dir/lock" ;;   # the lock did not outlive the kill
     second) [ "$(grep -c . "$T/tries")" = 1 ] || : > "$dir/lock" ;;   # the lock is let go between the starts
@@ -102,6 +103,7 @@ dmsetup() {
     case $1 in
         suspend) [ "$SCEN" = nosuspend ] || touch "$T/suspended" ;;
         resume)
+            [ "${NORESUME:-}" != "${name:-none}" ] || return 0
             [ -e "$T/suspended" ] || return 0
             unlink "$T/suspended"
             [ -e "$T/inflight" ] || return 0
@@ -233,7 +235,8 @@ judged() { # scenario -> the judge's exit status and the three words
     SCEN=$1; export SCEN
     : > "$R"
     eval "$(declare -f gs_course | sed 's/^gs_course ()/real_gs_course ()/')"
-    gs_course() { reset_state; real_gs_course "$@"; }
+    # CTL_SCEN: what is wrong in the control's course alone (g50).
+    gs_course() { reset_state; [ "$1" != g50 ] || { SCEN=${CTL_SCEN:-$SCEN}; export SCEN; }; real_gs_course "$@"; }
     check_g_suspended > "$T/run.log" 2>&1
     eval "$(declare -f real_gs_course | sed 's/^real_gs_course ()/gs_course ()/')"
     python3 -I - "$HERE" "$R" > "$T/judge.log" 2>&1 <<'PY'
@@ -262,6 +265,19 @@ is "judged: no write in flight is the rig's error" "$(judged nowrite)" "exit 2 E
 was=$(declare -f gs_course)
 eval "$(declare -f gs_course | sed 's/^\( *\)GS_V2=FAIL;$/\1GS_V2=ERROR;/')"
 is "planted: the second line an ERROR hides the break" "$(judged unlocked)" "exit 2 FAIL ERROR FAIL "
+eval "$was"
+
+# The rig's error found in the control after its start had already
+# failed for another reason is still an ERROR: the control is not made a
+# FAIL, as it is where nothing else is wrong.
+is "judged: the control's disk lost its write" "$(CTL_SCEN=exit1wrote judged exit1)" "exit 2 FAIL FAIL ERROR "
+is "judged: the control's disk does not resume" "$(NORESUME=g50 judged exit1)" "exit 2 FAIL FAIL ERROR "
+[ ! -e "$T/suspended" ] || unlink "$T/suspended"
+# A watchdog that fires only once it is told to stop: after the caller's
+# look, and seen at the join.
+was=$(declare -f gs_watchdog)
+gs_watchdog() { until [ -e "$1" ]; do sleep 0.1; done; case $1 in */g50.*) echo late > "$2" ;; esac; }
+is "judged: the watchdog fired late in the control" "$(judged exit1)" "exit 2 FAIL FAIL ERROR "
 eval "$was"
 
 # The lines, each once.

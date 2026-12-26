@@ -2790,7 +2790,7 @@ gs_watchdog() { # stopfile firedfile
 # `fired`: only when it has ended is it known whether it did.
 gs_join() { # pid firedfile
     job_end "$1" 10
-    [ ! -e "$2" ] || { GS_V=ERROR; GS_WHY+="; the watchdog fired"; }
+    [ ! -e "$2" ] || { GS_V=ERROR; GS_OTHER=""; GS_WHY+="; the watchdog fired"; }
 }
 # A start while the disk is suspended: `serve` in the background, never
 # waited for without a limit. GS_RC its exit, or "none" when it had not
@@ -2811,7 +2811,9 @@ gs_try() { # dir n [serve arguments]
 # control). Sets GS_V/GS_WHY for the starts while the disk is suspended
 # and, with `kept`, GS_V2/GS_WHY2 for the start after it: PASS, FAIL or
 # ERROR. GS_OTHER is 1 when the control is an ERROR only because its
-# start failed the test for another reason than its own.
+# start failed the test for another reason than its own: whatever finds
+# the rig's error after that clears it, or check_g_suspended would make
+# a FAIL of that error.
 gs_course() {
     local name=$1 how=$2 dir old client="" watch="" stop fired ext x n tries=2 hold=() bdev
     local before after leader holder disk landed served image later kept="" gone=1
@@ -2912,17 +2914,17 @@ gs_course() {
     # Below the suspended device: what the disk holds of the range.
     disk=$(fw direct "$G_LOOP" $(( ${ext% *} * 512 )) "$GS_LEN")
     GS_WHY+="; the disk below then held $disk"
-    if [ "$disk" != "byte 0x11" ] && [ "$GS_V" != ERROR ]; then
-        GS_V=ERROR; GS_WHY+=", wanted the old byte 0x11: the write was not held up"
+    if [ "$disk" != "byte 0x11" ] && { [ "$GS_V" != ERROR ] || [ -n "$GS_OTHER" ]; }; then
+        GS_V=ERROR; GS_OTHER=""; GS_WHY+=", wanted the old byte 0x11: the write was not held up"
     fi
     # A start that was not refused ends before the disk goes on.
     [ -z "${SERVE_PID:-}" ] || kill -9 "$SERVE_PID" 2>/dev/null
-    [ ! -e "$fired" ] || GS_V=ERROR
+    [ ! -e "$fired" ] || { GS_V=ERROR; GS_OTHER=""; }
     touch "$stop"
     lim 60 dmsetup resume "$G_DM" >> "$OUT/$name-dm.log" 2>&1
     x=$(gs_dm_suspended)
     gs_join "$watch" "$fired"; watch=""
-    if [ "$x" != 0 ]; then GS_V=ERROR; GS_WHY+="; the disk was not resumed: '$x'"; GS_WHY2="the disk was not resumed: '$x'"; gs_end; return; fi
+    if [ "$x" != 0 ]; then GS_V=ERROR; GS_OTHER=""; GS_WHY+="; the disk was not resumed: '$x'"; GS_WHY2="the disk was not resumed: '$x'"; gs_end; return; fi
     [ -z "${SERVE_PID:-}" ] || serve_wait 30
     if [ "$how" = replaced ] || [ "$GS_V" != PASS ]; then
         # A start that was not held off is the daemon's failure, and this
