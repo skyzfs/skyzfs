@@ -210,13 +210,15 @@
 //!     group already seen.
 //!
 //!     The simulated disk does both where the discard is put there by
-//!     hand. OpenZFS should not: by the source of 2.4.1, a `zpool trim`
-//!     that an import resumes first waits for groups after the open one
-//!     to sync (`vdev_trim_thread`), autotrim trims only what was freed
-//!     since the import, and an export writes a group. That is analysis
-//!     and was not run. The default is to accept this limit; the decision
-//!     is with the project's owner (`docs/skyzfs-m4-notes.md` has what a
-//!     fix would take, which closes the case of a lost state alone).
+//!     hand (`a_rewind_of_one_group_and_the_import_back_are_not_seen` in
+//!     `skyzfs-upload/tests/rewind.rs`). OpenZFS should not: by the
+//!     source of 2.4.1, a `zpool trim` that an import resumes first waits
+//!     for groups after the open one to sync (`vdev_trim_thread`),
+//!     autotrim trims only what was freed since the import, and an export
+//!     writes a group. That is analysis and was not run. The default is
+//!     to accept this limit; the decision is with the project's owner
+//!     (`docs/skyzfs-m4-notes.md` has what a fix would take, which closes
+//!     the case of a lost state alone).
 //!
 //!     The mark that stays is the channel's gap too: a publish of a
 //!     snapshot taken in *N*, asked before the rewind and not yet

@@ -542,6 +542,59 @@ async fn a_return_to_the_abandoned_history_uploads_every_block_it_reaches() {
     assert_eq!(wrong, []);
 }
 
+/// The known limit beside [`returned`], kept in view until it is closed:
+/// a rewind of one group, from 12 to 11, writes group 13, above every
+/// group seen, and an import back to group 12 before the pool has written
+/// another writes group 14. Neither is seen as a change of the history
+/// (`inplace/cuts.rs`, "What (R) does not see"), so object storage keeps,
+/// or gets, the hole of a trim made in the new history, and group 12
+/// reaches the block. This asserts the wrong result, zeros: a change that
+/// closes a case fails here, and that case then belongs in [`returned`].
+#[tokio::test]
+async fn a_rewind_of_one_group_and_the_import_back_are_not_seen() {
+    let mut read = Vec::new();
+    // The trim comes before the rewind's cut and is committed with it, or
+    // after it and is committed with the import's; the daemon serves on,
+    // or its cut state is lost before the import back.
+    for (before, lost) in [(true, false), (true, true), (false, false)] {
+        let mut fx = Fixture::sized(93, MIB).await;
+        let mut up = fx.driver(fx.start(), 16);
+        fx.write(up.local(), DATA, BYTE);
+        for txg in 7..13 {
+            fx.group(up.local(), txg);
+            up.run().await.expect("an upload before the rewind");
+        }
+        if before {
+            fx.discard(up.local(), DATA, 1);
+        }
+        fx.group_anew(up.local(), 13);
+        up.run().await.expect("the cut after the rewind");
+        if !before {
+            fx.discard(up.local(), DATA, 1);
+        }
+        if lost {
+            fx.state_lost(up);
+            up = fx.driver(fx.start(), 16);
+        }
+        let marked = up.local().cuts().rewound;
+        fx.wrote(DATA, BYTE);
+        fx.group_anew(up.local(), 14);
+        up.run().await.expect("the cut after the import back");
+        let held = fx.read_all(up.local());
+        assert!(held == fx.now, "the image keeps the block");
+        let unmarked = up.local().cuts().rewound == marked;
+        read.push((before, lost, data_uploaded(&fx).await, unmarked));
+    }
+    assert_eq!(
+        read,
+        [
+            (true, false, 0, true),
+            (true, true, 0, true),
+            (false, false, 0, true),
+        ]
+    );
+}
+
 /// The new history reaches the abandoned top, group 12, or passes it,
 /// and its uberblock is not on the disk yet: the flush that cuts it has
 /// not ended. Meanwhile the cut before it is uploaded and let go. A power
