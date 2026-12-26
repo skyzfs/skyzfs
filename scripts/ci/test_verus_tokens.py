@@ -417,6 +417,22 @@ class Crate(unittest.TestCase):
         self.assertEqual(status, 1, said)
         self.assertIn("src/state/discard.rs: `pub fn forge(self) -> R` in `impl<R: Region> CutState<R>`", said)
 
+    def test_a_region_lent_under_another_name_of_its_type_fails(self):
+        # An `impl` of a cut state of one type: its every method is listed,
+        # whatever it names.
+        for head, result in (
+            ("type Storage = Plane;\nimpl CutState<Plane>", "&Storage"),
+            ("use self::Plane as Storage;\nimpl CutState<Plane>", "&Storage"),
+            ("type Storage = Plane;\nimpl CutState<Storage>", "&Storage"),
+            ("use self::Plane as Storage;\nimpl CutState<Storage>", "&Storage"),
+            ("impl<> CutState<Plane>", "&Storage"),
+        ):
+            with self.subTest(head):
+                method = f"pub(super) fn forge(&self) -> {result} {{ &self.region }}"
+                status, said = self.changed(DISCARD, HERE_TOO, f"{HERE_TOO}}}\n{head} {{ {method} }}\nimpl<R: Region> CutState<R> {{\n")
+                self.assertEqual(status, 1, said)
+                self.assertIn(f"`pub(super) fn forge(&self) -> {result}`", said)
+
     def test_what_hands_out_no_cut_state_passes(self):
         for text in STATE_HARMLESS:
             with self.subTest(text):

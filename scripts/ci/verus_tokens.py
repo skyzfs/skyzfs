@@ -317,6 +317,30 @@ def inside_angles(words):
     return found
 
 
+def one_type(item, states):
+    """Whether the `impl` of `item` is of a cut state of one type of region,
+    under whatever name: no parameter of the `impl` is in what it is of.
+    There the region has a name of its own, which can be given others, so
+    no method is told apart by what it names."""
+    if not (item.block and item.block.kind == "impl"):
+        return False
+    words = item.block.words(item.block.head)
+    after, params = 1, set()
+    if words[1:2] == ["<"]:
+        depth, opening = 0, False
+        for after, word in enumerate(words[1:], 1):
+            if opening and depth == 1 and word != "const" and re.fullmatch(r"[A-Za-z_]\w*", word):
+                params.add(word)
+            opening = word in ("<", ",")
+            depth += (word == "<") - (word == ">")
+            if not depth:
+                break
+        after += 1
+    of = words[after:]
+    of = of[: of.index("where")] if "where" in of else of
+    return not states.keys().isdisjoint(of) and params.isdisjoint(of)
+
+
 def opens(item, whole, lent, states):
     """Whether a function of a cut state can give out its region."""
     region = region_types(item, states)
@@ -374,7 +398,8 @@ def judge(items, names, states):
                 hidden |= "impl" in item.words(item.back) or opens(item, whole, lent, states)
                 changes = own and {"&", "mut", "self"} <= set(item.receiver)
             inside = item.words(item.body if item.kind == "fn" else item.head)
-            if public and (named or changes or hidden) or not INSIDE.isdisjoint(inside):
+            of_one = item.kind == "fn" and one_type(item, states)
+            if public and (named or changes or hidden or of_one) or not INSIDE.isdisjoint(inside):
                 add(item)
             # Not `IntentMap::new` and its like, which are called by the
             # name of the type or on a map.
