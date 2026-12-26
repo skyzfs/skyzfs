@@ -95,7 +95,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// Blocks `first` to `first + count` are discarded: their `D` is set
-    /// in the open map ([module docs](self)). The blocks noted, 0 on a
+    /// in the open map (the module's documentation). The blocks noted, 0 on a
     /// state that notes none.
     pub fn discard(&mut self, first: u64, count: u64) -> u64 {
         if !self.notes_discards() {

@@ -3,9 +3,9 @@
 //!
 //! The protocol in `state.rs` names a map by its number, below
 //! [`MAPS`], and asks of it six things, never how it is laid out:
-//! whether a block is in it ([`Maps::contains`]), to put a block in it
+//! whether a block is in it (`Maps::contains`), to put a block in it
 //! ([`Maps::insert`]), to move all of one map into another
-//! ([`Maps::move_into`]), to clear one ([`Maps::clear`]), what a pass
+//! (`Maps::move_into`), to clear one (`Maps::clear`), what a pass
 //! over one costs ([`Maps::weight`]), and the blocks in some maps, in
 //! order ([`Maps::blocks`]), some of them from a block on
 //! ([`Maps::blocks_from`]), or the first of them in a range of blocks

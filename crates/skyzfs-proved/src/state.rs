@@ -268,7 +268,7 @@ pub const HELD: usize = 3;
 /// Maps: one for each held cut, and the open map.
 pub const MAPS: usize = HELD + 1;
 /// The most cuts a state may have made for a start to take it up. A
-/// record keeps the numbers of cuts in 32 bits ([`RECORD_WORDS`]), so a
+/// record keeps the numbers of cuts in 32 bits (`RECORD_WORDS`), so a
 /// start refuses a state past half of them and begins a new one, and the
 /// cuts of the serve have the other half (FIP-0001 stage 2, question 1).
 /// The last cut that reads right is 2^32 - 2: a copy made after cut
@@ -1098,7 +1098,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// Mark this state as a `cache` volume's, or not
-    /// ([`CutState::present_only`] field): the store calls it on a state
+    /// (`CutState::present_only` field): the store calls it on a state
     /// it takes up.
     pub fn hold_present_only(&mut self, present_only: bool) {
         self.present_only = present_only;
@@ -1753,7 +1753,7 @@ impl<R: Region> CutState<R> {
     /// whole volume counts as changed in the open epoch, so that the
     /// next cut holds all of it. The numbers of the cuts abandoned.
     ///
-    /// Each cut goes as [`CutState::abandon`] lets one go, so a death at
+    /// Each cut goes as `CutState::abandon` lets one go, so a death at
     /// any store counts each once. The open epoch is marked only once
     /// no cut is held: a held cut that counted the whole volume does so
     /// until it is gone, since the mark moves the epoch that counts it.
@@ -1822,7 +1822,7 @@ impl<R: Region> CutState<R> {
     /// one is, a `cache` volume's state must not be taken up as a
     /// `complete` one's: that cut leaves the blocks outside its map to
     /// its base, no copy of them was made, and it would read them from
-    /// the image ([`CutState::counts_every_block`]; the promotion waits
+    /// the image (`CutState::counts_every_block`; the promotion waits
     /// for it, `hydrate.rs`).
     pub fn whole_held(&self) -> Option<u64> {
         let held = self.held();
@@ -2174,15 +2174,15 @@ impl<R: Region> CutState<R> {
     /// after this returns.
     ///
     /// The change is planned, copied and recorded a part of at most
-    /// [`RUN_BLOCKS`] at a time ([`CutState::plan`], [`Plan::copy`],
-    /// [`CutState::record_plan`]): its copies are made in runs, one read of
+    /// [`RUN_BLOCKS`] at a time (`CutState::plan`, `Plan::copy`,
+    /// `CutState::record_plan`): its copies are made in runs, one read of
     /// the image and one write of the copies file a run (M2.2d), and not
     /// one of each a block (M2.2c). The order of the rules is the same
     /// for every block: copy whole, then record, then bit.
     ///
     /// A copy that cannot be made (the copies file's file system is
     /// full, its write fails, or the read of the image fails) lets go
-    /// the cuts that need it ([`CutState::abandon_needing`]), and the
+    /// the cuts that need it (`CutState::abandon_needing`), and the
     /// change goes on: a recovery point is worth less than the volume
     /// (the owner's ruling, through the lead, M2.2b). This returns an
     /// error only with the defect that fails the change instead.
