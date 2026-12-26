@@ -298,15 +298,23 @@ def means(item, part, names):
 
 
 def region_types(item, states):
-    """What an `impl` of a cut state has inside `<...>` in its header: the
-    names that the type of the region has in it. Nothing elsewhere."""
+    """The names that the type of the region has in an `impl` of a cut
+    state: those inside `<...>` in its header, and those that a name for a
+    cut state in its header stands for. Nothing elsewhere."""
     words = item.block.words(item.block.head) if item.block and item.block.kind == "impl" else []
+    if states.keys().isdisjoint(words):
+        return set()
+    return inside_angles(words).union(*(states.get(word, set()) for word in words)) - TYPES
+
+
+def inside_angles(words):
+    """The words inside `<...>`."""
     depth, found = 0, set()
-    for word in words if not states.isdisjoint(words) else []:
+    for word in words:
         depth += (word == "<") - (word == ">")
         if depth > 0 and re.fullmatch(r"[A-Za-z_]\w*", word):
             found.add(word)
-    return found - TYPES
+    return found
 
 
 def opens(item, whole, lent, states):
@@ -322,19 +330,21 @@ def opens(item, whole, lent, states):
 def hands_out(items):
     """What must be listed, as (file, block, item)."""
     # The names that stand for one of the types, and those of them that
-    # stand for a cut state, whose `impl` can give out a region.
-    names, states = set(TYPES), {STATE}
+    # stand for a cut state, whose `impl` can give out a region, each with
+    # the names that its own definition gives the type of the region.
+    names, states = set(TYPES), {STATE: set()}
     # Each name that comes to stand for one of the types can give others.
     while True:
         found, more, aliases = judge(items, names, states)
-        if more <= names and aliases <= states:
+        if more <= names and all(found_in <= states.get(name, set()) and name in states for name, found_in in aliases.items()):
             return found
         names |= more
-        states |= aliases
+        for name, found_in in aliases.items():
+            states[name] = states.get(name, set()) | found_in
 
 
 def judge(items, names, states):
-    found, more, aliases = [], set(), set()
+    found, more, aliases = [], set(), {}
     # What a function of a cut state reaches the region by.
     lent = {REGION} | {
         item.name
@@ -381,7 +391,7 @@ def judge(items, names, states):
                 if words[i + 1] == "as" and words[i + 2] != "_" and (word in names or named and word == "self"):
                     more.add(words[i + 2])
                 if words[i + 1] == "as" and words[i + 2] != "_" and word in states:
-                    aliases.add(words[i + 2])
+                    aliases.setdefault(words[i + 2], set()).update(states[word])
         elif item.kind in ("impl", "trait"):
             if not names.isdisjoint(words) and crossed(item):
                 add(item)
@@ -389,8 +399,9 @@ def judge(items, names, states):
             add(item)
         elif named and (item.kind in TYPE or item.kind == "type"):
             more.add(item.name)
-            if item.kind == "type" and not states.isdisjoint(words):
-                aliases.add(item.name)
+            if item.kind == "type" and not states.keys().isdisjoint(words):
+                stood = inside_angles(words).union(*(states.get(word, set()) for word in words))
+                aliases.setdefault(item.name, set()).update(stood)
     return found, more, aliases
 
 

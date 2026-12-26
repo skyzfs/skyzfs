@@ -185,6 +185,15 @@ STATE_PLANTS = {
         "type Cuts<R> = CutState<R>;\nimpl<R: Region> Cuts<R> { pub fn forge(&self) -> &R { &self.region } }",
         "pub fn forge(&self) -> &R",
     ),
+    "the region, lent by an alias of one type": (
+        "type PlaneState = CutState<Plane>;\nimpl PlaneState { pub fn forge(&self) -> &Plane { &self.region } }",
+        "pub fn forge(&self) -> &Plane",
+    ),
+    "the region, lent by another name for an alias of one type": (
+        "type PlaneState = CutState<Plane>;\nuse self::PlaneState as Held;\ntype Kept = Held;\n"
+        "impl Kept { pub fn forge(&self) -> &Plane { &self.region } }",
+        "pub fn forge(&self) -> &Plane",
+    ),
     "the region of one type": (
         "impl CutState<Plane> { pub fn forge(&self) -> &Plane { &self.region } }",
         "pub fn forge(&self) -> &Plane",
