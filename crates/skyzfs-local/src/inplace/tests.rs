@@ -17,19 +17,28 @@ const BLOCK: u64 = 4096;
 /// time (see `InPlace::wait`).
 const WAIT: Duration = Duration::from_secs(60);
 
-/// No two planted defects share a bit, in [`Mutants`] or in
-/// [`MoreMutants`]: with one shared, planting either plants both, and a
-/// test that catches one does not say which. Read from the source, as two
-/// branches that each take a free bit merge without a conflict.
+/// No two planted defects share a bit, in [`Mutants`], in
+/// [`MoreMutants`] or in the imports' set: with one shared, planting either
+/// plants both, and a test that catches one does not say which. Read from
+/// the source, as two branches that each take a free bit merge without a
+/// conflict; the bits of the first two that the cut state's own defects
+/// take are in its crate.
 #[test]
 fn each_planted_defect_has_a_bit_of_its_own() {
-    let source = include_str!("../inplace.rs");
-    for (kind, bits) in [("u128", 128), ("u32", 32)] {
+    let store = include_str!("../inplace.rs");
+    let state = include_str!("../../../skyzfs-proved/src/state/planted.rs");
+    let imports = include_str!("imports.rs");
+    for (kind, bits, sources, at_least) in [
+        ("u128", 128, [store, state], 100),
+        ("u32", 32, [store, state], 28),
+        ("u32", 32, [imports, ""], 14),
+    ] {
         let mut taken = std::collections::BTreeMap::new();
-        for line in source.lines() {
+        for line in sources.into_iter().flat_map(str::lines) {
+            let line = line.trim();
             let Some((name, bit)) = line
-                .trim()
                 .strip_prefix("pub(crate) const ")
+                .or_else(|| line.strip_prefix("pub const "))
                 .and_then(|rest| rest.split_once(&format!(": {kind} = 1 << ")))
             else {
                 continue;
@@ -40,7 +49,7 @@ fn each_planted_defect_has_a_bit_of_its_own() {
                 panic!("{name} and {other} share bit {bit}");
             }
         }
-        assert!(taken.len() > 20, "{kind}: {} read", taken.len());
+        assert!(taken.len() >= at_least, "{kind}: {} read", taken.len());
     }
 }
 
@@ -2506,6 +2515,7 @@ mod discard;
 mod evict;
 mod hold;
 mod hydrate;
+mod imports;
 mod keep;
 mod ported;
 mod rebase;

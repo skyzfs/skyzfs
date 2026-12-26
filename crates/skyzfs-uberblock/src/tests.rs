@@ -124,6 +124,7 @@ fn an_uberblock_write_is_found_in_each_ring_in_either_byte_order() {
                                 timestamp: 1_763_000_000 + 77 + n,
                                 seq: 0,
                             },
+                            checkpoint: 0,
                             // No checksum of its own: the slot ends in
                             // the magic, not in a `zio_eck_t`.
                             slot: None,
@@ -818,4 +819,82 @@ fn a_header_in_a_write_shorter_than_its_slot_leaves_its_place_unknown() {
     let s = slot(ByteOrder::Little, 9, 1, 2 * KIB);
     view.saw(at, &s[..KIB as usize]);
     assert!(!view.is_known());
+}
+
+/// Where the root block's copies are read from: 4 MiB past the offset of
+/// each address, which counts sectors, at the length the pointer's
+/// properties say. An address with nothing allocated is none, and neither
+/// is one of a gang block, and the vdev and the rest of the words do not
+/// matter.
+#[test]
+fn the_roots_copies_are_read_at_their_addresses() {
+    let mut root = [0u64; ROOT_WORDS];
+    // The upper bits of the first word: the grid and the vdev.
+    root[0] = (7 << 32) | (3 << 24) | 8;
+    root[1] = 0x1234;
+    root[3] = 0x99;
+    root[4] = 8;
+    root[5] = (1 << 63) | 0x40;
+    // Written as 8 sectors: the count less one, in bits 16 to 31.
+    root[6] = (0x8000 << 48) | (7 << 16) | 0xffff;
+    let state = State { txg: 5, root };
+    let at = |state: &State| state.root_copies(4096).collect::<Vec<_>>();
+    assert_eq!(at(&state), [(4 * MIB + 0x1234 * 512, 4096)]);
+    // Three copies, of 9 sectors: read as two blocks of 4 KiB.
+    root[2] = 16;
+    root[5] = 0x40;
+    root[6] = 8 << 16;
+    let state = State { txg: 5, root };
+    assert_eq!(
+        at(&state),
+        [0x1234, 0x99, 0x40].map(|sector| (4 * MIB + sector * 512, 8192))
+    );
+    // An offset past what 64 bits hold is no place on a volume.
+    root[1] = (1 << 63) - 1;
+    assert_eq!(at(&State { txg: 5, root }).len(), 2);
+}
+
+/// `ub_checkpoint_txg` is read where it lies, in either byte order.
+#[test]
+fn a_checkpoint_rewinds_uberblock_says_so() {
+    let labels = Labels::for_size(64 * MIB);
+    let at = 128 * KIB;
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let mut written = slot(order, 9, 9, 4 * KIB);
+        // The word after `ub_mmp_config`, the 26th of the uberblock's.
+        written[200..208].copy_from_slice(&order.bytes(77));
+        let found = labels.uberblocks_in(at, &written);
+        assert_eq!(found[0].checkpoint, 77, "{order:?}");
+    }
+}
+
+/// What lies outside the four labels: the boot area and the blocks
+/// between the two pairs, and what is left after the last label.
+#[test]
+fn a_request_reaches_outside_the_labels_or_not() {
+    let labels = Labels::for_size(64 * MIB + 100 * KIB);
+    let front = 512 * KIB;
+    let back = 64 * MIB - 512 * KIB;
+    for (offset, len, outside) in [
+        (0, front, false),
+        (0, front + 1, true),
+        (front, 4096, true),
+        (30 * MIB, 4096, true),
+        (back - 4096, 4096, true),
+        (back - 4096, 8192, true),
+        (back, 512 * KIB, false),
+        (back, 512 * KIB + 1, true),
+        (64 * MIB, 4096, true),
+        (front, 0, false),
+    ] {
+        assert_eq!(
+            labels.reaches_outside(offset, len),
+            outside,
+            "{offset} {len}"
+        );
+    }
+    // Four labels and nothing else, and a volume too small for them.
+    let four = Labels::for_size(MIB);
+    assert!(!four.reaches_outside(0, MIB));
+    assert!(Labels::for_size(MIB - 1).reaches_outside(0, 4096));
 }

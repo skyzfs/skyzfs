@@ -161,9 +161,11 @@ impl Rig {
         opened.plant_more(self.more);
         let (fetch, control) = FakeFetch::new(base());
         opened.serve_cache(Box::new(fetch), boot);
-        let store = opened
+        let mut store = opened
             .start_with(None, Mutants(mutants))
             .map_err(|e| e.to_string())?;
+        // Imported, and seen to go on (`tests/imports.rs`).
+        store.as_if_imported();
         Ok((store, control, stale))
     }
 

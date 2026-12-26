@@ -331,10 +331,12 @@
 use std::collections::BTreeMap;
 
 use skyzfs_blk::{Op, RequestId};
+use skyzfs_proved::state::NOTE_WORDS;
 use skyzfs_uberblock::{
     is_repeat, ByteOrder, Labels, Rank, State, Uberblock, View, RING_SIZE, SLOT_MIN,
 };
 
+use super::imports::{Imports, Why};
 use super::Mutants;
 
 /// An applied uberblock naming `state` with no place in a ring: a mark
@@ -350,6 +352,7 @@ fn mark_of(state: State) -> Uberblock {
             timestamp: 0,
             seq: 0,
         },
+        checkpoint: 0,
         slot: None,
     }
 }
@@ -445,6 +448,9 @@ pub(crate) enum Event {
     /// abandoned, or a rewind began before it whose groups have passed
     /// the top since (`.1`, false).
     Rewind(u64, bool),
+    /// The first uberblock of a state of group `.0` was applied, and an
+    /// import went back before it (`imports.rs`), for the reasons `.1`.
+    WentBack(u64, Why),
 }
 
 /// The highest group the store has seen since its start (rule (R)).
@@ -510,6 +516,8 @@ pub(crate) struct CutRule {
     /// cut has been counted since: the next one is marked as a rewind's
     /// and fires the trigger, whatever its own mark is by then.
     rewinding: bool,
+    /// The imports, told by what they read (`imports.rs`).
+    pub(crate) imports: Imports,
     cuts: Cuts,
     watching: Watching,
     /// What the cut state is to record, not yet taken.
@@ -542,6 +550,7 @@ impl CutRule {
             abandoned: None,
             fallen: 0,
             rewinding: false,
+            imports: Imports::default(),
             cuts: Cuts::default(),
             watching: Watching::default(),
             events: Vec::new(),
@@ -572,6 +581,21 @@ impl CutRule {
         self.mark = mark.map(mark_of);
     }
 
+    /// The start took up what the cut state recorded
+    /// ([`CutRule::restore`]), on a device that it took over or not. Go on
+    /// with the imports' note, `kept` where one was taken up
+    /// (`imports.rs`). `mark` is the mark the cut state had, which is of
+    /// the last state written also where the device it was applied to is
+    /// gone.
+    pub(crate) fn begin_imports(
+        &mut self,
+        kept: Option<[u64; NOTE_WORDS]>,
+        taken_over: bool,
+        mark: Option<State>,
+    ) {
+        self.imports.begin(kept, taken_over, mark.or(self.newest));
+    }
+
     /// As if an uberblock write naming `state` had been applied whole,
     /// with no place in a ring: the conformance harness's marks, which
     /// must not write into the blocks the suite reads (`harness.rs`).
@@ -581,6 +605,7 @@ impl CutRule {
         if self.marks(&state) {
             self.mark = Some(mark_of(state));
             self.events.push(Event::Mark(id, state));
+            self.imports.written(state, false);
         }
         self.previous = Some(state);
     }
@@ -642,6 +667,17 @@ impl CutRule {
     /// The store has received request `id`, in the order it receives
     /// them.
     pub(crate) fn received(&mut self, id: RequestId, op: &Op) {
+        match op {
+            Op::Read { offset, buf } => {
+                let len = buf.len() as u64;
+                self.imports.read(&self.labels, &self.view, *offset, len);
+            }
+            Op::Write { offset, data } => {
+                self.imports.write(&self.labels, *offset, data.len() as u64);
+            }
+            Op::WriteZeroes { offset, len } => self.imports.write(&self.labels, *offset, *len),
+            Op::Flush | Op::Discard { .. } => {}
+        }
         let (offset, len, found) = match op {
             Op::Write { offset, data } => {
                 if !self.labels.reaches_a_ring(*offset, data.len() as u64) {
@@ -716,8 +752,14 @@ impl CutRule {
     }
 
     fn apply(&mut self, id: RequestId, change: Change) {
+        // By the rings as they are before the write.
+        let went_back: Vec<Why> = change
+            .found
+            .iter()
+            .map(|uberblock| self.imports.why(&self.view, uberblock))
+            .collect();
         self.view.changed(change.offset, change.len, &change.found);
-        for uberblock in change.found {
+        for (uberblock, why) in change.found.into_iter().zip(went_back) {
             if !uberblock.verified() {
                 continue;
             }
@@ -731,6 +773,10 @@ impl CutRule {
                 if !self.mutants.has(Mutants::MARK_BEFORE_WHOLE) {
                     self.events.push(Event::Mark(id, state));
                 }
+                if why.any() && self.rewinding {
+                    self.events.push(Event::WentBack(state.txg, why));
+                }
+                self.imports.written(state, why.any() && !self.rewinding);
             }
             self.previous = Some(state);
         }
@@ -836,7 +882,8 @@ impl CutRule {
     }
 
     /// Whether write `id`, received and not yet applied, carries an
-    /// uberblock that would mark a cut the rewind trigger fires at: once
+    /// uberblock that would mark a cut the rewind trigger fires at, or the
+    /// first of a state that an import went back for (`imports.rs`): once
     /// it is on the disk, the pool there is the rewound one, whether a
     /// flush ever cuts it or not. A repeat (a multihost write that still
     /// carries the group before) does not.
@@ -846,7 +893,7 @@ impl CutRule {
                 let fires = self.fires(&uberblock.state);
                 uberblock.verified()
                     && uberblock.counts()
-                    && (fires.0 || fires.1)
+                    && (fires.0 || fires.1 || self.imports.why(&self.view, uberblock).any())
                     && self.marks(&uberblock.state)
             })
         })
@@ -909,10 +956,10 @@ impl CutRule {
         self.newest = Some(state);
         self.cuts.count += 1;
         let by_group = self.mutants.has(Mutants::ORDER_BY_GROUP);
-        let mut itself = self.view.chosen(&state, by_group);
+        let mut chosen = self.view.chosen(&state, by_group);
         if self.mutants.has(Mutants::ITSELF_BY_RANK) {
             // The defect: uberblocks compared, not states.
-            itself = itself
+            chosen = chosen
                 && self
                     .view
                     .uberblocks()
@@ -921,7 +968,9 @@ impl CutRule {
         let cut = Cut {
             number: self.cuts.count,
             group: state.txg,
-            itself,
+            // One made while an import takes the pool back may be whole in
+            // neither history (`imports.rs`).
+            itself: chosen && !self.imports.went_back(),
         };
         let follows = self.follows_a_rewind(&state);
         let rewound = if self.mutants.has(Mutants::REWIND_BY_PREVIOUS) {
@@ -949,7 +998,7 @@ impl CutRule {
         self.events.push(Event::Cut(id, cut, state));
         self.falling = follows;
         self.abandoned = self.top.map(|top| top.txg).filter(|&top| state.txg < top);
-        if self.abandoned.is_some() || (follows && !itself) {
+        if self.abandoned.is_some() || (follows && !chosen) {
             self.fallen = cut.number;
         }
         self.watching.tell(Seen::Cut(id, cut));

@@ -48,8 +48,22 @@
 //!   `include/sys/uberblock_impl.h` line 122): `ub_magic`,
 //!   `ub_version`, `ub_txg`, `ub_guid_sum`, `ub_timestamp`, each 8
 //!   bytes, then `ub_rootbp`, a `blkptr_t` of 128 bytes
-//!   (`include/sys/spa.h` lines 374 to 382), then fields this crate
-//!   does not read. `UBERBLOCK_MAGIC` is `0x00bab10c` (line 46).
+//!   (`include/sys/spa.h` lines 374 to 382), then `ub_software_version`,
+//!   the multihost fields and `ub_checkpoint_txg`, then a field this
+//!   crate does not read. `UBERBLOCK_MAGIC` is `0x00bab10c` (line 46).
+//! - **The root block's addresses** ([`State::root_copies`];
+//!   `include/sys/spa.h`, `blkptr_t` and `dva_t`): a block pointer has
+//!   up to three addresses (`dva_t`, two words each), any of which may be
+//!   read, then its properties in the seventh word. An address is the
+//!   allocated size (24 bits; 0 for no address), the vdev, a gang bit and
+//!   the offset in sectors of 512 bytes from `VDEV_LABEL_START_SIZE`
+//!   (4 MiB: the first two labels and the boot area,
+//!   `include/sys/vdev_impl.h`), and the size read is `BP_GET_PSIZE`, a
+//!   16-bit count of sectors less one.
+//! - **`ub_checkpoint_txg`** is 0 in every uberblock ZFS syncs
+//!   (`uberblock_update`, `module/zfs/uberblock.c`) but the one an import
+//!   writes that rewinds to a checkpoint
+//!   (`spa_ld_checkpoint_rewind`, `module/zfs/spa.c`).
 //! - **Byte order.** An uberblock is written in the byte order of the
 //!   host that wrote it, and read in either: `uberblock_verify`
 //!   (`module/zfs/uberblock.c` lines 33 to 42) swaps one whose magic
@@ -179,11 +193,21 @@ pub const MMP_MAGIC: u64 = 0xa11c_ea11;
 /// whether `ub_mmp_config` carries the multihost sequence, and where.
 const MMP_SEQ_VALID_BIT: u64 = 0x02;
 const MMP_SEQ_MASK: u64 = 0x0000_ffff_0000_0000;
+/// Where `ub_checkpoint_txg` lies, after `ub_mmp_config`.
+const CHECKPOINT_AT: usize = MMP_CONFIG_AT + 8;
 /// The bytes of an uberblock this crate reads, from its start: the five
-/// words up to `ub_timestamp`, the root block pointer, and the fields up
+/// words up to `ub_timestamp`, the root block pointer, the fields up
 /// to `ub_mmp_config`, which ZFS's order among uberblocks reads
-/// ([`Rank`]).
-pub const READ_LEN: usize = MMP_CONFIG_AT + 8;
+/// ([`Rank`]), and `ub_checkpoint_txg`.
+pub const READ_LEN: usize = CHECKPOINT_AT + 8;
+/// `VDEV_LABEL_START_SIZE`: where offset 0 of a block's address lies on
+/// the vdev, after the first two labels and the boot area.
+pub const LABEL_START_SIZE: u64 = 4 << 20;
+/// The sector that a block pointer counts in, `SPA_MINBLOCKSHIFT`.
+const SECTOR_SHIFT: u32 = 9;
+/// The word of a block pointer that holds its properties, `blk_prop`,
+/// after the three addresses.
+const PROP_WORD: usize = 6;
 
 /// The labels of a vdev that is the whole volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +271,20 @@ impl Labels {
                 start: at + RING_OFFSET,
             })
         })
+    }
+
+    /// Whether the `len` bytes at `offset` reach outside the four labels:
+    /// into the boot area, the pool's blocks, or what is left of the
+    /// volume after the last label. All of it does on a volume too small to
+    /// hold four labels.
+    pub fn reaches_outside(&self, offset: u64, len: u64) -> bool {
+        let end = offset.saturating_add(len);
+        let half = LABELS as u64 / 2 * LABEL_SIZE;
+        let Some(last) = self.label_offset(LABELS / 2) else {
+            return len > 0;
+        };
+        // Between the two pairs of labels, or past the last.
+        offset.max(half) < end.min(last) || (len > 0 && end > self.psize)
     }
 
     /// Whether a write of `len` bytes at `offset` reaches a ring: the one
@@ -328,6 +366,35 @@ pub struct State {
     pub root: [u64; ROOT_WORDS],
 }
 
+impl State {
+    /// Where the copies of the state's root block lie on the volume, each
+    /// as the offset and the length in bytes of the read ZFS makes of it
+    /// alone. The length is rounded up to a whole block of `block` bytes,
+    /// as ZFS's read is to its smallest sector.
+    ///
+    /// Not among them: a copy in a gang block, whose first read is of the
+    /// gang header, at a length that is the pool's. The vdev is not
+    /// looked at: a pool here has its root on its one data vdev, the
+    /// volume (design §6.2).
+    pub fn root_copies(&self, block: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let sectors = ((self.root[PROP_WORD] >> 16) & 0xffff) + 1;
+        let len = (sectors << SECTOR_SHIFT).next_multiple_of(block);
+        let (addresses, _) = self.root[..PROP_WORD].as_chunks::<2>();
+        addresses.iter().filter_map(move |&[word, offset]| {
+            let allocated = word & 0xff_ffff;
+            let gang = offset >> 63 == 1;
+            (allocated != 0 && !gang)
+                .then(|| {
+                    offset
+                        .checked_mul(1 << SECTOR_SHIFT)?
+                        .checked_add(LABEL_START_SIZE)
+                })
+                .flatten()
+                .map(|at| (at, len))
+        })
+    }
+}
+
 /// Where an uberblock stands in ZFS's order among uberblocks, the order
 /// in which an import chooses the one it opens
 /// (`vdev_uberblock_compare`, `vdev_label.c` 1495): the transaction
@@ -359,6 +426,9 @@ pub struct Uberblock {
     pub state: State,
     /// Its place in ZFS's order among uberblocks.
     pub rank: Rank,
+    /// `ub_checkpoint_txg`: not 0 only where an import wrote it that
+    /// rewound the pool to a checkpoint.
+    pub checkpoint: u64,
     /// The size of its slot whose label checksum holds, if one does
     /// ([`label_checksum_holds`]); `None` if no slot of a size ZFS uses
     /// holds, or the write did not hold one whole.
@@ -472,6 +542,7 @@ fn read_at(bytes: &[u8], at: u64, label: usize) -> Option<Uberblock> {
             timestamp: order.word(&bytes[TIMESTAMP_AT..]),
             seq,
         },
+        checkpoint: order.word(&bytes[CHECKPOINT_AT..]),
         slot: None,
     })
 }
@@ -675,6 +746,13 @@ impl View {
                     .into_iter()
                     .any(|size| (at - ring.start).is_multiple_of(size) && at + size > end)
             })
+    }
+
+    /// The pool state that an import of the volume as the view has it
+    /// would open ([`View::chosen`]), if that is known.
+    pub fn opens(&self) -> Option<State> {
+        let best = self.held.values().max_by_key(|held| held.rank)?.state;
+        self.chosen(&best, false).then_some(best)
     }
 
     /// Whether an import of the volume as the view has it would open the

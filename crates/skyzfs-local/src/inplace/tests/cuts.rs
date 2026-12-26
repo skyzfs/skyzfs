@@ -64,9 +64,17 @@ pub(super) fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
 
 /// The write of `data`, one slot, at `offset`, with its label checksum
 /// as ZFS's write of a slot puts it there.
-pub(super) fn slot_write(offset: u64, mut data: Buf) -> Op {
+pub(super) fn slot_write(offset: u64, data: Buf) -> Op {
+    Op::Write {
+        offset,
+        data: seal_slot(offset, data),
+    }
+}
+
+/// One slot `data` with its label checksum for its place at `offset`.
+pub(super) fn seal_slot(offset: u64, mut data: Buf) -> Buf {
     seal(&mut data, offset, ByteOrder::Little);
-    Op::Write { offset, data }
+    data
 }
 
 /// A ring's 4 KiB slots.
@@ -1333,9 +1341,14 @@ fn start_syncing_header(
     if coming.taken_over {
         opened.device_taken_over();
     }
-    opened
+    let mut store = opened
         .start_with(None, Mutants(mutants))
-        .expect("the in-place store")
+        .expect("the in-place store");
+    // The pool was imported on this device, and the check of its imports
+    // saw it go on: these tests are of the other rules
+    // (`tests/imports.rs` has that check's).
+    store.as_if_imported();
+    store
 }
 
 /// Group `txg`'s uberblock to the four labels, then the flush after it,

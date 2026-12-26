@@ -38,7 +38,7 @@ use skyzfs_local::inplace::{
 };
 use skyzfs_local::io::Dir;
 use skyzfs_local::sim::{Cut, Fate, LoseAll, SimDisk};
-use skyzfs_uberblock::{seal, ByteOrder, Labels, MAGIC};
+use skyzfs_uberblock::{seal, ByteOrder, Labels, View, LABEL_START_SIZE, MAGIC};
 use skyzfs_upload::publish::{Found, Snapshot};
 use skyzfs_upload::{
     row, CacheBase, Doing, Driver, EngineRemote, Landed, Local, Named, Observed, Released,
@@ -232,6 +232,66 @@ impl Fixture {
     pub fn start_created(&self) -> InPlace<SimDisk> {
         let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
         self.start_on(false, base, false).0
+    }
+
+    /// The start after a loss of the cut state: on a device made anew,
+    /// and the pool, if the rings hold one, imported by a plain import, which
+    /// takes the highest uberblock there. The store sees that import go on,
+    /// so whether the next cut must be whole is for its other rules to say.
+    /// The volume is one of 8 MiB at least, which holds the root blocks.
+    #[allow(dead_code)] // not in every test program
+    pub fn start_imported(&mut self, acknowledge: bool) -> InPlace<SimDisk> {
+        let base: BaseContent = Arc::new(|block, into: &mut [u8]| into.fill(old_byte(block)));
+        let mut store = self.start_on(acknowledge, base, false).0;
+        if let Some(state) = self.pass(&mut store).opens() {
+            let copy = state.root_copies(BLOCK).next().expect("a root block");
+            self.read_root(&mut store, copy.0);
+        }
+        store
+    }
+
+    /// What an import of the pool at group `txg` reads before it writes:
+    /// every slot of the four rings, then the root block of that group, of
+    /// its state written anew where `anew` ([`Fixture::group_anew`]). The
+    /// volume is one of 8 MiB at least.
+    #[allow(dead_code)] // not in every test program
+    pub fn import(&mut self, store: &mut InPlace<SimDisk>, txg: u64, anew: bool) {
+        self.pass(store);
+        self.read_root(store, LABEL_START_SIZE + root_block(txg, anew) * BLOCK);
+    }
+
+    /// Read every slot of the four rings: what they hold.
+    fn pass(&mut self, store: &mut InPlace<SimDisk>) -> View {
+        let labels = Labels::for_size(self.size);
+        let mut view = View::unknown(labels);
+        for ring in labels.rings() {
+            for offset in (ring.start..ring.end()).step_by(SLOT as usize) {
+                let slot = self.read(store, offset);
+                let found = labels.uberblocks_in(offset, &slot);
+                view.changed(offset, SLOT, &found);
+            }
+        }
+        view
+    }
+
+    fn read_root(&mut self, store: &mut InPlace<SimDisk>, offset: u64) {
+        assert!(self.size >= 8 * SIZE, "no room for a root block");
+        self.read(store, offset);
+    }
+
+    fn read(&mut self, store: &mut InPlace<SimDisk>, offset: u64) -> Buf {
+        let id = RequestId(self.next_id);
+        self.next_id += 1;
+        let buf = Buf::zeroed(1);
+        let op = Op::Read { offset, buf };
+        store.submit(Request { id, op }).expect("submitted");
+        let mut done = Vec::new();
+        while done.is_empty() {
+            store.wait(&mut done, WAIT);
+        }
+        let done = done.pop().expect("a completion");
+        done.result.expect("the read");
+        done.buf.expect("the read's buffer")
     }
 
     /// [`Fixture::start`], with a `cache` volume's absent blocks fetched
@@ -531,10 +591,7 @@ impl Fixture {
     /// [`Fixture::group_anew`]'s uberblocks, and no flush.
     pub fn labels_anew(&mut self, store: &mut InPlace<SimDisk>, txg: u64) {
         let mut slot = uberblock(txg);
-        for n in 0..16 {
-            let word = (txg * 31 + 1).rotate_left(n as u32) ^ 0x5a5a;
-            slot[40 + 8 * n..48 + 8 * n].copy_from_slice(&word.to_le_bytes());
-        }
+        put_root(&mut slot, txg, true);
         slot[32..40].copy_from_slice(&1000u64.to_le_bytes());
         self.labels_of(store, slot, txg);
     }
@@ -1011,10 +1068,30 @@ fn uberblock(txg: u64) -> Buf {
     put(0, MAGIC);
     put(8, 5000);
     put(16, txg);
-    for n in 0..16 {
-        put(40 + 8 * n, (txg * 31).rotate_left(n as u32) ^ 0x5a5a);
-    }
+    put_root(&mut slot, txg, false);
     slot
+}
+
+/// The block of the pool, counted from where its blocks begin, that holds
+/// the root block of group `txg`, or of its state written anew.
+fn root_block(txg: u64, anew: bool) -> u64 {
+    2 * (txg % 200) + u64::from(anew)
+}
+
+/// Put the root block pointer of group `txg` into the uberblock in `slot`:
+/// one copy of 4 KiB at [`root_block`], and words that tell the group's two
+/// states, and those of all other groups, apart.
+fn put_root(slot: &mut [u8], txg: u64, anew: bool) {
+    for n in 0..16 {
+        let word = match n {
+            0 => 8,
+            1 => root_block(txg, anew) * (BLOCK / 512),
+            2 | 4 => 0,
+            6 => 7 << 16,
+            _ => (txg * 31 + u64::from(anew)).rotate_left(n as u32) ^ 0x5a5a,
+        };
+        slot[40 + 8 * n..48 + 8 * n].copy_from_slice(&word.to_le_bytes());
+    }
 }
 
 /// A store in memory that writes down each operation while recording:

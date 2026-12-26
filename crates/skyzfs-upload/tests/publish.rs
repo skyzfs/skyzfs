@@ -183,7 +183,7 @@ async fn published(fx: &Fixture, name: &str, case: &str) -> Option<Published> {
         listed.contains(&(name.to_string(), found.commit)),
         "{case}: {listed:?}"
     );
-    let content = engine.read(0, SIZE).await.expect("the snapshot");
+    let content = engine.read(0, fx.size).await.expect("the snapshot");
     let instant = &fx.at[&row.cut.group];
     assert!(
         content == *instant,
@@ -988,7 +988,7 @@ async fn to_the_commit(up: &mut Up) {
 /// and the reply is lost, and the driver is left at the commit. The
 /// request, and cut 1's commit.
 async fn swap_unheard(fx: &mut Fixture) -> (Up, Request, CommitHash) {
-    let mut store = fx.start();
+    let mut store = fx.start_imported(false);
     fx.write(&mut store, 100, 0x07);
     fx.group(&mut store, 7);
     let mut up = driver(fx, store);
@@ -1151,7 +1151,7 @@ async fn head_at_another_commit_of_the_cuts_group_takes_no_publish_and_no_delta(
     ];
     for (seed, moved, then) in cases {
         let case = format!("{moved:?}, {then:?}");
-        let mut fx = Fixture::new(seed).await;
+        let mut fx = Fixture::sized(seed, 8).await;
         let earlier = match moved {
             Moved::RolledBack => Some(published_before_a_reboot(&mut fx).await),
             Moved::Repeated => None,
@@ -1756,31 +1756,89 @@ async fn a_publish_asked_before_a_rewind_that_passes_the_top_is_not_carried() {
     }
 }
 
-/// The known limit beside it, kept in view until it is closed: a rewind
-/// of one group. `t` is asked after cut 1 of group 12, whose pool holds
-/// `pool@t`, by a client that placed no hold; `-T 11` writes group 13 and
-/// nothing below it. That is above every group seen with none between, so
-/// the mark stays where it was and `t` is published on the cut of group
-/// 13, a history without the snapshot (`inplace/cuts.rs`, "What (R) does
-/// not see"). `skyzfs-agent` asks only once its hold is in the pool, a
-/// group after the snapshot's, so a rewind of one group from there still
-/// has the snapshot. This asserts the wrong result: a change that sees
-/// the rewind fails here, and the case then belongs in the test above.
+/// A rewind of one group, which the groups' numbers do not show: `t` is
+/// asked after cut 1 of group 12, whose pool holds `pool@t`, by a client that
+/// placed no hold; `-T 11` writes group 13 and nothing below it. What the
+/// import reads shows it (`inplace/imports.rs`), so `t` is refused, and
+/// not published on the cut of group 13, a history without the snapshot. The
+/// same where the daemon is killed between that read and the uberblock.
 #[tokio::test]
-async fn a_publish_asked_with_no_hold_is_carried_over_a_rewind_of_one_group() {
-    let mut fx = Fixture::new(66).await;
-    let mut store = fx.start();
-    fx.write(&mut store, 100, 0x12);
-    fx.group(&mut store, 12);
-    let mut up = driver(&fx, store);
-    up.run().await.expect("cut 1");
-    assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted);
-    up.run().await.expect("the lookup");
-    let mark = up.local().cuts().rewound;
-    fx.group_anew(up.local(), 13);
-    assert_eq!(up.local().cuts().rewound, mark, "the mark does not move");
-    up.run().await.expect("cut 2");
-    fx.assert_uploaded(13, "cut 2").await;
-    let snapshot = published(&fx, "t", "cut 2").await.expect("published");
-    assert_eq!((snapshot.row.cut.number, snapshot.row.cut.group), (2, 13));
+async fn a_publish_asked_with_no_hold_is_refused_over_a_rewind_of_one_group() {
+    for killed in [false, true] {
+        let case = format!("killed {killed}");
+        let mut fx = Fixture::sized(66, 8).await;
+        let mut store = fx.start();
+        fx.write(&mut store, 100, 0x12);
+        fx.group(&mut store, 12);
+        let mut up = driver(&fx, store);
+        up.run().await.expect("cut 1");
+        assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted, "{case}");
+        up.run().await.expect("the lookup");
+        fx.import(up.local(), 11, false);
+        if killed {
+            fx.died(up);
+            up = driver(&fx, fx.start());
+            // Asked again with the same count, by an agent that did not see
+            // the rewind.
+            assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted, "{case}");
+            up.run().await.expect("the lookup again");
+        }
+        fx.group_anew(up.local(), 13);
+        up.run().await.expect("cut 2");
+        fx.assert_uploaded(13, &case).await;
+        assert!(published(&fx, "t", &case).await.is_none(), "{case}");
+        assert_eq!(up.local().cuts().rewound, 2, "{case}: the mark");
+        assert_eq!(
+            up.publishes().progress("t"),
+            Progress::Refused(Refusal::Rewound),
+            "{case}"
+        );
+    }
+}
+
+/// A cut made in an import that goes back, before the import's first
+/// uberblock: group 13 was written and not flushed when the pool was
+/// lost, and the import by `-T 12` sends a flush. The cut is of group 13, and
+/// the import may have written over what that group needs, so it carries no
+/// publish. `t`, asked before, waits; the import's uberblock refuses it,
+/// or, where none follows, its deadline ends it. The import that goes on
+/// sends the same flush, and there the cut carries `t`.
+#[tokio::test]
+async fn a_cut_made_in_an_import_that_goes_back_carries_no_publish() {
+    for (opens, follows) in [(12, true), (12, false), (13, false)] {
+        let case = format!("an import of group {opens}, its uberblock {follows}");
+        let mut fx = Fixture::sized(67, 8).await;
+        let mut store = fx.start();
+        fx.write(&mut store, 100, 0x12);
+        fx.group(&mut store, 12);
+        let mut up = driver(&fx, store);
+        up.run().await.expect("cut 1");
+        assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted, "{case}");
+        up.run().await.expect("the lookup");
+        fx.labels(up.local(), 13);
+        fx.import(up.local(), opens, false);
+        fx.flush(up.local(), 13);
+        up.run().await.expect("the cut in the import");
+        let row = published(&fx, "t", &case).await;
+        if opens == 13 {
+            assert_eq!(row.expect("published").row.cut.group, 13, "{case}");
+            continue;
+        }
+        assert!(row.is_none(), "{case}");
+        assert_eq!(up.publishes().progress("t"), Progress::Pending, "{case}");
+        if follows {
+            fx.group_anew(up.local(), 14);
+        } else {
+            let later = tokio::time::Instant::now() + EXPIRY_DEFAULT;
+            up.publishing().expire(later);
+        }
+        up.run().await.expect("after it");
+        let ended = if follows {
+            Progress::Refused(Refusal::Rewound)
+        } else {
+            Progress::Expired
+        };
+        assert_eq!(up.publishes().progress("t"), ended, "{case}");
+        assert!(published(&fx, "t", &case).await.is_none(), "{case}");
+    }
 }
