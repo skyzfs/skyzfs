@@ -979,3 +979,20 @@ What has merged: M4.T1a the snapshot rate (#297), M4.T0a the node B subcommands 
 **M4.4 garbage collection** (design note #308, in review): the existing sweep never follows a commit's parents, roots no pins, never lists `skyzfs/manifest/*`, and nothing but `skynbd-api` calls it. Decisions so far: history is pruned to the refs once readers by commit pin both the previous and the current commit; the sweep is stop-the-world inside the uploader, at a cadence by bucket growth or at most every 10 minutes, never per retire round; the dead-slice bound (owner item 32) defaults to dead bytes at most live bytes at the soak's end, with no growth over the second half, and repacking only if either fails.
 
 **Sequence now:** #305 (M4.2), then testing's M4.T0c build and the `ptrim` course, coding's M4.2b, then the M4.4 design is vetted and built; G6 needs M4.2, M4.2b and two baselines; M4.5's design runs as a document in parallel.
+
+## Backlog: snapshots that survive an administrator (asked by the owner, 2026-12-26)
+
+Not scheduled and not built. S3 Object Lock in compliance mode can keep
+ransomware with admin access from deleting or overwriting locked object
+versions. SkyZFS does nothing for it today and has not been run against a
+locked bucket.
+
+1. **Lock renewal.** A lock counts from upload, and a new snapshot still
+   uses old objects, so something must extend the retention of every
+   object a kept snapshot reaches.
+2. **A test on an Object Lock bucket.** Upload, publish, retire and sweep
+   with versioning and compliance mode on: the sweep only adds delete
+   markers, and the `refs` object gains a version at each rewrite.
+3. **Recovery.** A way to read the bucket as of a time before an attack
+   (earlier versions of `refs`, objects hidden by delete markers), with a
+   rehearsal.
