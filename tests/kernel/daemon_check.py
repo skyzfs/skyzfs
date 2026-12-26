@@ -289,6 +289,24 @@ EXPECTED = {
                                  'intent.map, copies.img and each cuts.state as they were, the serve before begins a cut '
                                  'state and the serve after begins one again where the refused start wrote a new start '
                                  'token', 'WAITING'),
+    'pin_start_locked_while_dead_write_in_flight': ('g', 'PASS', WAITING,
+                                                    'the disk under the volume suspended and the daemon killed with -9 '
+                                                    'inside a write of the home image (a thread of it in pwrite64 at the '
+                                                    'range, before and after the kill): every start until the disk goes on '
+                                                    'exits 5 as locked, the lock held by the dead daemon (g.5; FIP-0001 '
+                                                    'stage 2, A5 and question 5). A run in which the write was not in '
+                                                    'flight all that time, or did not reach the image afterwards, is a rig '
+                                                    'error', 'WAITING'),
+    'pin_start_serves_once_disk_resumed': ('g', 'PASS', WAITING,
+                                           'the disk resumed, the dead daemon\'s write is in the image and the daemon '
+                                           'gone before any other served; the next start takes the same device over, the '
+                                           'client\'s write is answered and reads back from the device and the image, and '
+                                           'a later write of the new instance stays (g.5, A5; §4.2)', 'WAITING'),
+    'ctl_g_lock_name_replaced': ('g', 'FAIL', WAITING,
+                                 'control of the two pins above: the name `lock` given to a new file before the disk is '
+                                 'suspended, so that the lock excludes nobody; the same test then fails, because the '
+                                 'start has the lock while the dead daemon\'s write is in the kernel. A start that fails '
+                                 'the test in any other way is a rig error', 'WAITING'),
 }
 # Observations: recorded, not judged, but the run is incomplete without
 # them: a missing one, or one that says "not run", is a rig error.
