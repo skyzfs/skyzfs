@@ -4,16 +4,16 @@
 |---|---|
 | Status | Approved by the owner, 2026-12-25, with the answers of §7 ([`fip-0001-verus.md`](fip-0001-verus.md) §6) |
 | Covers | The cut state: `crates/skyzfs-local/src/inplace/state.rs` with `state/discard.rs` and `state/maps.rs`, read at ee614f00 |
-| Later additions | P46 to P69, A17, A18, C10, C11, §3.6 and §3.7 were checked against `main` at b4153854. P66 to P69, A17 and A18 are for the repair of the promotion (skyzfs/skyzfs#392). The others come from the reviewer's list of defects ([`fip-0001-stage2-defects.md`](https://github.com/skyzfs/skyzfs/blob/main/docs/fip-0001-stage2-defects.md)), made without sight of this note |
+| Later additions | P46 to P69, A17, A18, C10, C11, §3.6 and §3.7 were checked against `main` at b4153854. P66 to P69, A17 and A18 are for the repair of the promotion (skyzfs/skyzfs#392). The others come from the reviewer's list of defects ([`fip-0001-stage2-defects.md`](https://github.com/skyzfs/skyzfs/blob/main/docs/fip-0001-stage2-defects.md)), made without sight of this note. P70, and the defects CS312 to CS372 in §3.7, came after the owner's approval: they are the reviewer's defects of the promotion |
 | Contains | §1 the model of the writes, §2 the theorem, §3 the lists, §4 what moves, §5 size, §6 risks, §7 questions |
 
 **In short**
 
 - **The theorem.** After a death at any store, and in the middle of any
   write, every held cut reads as the volume was at its instant.
-- **The lists.** 69 rules proved, 18 assumed, 11 checked.
-- **The reviewer's 311 defects** (§3.7): a rule rejects 291, a test alone one,
-  and nothing rejects 19. **The 19 are listed by name in §3.6, for the owner to
+- **The lists.** 70 rules proved, 18 assumed, 11 checked.
+- **The reviewer's 372 defects** (§3.7): a rule rejects 338, a test alone 16,
+  and nothing rejects 18. **The 18 are listed by name in §3.6, for the owner to
   accept or refuse one by one.** This is by reading, since no proof exists.
 - **Nothing that the theorem needs inside the module was found that cannot
   be proved.** So the stop rule of §6 does not apply today. The theorem
@@ -428,9 +428,9 @@ tests" are `every_held_cut_reads_as_the_volume_at_its_instant` and
 programs. "Planted" means that the rule was broken for this note, in a scratch
 copy, and the tests were run (§3.4). **None** is a gap. A test marked (#397) is
 on the branch of skyzfs/skyzfs#397, which was not merged when this was written.
-P46 to P65 were added after the reviewer's list of defects (§3.7), and P66 to
-P69 after the repair of the promotion (§3.5). Each stands under the heading
-that it belongs to.
+P46 to P65 were added after the reviewer's list of defects (§3.7), P66 to
+P69 after the repair of the promotion (§3.5), and P70 after the reviewer's
+defects of the promotion (§3.7). Each stands under the heading that it belongs to.
 
 ### 3.1 Proved
 
@@ -472,8 +472,8 @@ that it belongs to.
 | P49 | **Which cut is whole, both ways.** The region names one epoch as the one in which the whole volume changed: the first, of a state begun with nothing known, on either kind of volume; none, of one begun from an intent map; and after `abandon_all` the open one. Nothing else changes it. A cut is whole, and `is_whole_cut` says so, exactly when that epoch lies in `(lo, number]`. So the first cut of a state begun with nothing known is whole, and the first after a mismatch, and one that took such a cut's map, and no other | `begin_marked`, `abandon_all_with`, `is_whole`, `is_whole_cut` | `a_new_states_first_cut_holds_the_whole_volume`, `a_mismatch_with_no_cut_held_makes_the_next_cut_whole`; T `a_write_whose_bit_a_clear_takes_while_it_waits_sets_it_again` for the one begun from an intent map |
 | P59 | When a taking is finished, the part that is kept is the one whose summary names more words, and the heir's own where both name as many. So a move costs what the lighter map costs | `finish`, `weight` | `a_refused_copy_gives_the_discards_of_the_cuts_it_lets_go` in part. That the donor's map is kept when it is the heavier: **None** (CS311) |
 | **The promotion** | | | |
-| P66 | `whole_held` names a cut exactly if a held cut is whole (P49), or a cut is held and the open epoch is whole. It names the oldest whole one, or in the second case the newest held. It changes nothing. So where it names none, no held cut is whole, and the open epoch is whole only if no cut is held | `whole_held` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, `a_cut_after_the_whole_one_does_not_hold_the_promotion` in `inplace/tests/hydrate.rs`. The second case: `the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole`, on a state made by hand, since I believe that it cannot be reached *(inference)*: a mismatch marks the epoch once no cut is held (P25), and the next freeze makes a cut of it |
-| P67 | `hold_every_block_if_whole` puts every block of the volume in the open map if no cut is held and the open epoch is whole, and else stores nothing. It changes no other map, no record and no cut. After each of its stores the open map has what it had, and more | `hold_every_block_if_whole` | `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look` in `inplace/tests/hydrate.rs`, defect `OPEN_WHOLE_LEFT`. That it does nothing while a cut is held: `the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole`, on a state made by hand; the store does not call it then with the open epoch whole |
+| P66 | `whole_held` names a cut exactly if a held cut is whole (P49), or a cut is held and the open epoch is whole. It names the oldest whole one, or in the second case the newest held. It changes nothing. So where it names none, no held cut is whole, and the open epoch is whole only if no cut is held. This is of every state, also of one that no call leaves (§3.7) | `whole_held` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, `a_cut_after_the_whole_one_does_not_hold_the_promotion` in `inplace/tests/hydrate.rs`. The second case: `the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole`, on a state made by hand, since I believe that it cannot be reached *(inference)*: a mismatch marks the epoch once no cut is held (P25), and the next freeze makes a cut of it |
+| P67 | `hold_every_block_if_whole` puts every block of the volume in the open map if no cut is held and the open epoch is whole, and else stores nothing. It changes no other map, no record and no cut. After each of its stores the open map has what it had, and more. This is of every state, also of one that no call leaves (§3.7) | `hold_every_block_if_whole` | `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look` in `inplace/tests/hydrate.rs`, defect `OPEN_WHOLE_LEFT`. That it does nothing while a cut is held: `the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole`, on a state made by hand; the store does not call it then with the open epoch whole |
 | P68 | **The policy may change here.** Take a `cache` volume's state in which every block is present, `whole_held` names none, and `hold_every_block_if_whole` has run. Then each answer for a held cut, and which cuts need a copy of a block, are the same whether the state is told that the volume is a `cache` one or a `complete` one, but for the blocks discarded after that, which a `complete` state may answer `Zero` (P51: a `cache` state notes no discard). This stays so through every operation, a death and a start, as long as every block stays present and `abandon_all_present` is given them all | `counts_every_block`, `read`, `reads_content`, with `hold_every_block_if_whole`, `freeze`, `give`, `abandon_all_with` | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion`, with a kill at each step of the promotion, and the defects `PROMOTES_OVER_WHOLE_CUT` and `OPEN_WHOLE_LEFT` in `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`. A mismatch between the promotion and the next start: **None** |
 | P69 | **The vouched word.** `whole_cuts_vouched` is true exactly if the state is of version 3 and the first word of its hole set is not 0. `vouch_whole_cuts` changes the word from 0 to 3 (vouched, no set) or from 3 to 0, as it is told, and leaves it as it is where a set is held or was dropped, and in a state of version 2. That is one store at most, and it changes nothing else: `holes`, and every answer, are the same for 0 and 3. A begin leaves 0, or the word of a set. After that only `vouch_whole_cuts` and the drop of the set (P63) store the word, and the drop leaves it vouched. So a state is vouched only if its begin was given holes, or its store last said so | `vouch_whole_cuts`, `whole_cuts_vouched`, `holes`, `begin_marked`, `drop_unneeded_holes` | `the_test_of_a_whole_cut_notices_a_promotion_that_does_not_look`, defect `UNVOUCHED`; `a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start`. A hole set vouches: `a_take_over_before_the_first_commit_keeps_the_hole_set` (T) and others (planted). A state of version 2: `a_state_of_version_2_vouches_for_no_whole_cut`. That the word leaves a set as it is: the same test, and `the_holes_are_whole_blocks_and_an_answer_that_goes_back_gives_none` (T, planted) |
 | **Which cuts are held (D7)** | | | |
@@ -513,6 +513,7 @@ that it belongs to.
 | P39 | The slices of one stretch go over the map and the hole set once | `slice_from`, `zero_run_end`, with a count of the words read | `the_slices_of_a_large_hole_read_the_hole_set_once_over`, `the_slices_of_a_sparse_volume_read_the_map_and_hole_set_once_over` |
 | P40 | The figures for the status count what was replaced and copied | `figures` | `the_cuts_replaced_before_their_upload_are_counted` |
 | P65 | The figure of the hole set is the number of chunks that it named when the state began, also once it is dropped, and 0 without one. `discard_saved` is the number of the slice's discarded blocks that the cut's map holds as changed too, or all of them if the cut counts every block | `begin_marked`, `figures`, `take_discarded` | `a_slice_names_at_most_its_runs_of_zeros`, `a_discard_where_no_block_changed_moves_and_goes_with_its_map` |
+| P70 | **The promotion's functions change nothing else.** `hold_every_block_if_whole` changes the open map's bits and their summary, and no other word of the region. The discards stay as they are, and so do the count of cuts replaced (P40) and whether the state counts as a `cache` volume's (P51). `vouch_whole_cuts` changes the word of P69 alone, and stores nothing where the word already says what it is told | `hold_every_block_if_whole`, `vouch_whole_cuts` | The second store: `a_state_of_version_2_vouches_for_no_whole_cut`. That the state still counts as a `cache` volume's: **None** (CS339) |
 
 The theorem does not need P37 to P40, P58 to P61 and P65. They are here
 because the verifier can state them with little beside the code, and §6 leaves
@@ -676,17 +677,18 @@ speaks of it. skyzfs/skyzfs#396 recorded it in the M3 notes.
 ### 3.6 Defects that nothing rejects: for the owner to accept by name
 
 Gate 2 fails on a listed defect that nothing rejects, unless the owner accepts
-it by name (FIP §6). These are the 19 of the reviewer's 311. Each changes the
+it by name (FIP §6). These are the 18 of the reviewer's 372; the defects of the
+promotion (CS312 to CS372) added none. Each changes the
 code, and none changes the content that a held cut reads, which cuts are held, or what is
 recorded of them, in any state that the code can reach. So a right proof
-accepts the first 17, and no test can fail on them for a good reason. The last
+accepts the first 16, and no test can fail on them for a good reason. The last
 two are in `Taken::open`, which stays outside the crate, so no proof speaks of
 them.
 
-Each reason was read again in the code, on `main` at b4153854. For the first 17
+Each reason was read again in the code, on `main` at b4153854. For the first 16
 the tests were run once more too: the program tests of the cut state, with a
 death at every store, a second death at every store of the start that follows,
-and the checks of P49, P54, P56 and P62. All 17 pass. That none of them does
+and the checks of P49, P54, P56 and P62. All 16 pass. That none of them does
 harm in **any** state is by reading.
 
 What most of them rest on: **a map has two parts only inside an operation**, or
@@ -696,7 +698,6 @@ is one taking at a time.
 
 | Id | What it changes | Why it does no harm |
 |---|---|---|
-| CS054 | `is_whole` does not look at the upper end: a cut held before the whole epoch counts as whole | The epoch is stored at a begin, and in `abandon_all` once no cut is held. So every held cut's number is at least the epoch's |
 | CS075 | `owned` does not count second parts: a map that only a second part names seems free | `owned` is asked by a freeze for a clean map, and before a map is cleared, in `release` and at the end of a start. No map has a second part then |
 | CS076 | The same, for the held cuts' second parts alone | As CS075 |
 | CS083 | `finish` treats a map that is named as both parts like any other | It happens only at a start, after a death between the two stores that rename the open map. A move of a map into itself does nothing (proved in stage 1), and no discard is left after a death. The same store follows |
@@ -728,27 +729,28 @@ other test of the cut state fails with it.
 called while a cut is held, which the store does not do; P64 states the function
 for that case as well, and so rejects it.
 
-### 3.7 What rejects the 311 defects
+### 3.7 What rejects the 372 defects
 
 By reading: the rules are as worded here, and nothing is proved.
 
 | | Defects |
 |---|---|
-| A rule of §3.1 rejects it | 291 |
-| Only a test rejects it: CS298 (C11), in code that stays outside the crate | 1 |
-| Nothing rejects it: listed in §3.6 | 19 |
-| **All** | **311** |
+| A rule of §3.1 rejects it | 338 |
+| Only a test rejects it, in code that stays outside the crate: CS298 (C11), and the promotion's callers, CS358 to CS372 | 16 |
+| Nothing rejects it: listed in §3.6 | 18 |
+| **All** | **372** |
 
-Of the 291, P1 to P45 reject 227 as they are worded, CS088 among them. The
-other 64 they do not reject, or only under a condition that was not written
-down. The rules from P46 on reject these:
+Of the 338, P1 to P45 reject 228 as they are worded, CS088 among them, and of
+the promotion's CS338 (P17: the next cut's `lo` is no longer the last cut
+released). The other 110 they do not reject, or only under a condition that was
+not written down. The rules from P46 on reject these:
 
 | Rule | Defects |
 |---|---|
 | P46 | CS012 |
 | P47 | CS016 |
 | P48 | CS007, CS187 |
-| P49 | CS018, CS019, CS021, CS022, CS052, CS053, CS056 |
+| P49 | CS018, CS019, CS021, CS022, CS052, CS053, CS056, CS336, CS337 |
 | P50 | CS024, CS025 |
 | P51 | CS032, CS055, CS273 |
 | P52 | CS063, CS065, CS066, CS067, CS176 |
@@ -765,20 +767,62 @@ down. The rules from P46 on reject these:
 | P63 | CS026, CS031, CS134, CS154, CS179, CS254 |
 | P64 | CS155, CS240, CS275, CS290 |
 | P65 | CS028, CS295 |
+| P66 | CS054, CS312 to CS323 |
+| P67 | CS324 to CS335 |
+| P69 | CS340 to CS355, CS357 |
+| P70 | CS339, CS356 |
 
 The FIP lets a test stand in for a rule only outside the theorems (§4.6.2). So
 the defects of cost and of figures have rules here, although a test catches most
 of them.
 
-The reviewer's list also names 16 defects in the callers. No proof rejects
-those, and each has a test. Their rules are A6, A7, A9, A10, A11, C4, C6, C7 and
+The reviewer's list also names 16 defects in the callers that have no CS number.
+No proof rejects those, and each has a test. Their rules are A6, A7, A9, A10, A11, C4, C6, C7 and
 C10.
 
-**The list has no defect of the promotion.** `whole_held`,
-`hold_every_block_if_whole`, `whole_cuts_vouched` and `vouch_whole_cuts` are not
-in it. The five defects that skyzfs/skyzfs#392 brought are all in the callers,
-and tests reject them (A17, A18). So P66 to P69 stand in no row above, and the
-list needs defects for these four functions before gate 2 (question 12).
+**The promotion** (CS312 to CS372, added to the list after this note was
+approved). 46 are in the cut state and 15 in its callers.
+
+- **P66 and P67 speak of every state, also of one that no call leaves.** CS312,
+  CS313, CS317, CS324 and CS325 differ from the code only where a cut is held
+  and the epoch that counts the whole volume was marked after that cut. No call
+  leaves such a state (P25). So the two contracts must not take for granted
+  that it is absent. If they did, a right proof would accept the five. Both
+  functions only read a few words before they act, so to state them for every
+  state costs nothing. The tests make the state by hand; none of them fails for
+  CS317 or CS325.
+- **P70 is new.** As the rules stood, none rejected CS339 (the state no longer
+  counts as a `cache` volume's) or CS356 (the word is stored again at every
+  call). By reading, neither makes a cut read wrong. The FIP asks that a
+  contract give the whole value after the call (§4.6), and P70 does.
+- **P68 stands in no row.** It says why the promotion is right, and another rule
+  rejects each of these defects already.
+- **Seven did harm and no test noticed**: CS321, CS328, CS329, CS331, CS332 and
+  CS334 in the cut state, and CS372 in its caller. Each has a test now:
+  `a_cut_that_took_the_whole_cuts_map_is_the_whole_one_held` (S) for the first,
+  `the_cut_after_the_open_map_is_filled_holds_every_block` (S) for the next
+  five, and `every_cut_an_older_daemon_promoted_over_is_let_go_at_the_start` in
+  `inplace/tests/hydrate.rs` for the last.
+
+The callers' 15 break an assumption about the store, so no proof rejects them.
+A test rejects each, and has to stay. They are in `inplace/tests/hydrate.rs`,
+but for the one marked:
+
+| Broken | Defects | Rejected by |
+|---|---|---|
+| A17: no promotion while a whole cut is held | CS358, CS362 | `a_volume_that_commits_no_cut_is_promoted_by_a_later_serve` |
+| A17: the open map is filled, then the word is set | CS359, CS360 | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion` |
+| A17: the word is set only after the look at the held cuts | CS361 | `a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start` |
+| A17: a start that finds the volume still `cache` takes the word back | CS371 | `a_start_that_finds_the_volume_still_cache_takes_the_word_back` |
+| A18: every held cut goes, before the word is set, on a device made anew and on one taken over | CS364, CS365, CS367, CS368, CS372 | `a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start`; for CS368 `a_volume_an_older_daemon_promoted_over_a_whole_cut_uploads_the_next_one` in `skyzfs-upload`; for CS372 the test above |
+| A18: the word says which kind of volume it is | CS369, CS370 | `a_whole_cut_an_older_daemon_promoted_over_is_let_go_at_the_start` |
+| No rule: a line said at every turn; a `cache` volume's right cut let go | CS363, CS366 | `a_whole_cut_made_with_blocks_absent_reads_the_same_across_the_promotion` |
+
+**CS054 left §3.6.** The owner had accepted it with the others. In the state
+that no call leaves, `whole_held` would name the oldest held cut and not the
+newest, which P66 rejects, since it speaks of every state. The test
+`the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole`
+(skyzfs/skyzfs#400) makes that state by hand and fails.
 
 ## 4. What moves into the crate, and what stays
 
@@ -886,13 +930,13 @@ Two questions came after that review. The first is open:
 
 Two more came with the reviewer's list of defects:
 
-10. **The 19 defects of §3.6.** I propose to accept all 19 by name. One that is
+10. **The 18 defects of §3.6.** I propose to accept all 18 by name. One that is
     refused needs a change of the code, so that the step it breaks is not there
     or matters, or a contract that speaks of states the code does not reach.
 11. **P60.** Settled: skyzfs/skyzfs#396 repaired the code and is merged.
 
 One came with the rules for the promotion:
 
-12. **Defects for the four functions of skyzfs/skyzfs#392** (§3.7). I propose that
-    the reviewer adds them to the list, since the list is to be made without
-    the author of the rules.
+12. **Defects for the four functions of skyzfs/skyzfs#392: settled** (§3.7). The
+    reviewer added CS312 to CS372. A rule or a test rejects each, with one new
+    rule, P70, and none is left for the owner to accept.
