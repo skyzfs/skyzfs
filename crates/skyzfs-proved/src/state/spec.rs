@@ -62,10 +62,17 @@ pub open spec fn set_words_of(blocks: int) -> int {
     (chunks_of(blocks) + 63) / 64
 }
 
-/// P37: the words that a state needs. Only one of version 3 has a hole
-/// set, two words and its bits.
+/// Where the imports' note begins: after the hole set, two words and its
+/// bits.
+pub open spec fn note_at(blocks: int, records: int) -> int {
+    record_at(blocks, records) + 2 + set_words_of(blocks)
+}
+
+/// P37: the words that a state needs. One of version 2 ends with the
+/// records, one of version 3 with the hole set, and one of version 4 has
+/// the three words of the note too.
 pub open spec fn words_needed(version: int, blocks: int, records: int) -> int {
-    record_at(blocks, records) + if version >= 3 { 2 + set_words_of(blocks) } else { 0 }
+    if version >= 4 { note_at(blocks, records) + 3 } else if version >= 3 { note_at(blocks, records) } else { record_at(blocks, records) }
 }
 
 /// P48: room for a record for each whole block of the bound, and for one
@@ -179,12 +186,13 @@ pub ghost struct Given {
 }
 
 /// A begin in a region of `len` words. P44: a region too short for the
-/// hole set gets a state of version 2.
+/// note gets a state of version 3, and one too short for the hole set one
+/// of version 2.
 pub open spec fn given(len: nat, size: u64, bound: u64, owner: Owner, changed: Option<&[(u64, u64)]>,
     holes: Option<&[(u64, u64)]>, present: bool) -> Given {
     let (blocks, records) = (size as int / 4096, room_for(bound as int));
     Given {
-        version: if len >= words_needed(3, blocks, records) { 3 } else { 2 },
+        version: if len >= words_needed(4, blocks, records) { 4 } else if len >= words_needed(3, blocks, records) { 3 } else { 2 },
         blocks,
         records,
         owner,
@@ -253,9 +261,10 @@ pub open spec fn sets_holes(v: Seq<u64>, base: int, blocks: int, holes: Seq<(u64
 
 /// **What a begin leaves**, every word of the region: the header, the open
 /// map (map 0) and the hole set as given, and zeros everywhere else. So no
-/// other map has a block and every slot is free (P50), and where there is no
-/// hole set its first word vouches for nothing (P69). Nothing of a state
-/// that lay there before is left.
+/// other map has a block and every slot is free (P50), where there is no
+/// hole set its first word vouches for nothing (P69), and the words of the
+/// imports' note are zeros, which is no note. Nothing of a state that lay
+/// there before is left.
 pub open(crate) spec fn begun(v: Seq<u64>, g: Given) -> bool {
     let set = record_at(g.blocks, g.records);
     &&& words_needed(g.version, g.blocks, g.records) <= v.len()
@@ -291,7 +300,7 @@ pub(crate) open(super) spec fn refusal(v: Seq<u64>, size: u64, owner: Owner) -> 
     let (version, blocks, records) = (v[at::VERSION as int], v[at::BLOCKS as int], v[at::RECORDS as int]);
     let made = count_of(v[at::COUNT as int]);
     if v.len() < at::HEADER || v[at::MAGIC as int] != MAGIC { Some(Refused::Empty) }
-    else if !(2 <= version <= 3) { Some(Refused::Version(version)) }
+    else if !(2 <= version <= 4) { Some(Refused::Version(version)) }
     else if blocks != size as int / 4096 { Some(Refused::Blocks(blocks)) }
     else if v.len() < words_needed(version as int, blocks as int, records as int) { Some(Refused::Short(records)) }
     else if !holds_id(v, at::IDENTITY as int, owner.volume@) { Some(Refused::Identity) }
@@ -335,7 +344,8 @@ impl<R: Region> CutState<R> {
         &&& self.dmaps.inner().made(0, self.blocks as int)
         &&& self.records_base == record_at(self.blocks as int, 0)
         &&& self.holes_base matches Some(base) ==> base == record_at(self.blocks as int, self.capacity as int)
-        &&& words_needed(if self.holes_base is Some { 3 } else { 2 }, self.blocks as int, self.capacity as int)
+        &&& self.note_base matches Some(base) ==> self.holes_base is Some && base == note_at(self.blocks as int, self.capacity as int)
+        &&& words_needed(if self.note_base is Some { 4 } else if self.holes_base is Some { 3 } else { 2 }, self.blocks as int, self.capacity as int)
             <= vstd::math::min(self.words().len() as int, usize::MAX as int)
     }
 
@@ -352,7 +362,7 @@ impl<R: Region> CutState<R> {
     pub open(super) spec fn as_new(&self, version: int, blocks: int, records: int, bound: u64) -> bool {
         &&& self.laid_out()
         &&& self.blocks == blocks && self.capacity == records && self.bound == bound
-        &&& self.holes_base is Some == (version >= 3)
+        &&& self.holes_base is Some == (version >= 3) && self.note_base is Some == (version >= 4)
         &&& self.free_records@ == Seq::new(records as nat, |i: int| (records - 1 - i) as usize)
         &&& self.by_block@ == Map::<u64, Vec<usize>>::empty()
         &&& self.discards is None && self.replaced == 0

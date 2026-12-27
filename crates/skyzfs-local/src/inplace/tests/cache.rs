@@ -1183,6 +1183,8 @@ fn a_cut_of_a_cache_volume_holds_no_absent_block() {
         let (fetch, _control) = FakeFetch::new(base());
         opened.serve_cache(Box::new(fetch), BOOT);
         let mut store = opened.start_with(None, Mutants(mutants)).expect("started");
+        // Imported, and seen to go on (`tests/imports.rs`).
+        store.as_if_imported();
         // Block 100 present by a write, block 101 by a read's fill.
         assert!(run(&mut store, 1, write_op(100, 1, 0x64)).result.is_ok());
         assert!(run(&mut store, 2, read_op(101, 1)).result.is_ok());
@@ -1263,7 +1265,10 @@ fn start_cut_cache_in(
         .expect("opens");
     let (fetch, _control) = FakeFetch::new(base());
     opened.serve_cache(Box::new(fetch), boot);
-    opened.start_with(None, Mutants(mutants)).expect("started")
+    let mut store = opened.start_with(None, Mutants(mutants)).expect("started");
+    // Imported, and seen to go on (`tests/imports.rs`).
+    store.as_if_imported();
+    store
 }
 
 /// [`start_cut_cache_on`] a new volume and region: its first start, so

@@ -16,7 +16,8 @@ verus! {
 // ---- what follows from the specification ----
 
 /// **P1: the parts of the region lie one after the other**, and end inside
-/// it: the header, the four maps, the records, and the hole set.
+/// it: the header, the four maps, the records, the hole set, and the
+/// imports' note.
 proof fn parts_lie_apart(version: int, blocks: int, records: int)
     requires usize::BITS == 64, 0 <= blocks <= MOST, 0 <= records <= MOST,
     ensures
@@ -33,6 +34,9 @@ proof fn parts_lie_apart(version: int, blocks: int, records: int)
         maps_of(blocks).wf(), maps_of(blocks).at(0, 0) == at::HEADER, maps_of(blocks).at(MAPS as int, 0) == record_at(blocks, 0),
         forall|i: int, j: int| 0 <= i < j <= records ==> #[trigger] record_at(blocks, i) + 2 <= #[trigger] record_at(blocks, j),
         record_at(blocks, records) <= words_needed(version, blocks, records) <= usize::MAX,
+        // The hole set's two words and its bits, and the note after them.
+        version >= 3 ==> record_at(blocks, records) + HOLE_HEADER + set_words_of(blocks) <= note_at(blocks, records) <= words_needed(version, blocks, records),
+        version >= 4 ==> note_at(blocks, records) + NOTE_WORDS <= words_needed(version, blocks, records),
 {
     let m = maps_of(blocks);
     assert forall|a: int, b: int| 0 <= a < b < MAPS implies #[trigger] m.at(a, m.stride()) <= #[trigger] m.at(b, 0) by {
@@ -40,11 +44,20 @@ proof fn parts_lie_apart(version: int, blocks: int, records: int)
     }
 }
 
+/// A state that was just begun has no note: its words are zeros, so the
+/// bit that says a daemon keeps one is not set.
+proof fn begun_has_no_note(v: Seq<u64>, g: Given)
+    requires usize::BITS == 64, begun(v, g), 0 <= g.blocks < MOST, 0 <= g.records <= MOST, g.version >= 4,
+    ensures forall|k: int| note_at(g.blocks, g.records) <= k < note_at(g.blocks, g.records) + NOTE_WORDS ==> #[trigger] v[k] == 0,
+{
+    parts_lie_apart(g.version, g.blocks, g.records);
+}
+
 /// **P47: a start takes up what was just begun**, for the owner that it
 /// was begun for, by all the bytes that say whose it is.
 proof fn begun_is_taken_up(v: Seq<u64>, size: u64, g: Given, owner: Owner)
     requires
-        usize::BITS == 64, begun(v, g), g.blocks == size as int / 4096, 0 <= g.records <= MOST, 2 <= g.version <= 3,
+        usize::BITS == 64, begun(v, g), g.blocks == size as int / 4096, 0 <= g.records <= MOST, 2 <= g.version <= 4,
     ensures refusal(v, size, owner) is None <==> owner == g.owner,
 {
     assert(count_of(0) == 0) by (bit_vector);
@@ -63,7 +76,7 @@ proof fn begun_is_taken_up(v: Seq<u64>, size: u64, g: Given, owner: Owner)
 /// region is the one that lies in the words.
 proof fn begun_as_the_theorem_asks(v: Seq<u64>, g: Given, s: theorem::State)
     requires
-        usize::BITS == 64, begun(v, g), 0 <= g.blocks < MOST, 0 <= g.records <= MOST, 2 <= g.version <= 3,
+        usize::BITS == 64, begun(v, g), 0 <= g.blocks < MOST, 0 <= g.records <= MOST, 2 <= g.version <= 4,
         s.region == region_of(v, g.version, g.blocks, g.records),
         // In memory: no discard. A start knows of no cut.
         s.discards == Seq::new(4, |m: int| ISet::<int>::empty()), s.past.released == 0,

@@ -33,5 +33,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 crc32c = { workspace = true }
 futures-util = { workspace = true }
+# For the tests that plant a defect of the store.
+skyzfs-local = { workspace = true, features = ["test-hooks"] }
 skyzfs-uberblock = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }

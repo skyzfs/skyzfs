@@ -78,7 +78,22 @@ impl Mapped {
     /// names the file system's room or the lock's limit when that is
     /// what refused.
     pub fn open(path: &Path, words: usize) -> io::Result<(Self, Opened)> {
+        Self::open_from(path, words, None)
+    }
+
+    /// [`Mapped::open`], but a file whose length is `from` words, fewer
+    /// than `words`, keeps them, with zeros after them
+    /// ([`Opened::Grown`]): the caller knows a region of that length for
+    /// one that it can go on with. An open that then fails leaves the file
+    /// at its new length with every word that it held, so the next open
+    /// finds it kept.
+    pub fn open_grown(path: &Path, words: usize, from: usize) -> io::Result<(Self, Opened)> {
+        Self::open_from(path, words, Some(from).filter(|&from| from < words))
+    }
+
+    fn open_from(path: &Path, words: usize, from: Option<usize>) -> io::Result<(Self, Opened)> {
         let len = bytes_of(words)?;
+        let from = from.map(bytes_of).transpose()?;
         let existed = path.exists();
         let file = OpenOptions::new()
             .read(true)
@@ -95,10 +110,16 @@ impl Mapped {
         let opened = match (existed, had == len as u64) {
             (false, _) => Opened::Created,
             (true, true) => Opened::Kept,
+            (true, false) if from.is_some_and(|from| had == from as u64) => Opened::Grown,
             (true, false) => Opened::Resized,
         };
         if had != len as u64 {
-            file.set_len(0)
+            let emptied = if opened == Opened::Grown {
+                Ok(())
+            } else {
+                file.set_len(0)
+            };
+            emptied
                 .and_then(|()| file.set_len(len as u64))
                 .map_err(|e| context(e, path, "set the region's length"))?;
         }

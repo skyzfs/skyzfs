@@ -92,6 +92,10 @@ pub enum Opened {
     /// The region was there with another length, and now has the
     /// length asked, all zeros: nothing it held is kept.
     Resized,
+    /// The region was there with the shorter length that
+    /// [`Mapped::open_grown`] names, and now has the length asked: its
+    /// words are what was stored in it, with zeros after them.
+    Grown,
 }
 
 #[cfg(test)]
@@ -253,6 +257,43 @@ mod tests {
             words * WORD
         );
         drop(region);
+    }
+
+    /// A region of the length that [`Mapped::open_grown`] names keeps its
+    /// words and gets zeros after them, and one of any other length is
+    /// emptied, as by [`Mapped::open`]. The next open finds it kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_region_grown_from_the_length_named_keeps_its_words() {
+        let grow = |path: &std::path::Path, words, from| match Mapped::open_grown(path, words, from)
+        {
+            Ok(opened) => opened,
+            Err(e) => panic!("open {}: {e}", path.display()),
+        };
+        let dir = temp_dir();
+        let path = dir.path().join("r");
+        let (mut region, _) = open_or_panic(&path, 1020);
+        for word in 0..1020 {
+            region.store(word, word as u64 + 1);
+        }
+        drop(region);
+        // Over the edge of a page of 4 KiB.
+        let (region, opened) = grow(&path, 1030, 1020);
+        assert_eq!((opened, region.words()), (Opened::Grown, 1030));
+        assert!((0..1020).all(|word| region.load(word) == word as u64 + 1));
+        assert!((1020..1030).all(|word| region.load(word) == 0));
+        drop(region);
+        let (region, opened) = grow(&path, 1030, 1020);
+        assert_eq!((opened, region.load(5)), (Opened::Kept, 6));
+        drop(region);
+        // Not the length named, and one that is no growth.
+        let (region, opened) = grow(&path, 1040, 1020);
+        assert_eq!((opened, region.load(5)), (Opened::Resized, 0));
+        drop(region);
+        let (region, opened) = grow(&path, 1030, 1040);
+        assert_eq!((opened, region.words()), (Opened::Resized, 1030));
+        let new = dir.path().join("new");
+        assert_eq!(grow(&new, 1030, 1020).1, Opened::Created);
     }
 
     /// What the child of the next test does: open a region of eight

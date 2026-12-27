@@ -47,6 +47,9 @@
 //! - **The mark, the newest cut's state, the figures, the count of
 //!   abandoned cuts** (P27, P29, P40, P52, P53) and the word that vouches
 //!   for the whole cuts (P69, A18).
+//! - **The imports' note**, and the step of a state of version 3 to
+//!   version 4 at a start, which makes room for it: no cut, map or record
+//!   is read from its words.
 //! - **A begin and the checks of a start** (P3 to P5, P42 to P50, A9): the
 //!   model starts when a begin has made its last store, and a start takes
 //!   up what the last process left.

@@ -1083,6 +1083,8 @@ pub struct InPlace<D: Dir> {
     more: MoreMutants,
     /// Discard tracking's figures (M4.2), since the start.
     discard_figures: DiscardFigures,
+    /// The imports that went back, by why (`imports.rs`).
+    import_figures: ImportFigures,
     /// How often a rewind made a held cut go ([`InPlace::rewind_drops`]).
     rewind_drops: u64,
     /// Whether the store notes discards in the cut state (M4.2): the
@@ -1690,6 +1692,7 @@ impl<D: Dir> InPlace<D> {
             hydrate: hydrate::Hydrate::default(),
             more: parts.more,
             discard_figures: DiscardFigures::default(),
+            import_figures: ImportFigures::default(),
             rewind_drops: 0,
             discards_on: parts.cache.is_none(),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -2061,6 +2064,9 @@ impl<D: Dir> InPlace<D> {
     }
 
     fn complete(&mut self, id: RequestId, result: Result<(), BlkError>, buf: Option<Buf>) {
+        if let (Ok(()), Some(data)) = (&result, &buf) {
+            self.cuts.has_read(id, data);
+        }
         self.cuts.ended(id);
         let keep_longest = !self.more.has(MoreMutants::HELD_LONGEST_NOT_KEPT);
         self.space.completed(id, keep_longest);
@@ -2949,12 +2955,14 @@ mod hold;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hold::OnHold;
 mod hydrate;
+mod imports;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hydrate::PromoteDie;
 pub use hydrate::{
     HydrateFigures, HydrateState, Hydrating, PromotePoint, DEFAULT_HYDRATE_RATE,
     HYDRATE_FETCH_BLOCKS, HYDRATE_HEADROOM, HYDRATE_IN_FLIGHT, HYDRATE_RETRY, HYDRATE_WAITS,
 };
+pub use imports::ImportFigures;
 pub(crate) mod intent;
 #[cfg(any(test, feature = "test-hooks"))]
 mod plant;
@@ -3267,10 +3275,13 @@ impl<D: Dir> InPlace<D> {
         };
         self.cuts
             .restore(cut_state.count(), cut_state.newest_cut(), cut_state.mark());
+        self.cuts
+            .begin_imports(cut_state.note(), taken_over, self.mark_found);
         let mut cut_state = cut_state;
         cut_state.plant_more(self.more);
         cut_state.vouch_whole_cuts(self.cache.is_none());
         self.state = Some(cut_state);
+        self.record_cuts();
         self.keep_intent(shape, start, found_map, map_file, intent_header_sync)
             .and_then(|()| self.name_what_the_state_counts())
             .map_err(|e| StartError::Intent(e.to_string()))
@@ -3862,8 +3873,9 @@ impl<D: Dir> InPlace<D> {
         self.record_cuts();
     }
 
-    /// Record in the cut state what the rule has just done: a mark, or a
-    /// cut at its flush's barrier. Called before anything the rule saw
+    /// Record in the cut state what the rule has just done: a mark, a cut
+    /// at its flush's barrier, or what a read or a write said of an import
+    /// (`imports.rs`). Called before anything the rule saw
     /// is completed.
     fn record_cuts(&mut self) {
         for event in self.cuts.take_events() {
@@ -3888,6 +3900,17 @@ impl<D: Dir> InPlace<D> {
                     }
                     self.rewound(cut);
                 }
+                cuts::Event::WentBack(group, why) => {
+                    self.import_figures.add(why);
+                    self.space.say(why.sentence(group));
+                }
+            }
+        }
+        // After the mark: a death in between leaves the old note, which
+        // costs a whole cut and misses nothing (`imports.rs`).
+        if let Some(note) = self.cuts.imports.take_note() {
+            if let Some(state) = &mut self.state {
+                state.set_note(note);
             }
         }
     }
@@ -4034,6 +4057,29 @@ impl<D: Dir> InPlace<D> {
     /// the next is taken at once.
     pub fn rewind_drops(&self) -> u64 {
         self.rewind_drops
+    }
+
+    /// The states since the start that counted as following an import that
+    /// went back, by why (`imports.rs`).
+    pub fn import_figures(&self) -> ImportFigures {
+        self.import_figures
+    }
+
+    /// Plant defects of the check of the pool's imports, in place of those
+    /// before.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn plant_imports(&mut self, mutants: u32) {
+        self.cuts.imports.plant(imports::ImportMutants(mutants));
+    }
+
+    /// As if an import had made its pass of the rings and read the newest
+    /// state's root block, for a test that serves no pool: the first
+    /// uberblock on a device it made then follows an import that the check
+    /// saw go on.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn as_if_imported(&mut self) {
+        self.cuts.imports.as_if_imported();
+        self.record_cuts();
     }
 
     /// Discard tracking's figures since the start (M4.2).
@@ -4714,7 +4760,11 @@ impl<D: Dir> InPlace<D> {
         let falls = self.discards_on
             && self.cuts.falls(durable)
             && !self.more.has(MoreMutants::FALL_NAMES_CLEARED);
-        let changed = state.changed_after(number).filter(|_| !falls);
+        let changed = if falls {
+            None
+        } else {
+            state.changed_after(number)
+        };
         let id = state.id();
         let Some(intent) = &mut self.intent else {
             return true;
