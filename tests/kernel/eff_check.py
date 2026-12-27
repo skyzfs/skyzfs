@@ -57,7 +57,8 @@ What the recording (eff-record.sh) leaves in DIR, all tab-separated:
   and cache_reserve), `floor`, `bucket` (the ok PUTs' offered bytes),
   `cap`, `limit`, `n507`, and `put_lines` and `proxy_notes` then. A
   full store before cK is NOT MEASURED (store full), read as the bound
-  is; after cK only the seed is given up.
+  is, with the refs bodies decoded at the stop (a refs PUT refused 412 is
+  told by them: refused_races); after cK only the seed is given up.
 - backlog.txt: `aged_group G` (the pool's last group when the aging
   ended), then `backlog HEX` for each commit of the catch-up, oldest
   first: above head at the aging's end, up to the first whose group is
@@ -868,14 +869,16 @@ def backlog_rows(run, cls, swaps):
             ('backlog_map', 'INFO', mapb, "map_data_bytes of the backlog's commits")]
 
 
-def refused_swaps(run, cls, swaps, h, bad):
+def refused_swaps(run, cls, swaps, h, bad, used=None):
     """Which of BAD, the PUTs charged to cut H that are not ok and no planned fault, are H's swap refused 412
     behind a lease renewal: the renewal took the refs version the swap was built on, the store refused the
     swap, and the uploader read the refs again and swapped -> (those, [(put, why not)]). A renewal accounts
-    for one refusal: the uploader reads the refs again after each."""
+    for one refusal: the uploader reads the refs again after each. used: the seqs of the renewals already
+    taken by another cut's refusals, added to here."""
     renewals = [r for r in refs_puts(run) if r['outcome'] == 'ok' and cls[r['seq']]['kind'] == 'lease']
     landed = run['decoded'].get(swaps[h])
-    matched, rest, used = [], [], set()
+    matched, rest = [], []
+    used = set() if used is None else used
     for r in bad:
         c = cls.get(r['seq'], {'kind': kind_of(r['key'], run['prefix'], run['refs_key'])})
         if c['kind'] != 'swap':
@@ -899,6 +902,44 @@ def refused_swaps(run, cls, swaps, h, bad):
             continue
         used.add(won['seq'])
         matched.append(r)
+    return matched, rest
+
+
+def refused_races(run, bad):
+    """Which of BAD, PUTs refused 412 before a full store stopped the run, lost the refs version to the
+    uploader's own other writer -> (those, [(put, why not)]). A cut's swap and the lease's renewal are two
+    conditional writes of one object, and the loser reads it again and writes again: no fault, and nothing of
+    the store. A swap: as refused_swaps, its own retry ok after it. A renewal: an ok swap took its version,
+    and a renewal after it is ok. One winner accounts for one refusal. Everything else is in the rest."""
+    if not bad:
+        return [], []
+    cls = classify(run)
+    swaps = swaps_of(run, cls)
+    oks = [r for r in refs_puts(run) if r['outcome'] == 'ok']
+    matched, rest, used, by = [], [], set(), {}
+    for r in bad:
+        c = cls.get(r['seq'], {'kind': kind_of(r['key'], run['prefix'], run['refs_key'])})
+        if c['kind'] == 'swap':
+            if r['seq'] < swaps.get(c['new_head'], 0):
+                by.setdefault(c['new_head'], []).append(r)
+            else:
+                rest.append((r, f"a swap to {c['new_head'][:16]} refused 412, and no ok swap to it after"))
+        elif c['kind'] == 'lease':
+            won = next((w for w in oks if w['seq'] not in used and cls[w['seq']]['kind'] == 'swap'
+                        and w['ns_begin'] < r['ns_end'] and cls[w['seq']]['base_seq'] == c['base_seq']), None)
+            if won is None:
+                rest.append((r, 'a renewal refused 412, and no ok swap of its own took its refs version'))
+            elif not any(w['seq'] > r['seq'] and cls[w['seq']]['kind'] == 'lease' for w in oks):
+                rest.append((r, 'a renewal refused 412, and no ok renewal after it'))
+            else:
+                used.add(won['seq'])
+                matched.append(r)
+        else:
+            rest.append((r, f"not a swap or a renewal ({c['kind']})"))
+    for h, rs in by.items():
+        m, x = refused_swaps(run, cls, swaps, h, rs, used)
+        matched += m
+        rest += x
     return matched, rest
 
 
@@ -1157,6 +1198,28 @@ def commit_facts(dirn, h, image, verify):
 
 
 # ------------------------------------------------------------ the judge
+def read_bodies(run, dirn, whole=True):
+    """run['decoded'] {seq: the refs body's state, or None} and run['incomplete'], from refs-bodies and
+    refs-decoded. whole: every body was kept and decoded, or it is the rig's error; otherwise (a run stopped
+    by a full store, its bodies decoded while the proxy still ran) a body with no decoding is None, which
+    classify calls unclassifiable."""
+    run['decoded'], run['incomplete'] = {}, set()
+    bodies = os.path.join(dirn, 'refs-bodies')
+    for r in refs_puts(run):
+        s = r['seq']
+        if whole and not os.path.exists(os.path.join(bodies, f'{s}.bin')):
+            raise RigError(f'the body of refs PUT seq {s} was not kept')
+        if os.path.exists(os.path.join(bodies, f'{s}.incomplete')) or r['received'] < r['offered']:
+            run['incomplete'].add(s)
+        rc = (read_text(os.path.join(dirn, 'refs-decoded', f'{s}.rc'), '') or '').strip()
+        if rc == '0':
+            run['decoded'][s] = decoded_state(read_lines(os.path.join(dirn, 'refs-decoded', f'{s}.tsv')))
+        elif rc == '4' or not whole:
+            run['decoded'][s] = None
+        else:
+            raise RigError(f'decode-refs of seq {s} ended with {rc or "nothing"}')
+
+
 def load(dirn):
     puts, total = read_put_log(os.path.join(dirn, 'put-log.tsv'))
     refs_key = (read_text(os.path.join(dirn, 'refs-key.txt'), '') or '').strip()
@@ -1167,21 +1230,7 @@ def load(dirn):
     if unsup:
         raise RigError(f"the proxy could not carry {len(unsup)} requests (502 unsupported), the first seq "
                        f"{unsup[0]['seq']}")
-    run['decoded'], run['incomplete'] = {}, set()
-    bodies = os.path.join(dirn, 'refs-bodies')
-    for r in refs_puts(run):
-        s = r['seq']
-        if not os.path.exists(os.path.join(bodies, f'{s}.bin')):
-            raise RigError(f'the body of refs PUT seq {s} was not kept')
-        if os.path.exists(os.path.join(bodies, f'{s}.incomplete')) or r['received'] < r['offered']:
-            run['incomplete'].add(s)
-        rc = (read_text(os.path.join(dirn, 'refs-decoded', f'{s}.rc'), '') or '').strip()
-        if rc == '0':
-            run['decoded'][s] = decoded_state(read_lines(os.path.join(dirn, 'refs-decoded', f'{s}.tsv')))
-        elif rc == '4':
-            run['decoded'][s] = None
-        else:
-            raise RigError(f'decode-refs of seq {s} ended with {rc or "nothing"}')
+    read_bodies(run, dirn)
     run['commits'] = {}
     for ln in read_lines(os.path.join(dirn, 'commits.tsv')):
         w = ln.split('\t')
@@ -1552,23 +1601,33 @@ def lost_words(st):
     return f'lost_cut_bytes {v}' if v.isdigit() else 'lost_cut_bytes not in the status'
 
 
-def store_cause(s, st, notes, puts, prefix, refs_key):
-    """A full store's reading -> (cause, text), as bound_cause: cause '' when the store is the only cause.
-    Upload errors belong to it only when each has its PUT refused 507: no more errors than such PUTs in the
-    log as read now (the status at the stop is read before, so the log holds every 507 it counted). A refused
-    status other than 507, errors beyond the 507s (with no 507, every error), a proxy fault or a missing
-    counter do not (docs/skyzfs-m4-t0c-plan.md §2; the review of #310)."""
-    at = puts[:s['put_lines']]
-    notes = notes[:s['proxy_notes']]
-    missing, errors, refused, text = uploader_at(st, notes, at, prefix, refs_key, 'at the stop')
-    n507 = len(refused_507({'puts': puts}))
-    other = sorted(k for k in refused if k != '507')
+def store_cause(run):
+    """A full store's reading (load_store's run) -> (cause, text, races), as bound_cause: cause '' when the
+    store is the only cause. Upload errors belong to it only when each has its PUT refused 507: no more errors
+    than such PUTs in the log as read now (the status at the stop is read before, so the log holds every 507
+    it counted). Refs PUTs refused 412 behind the uploader's own other writer (races: refused_races) are no
+    cause: the retry is in the log. Any other refused status, errors beyond the 507s (with no 507, every
+    error), a proxy fault or a missing counter are (docs/skyzfs-m4-t0c-plan.md §2; the review of #310)."""
+    s, st = run['store'], run['status_close']
+    at = run['puts'][:s['put_lines']]
+    notes = run['notes'][:s['proxy_notes']]
+    missing, errors, _, text = uploader_at(st, notes, at, run['prefix'], run['refs_key'], 'at the stop')
+    n507 = len(refused_507(run))
+    refused = [r for r in at if r['method'] == 'PUT' and r['outcome'] == 'refused' and r['status'] != '507']
+    races, rest = refused_races(run, [r for r in refused if r['status'] == '412'])
+    other = sorted({r['status'] for r in refused if all(r is not x for x in races)})
     cause = ('counters missing: ' + ', '.join(missing) if missing
              else 'refused PUTs other than 507: ' + ', '.join(other) if other
              else f'upload errors beyond the PUTs refused 507 ({errors} > {n507})' if errors > n507
              else 'proxy faults' if notes or any(r['outcome'] == 'unsupported' for r in at) else '')
     return cause, ('store full' + (f', with {cause}' if cause else '') + ': ' + store_words(s) + '; ' + text
-                   + '; ' + lost_words(st))
+                   + '; ' + races_said(races) + ''.join(f"; seq {r['seq']}: {why}" for r, why in rest[:3])
+                   + '; ' + lost_words(st)), races
+
+
+def races_said(races):
+    return (f"refs PUTs refused 412 behind the uploader's own other write, written again ok: {len(races)}, "
+            f"{sum(r['offered'] for r in races)} bytes")
 
 
 def load_bound(dirn):
@@ -1628,7 +1687,8 @@ def judge_hit(run):
 def load_store(dirn, at_stop=False):
     """What a run stopped by a full store before cK leaves: as load_hit, and store.txt. at_stop: the proxy
     still runs, so a half-written last line of the PUT log is left out; otherwise the log is whole and such a
-    line is the rig's error. store_cause reads the PUTs up to store.txt's put_lines, and the 507s in all."""
+    line is the rig's error. store_cause reads the PUTs up to store.txt's put_lines, the 507s in all, and
+    what a refs PUT refused 412 lost to and its retry in all."""
     s = read_store(dirn)
     path = os.path.join(dirn, 'put-log.tsv')
     try:
@@ -1641,12 +1701,14 @@ def load_store(dirn, at_stop=False):
     refs_key = (read_text(os.path.join(dirn, 'refs-key.txt'), '') or '').strip()
     if not refs_key.endswith('/refs'):
         raise RigError(f'refs-key.txt names {refs_key!r}, not a refs key')
-    return {'dir': dirn, 'puts': puts, 'total': total, 'refs_key': refs_key, 'prefix': refs_key[:-len('refs')],
-            'catchup': read_catchup(dirn), 'store': s,
-            'status_close': parse_status(read_text(os.path.join(dirn, 'status-close.txt'), '')),
-            'notes': read_lines(os.path.join(dirn, 'put-count.log')),
-            'info': [ln.split('\t') for ln in read_lines(os.path.join(dirn, 'info.tsv'))]
-            if os.path.exists(os.path.join(dirn, 'info.tsv')) else []}
+    run = {'dir': dirn, 'puts': puts, 'total': total, 'refs_key': refs_key, 'prefix': refs_key[:-len('refs')],
+           'catchup': read_catchup(dirn), 'store': s,
+           'status_close': parse_status(read_text(os.path.join(dirn, 'status-close.txt'), '')),
+           'notes': read_lines(os.path.join(dirn, 'put-count.log')),
+           'info': [ln.split('\t') for ln in read_lines(os.path.join(dirn, 'info.tsv'))]
+           if os.path.exists(os.path.join(dirn, 'info.tsv')) else []}
+    read_bodies(run, dirn, whole=False)
+    return run
 
 
 def judge_store(run):
@@ -1658,7 +1720,7 @@ def judge_store(run):
     unsup = [r for r in run['puts'] if r['outcome'] == 'unsupported']
     if unsup:
         raise RigError(f"the proxy could not carry {len(unsup)} requests (502 unsupported)")
-    cause, text = store_cause(s, st, run['notes'], run['puts'], run['prefix'], run['refs_key'])
+    cause, text, races = store_cause(run)
     if cause:
         raise RigError(text)
     figures = text.split(': ', 1)[1]
@@ -1676,6 +1738,8 @@ def judge_store(run):
         rows.append((name, 'NOT MEASURED', '', 'no window read: the store filled before cK'))
     for k in ('fs_free', 'reserve', 'floor', 'bucket', 'cap', 'limit', 'n507'):
         rows.append((f'store_{k}', 'INFO', s[k], 'at the stop'))
+    rows.append(('stop_refs_races', 'INFO', f"{len(races)} {sum(r['offered'] for r in races)}",
+                 "count, bytes: refs PUTs refused 412 behind the uploader's own other write, up to the stop"))
     for k in HIT_COUNTERS + ('upload_cuts_lost', 'upload_state', 'lost_cut_bytes'):
         if k in st:
             rows.append((f'stop_{k}', 'INFO', st[k], 'the status at the stop'))
@@ -1834,8 +1898,7 @@ def main(argv):
         # At a full store before cK, before anything is stopped: as `bound`.
         try:
             run = load_store(argv[1], at_stop=True)
-            cause, text = store_cause(run['store'], run['status_close'], run['notes'], run['puts'],
-                                      run['prefix'], run['refs_key'])
+            cause, text, _ = store_cause(run)
         except RigError as e:
             print(f'eff_check: rig error: {e}', file=sys.stderr)
             write_out(argv[1], [('rig_error', 'ERROR', '', str(e))], [], 2, str(e))

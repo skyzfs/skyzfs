@@ -1585,8 +1585,9 @@ class TestStoreRoom(unittest.TestCase):
 
 
 def store_fx(**over):
-    """A run stopped by a full store in the window wait (catchup.txt at `opened`): the cap tripped."""
-    fx = base(lost=False)
+    """A run stopped by a full store in the window wait (catchup.txt at `opened`): the cap tripped. fx: the run
+    up to the stop."""
+    fx = over.pop('fx', None) or base(lost=False)
     notes = over.pop('notes', [])
     fx.store.update(state='full', phase='window', cause='cap', bucket=30 << 30,
                     limit=(32 << 30) - (2 << 30) - (64 << 20), put_lines=len(fx.lines), proxy_notes=len(notes))
@@ -1731,6 +1732,193 @@ class TestStoreFull(unittest.TestCase):
         for text in (said, summary):
             self.assertIn('store full, with upload errors', text)
             self.assertIn('upload_errors 3', text)
+
+
+def raced_store(swap, **over):
+    """A run stopped by a full store, with one more cut before the stop whose swap is made by swap(fx, h)."""
+    fx, h = base(lost=False), hx(5)
+    for k in range(2):
+        fx.segment(50 + k)
+    fx.commit_object(h, fx.state['head'])
+    fx.segs[h], fx.pending = list(fx.pending), []
+    swap(fx, h)
+    return store_fx(fx=fx, **over)
+
+
+def raced_renewal(fx, h, winner=True, again=True, times=1):
+    """The reverse race: the swap to h takes the version a renewal was built on, and the renewal is refused 412
+    and made again. winner=False: no swap took it. again=False: no renewal after it."""
+    before, state = fx.etag, fx.state
+    if winner:
+        fx.swap(h)
+    for _ in range(times):
+        fx.refs_put(fx.new_state(base=state), outcome='refused', if_match=before)
+    if again:
+        fx.renew()
+    if not winner:
+        fx.swap(h)
+
+
+class TestStoreFullRaces(unittest.TestCase):
+    """Runs 51933785638 and 52115486283: a full store whose log holds one swap refused 412 behind a lease renewal
+    was the rig's error. The uploader's own two writers of the refs object race; the loser writes again."""
+
+    def clean(self, fx, races):
+        code, said, summary = store_now(fx)
+        self.assertEqual((code, summary), (0, ''), said)
+        code, rows, summary = judge_store(fx)
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(rows['store_room'][1], 'NOT MEASURED')
+        self.assertIn('refused PUTs by status: 412 x', rows['store_room'][3])
+        self.assertEqual(rows['stop_refs_races'][1:3], ['INFO', races])
+
+    def error(self, fx, status='412', words=''):
+        code, said, _ = store_now(fx)
+        judged, _, summary = judge_store(fx)
+        for code, said in ((code, said), (judged, summary)):
+            self.assertEqual(code, 2, said)
+            self.assertIn(f'store full, with refused PUTs other than 507: {status}:', said)
+            self.assertIn(words, said)
+
+    def test_a_swap_refused_behind_a_renewal_is_no_cause(self):
+        self.clean(raced_store(raced_swap), '1 300')
+        self.clean(raced_store(lambda fx, h: raced_swap(fx, h, 2)), '2 600')
+
+    def test_a_renewal_refused_behind_a_swap_is_no_cause(self):
+        self.clean(raced_store(raced_renewal), '1 300')
+
+    def test_the_retry_may_land_after_the_last_check(self):
+        # store_check reads the log, then the status is read: the retry's line can come in between.
+        fx = raced_store(raced_swap)
+        fx.store['put_lines'] = len(fx.lines) - 1
+        self.clean(fx, '1 300')
+
+    def test_no_refusal_is_printed_as_none(self):
+        _, rows, _ = judge_store(store_fx())
+        self.assertEqual(rows['stop_refs_races'][2], '0 0')
+
+    def test_a_swap_refused_with_no_renewal_is_the_rigs_error(self):
+        def swap(fx, h):
+            refused_swap(fx, h, fx.etag)
+            fx.swap(h)
+        self.error(raced_store(swap), words='no ok renewal')
+
+    def test_one_renewal_accounts_for_one_refusal(self):
+        def swap(fx, h):
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, h, before)
+            refused_swap(fx, h, before)
+            fx.swap(h)
+        self.error(raced_store(swap), words='no ok renewal')
+
+    def test_one_renewal_accounts_for_one_refusal_across_two_cuts(self):
+        def swap(fx, h):
+            a = hx(0xaa)
+            fx.commit_object(a, fx.state['head'])
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, h, before)
+            refused_swap(fx, a, before)
+            fx.swap(h)
+            fx.swap(a)
+        self.error(raced_store(swap), words='no ok renewal')
+
+    def test_a_refused_swap_that_never_lands_is_the_rigs_error(self):
+        def swap(fx, h):
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, h, before)
+        self.error(raced_store(swap), words='no ok swap to it after')
+
+    def test_a_swap_refused_after_its_own_landed_is_the_rigs_error(self):
+        def swap(fx, h):
+            before = fx.etag
+            fx.renew()
+            fx.swap(h)
+            refused_swap(fx, h, before)
+        self.error(raced_store(swap), words='no ok swap to it after')
+
+    def test_a_retry_of_another_row_is_the_rigs_error(self):
+        def swap(fx, h):
+            before = fx.etag
+            fx.renew()
+            refused_swap(fx, h, before)
+            fx.refs_put(fx.new_state(head=h, row=hx(0xbb)))
+        self.error(raced_store(swap), words='no ok retry')
+
+    def test_a_renewal_refused_with_no_swap_is_the_rigs_error(self):
+        self.error(raced_store(lambda fx, h: raced_renewal(fx, h, winner=False)), words='no ok swap of its own')
+
+    def test_one_swap_accounts_for_one_refused_renewal(self):
+        self.error(raced_store(lambda fx, h: raced_renewal(fx, h, times=2)), words='no ok swap of its own')
+
+    def test_a_refused_renewal_with_none_after_it_is_the_rigs_error(self):
+        self.error(raced_store(lambda fx, h: raced_renewal(fx, h, again=False)), words='no ok renewal after it')
+
+    def test_a_swap_that_began_after_the_refusal_did_not_cause_it(self):
+        def swap(fx, h):
+            before, state = fx.etag, fx.state
+            fx.refs_put(fx.new_state(base=state), outcome='refused', if_match=before)
+            fx.swap(h)
+            fx.renew()
+        self.error(raced_store(swap), words='no ok swap of its own')
+
+    def test_a_412_of_another_object_is_the_rigs_error(self):
+        for key in ('seg/S9999', f'commit/{hx(5)}', 'node/0505', 'base'):
+            def swap(fx, h):
+                raced_swap(fx, h)
+                fx.req('PUT', f'{P}{key}', 500, outcome='refused')
+            self.error(raced_store(swap), words='not a swap or a renewal')
+
+    def test_a_raced_swap_refused_with_another_status_is_the_rigs_error(self):
+        for status in ('409', '500', '503'):
+            def swap(fx, h):
+                before = fx.etag
+                fx.renew()
+                refused_swap(fx, h, before, status=status)
+                fx.swap(h)
+            self.error(raced_store(swap), status=status)
+
+            def renewal(fx, h):
+                raced_renewal(fx, h)
+                next(r for r in fx.lines if r['outcome'] == 'refused')['status'] = status
+            self.error(raced_store(renewal), status=status)
+
+    def test_a_race_does_not_hide_another_cause(self):
+        code, said, _ = store_now(raced_store(raced_swap, status={'upload_errors': 1}))
+        self.assertEqual(code, 2)
+        self.assertIn('upload errors beyond the PUTs refused 507 (1 > 0)', said)
+
+    def test_a_412_whose_body_has_no_decoding_is_the_rigs_error(self):
+        fx = raced_store(raced_swap)
+        refused = next(r['seq'] for r in fx.lines if r['outcome'] == 'refused')
+        fx.bodies[refused] = None
+        self.error(fx, words='unclassifiable')
+
+    def test_a_refusal_on_a_version_of_another_writer_is_the_rigs_error(self):
+        fx = raced_store(raced_swap)
+        next(r for r in fx.lines if r['outcome'] == 'refused')['if_match'] = '"another"'
+        self.assertEqual(store_now(fx)[0], 2)
+        code, _, summary = judge_store(fx)
+        self.assertEqual(code, 2)
+        self.assertIn('which no ok PUT of the refs key in the log answered', summary)
+
+    def test_a_body_kept_after_the_decoding_is_no_error(self):
+        # The proxy still runs while the bodies are decoded: a refs PUT after it has no decoding, at the stop
+        # and in the judge. In a run whose window is read (load) it is the rig's error.
+        fx = raced_store(lambda fx, h: (raced_swap(fx, h), fx.renew()))
+        d = fx.write(3)
+        try:
+            stop_files(fx)(d)
+            for ext in ('rc', 'tsv'):
+                os.remove(os.path.join(d, 'refs-decoded', f'{max(fx.bodies)}.{ext}'))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(eff_check.main(['judge', d]), 0)
+            with self.assertRaisesRegex(eff_check.RigError, 'decode-refs of seq .* ended with nothing'):
+                eff_check.load(d)
+        finally:
+            shutil.rmtree(d)
 
 
 class TestReview310(unittest.TestCase):

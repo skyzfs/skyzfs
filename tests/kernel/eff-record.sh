@@ -190,6 +190,19 @@ uploader_said() { awk '$1 ~ /^(cuts|uploaded|cuts_replaced|cuts_abandoned|upload
 # (an orphan's lookup must not miss one PUT before the window's clock).
 commit_puts() { awk -F'\t' '$4 == "PUT" && $10 == "ok" && $5 ~ /\/commit\/[0-9a-f]+$/ { n = split($5, p, "/"); print p[n] }' "$1" | sort -u; }
 
+# Every refs PUT's body kept so far, decoded by node B into
+# refs-decoded/SEQ.tsv, with decode-refs's status in SEQ.rc.
+decode_bodies() {
+    local f s rc
+    for f in "$OUT"/refs-bodies/*.bin; do
+        [ -e "$f" ] || continue
+        s=$(basename "$f" .bin)
+        rc=0
+        "$NODEB" decode-refs --file "$f" --plain > "$OUT/refs-decoded/$s.tsv" 2> /dev/null || rc=$?
+        echo "$rc" > "$OUT/refs-decoded/$s.rc"
+    done
+}
+
 # skyzfsd status, or EFF_TEST_STATUS's file in test_eff_record.sh.
 store_status() {
     if [ -n "${EFF_TEST_STATUS:-}" ]; then cat "$EFF_TEST_STATUS"
@@ -517,9 +530,14 @@ stop_and_judge() {
 }
 # PHASE: the store is full before cK (store.txt says why). Its cause is
 # read at once, as the bound's: anything but the store is the rig's error.
+# The refs bodies are decoded first: a swap and a lease renewal that raced
+# for the refs version leave a PUT refused 412, and only the bodies tell it
+# from another writer's (eff_check.refused_races; runs 51933785638 and
+# 52115486283 ended with the rig's error on one).
 store_full() {
     [ "$1" != catchup ] || catchup_txt store_full
     status status-close.txt
+    decode_bodies
     local rc=0
     python3 -I "$HERE/eff_check.py" store "$OUT" > "$OUT/store-stop.txt" 2> "$OUT/store-stop.err" || rc=$?
     [ "$rc" = 0 ] || rig_error "$(tail -n 1 "$OUT/store-stop.txt" 2>/dev/null)$(tail -n 1 "$OUT/store-stop.err")"
@@ -708,13 +726,7 @@ PROXY_PID=""
 
 # ---- node B: the log, the refs bodies, the commits' parents
 nodeb log > "$OUT/log.tsv" || rig_error "node B's log ended with $?"
-for f in "$OUT"/refs-bodies/*.bin; do
-    [ -e "$f" ] || continue
-    s=$(basename "$f" .bin)
-    rc=0
-    "$NODEB" decode-refs --file "$f" --plain > "$OUT/refs-decoded/$s.tsv" 2> /dev/null || rc=$?
-    echo "$rc" > "$OUT/refs-decoded/$s.rc"
-done
+decode_bodies
 cp "$OUT/log.tsv" "$OUT/commits.tsv"
 cp "$OUT/log.tsv" "$WORK/chain.tsv"
 commit_puts "$OUT/put-log.tsv" | while read -r h; do
