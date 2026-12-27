@@ -1011,7 +1011,8 @@ of datasets and snapshots are in the section below.
 
 ## Backlog: a restore ready for I/O as soon as possible (design D11)
 
-The owner's goal of 2026-12-27. Not scheduled. Measured costs and
+The owner's goal of 2026-12-27. Design starts after stage 2's gate 2 (the
+owner, the same day). Measured costs and
 candidate fixes; none of the fixes has been tried.
 
 1. **The present map at 4 TiB** (skyzfs/skyzfs#418, hosted runners,
