@@ -81,7 +81,9 @@ class Timeline(unittest.TestCase):
         w = {'tid': 11, 'comm': 'w'}
         lines = [leave(0, 59), enter(1, 202), switch(1, 'IN', **w), switch(1, 'OUT'), enter(2, 60, **w), switch(3, 'OUT', **w),
                  switch(9, 'IN'), leave(9, 202), enter(10, 231)]
-        self.assertEqual(self.ms(self.split(lines))['everything waits, main thread in futex'], 6)
+        self.assertEqual(self.ms(self.split(lines))['everything waits, main thread in futex'], 7)
+        # Its last switch off is not always recorded (seen with perf 6.8).
+        self.assertEqual(self.ms(self.split(lines[:5] + lines[6:]))['everything waits, main thread in futex'], 7)
         # Planted: the same thread without its exit is one blocked in a call.
         lines[4] = enter(2, 0, **w)
         self.assertEqual(self.ms(self.split(lines))['w blocked in read'], 6)
@@ -253,7 +255,7 @@ class Summary(unittest.TestCase):
         for i, (b, v) in enumerate([(1, 10), (2, 20), (9, 90)]):
             self.put(f'base.{i}.plain.clone', b)
             self.put(f'v4t.{i}.plain.clone', v)
-        self.put('base.0.events.clone', 2.5, {'window_s': 2, 'outside_s': 0.5, 'parts': {'x': 1.5, 'y': 0.5}, 'calls': {'futex': [1, 0, 1], 'fsync': [2, 0, 0.25]}})
+        self.put('base.0.events.clone', 2.5, {'window_s': 2, 'before_s': 0.4, 'after_s': 0.1, 'parts': {'x': 1.5, 'y': 0.5}, 'calls': {'futex': [1, 0, 1], 'fsync': [2, 0, 0.25]}})
         text, rc = rp.summary(self.out)
         self.assertEqual(rc, 0, text)
         self.assertIn('| plain | 1.00 2.00 9.00 **2.00** | 10.00 20.00 90.00 **20.00** |', text)
@@ -305,6 +307,14 @@ class Run(unittest.TestCase):
         self.assertEqual(self.one('clone', 'raise SystemExit(3)')[0], 2)
         rc, r = self.one('serve-cold', 'print("not yet")')
         self.assertEqual((rc, r['why']), (2, 'no ready line'))
+
+    def test_a_run_that_does_not_end_is_given_up(self):
+        was, rp.END_LIMIT_S = rp.END_LIMIT_S, 1
+        self.addCleanup(setattr, rp, 'END_LIMIT_S', was)
+        # Its child holds the pipe and does not end either.
+        rc, r = self.one('serve-warm', 'import signal, subprocess, time; signal.signal(15, signal.SIG_IGN); '
+                         'subprocess.Popen(["sleep", "60"]); print("ready /dev/x", flush=True); time.sleep(60)')
+        self.assertEqual((rc, r['why']), (2, 'did not end in 1 s'))
 
 
 if __name__ == '__main__':

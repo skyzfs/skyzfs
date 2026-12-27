@@ -58,11 +58,15 @@ export AWS_REGION=${AWS_REGION:-us-east-1}
 
 mkdir -p "$OUT/runs" "$WORK"
 : > "$OUT/errors.tsv"
+log() { echo "profile $(date +%T) $*" | tee -a "$OUT/progress.txt" >&2; }
 failed() { printf '%s\t%s\n' "$1" "$2" >> "$OUT/errors.tsv"; echo "profile: $1: $2" >&2; }
 cold() { sync; echo 3 > /proc/sys/vm/drop_caches; }
+# One run, bounded: one that hangs all the same is a failure and not the end.
+run_one() { timeout -k 10 1500 python3 -I "$PY" run "$@" < /dev/null; }
 
 declare -A NAME
 for c in $CELLS; do
+    log "source $c"
     env RS_CELL="$c" RS_SRC="scale-$c" RS_SOURCE_ONLY=1 bash "$HERE/restore-scale.sh" "$OUT/source-$c" "$WORK/source-$c" \
         || { failed "source $c" "restore-scale.sh ended $? (source-$c/phase-errors.tsv)"; continue; }
     NAME[$c]=$(cat "$OUT/source-$c/source/name.txt")
@@ -73,8 +77,10 @@ done
 trap 'bash "$HERE/minio.sh" delay 0 > /dev/null 2>&1' EXIT
 bash "$HERE/minio.sh" delay "$DELAY" > "$OUT/qdisc.txt" 2>&1 || failed delay "$(tail -n 1 "$OUT/qdisc.txt")"
 
-# CELL ROUND MODE warm|cold
+# CELL ROUND MODE warm|cold. After MOST_BAD failed runs nothing more is run.
+BAD=0; MOST_BAD=6
 one() {
+    [ "$BAD" -lt "$MOST_BAD" ] || return 0
     local cell=$1 round=$2 mode=$3 kind=$4 bin=$SKYZFSD_SYM w=$WORK/clone n
     [ "$mode" != plain ] || bin=$SKYZFSD
     n=$cell-$round-$mode-$kind
@@ -82,14 +88,15 @@ one() {
     [ "$kind" = warm ] || r=${round}c
     rm -rf --one-file-system -- "${w:?}"
     mkdir -p "$w/run"
+    log "$n"
     cold
-    python3 -I "$PY" run --what clone --mode "$mode" --dir "$OUT/runs/$cell.$r.$mode.clone" --perf "$PERF" -- \
+    run_one --what clone --mode "$mode" --dir "$OUT/runs/$cell.$r.$mode.clone" --perf "$PERF" -- \
         "$bin" clone --dir "$w/vol" --endpoint "$ENDPOINT" --bucket "$RS_BUCKET" --volume "p-$n" --from "scale-$cell" \
-        --snapshot "${NAME[$cell]}" --manifest-out "$w/manifest" --run-dir "$w/run" || return 0
+        --snapshot "${NAME[$cell]}" --manifest-out "$w/manifest" --run-dir "$w/run" || { BAD=$((BAD + 1)); return 0; }
     [ -f "$OUT/files-$cell.txt" ] || stat -c '%n %s bytes %b blocks of %B' "$w"/vol/* > "$OUT/files-$cell.txt"
     [ "$kind" = warm ] || cold
-    python3 -I "$PY" run --what "serve-$kind" --mode "$mode" --dir "$OUT/runs/$cell.$r.$mode.serve-$kind" --perf "$PERF" -- \
-        "$bin" serve --dir "$w/vol" --run-dir "$w/run" || true
+    run_one --what "serve-$kind" --mode "$mode" --dir "$OUT/runs/$cell.$r.$mode.serve-$kind" --perf "$PERF" -- \
+        "$bin" serve --dir "$w/vol" --run-dir "$w/run" || BAD=$((BAD + 1))
     rm -rf --one-file-system -- "${w:?}"
 }
 for round in $(seq 1 "$ROUNDS"); do
@@ -101,6 +108,10 @@ for round in $(seq 1 "$ROUNDS"); do
         done
     done
 done
+[ "$BAD" -lt "$MOST_BAD" ] || failed runs "$BAD runs failed: nothing more was run"
 bash "$HERE/minio.sh" delay 0 > /dev/null 2>&1 || true
-python3 -I "$PY" split "$OUT" --binary "$SKYZFSD_SYM" --calls "$CALLS_H" || failed split "a trace could not be read"
+log split
+timeout -k 10 3000 python3 -I "$PY" split "$OUT" --binary "$SKYZFSD_SYM" --calls "$CALLS_H" 2> >(tee "$OUT/split.err" >&2) \
+    || failed split "a trace could not be read (split.err)"
+log "split done"
 python3 -I "$PY" summary "$OUT" > "$OUT/summary.md"

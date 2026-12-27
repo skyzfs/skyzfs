@@ -156,7 +156,7 @@ jobs:
             echo "**Exit 2**: MinIO did not come up (the rig's own error)." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
       - name: The profile
         if: matrix.cell == 'profile'
-        timeout-minutes: 325
+        timeout-minutes: 120
         run: |
           # shellcheck disable=SC2086  # NAME=VALUE words
           sudo env SKYZFSD="$SKYZFSD" SKYZFSD_SYM="$SKYZFSD_SYM" PERF="$PERF" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \

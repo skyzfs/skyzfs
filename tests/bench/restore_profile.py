@@ -32,7 +32,7 @@ it. The modes:
       another thread's that is on a CPU, else another's that is blocked in
       a call that is not such a wait, else nobody's: everything waits (for
       the store, the driver, a timer). `outside` is the run's wall time
-      less that window: the tracer's launch and the process's teardown.
+      less that window: the tracer's launch, and after a clone its end.
   cpu (functions()): the samples by the call they were taken in (a system
       call, a page fault, or none: its own code), by the innermost function
       of this repository on the call chain, and by the function itself.
@@ -62,7 +62,9 @@ import time
 HZ = 997
 MODES = ('plain', 'sym', 'events', 'cpu', 'calls')
 WHATS = ('clone', 'serve-warm', 'serve-cold')
-READY_LIMIT_S = 300
+READY_LIMIT_S = 120
+END_LIMIT_S = 90
+SCRIPT_LIMIT_S = 600
 # Calls in which a thread only waits for another thread or an event.
 WAITS = {'futex', 'epoll_wait', 'epoll_pwait', 'epoll_pwait2', 'poll', 'ppoll', 'select', 'pselect6', 'nanosleep',
          'clock_nanosleep', 'io_uring_enter', 'rt_sigtimedwait', 'signalfd', 'pause', 'wait4', 'waitid', 'futex_wait',
@@ -111,6 +113,42 @@ def child_of(pid):
     return int(w[0]) if w else None
 
 
+def settle():
+    try:
+        subprocess.run(['udevadm', 'settle', '--timeout=30'], check=False, timeout=60, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def family(pid):
+    out = [pid]
+    for t in os.listdir(f'/proc/{pid}/task') if os.path.isdir(f'/proc/{pid}/task') else []:
+        for c in slurp(f'/proc/{pid}/task/{t}/children').split():
+            out += family(int(c))
+    return out
+
+
+def give_up(p, d):
+    """A run that does not end: where each of its threads stands
+    (stuck.txt), then SIGKILL, and at most 30 s for it to work: a process
+    in the kernel for good is left behind and not waited for."""
+    pids = family(p.pid)
+    with open(os.path.join(d, 'stuck.txt'), 'w', encoding='utf-8') as f:
+        for pid in pids:
+            for t in sorted(os.listdir(f'/proc/{pid}/task')) if os.path.isdir(f'/proc/{pid}/task') else []:
+                at = f'/proc/{pid}/task/{t}/'
+                f.write(f'== {pid}/{t} {slurp(at + "stat")[:120].strip()}\n{slurp(at + "syscall")}{slurp(at + "stack")}')
+    for pid in reversed(pids):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        p.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def wrapped(mode, perf, d, command):
     data = os.path.join(d, 'perf.data')
     if mode == 'events':
@@ -154,14 +192,15 @@ def run(a):
                 m = re.search(r'^read_bytes: (\d+)$', slurp(f'/proc/{pid}/io'), re.M)
                 r['read_bytes'] = int(m.group(1)) if m else None
             if pid:
+                # Not while udev still reads the new device.
+                settle()
                 os.kill(pid, signal.SIGTERM)
         try:
-            rest, _ = p.communicate(timeout=300)
+            rest, _ = p.communicate(timeout=END_LIMIT_S)
             out += rest
         except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            r['why'] = r['why'] or 'did not end'
+            r['why'] = r['why'] or f'did not end in {END_LIMIT_S} s'
+            give_up(p, d)
         if not serve:
             end = time.monotonic_ns()
             after = os.times()
@@ -181,7 +220,7 @@ def run(a):
         subprocess.run(['gzip', '-f', os.path.join(d, 'strace.txt')], check=True)
     with open(os.path.join(d, 'run.json'), 'w', encoding='utf-8') as f:
         json.dump(r, f, indent=1)
-    print(f'{a.what} {a.mode}: {r["wall_s"]} s {r["why"]}')
+    print(f'{time.strftime("%T")} {a.what} {a.mode}: {r["wall_s"]} s {r["why"]}')
     return 0 if r['ok'] else 2
 
 
@@ -193,7 +232,7 @@ def script(perf, d, mode):
     else:
         args = ['--show-mmap-events', '--show-lost-events', '--ns', '--no-inline', '-F', 'comm,pid,tid,time,event,ip,sym,dso']
     with open(os.path.join(d, 'script.err'), 'wb') as err, gzip.open(os.path.join(d, 'script.txt.gz'), 'wb', 4) as out:
-        with subprocess.Popen([perf, 'script', '-i', data, *args], stdout=subprocess.PIPE, stderr=err) as p:
+        with subprocess.Popen(['timeout', '-k', '5', str(SCRIPT_LIMIT_S), perf, 'script', '-i', data, *args], stdout=subprocess.PIPE, stderr=err) as p:
             while True:
                 b = p.stdout.read(1 << 20)
                 if not b:
@@ -304,7 +343,8 @@ def timeline(evs, end_ns=None):
     if not any(e[3] in ('in', 'out', 'preempted') for e in evs):
         raise Bad('no switch of a thread was recorded')
     # A thread is there from its first event; one that ends is gone at its
-    # last, which the call `exit` precedes.
+    # call `exit`: the switch that takes it off its CPU for good is not
+    # always recorded.
     threads, parts, calls = {}, collections.Counter(), {}
     leaving = set()
     prev = evs[0][0]
@@ -332,8 +372,7 @@ def timeline(evs, end_ns=None):
             calls.setdefault(what, [0, 0, 0])[0] += 1
             if what == 'exit' and tid != pid:
                 leaving.add(tid)
-        if kind in ('out', 'preempted') and tid in leaving:
-            del threads[tid]
+                del threads[tid]
     return {'window_s': (end_ns - evs[0][0]) / 1e9, 'first_ns': evs[0][0], 'end_ns': end_ns,
             'parts': {k: v / 1e9 for k, v in parts.items()},
             'calls': {k: [v[0], v[1] / 1e9, v[2] / 1e9] for k, v in calls.items()}}
@@ -648,7 +687,8 @@ def split(a):
         try:
             if mode == 'events':
                 s = timeline(events(zlines(os.path.join(d, 'script.txt.gz')), names), end)
-                s['outside_s'] = r['wall_s'] - s['window_s']
+                s['before_s'] = (s['first_ns'] - r['t0_ns']) / 1e9
+                s['after_s'] = (r['end_ns'] - s['end_ns']) / 1e9
             elif mode == 'calls':
                 s = of_calls(calls(zlines(os.path.join(d, 'strace.txt.gz'))), what != 'clone')
             else:
@@ -763,7 +803,8 @@ def summary(out):
 
         ev = {c: [s for _, s in got[c, 'events', what]] for c in cells if got[c, 'events', what]}
         if ev:
-            per = {c: medians([{**s['parts'], 'outside the trace (launch of the tracer, teardown)': s['outside_s']} for s in v]) for c, v in ev.items()}
+            per = {c: medians([{**s['parts'], 'outside: before the first event (launch)': s['before_s'],
+                               'outside: after the last event (the tracer ends)': s['after_s']} for s in v]) for c, v in ev.items()}
             body = grouped(cells, per, 24)
             body.append(['sum of the medians'] + [sec(sum(per[c].values())) if c in per else 'NA' for c in cells])
             body.append(['wall, the same runs'] + [sec(median([r['wall_s'] for r, _ in got[c, 'events', what]])) for c in cells])
