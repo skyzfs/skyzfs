@@ -877,14 +877,18 @@ def backlog_rows(run, cls, swaps):
             ('backlog_map', 'INFO', mapb, "map_data_bytes of the backlog's commits")]
 
 
-def one_holder(run, seqs):
-    """Whether the refs bodies SEQS name one lease: the same holder at the same epoch, the expiry apart. A
-    release, a take, or another holder's write is none. None in SEQS is the empty state."""
-    owners = [(run['decoded'].get(s) or EMPTY)['owner'] for s in seqs]
-    return all(o is not None and o[:-1] == owners[0][:-1] for o in owners)
+def one_holder(run, seqs, renewals):
+    """Whether the refs bodies SEQS name one lease: the same holder at the same epoch, the expiry apart, and
+    each of RENEWALS among them sets an expiry above 0. A take changes the holder or the epoch; a release
+    keeps both and sets the expiry to 0 (skynbd-refs, lease::release). None in SEQS is the empty state."""
+    owners = {s: (run['decoded'].get(s) or EMPTY)['owner'] for s in seqs}
+    first = owners[seqs[0]]
+    return (all(o is not None and o[:-1] == first[:-1] for o in owners.values())
+            and all(owners[s][-1].isdigit() and int(owners[s][-1]) > 0 for s in renewals))
 
 
-HOLDERS = 'the lease is not one holder\'s at one epoch over the refused PUT, its base, its winner and its retry'
+HOLDERS = ('the lease is not one holder\'s at one epoch over the refused PUT, its base, its winner and its retry, '
+           'or a renewal among them is a release')
 
 
 def refused_swaps(run, cls, swaps, h, bad, used=None):
@@ -918,7 +922,7 @@ def refused_swaps(run, cls, swaps, h, bad, used=None):
             rest.append((r, f"a swap to {(c['new_head'] or 'none')[:16]} refused 412, and no ok retry of it in "
                             'its cut'))
             continue
-        if not one_holder(run, (r['seq'], c['base_seq'], won['seq'], swaps[h])):
+        if not one_holder(run, (r['seq'], c['base_seq'], won['seq'], swaps[h]), (won['seq'],)):
             rest.append((r, f'a swap refused 412, and {HOLDERS}'))
             continue
         used.add(won['seq'])
@@ -956,7 +960,7 @@ def refused_races(run, bad):
             again = next((w['seq'] for w in oks if w['seq'] > r['seq'] and cls[w['seq']]['kind'] == 'lease'), None)
             if again is None:
                 rest.append((r, 'a renewal refused 412, and no ok renewal after it'))
-            elif not one_holder(run, (r['seq'], c['base_seq'], won['seq'], again)):
+            elif not one_holder(run, (r['seq'], c['base_seq'], won['seq'], again), (r['seq'], again)):
                 rest.append((r, f'a renewal refused 412, and {HOLDERS}'))
             else:
                 used.add(won['seq'])

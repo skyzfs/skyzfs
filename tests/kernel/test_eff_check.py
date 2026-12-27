@@ -1086,8 +1086,9 @@ class TestPlantedPins(unittest.TestCase):
         self.fails(base(swap=swap), 'u_lost_attributed', 'no ok retry')
 
     def test_u_lost_attributed_a_race_whose_lease_is_not_one_holders_fails(self):
-        for line in ('owner\tnode-b:m\t1\t5000', 'owner\tnode-a:m\t2\t5000', 'owner\tnone'):
-            for back in (0, 2):                 # the retry; the renewal that won
+        released = 'owner\tnode-a:m\t1\t0'
+        for line in ('owner\tnode-b:m\t1\t5000', 'owner\tnode-a:m\t2\t5000', 'owner\tnone', released):
+            for back in (0, 2) if line != released else (2,):       # the retry; the renewal that won
                 def swap(fx, h):
                     raced_swap(fx, h)
                     seq = max(fx.bodies) - back
@@ -1925,22 +1926,33 @@ class TestStoreFullRaces(unittest.TestCase):
         fx.store['put_lines'] = len(fx.lines) - 1
         self.error(fx, words='no ok swap to it after')
 
+    def with_owner(self, race, seq_of, line):
+        """raced_store(race), one of the race's four refs bodies with LINE as its owner."""
+        fx = raced_store(race)
+        refused = next(r['seq'] for r in fx.lines if r['outcome'] == 'refused')
+        seq = {'base': max(s for s in fx.bodies if s < refused - 1), 'winner': refused - 1,
+               'refused': refused, 'retry': refused + 1}[seq_of]
+        fx.bodies[seq] = fx.bodies[seq][:-1] + [line]
+        return fx
+
     def test_a_race_whose_lease_is_not_one_holders_is_the_rigs_error(self):
-        def owner(seq_of, line):
-            def change(fx):
-                refused = next(r['seq'] for r in fx.lines if r['outcome'] == 'refused')
-                seq = {'base': max(s for s in fx.bodies if s < refused - 1), 'before': refused - 1,
-                       'refused': refused, 'retry': refused + 1}[seq_of]
-                fx.bodies[seq] = fx.bodies[seq][:-1] + [line]
-            return change
         for race in (raced_swap, raced_renewal):
-            for seq_of in ('base', 'before', 'refused', 'retry'):
-                # Another holder, another epoch, a release.
+            for seq_of in ('base', 'winner', 'refused', 'retry'):
+                # Another holder, another epoch, no owner row.
                 for line in ('owner\tnode-b:m\t1\t5000', 'owner\tnode-a:m\t2\t5000', 'owner\tnone'):
                     with self.subTest(race=race.__name__, seq_of=seq_of, line=line):
-                        fx = raced_store(race)
-                        owner(seq_of, line)(fx)
-                        self.error(fx, words="not one holder's at one epoch")
+                        self.error(self.with_owner(race, seq_of, line), words="not one holder's at one epoch")
+
+    def test_a_release_in_place_of_a_renewal_is_the_rigs_error(self):
+        # A release keeps the holder and the epoch and sets the expiry to 0 (skynbd-refs, lease::release).
+        released = 'owner\tnode-a:m\t1\t0'
+        for race, seq_of in ((raced_swap, 'winner'), (raced_renewal, 'refused'), (raced_renewal, 'retry')):
+            with self.subTest(race=race.__name__, seq_of=seq_of):
+                self.error(self.with_owner(race, seq_of, released), words='a renewal among them is a release')
+        # The base may be a lease that was let go: the renewal takes it up again (lease::renew).
+        for race in (raced_swap, raced_renewal):
+            with self.subTest(race=race.__name__, seq_of='base'):
+                self.clean(self.with_owner(race, 'base', released), '1 300')
 
     def test_a_body_kept_after_the_decoding_is_no_error(self):
         # The proxy still runs while the bodies are decoded: a refs PUT after it has no decoding, at the stop
