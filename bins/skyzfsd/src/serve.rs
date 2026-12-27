@@ -216,8 +216,8 @@ use skyzfs_ublk::pump::{Pump, Stopped, STOP_LOOK};
 use skyzfs_ublk::records::{self, Files};
 use skyzfs_ublk::status::{
     self, Board, CacheShown, ChannelShown, ChannelStateShown, CutHolesShown, CutStateShown,
-    DiscardsShown, HeaderSyncShown, HeldShown, HoldShown, HolesShown, HydrateShown, IntentShown,
-    Pace, Status, StoreShown, ZeroesShown,
+    DiscardsShown, HeaderSyncShown, HeldShown, HoldShown, HolesShown, HydrateShown, ImportsShown,
+    IntentShown, Pace, Status, StoreShown, ZeroesShown,
 };
 use skyzfs_ublk::volume::StoreVolume;
 use skyzfs_ublk_sys::control::{block_device, Kernel};
@@ -640,6 +640,7 @@ fn store_shown(store: &Target, pump: skyzfs_ublk::pump::PumpTiming) -> StoreShow
             store.hydrate_figures(),
         )),
         discards: Some(discards_shown(store.discard_figures())),
+        imports: Some(imports_shown(store.import_figures())),
     }
 }
 
@@ -650,6 +651,17 @@ fn discards_shown(figures: skyzfs_local::inplace::DiscardFigures) -> DiscardsSho
         ops: figures.ops,
         blocks: figures.blocks,
         start_whole: figures.start_whole,
+    }
+}
+
+/// The store's counts of imports that went back as the status shows them
+/// (design §5.2, version 33).
+fn imports_shown(figures: skyzfs_local::inplace::ImportFigures) -> ImportsShown {
+    ImportsShown {
+        older: figures.older,
+        other: figures.other,
+        unseen: figures.unseen,
+        checkpoint: figures.checkpoint,
     }
 }
 
@@ -1334,6 +1346,8 @@ fn fetch_of(
     // too, with a bound or without.
     // Discard tracking's (M4.2) are a `complete` volume's: a `cache`
     // volume notes no discard.
+    // The one of the imports' check is any volume's that holds cuts
+    // ([`plant`]).
     let plants = &serve.hooks.plants;
     let discard_plant = plants
         .iter()
@@ -1342,7 +1356,7 @@ fn fetch_of(
     let plants: Vec<crate::cli::Plant> = plants
         .iter()
         .copied()
-        .filter(|plant| !plant.discard())
+        .filter(|plant| !plant.discard() && *plant != crate::cli::Plant::NoImportCheck)
         .collect();
     let cache_plant = plants
         .iter()
@@ -2735,9 +2749,11 @@ fn plant<D: skyzfs_local::io::Dir>(
         if *given == crate::cli::Plant::NoStartCheck {
             continue;
         }
-        // Discard tracking's (M4.2) need a cut state: a volume that holds
-        // cuts (`--hold-cuts`, or one that uploads).
-        if given.discard() && served.cut_state_id().is_none() {
+        // Discard tracking's (M4.2) and the imports' check's need a cut
+        // state: a volume that holds cuts (`--hold-cuts`, or one that
+        // uploads).
+        let needs_cuts = given.discard() || *given == crate::cli::Plant::NoImportCheck;
+        if needs_cuts && served.cut_state_id().is_none() {
             return Err(format!(
                 "{} holds no cuts: --plant {name} would change nothing",
                 serve.dir.display()
@@ -3582,7 +3598,9 @@ mod tests {
                 assert!(refused.contains(&format!("--plant {name}")), "{refused}");
                 assert!(refused.contains("not a cache volume"), "{refused}");
             }
-            for name in ["hold-error", "no-wake"] {
+            // That of the imports' check is any volume's, looked at once
+            // the store has said whether it holds cuts.
+            for name in ["hold-error", "no-wake", "no-import-check"] {
                 let served = fetch_read(&serving(dir, &format!("--plant {name}")));
                 assert!(matches!(served, Ok(None)), "{name}");
             }
@@ -3614,6 +3632,11 @@ mod tests {
             "nothing asked"
         );
         assert!(fetch_read(&serving(dir, "")).expect("read").is_some());
+        // With no bound: the imports' check is no rule of the bound's.
+        #[cfg(feature = "test-hooks")]
+        assert!(fetch_read(&serving(dir, "--plant no-import-check"))
+            .expect("read")
+            .is_some());
     }
 
     /// The store's options from `serve` (M3.8, step 7): the read-ahead
@@ -5803,6 +5826,16 @@ mod tests {
     /// `complete`, for [`plant`].
     #[cfg(feature = "test-hooks")]
     fn a_store_to_plant(cache: bool) -> skyzfs_local::inplace::InPlace<skyzfs_local::sim::SimDisk> {
+        a_store_holding(cache, None)
+    }
+
+    /// [`a_store_to_plant`], with the cut state at `cuts` where given: it
+    /// then holds cuts.
+    #[cfg(feature = "test-hooks")]
+    fn a_store_holding(
+        cache: bool,
+        cuts: Option<&Path>,
+    ) -> skyzfs_local::inplace::InPlace<skyzfs_local::sim::SimDisk> {
         use skyzfs_local::inplace::{
             create, create_cache, lock, OpenOptions, Opened, VolumeConfig,
         };
@@ -5825,7 +5858,16 @@ mod tests {
         let mut opened = Opened::open(
             disk.clone(),
             lock(&disk).expect("the lock"),
-            OpenOptions::default(),
+            OpenOptions {
+                hold_cuts: cuts.map(|region| HoldCuts {
+                    region: CutRegion::Named(region.to_path_buf()),
+                    boot: *b"the plants boot.",
+                    bound: None,
+                    intent_region: None,
+                    intent_header_sync: true,
+                }),
+                ..OpenOptions::default()
+            },
         )
         .map_err(|(e, _)| e)
         .expect("the open");
@@ -5896,6 +5938,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `--plant no-import-check` is planted through `run`'s own [`plant`]
+    /// on a volume that holds cuts, `cache` or `complete`, and refused,
+    /// planting nothing, on one that holds none: no import is judged
+    /// there.
+    ///
+    /// Mutant: the refusal removed (a rig's control that breaks nothing
+    /// would pass for one that was missed).
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_plant_no_import_check_needs_a_volume_that_holds_cuts() {
+        use skyzfs_local::inplace::Plant;
+        let keep = tempfile::tempdir().expect("a directory");
+        let serve = serving(keep.path(), "--plant no-import-check");
+        for cache in [true, false] {
+            let mut served = a_store_to_plant(cache);
+            let refused = plant(&mut served, &serve).expect_err("holds no cuts");
+            assert!(refused.contains("holds no cuts"), "{refused}");
+            assert_eq!(served.planted(), [], "cache {cache}");
+            let region = keep.path().join(format!("cuts-{cache}"));
+            let mut served = a_store_holding(cache, Some(&region));
+            plant(&mut served, &serve).expect("planted");
+            assert_eq!(served.planted(), [Plant::NoImportCheck], "cache {cache}");
         }
     }
 

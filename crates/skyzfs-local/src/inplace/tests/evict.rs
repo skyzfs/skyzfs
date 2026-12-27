@@ -144,9 +144,11 @@ impl Rig {
             Opened::open(self.disk.clone(), lock, options).map_err(|(e, _)| e.to_string())?;
         let (fetch, control) = FakeFetch::new(self.remote.content());
         opened.serve_cache(Box::new(fetch), boot);
-        let store = opened
+        let mut store = opened
             .start_with(None, Mutants(0))
             .map_err(|e| e.to_string())?;
+        // Imported, and seen to go on (`tests/imports.rs`).
+        store.as_if_imported();
         Ok((store, control))
     }
 

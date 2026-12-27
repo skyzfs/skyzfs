@@ -7,7 +7,7 @@
 //! # The file
 //!
 //! [`STATUS`] under the volume's run directory
-//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2488
+//! ([`records::volume_run_dir`](crate::records::volume_run_dir)). 2520
 //! bytes, little endian. It is replaced whole (made under another name
 //! and renamed) and never synced.
 //!
@@ -18,20 +18,29 @@
 //! reader of `status` and nothing else. The failure note
 //! ([`records`](crate::records)) is kept the same way.
 //!
-//! This is the file's thirty-second version (M4.5f, the encryption in
+//! This is the file's thirty-third version (design §5.2, "An import that
+//! goes back is known by what it reads"). It appends four counters of 8
+//! bytes from 2488 to 2520: the states whose first uberblock this daemon
+//! counted as following an import that went back, by why (`cut_back_*`).
+//! Nothing else is moved. The thirty-second (`SKYZST32`, 2488 bytes) and
+//! every version back to the eighth are still read, with the four as
+//! absent, and `status` prints their lines only for a file of this
+//! version.
+//!
+//! The thirty-second version (M4.5f, the encryption in
 //! the daemon; `docs/skyzfs-m4-encryption-daemon-plan.md` §1.12). It
-//! appends twenty fields of 8 bytes from 2328 to 2488: whether the volume
+//! appended twenty fields of 8 bytes from 2328 to 2488: whether the volume
 //! is encrypted and its key's id, the bytes encryption added to what was
 //! PUT, the authentication failures by kind, the refs mark's figures
 //! (`refs_*`, which step f4 of the plan fills and which read 0 until it),
 //! `sb.copy`'s generation and step 8's refusal, whether the start ran its
 //! KDF without the node's lock, the segment ids found reused, the walks
 //! that met a commit not found, and the `accept-refs` answers refused.
-//! Every one is 0 on a plain volume. Nothing else is moved; the uploader
-//! gains two states, `sb_refused` (12) and `refs_refused` (13). The
+//! Every one is 0 on a plain volume. Nothing else was moved; the uploader
+//! gained two states, `sb_refused` (12) and `refs_refused` (13). The
 //! thirty-first (`SKYZST31`, 2328 bytes) and every version back to the
 //! eighth are still read, with the twenty as absent, and `status` prints
-//! their lines only for a file of this version.
+//! their lines only for a file of the thirty-second version on.
 //!
 //! The thirty-first version (M4.4, garbage collection;
 //! `docs/skyzfs-m4-gc-design.md` §7, what the soak records per sweep).
@@ -266,7 +275,7 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 8 | magic `SKYZST32` |
+//! | 0 | 8 | magic `SKYZST33` |
 //! | 8 | 4 | the daemon's process id |
 //! | 12 | 2 | queues |
 //! | 14 | 2 | depth of each queue |
@@ -442,6 +451,10 @@
 //! | 2464 | 8 | `segment_id_reused`: the times a segment's id was found taken by other bytes (`SegmentIdReused`): each redoes the cut under new ids; a second in a row on one cut stops the uploads |
 //! | 2472 | 8 | `refs_walk_missing`: the start's walks from head to the mark that met a commit not found: no verdict, the uploads wait (step f4) |
 //! | 2480 | 8 | `accept_refs_refused`: `accept-refs` answers on the channel refused for a wrong MAC (step f4) |
+//! | 2488 | 8 | `cut_back_older`: the states whose first uberblock counted as following an import that went back because the import read the root block of an older state (design §5.2, R1): the cuts held were abandoned, the next cut is whole, and publishes asked before are refused `rewound` |
+//! | 2496 | 8 | `cut_back_other`: those where it read a block that is the root of no state the rings held (R2) |
+//! | 2504 | 8 | `cut_back_unseen`: those with nothing to judge by, a device made with no import seen or taken over with no note (R3) |
+//! | 2512 | 8 | `cut_back_checkpoint`: those whose uberblock is of a rewind to a pool checkpoint (R4). A state can count under more than one of the four |
 //!
 //! All times are nanoseconds of the monotonic clock, since this daemon
 //! started serving. Sums and counts only grow, so a reader takes the
@@ -506,10 +519,18 @@ use skyzfs_local::store::Spent;
 /// The file's name under the volume's run directory.
 pub const STATUS: &str = "status";
 
-const MAGIC: &[u8; 8] = b"SKYZST32";
+const MAGIC: &[u8; 8] = b"SKYZST33";
 /// The version this crate writes.
-pub const VERSION: u32 = 32;
-const LEN: usize = 2488;
+pub const VERSION: u32 = 33;
+const LEN: usize = 2520;
+
+/// Where the counts of imports that went back begin (version 33): four of
+/// 8 bytes, in the order of [`ImportsShown::fields`].
+const IMPORTS_AT: usize = 2488;
+/// The thirty-second version, still read: up to the encryption, at the
+/// same places.
+const THIRTY_SECOND_MAGIC: &[u8; 8] = b"SKYZST32";
+const THIRTY_SECOND_LEN: usize = 2488;
 
 /// Where the encryption's fields begin (version 32): [`ENCRYPTION_FIELDS`]
 /// of 8 bytes, in the order of [`ENCRYPTION_KEYS`].
@@ -849,6 +870,9 @@ pub struct StoreShown {
     /// before the thirty-second. Posted by serve and the uploader's
     /// thread ([`Board::post_encryption`]), not with the rest.
     pub encryption: Option<EncryptionShown>,
+    /// The imports that went back (design §5.2). `None` in a file of a
+    /// version before the thirty-third.
+    pub imports: Option<ImportsShown>,
 }
 
 /// The volume's encryption, its key and the uploader's checks with it
@@ -889,6 +913,33 @@ pub struct DiscardsShown {
     pub blocks: u64,
     /// The whole cuts the start's rewind check marked: 0 or 1.
     pub start_whole: u64,
+}
+
+/// The states whose first uberblock counted as following an import that
+/// went back, since this daemon started serving, by why (design §5.2,
+/// version 33). A state can count under more than one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImportsShown {
+    /// The import read an older state's root block (R1).
+    pub older: u64,
+    /// It read a block that is no known state's root (R2).
+    pub other: u64,
+    /// There was nothing to judge by (R3).
+    pub unseen: u64,
+    /// The uberblock is of a rewind to a checkpoint (R4).
+    pub checkpoint: u64,
+}
+
+impl ImportsShown {
+    /// The four, with their keys, in the file's order.
+    fn fields(&self) -> [(&'static str, u64); 4] {
+        [
+            ("cut_back_older", self.older),
+            ("cut_back_other", self.other),
+            ("cut_back_unseen", self.unseen),
+            ("cut_back_checkpoint", self.checkpoint),
+        ]
+    }
 }
 
 /// The longest of the status file's texts, in bytes.
@@ -2259,6 +2310,11 @@ fn encode(status: &Status) -> [u8; LEN] {
         let at = ENCRYPTION_AT + 8 * i;
         bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
     }
+    let imports = shown.imports.unwrap_or_default().fields();
+    for (i, (_, field)) in imports.iter().enumerate() {
+        let at = IMPORTS_AT + 8 * i;
+        bytes[at..at + 8].copy_from_slice(&field.to_le_bytes());
+    }
     bytes
 }
 
@@ -2390,6 +2446,8 @@ fn pump_of(fields: &[u64; PUMP_FIELDS]) -> PumpTiming {
 fn decode(bytes: &[u8]) -> Option<Status> {
     let is = |len: usize, magic: &[u8; 8]| bytes.len() == len && &bytes[..8] == magic;
     let version = if is(LEN, MAGIC) {
+        33
+    } else if is(THIRTY_SECOND_LEN, THIRTY_SECOND_MAGIC) {
         32
     } else if is(THIRTY_FIRST_LEN, THIRTY_FIRST_MAGIC) {
         31
@@ -2616,6 +2674,12 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             encryption: (version >= 32).then(|| EncryptionShown {
                 fields: std::array::from_fn(|i| field(ENCRYPTION_AT + 8 * i)),
             }),
+            imports: (version >= 33).then(|| ImportsShown {
+                older: field(IMPORTS_AT),
+                other: field(IMPORTS_AT + 8),
+                unseen: field(IMPORTS_AT + 16),
+                checkpoint: field(IMPORTS_AT + 24),
+            }),
         };
         (field(112), field(120), field(128), shown)
     } else {
@@ -2637,6 +2701,7 @@ fn decode(bytes: &[u8]) -> Option<Status> {
             cache: None,
             discards: None,
             encryption: None,
+            imports: None,
         };
         (
             field(tenth::FAILURES),
@@ -3412,6 +3477,13 @@ pub fn report(
                 lines.push((key, value.to_string()));
             }
         }
+        // The imports that went back, from a file of the thirty-third
+        // version on, after the discards.
+        if let Some(imports) = shown.imports {
+            for (key, value) in imports.fields() {
+                lines.push((key, value.to_string()));
+            }
+        }
         // The intent map, from a file that has it, after the held cuts:
         // every key, as for them.
         if let Some(intent) = shown.intent {
@@ -3757,6 +3829,10 @@ pub const KINDS: &[(&str, Kind)] = &[
     ("discard_ops", Kind::Counter),
     ("discard_blocks", Kind::Counter),
     ("discard_start_whole", Kind::Counter),
+    ("cut_back_older", Kind::Counter),
+    ("cut_back_other", Kind::Counter),
+    ("cut_back_unseen", Kind::Counter),
+    ("cut_back_checkpoint", Kind::Counter),
     ("intent_state", Kind::Enumeration),
     ("intent_region_bytes", Kind::Gauge),
     ("intent_regions", Kind::Gauge),
@@ -4138,6 +4214,9 @@ pub fn keys(status: &Status) -> Vec<(&'static str, Value)> {
         ("discard_blocks", discards.blocks),
         ("discard_start_whole", discards.start_whole),
     ] {
+        n(&mut keys, key, value);
+    }
+    for (key, value) in shown.imports.unwrap_or_default().fields() {
         n(&mut keys, key, value);
     }
     let intent = shown.intent.unwrap_or_default();

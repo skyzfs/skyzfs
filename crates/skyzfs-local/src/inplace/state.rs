@@ -18,6 +18,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use skyzfs_blk::BLOCK_SIZE;
+use skyzfs_mapped::{Mapped, Opened};
 use skyzfs_proved::state as proved;
 #[cfg(test)]
 use {
@@ -35,6 +36,10 @@ pub use proved::{
 };
 
 use super::{MoreMutants, Mutants};
+
+/// The version of a state from before the imports' note, whose region a
+/// start lengthens by it.
+const UNNOTED: u64 = 3;
 
 /// What a death at a store into a [`MemRegion`] panics with: a test
 /// catches it as the daemon's death.
@@ -139,7 +144,7 @@ pub enum StoreRegion {
     Memory(MemRegion),
     /// A region the kernel keeps while the machine is up, mapped and
     /// locked.
-    Mapped(skyzfs_mapped::Mapped),
+    Mapped(Mapped),
 }
 
 impl Region for StoreRegion {
@@ -171,8 +176,8 @@ impl Region for StoreRegion {
 pub(crate) struct Taken {
     pub(crate) region: StoreRegion,
     /// Whether the region was there with the length the volume needs,
-    /// or with the length a state of version 2 needs and such a state
-    /// in it (M2.4e): only then can it hold a state to take up.
+    /// or with the length a state of version 2 or 3 needs and such a state
+    /// in it: only then can it hold a state to take up.
     pub(crate) kept: bool,
     /// The version of the state a named region held when it was there
     /// with another length, read before it was made again: a state of a
@@ -236,10 +241,13 @@ impl Taken {
         let (blocks, records) = (size / BLOCK_SIZE, records_for(bound));
         let words = words_for(blocks, records);
         // A named state of version 2 is kept at its own length, shorter
-        // by the hole set (M2.4e): a start takes it up as it was. A
+        // by the hole set (M2.4e): a start takes it up as it was. One of
+        // version 3 is lengthened by the imports' note, with its words as
+        // they were, and becomes one of version 4 as it is taken up. A
         // region in memory is the tests' (the daemon names its region),
         // and is kept only at the length of this version.
         let old_words = words_of(OLDEST_READ, blocks, records);
+        let unnoted_words = words_of(UNNOTED, blocks, records);
         let mut found_version = None;
         let (region, kept) = match &hold.region {
             super::CutRegion::Memory(region) if region.words() >= words => {
@@ -249,15 +257,19 @@ impl Taken {
             super::CutRegion::Named(path) => {
                 let found = found_in(path);
                 found_version = found.map(|(version, _)| version);
-                let words = match found {
-                    Some((OLDEST_READ, len)) if len == old_words as u64 * 8 => old_words,
-                    _ => words,
+                let opened = match found {
+                    Some((OLDEST_READ, len)) if len == old_words as u64 * 8 => {
+                        Mapped::open(path, old_words)
+                    }
+                    Some((UNNOTED, len)) if len == unnoted_words as u64 * 8 => {
+                        Mapped::open_grown(path, words, unnoted_words)
+                    }
+                    _ => Mapped::open(path, words),
                 };
-                let (region, opened) =
-                    skyzfs_mapped::Mapped::open(path, words).map_err(|e| e.to_string())?;
+                let (region, opened) = opened.map_err(|e| e.to_string())?;
                 (
                     StoreRegion::Mapped(region),
-                    opened == skyzfs_mapped::Opened::Kept,
+                    matches!(opened, Opened::Kept | Opened::Grown),
                 )
             }
         };

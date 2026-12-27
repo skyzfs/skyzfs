@@ -77,8 +77,9 @@
 //! **A rewind ends a publish that waits** (work package M2.6a, rule (R)
 //! of its plan). The store counts as a rewind's every cut whose group is
 //! not above the highest group it has seen since its start, and the
-//! count it started with (`skyzfs_local::inplace::Cuts::rewound`, whose
-//! docs also say what the rule does not see): after `zpool import -F`
+//! count it started with (`skyzfs_local::inplace::Cuts::rewound`), and
+//! the first cut after an import that went back by what it read (design
+//! §5.2, `skyzfs_local::inplace`'s `imports.rs`): after `zpool import -F`
 //! the first group of the new history has the abandoned best's number
 //! and opens as itself, so without the rule a publish asked before the
 //! rewind would be carried by a cut of a history that may lack `pool@t`.
@@ -87,6 +88,13 @@
 //! be looked up, or waiting) ends so once the mark passes its count
 //! ([`Publishing::set_rewound`]). The agent then checks `pool@t` and asks
 //! again with a count read anew (M2.6).
+//!
+//! From the read that shows an import going back until the next pool
+//! state's first uberblock, a cut that the store counts does not open as
+//! itself, so none is given to a publish: what waits goes on waiting. The
+//! uberblock's own cut moves the mark and ends it `rewound`. Where none follows, as
+//! after `zdb -e -t` on an exported pool, it ends expired at its own
+//! deadline (above), as it would with no cut coming.
 //!
 //! The mark comes here at two moments (B3 of the review of #140). The
 //! daemon's channel reads the store's mark at the desk with each

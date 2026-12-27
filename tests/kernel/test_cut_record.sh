@@ -1587,7 +1587,7 @@ is "takeover: no writer runs across the take-over" \
 # rewind, phase b holds its discards through it with the store down; each
 # control is its own serve with its plant.
 is "ptrim and its controls are publish courses by name, before pretire" \
-    "$(grep -cE '^PUBLISH_NAMED=".* passist ptrim ptrimnw ptrimkd pretire pkillret"$' "$SCRIPT")" 1
+    "$(grep -cE '^PUBLISH_NAMED=".* passist ptrim ptrimnw ptrimkd plist plistnc pback pbacknc pretire pkillret"$' "$SCRIPT")" 1
 is "the trim courses serve with a long lease, the controls each with its plant" \
     "$(grep -cE '^        (ptrim\) SERVE_ARGS=\(--lease-ttl-s 900\)|ptrimnw\) SERVE_ARGS=\(--lease-ttl-s 900 --plant rewind-not-whole\)|ptrimkd\) SERVE_ARGS=\(--lease-ttl-s 900 --plant rewind-keeps-d\)) ;;$' "$SCRIPT")" 3
 is "ptrim: both phases; ptrimnw phase a; ptrimkd phase b; autotrim on with a batch of one group" \
@@ -1834,6 +1834,50 @@ is "ptrim_hole: a row that comes late, each nudge kept out of T's slot" \
 is "planted: the room taken once, before the wait, is caught" \
     "$(late_trace "$(printf '%s\n' "$ph_fn" | sed 's/ 0 180 nudge a \\$/ 0 180 nudge \\/')")" \
     "rig_error groups that wrote into the slot of group 9's uberblock (txg mod 32): 73: -T 9 would load an older one"
+# plist and pback (design §5.2, "An import that goes back is known by what
+# it reads"), and their controls.
+is "plist: a publish waits, back by one group after a listing, its end with no sync, l2, a whole cut" \
+    "$(order_of rec_plist '^    (create_pool|pflow|back_rewind list|EXPORT_FLAGS=\(\)|pwait l1-end l1 60$|status_until|export_pool)')" \
+    "create_pool pflow back_rewind EXPORT_FLAGS=() pwait pflow status_until export_pool "
+is "pback: the snapshot before the files, back by one group between the files and their trim" \
+    "$(order_of rec_pback '^    (zfs_tune|create_pool|pflow|ptrim_hole pback_down$|EXPORT_FLAGS=\(\)|export_pool|zfs_untune)') $(order_of ptrim_hole '^    (ptrim_write|\[ -z "\$\{1:-\}" \]|ptrim_free)')" \
+    "zfs_tune create_pool pflow ptrim_hole EXPORT_FLAGS=() export_pool zfs_untune  ptrim_write [ ptrim_free "
+is "pback: the pool goes back to the group that the rewind left" \
+    "$(order_of pback_down '^    (back_rewind|pwait w1-end w1 60$|ustatus back-after-status.txt|cp "\$RDIR/back-top.txt" "\$RDIR/a-txg"$)')" \
+    "back_rewind pwait ustatus cp "
+is "plistnc and pbacknc: the same courses with the check off" \
+    "$(grep -cE '^(rec_plistnc\(\) \{ rec_plist; \}|rec_pbacknc\(\) \{ rec_pback; \}|        plistnc\|pbacknc\) SERVE_ARGS=\(--plant no-import-check\) ;;)$' "$SCRIPT")" 3
+br_fn=$(sed -n '/^back_rewind() {$/,/^}$/p; /^import_pool() {$/,/^}$/p' "$SCRIPT")
+# shellcheck disable=SC2034,SC2317,SC2329  # run through eval
+back_trace() { ( # LABELS [list]: back_rewind with what zdb -lu prints
+    RDIR=$(mktemp -d); POOL=p; DEV=/d; NAME=x; SESSION=1; EXPORT_FLAGS=(); labels=$1; shift
+    z() {
+        shift
+        case $1 in zdb) printf '%s' "$labels" ;; *) echo "$*" >&2 ;; esac
+    }
+    export_pool() { echo "export ${EXPORT_FLAGS[*]}"; }
+    session_begin() { :; }; mark() { echo "mark $1"; }; log() { :; }; ustatus() { echo "status $1"; }
+    rig_error() { echo "rig_error $*"; exit 2; }
+    eval "$br_fn"
+    back_rewind "$@"; echo "top $(cat "$RDIR/back-top.txt")"; rm -rf "${RDIR:?}"
+) 2>&1; }
+is "back_rewind: three groups, export -F, a listing, import -f -T the group before the newest" \
+    "$(back_trace $'    txg = 40\n    txg = 42\n    txg = 41\n    txg: 7\n' list)" "zfs set skz:back=1 p
+zfs set skz:back=2 p
+zfs set skz:back=3 p
+export -F
+status back-status.txt
+zpool import -d /d
+mark back-rewind
+zpool import -d /d -o cachefile=none -f -T 41 p
+mark session-1-ready
+top 42"
+is "back_rewind: the group before the newest not in the labels is the rig's error" \
+    "$(back_trace $'    txg = 40\n    txg = 42\n' | tail -n 1)" \
+    "rig_error no uberblock of group 41 in the labels, the one before the newest, 42: the course goes back by one group"
+is "back_rewind: labels with no uberblock are the rig's error" \
+    "$(back_trace 'failed to read label 0' | tail -n 1)" \
+    "rig_error no uberblock in the labels after the export: failed to read label 0"
 is "group_open: the newest row, the open group" \
     "$(eval "$(grep '^group_open() ' "$SCRIPT")"; group_open <(printf '%s\n' '25 1 0x01 0 20 5 4992' 'txg birth state' '29 1 C 0 0 0' '30 2 O 0 0 0'))" 30
 is "no trim course sweeps (sweeps are opt-in, #313)" \

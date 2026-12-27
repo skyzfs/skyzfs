@@ -81,6 +81,15 @@
 //!
 //! They are in [`Plant::DISCARD`].
 //!
+//! One turns off the check of the pool's imports by what they read
+//! (`imports.rs`), on any volume that holds cuts:
+//!
+//! - `no-import-check`: a rewind is known by the groups' numbers alone, as
+//!   before that check, so one of a single group is not seen
+//!   (`ImportMutants::UNJUDGED`).
+//!
+//! It is [`Plant::IMPORTS`].
+//!
 //! Each plant sets bits of its own, so that plants compose: `serve
 //! --plant` may be given more than once, and each plant then does what
 //! it does alone (`tests/evict.rs`, `the_plants_*_compose`). `skyzfsd`
@@ -92,6 +101,7 @@ use std::time::{Duration, Instant};
 
 use super::evict::EvictMutants;
 use super::hydrate::HydrateMutants;
+use super::imports::ImportMutants;
 use super::{InPlace, MoreMutants, Mutants};
 use crate::io::Dir;
 
@@ -135,6 +145,8 @@ pub enum Plant {
     RewindNotWhole,
     /// `no-rewind-start-check`: no rewind check at the start.
     NoRewindStartCheck,
+    /// `no-import-check`: no import is judged by what it reads.
+    NoImportCheck,
 }
 
 impl Plant {
@@ -167,6 +179,9 @@ impl Plant {
         Plant::NoRewindStartCheck,
     ];
 
+    /// The plant of the check of the pool's imports.
+    pub const IMPORTS: [Plant; 1] = [Plant::NoImportCheck];
+
     /// The plant's name, as `serve --plant` takes it.
     pub fn name(self) -> &'static str {
         match self {
@@ -185,6 +200,7 @@ impl Plant {
             Plant::RewindKeepsD => "rewind-keeps-d",
             Plant::RewindNotWhole => "rewind-not-whole",
             Plant::NoRewindStartCheck => "no-rewind-start-check",
+            Plant::NoImportCheck => "no-import-check",
         }
     }
 
@@ -194,13 +210,17 @@ impl Plant {
             .into_iter()
             .chain(Plant::HYDRATION)
             .chain(Plant::DISCARD)
+            .chain(Plant::IMPORTS)
             .find(|plant| plant.name() == name)
     }
 
     /// Whether the plant changes only a `cache` volume: it has nothing
     /// to change on a `complete` one.
     pub fn cache_only(self) -> bool {
-        !matches!(self, Plant::HoldError | Plant::NoWake) && !self.discard()
+        !matches!(
+            self,
+            Plant::HoldError | Plant::NoWake | Plant::NoImportCheck
+        ) && !self.discard()
     }
 
     /// Whether the plant is one of discard tracking's
@@ -223,7 +243,8 @@ impl Plant {
     }
 
     /// Its bits: the store's defects, eviction's, hydration's, and the
-    /// more of [`MoreMutants`] (discard tracking's).
+    /// more of [`MoreMutants`] (discard tracking's). `no-import-check` has
+    /// none here: its bits are the import check's own.
     pub(crate) fn bits(self) -> (u128, u64, u32, u32) {
         match self {
             Plant::HoldError => (Mutants::HOLD_FAILS, 0, 0, 0),
@@ -241,6 +262,7 @@ impl Plant {
             Plant::RewindKeepsD => (0, 0, 0, MoreMutants::REWIND_KEEPS_D),
             Plant::RewindNotWhole => (0, 0, 0, MoreMutants::REWIND_NOT_WHOLE),
             Plant::NoRewindStartCheck => (0, 0, 0, MoreMutants::NO_REWIND_START_CHECK),
+            Plant::NoImportCheck => (0, 0, 0, 0),
         }
     }
 }
@@ -250,7 +272,8 @@ impl<D: Dir> InPlace<D> {
     /// is dropped: see the documentation of `inplace/plant.rs`. False, and nothing planted, where it would
     /// change nothing: a plant of a `cache` volume on a `complete` one,
     /// one of discard tracking's on a volume that notes no discard (a
-    /// `cache` one, or one that holds no cuts), and the start's
+    /// `cache` one, or one that holds no cuts), `no-import-check` on one
+    /// that holds no cuts, and the start's
     /// (`no-rewind-start-check`), which comes too late here.
     pub fn plant(&mut self, plant: Plant) -> bool {
         let (store, eviction, hydration, more) = plant.bits();
@@ -259,6 +282,13 @@ impl<D: Dir> InPlace<D> {
         }
         if plant.discard() && (!self.discards_on || self.state.is_none()) {
             return false;
+        }
+        if plant == Plant::NoImportCheck {
+            let on = self.state.is_some();
+            if on {
+                self.plant_imports(ImportMutants::UNJUDGED);
+            }
+            return on;
         }
         if eviction != 0 || hydration != 0 {
             let Some(cache) = &mut self.cache else {
@@ -297,7 +327,8 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// The plants planted, in [`Plant::ALL`]'s order, then
-    /// [`Plant::HYDRATION`]'s, then [`Plant::DISCARD`]'s.
+    /// [`Plant::HYDRATION`]'s, [`Plant::DISCARD`]'s and
+    /// [`Plant::IMPORTS`]'s.
     pub fn planted(&self) -> Vec<Plant> {
         let eviction = self
             .cache
@@ -315,6 +346,10 @@ impl<D: Dir> InPlace<D> {
                     || (hydrate != 0 && hydration.has(hydrate))
                     || (more != 0 && self.more.has(more))
             })
+            .chain(Plant::IMPORTS.into_iter().filter(|_| {
+                let planted = self.cuts.imports.planted();
+                planted.has(ImportMutants::UNJUDGED)
+            }))
             .collect()
     }
 }
