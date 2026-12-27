@@ -1024,10 +1024,13 @@ impl<R: Region> CutState<R> {
                 region.load(at::BLOCKS)
             )));
         }
-        let capacity = region.load(at::RECORDS) as usize;
-        if region.words() < words_of(version, blocks, capacity) {
+        // Any number may stand there: the words of so many records may be
+        // more than a `usize` counts.
+        let records = region.load(at::RECORDS);
+        let least = words_of(version, blocks, 0);
+        if region.words() < least || records > ((region.words() - least) / RECORD_WORDS) as u64 {
             return Err(RegionError::Shape(format!(
-                "{} words, too few for {blocks} blocks and {capacity} records",
+                "{} words, too few for {blocks} blocks and {records} records",
                 region.words()
             )));
         }
@@ -1045,7 +1048,7 @@ impl<R: Region> CutState<R> {
         if made > MOST_CUTS_AT_START && !mutants.has(Mutants::COUNT_UNCHECKED) {
             return Err(RegionError::Count(made));
         }
-        Ok((blocks, capacity, version))
+        Ok((blocks, records as usize, version))
     }
 
     /// The region, given back.

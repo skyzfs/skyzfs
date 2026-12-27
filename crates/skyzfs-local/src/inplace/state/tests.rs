@@ -4823,6 +4823,27 @@ fn a_region_shorter_than_its_state_claims_is_refused() {
     }
 }
 
+/// A region that claims room for more records than any region has is
+/// refused, whatever number stands there: also one whose double is no more
+/// than a small number of 64 bits, so that the words that it takes come out
+/// as few. P4: the words multiplied with nothing said of an overflow.
+#[test]
+fn a_region_that_claims_any_number_of_records_is_refused() {
+    for version in [OLDEST_READ, VERSION] {
+        let words = words_of(version, BLOCKS, records_for(REFUSING_BOUND));
+        let mut region = MemRegion::new(words);
+        drop(begun_in(&region));
+        for claimed in [1 << 62, 1 << 63, (1 << 63) + 1, u64::MAX / 2, u64::MAX] {
+            region.store(at::RECORDS, claimed);
+            let taken = CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0));
+            assert!(
+                matches!(taken, Err((RegionError::Shape(_), _))),
+                "version {version}, {claimed} records"
+            );
+        }
+    }
+}
+
 /// Only the cut being uploaded is let go as uploaded. For the one that
 /// waits, the one whose flush is under way, one already let go and one
 /// never made, the answer is no, and nothing is stored. P23: any held
