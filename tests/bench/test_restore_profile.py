@@ -88,6 +88,17 @@ class Timeline(unittest.TestCase):
         lines[4] = enter(2, 0, **w)
         self.assertEqual(self.ms(self.split(lines))['w blocked in read'], 6)
 
+    def test_a_worker_the_kernel_ended_is_not_on_its_cpu_for_ever(self):
+        w = {'tid': 12, 'comm': 'iou-wrk-10'}
+        lines = [leave(0, 59), enter(1, 232), switch(1, 'IN', **w), switch(1, 'OUT'), switch(2, 'OUT', **w), switch(3, 'IN', **w),
+                 switch(9, 'IN'), leave(9, 232), enter(10, 231)]
+        s = self.ms(self.split(lines))
+        self.assertEqual((s['iou-wrk on its CPU, its own code'], s['everything waits, main thread in epoll_wait']), (1, 7))
+        # A thread of the daemon's own in the same place does work on.
+        lines = [ln.replace('iou-wrk-10', 'w') for ln in lines]
+        s = self.ms(self.split(lines))
+        self.assertEqual((s['w on its CPU, its own code'], s['w blocked in a page fault']), (7, 1))
+
     def test_preempted_and_faulting_are_told_apart(self):
         s = self.split([leave(0, 59), switch(1, 'OUT preempt'), switch(4, 'IN'), switch(5, 'OUT'), switch(7, 'IN'), enter(8, 231)])
         self.assertEqual(self.ms(s), {'main thread on its CPU, its own code': 3, 'main thread ready, no CPU': 3,

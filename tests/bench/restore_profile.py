@@ -284,9 +284,14 @@ def events(lines, names):
     return out
 
 
+def kind_of_thread(comm):
+    """A thread's name without its number: iou-wrk-40565 -> iou-wrk."""
+    return re.sub(r'-\d+$', '', comm)
+
+
 class Thread:
     def __init__(self, comm):
-        self.comm = comm
+        self.comm = kind_of_thread(comm)
         self.on = True
         self.preempted = False
         self.call = None
@@ -322,7 +327,8 @@ def part(main, others):
         if t.preempted:
             return f'{t.comm} ready, no CPU'
     for t in others:
-        if t.call not in WAITS:
+        # A worker of io_uring is in no call: off its CPU it waits.
+        if t.call not in WAITS and t.comm != 'iou-wrk':
             return f'{t.comm} blocked in {t.call or "a page fault"}'
     return f'everything waits, main thread in {main.call}'
 
@@ -346,7 +352,9 @@ def timeline(evs, end_ns=None):
         raise Bad('no switch of a thread was recorded')
     # A thread is there from its first event; one that ends is gone at its
     # call `exit`: the switch that takes it off its CPU for good is not
-    # always recorded.
+    # always recorded. A worker of io_uring, which the kernel ends, makes no
+    # such call: it is gone where its last event puts it on a CPU.
+    last = {e[1]: i for i, e in enumerate(evs)}
     threads, parts, calls = {}, collections.Counter(), {}
     leaving = set()
     prev = evs[0][0]
@@ -368,13 +376,15 @@ def timeline(evs, end_ns=None):
             if tid in leaving:
                 continue
             th = threads[tid] = Thread(comm)
-        th.comm = comm
+        th.comm = kind_of_thread(comm)
         th.step(kind, what)
         if kind == 'enter':
             calls.setdefault(what, [0, 0, 0])[0] += 1
             if what == 'exit' and tid != pid:
                 leaving.add(tid)
                 del threads[tid]
+        elif kind == 'in' and th.comm == 'iou-wrk' and last[tid] == i:
+            del threads[tid]
     return {'window_s': (end_ns - evs[0][0]) / 1e9, 'first_ns': evs[0][0], 'end_ns': end_ns,
             'parts': {k: v / 1e9 for k, v in parts.items()},
             'calls': {k: [v[0], v[1] / 1e9, v[2] / 1e9] for k, v in calls.items()}}
