@@ -3,9 +3,9 @@
 //!
 //! The protocol in `state.rs` names a map by its number, below
 //! [`MAPS`], and asks of it six things, never how it is laid out:
-//! whether a block is in it ([`Maps::contains`]), to put a block in it
+//! whether a block is in it (`Maps::contains`), to put a block in it
 //! ([`Maps::insert`]), to move all of one map into another
-//! ([`Maps::move_into`]), to clear one ([`Maps::clear`]), what a pass
+//! (`Maps::move_into`), to clear one (`Maps::clear`), what a pass
 //! over one costs ([`Maps::weight`]), and the blocks in some maps, in
 //! order ([`Maps::blocks`]), some of them from a block on
 //! ([`Maps::blocks_from`]), or the first of them in a range of blocks
@@ -26,7 +26,7 @@
 //! # Where the code is
 //!
 //! The layout (a bit for each block, with a summary before it) and every
-//! function that stores into a map are in `skyzfs_proved::maps`, whose
+//! function that stores into a map are in [`crate::maps`], whose
 //! `spec.rs` states the guarantees above and more, function by function,
 //! and Verus proves them (FIP-0001). [`Maps`] here gives that code the
 //! cut state's [`Region`], and has the listings that no theorem speaks
@@ -35,7 +35,9 @@
 //!
 //! The proofs ask one thing of the code here, that the region holds the
 //! maps, which every call checks in a build with debug assertions. What
-//! they assume besides is in `crates/skyzfs-proved/TRUSTED.md`.
+//! they assume besides is in `TRUSTED.md`. This module is not proved
+//! itself, as all of [`super`]; it is public for its tests, which are in
+//! `skyzfs-local`.
 //!
 //! # A layout in proportion to a cache (M3; design goal 9)
 //!
@@ -71,10 +73,11 @@
 //! volume, and this layout is enough; the region's format version is
 //! what lets M3 change it.
 
-use skyzfs_proved::maps as proved;
-use skyzfs_proved::region::Words;
+use vstd::prelude::*;
 
 use super::{Region, MAPS};
+use crate::maps as proved;
+use crate::region::Words;
 
 const _: () = assert!(MAPS == proved::MAPS);
 
@@ -84,42 +87,66 @@ struct Loads<'a, R>(&'a R);
 /// A region as the proved code stores into it.
 struct Stores<'a, R>(&'a mut R);
 
+verus! {
+
+// The verifier does not look at this module, and says of these states
+// nothing: `arbitrary` is some value, unknown which. What the two promise
+// is the first row of `TRUSTED.md`.
+
 impl<R: Region> Words for Loads<'_, R> {
+    spec fn view(&self) -> Seq<u64> {
+        arbitrary()
+    }
+
     fn load(&self, at: usize) -> u64 {
         self.0.load(at)
     }
 }
 
 impl<R: Region> Words for Stores<'_, R> {
+    spec fn view(&self) -> Seq<u64> {
+        arbitrary()
+    }
+
     fn load(&self, at: usize) -> u64 {
         self.0.load(at)
     }
 }
 
-impl<R: Region> skyzfs_proved::region::Region for Stores<'_, R> {
+impl<R: Region> crate::region::Region for Stores<'_, R> {
+    spec fn rule(&self) -> spec_fn(Seq<u64>) -> bool {
+        arbitrary()
+    }
+
     /// Nothing: no proof reaches the code here, so none asks what the
     /// store keeps beside the words.
     type Rest = ();
+
+    spec fn rest(&self) -> Self::Rest {
+        arbitrary()
+    }
 
     fn store(&mut self, at: usize, value: u64) {
         self.0.store(at, value);
     }
 }
 
+} // verus!
+
 /// The maps in a region: see the [module documentation](self).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Maps(proved::Maps);
+pub struct Maps(proved::Maps);
 
 impl Maps {
     /// The words every map takes in the region, for a volume of `blocks`
     /// blocks.
-    pub(super) fn words(blocks: u64) -> usize {
+    pub fn words(blocks: u64) -> usize {
         proved::Maps::words(blocks)
     }
 
     /// The maps of a volume of `blocks` blocks, from word `base` of the
     /// region on.
-    pub(super) fn new(base: u32, blocks: u64) -> Self {
+    pub fn new(base: u32, blocks: u64) -> Self {
         Self(proved::Maps::new(base, blocks))
     }
 
@@ -141,26 +168,20 @@ impl Maps {
     }
 
     /// Put block `block` in map `map`.
-    pub(super) fn insert(&self, region: &mut impl Region, map: usize, block: u64) {
+    pub fn insert(&self, region: &mut impl Region, map: usize, block: u64) {
         self.0.insert(&mut self.stores(region), map, block);
     }
 
     /// Put blocks `first..first + count` in map `map`. For a map nothing
     /// names yet (a state being begun, M2.3).
-    pub(super) fn insert_range(
-        &self,
-        region: &mut impl Region,
-        map: usize,
-        first: u64,
-        count: u64,
-    ) {
+    pub fn insert_range(&self, region: &mut impl Region, map: usize, first: u64, count: u64) {
         self.0
             .insert_range(&mut self.stores(region), map, first, count);
     }
 
     /// The words set in any of `maps`, in order: a word `w` holds blocks
     /// `64 w .. 64 w + 64`.
-    pub(super) fn set_words(&self, region: &impl Region, maps: &[usize]) -> Vec<usize> {
+    pub fn set_words(&self, region: &impl Region, maps: &[usize]) -> Vec<usize> {
         let mut words: Vec<usize> = maps
             .iter()
             .flat_map(|&map| self.noted_words(region, map))
@@ -178,7 +199,7 @@ impl Maps {
     }
 
     /// The words of map `map` that its summary says may be set.
-    pub(super) fn noted_words(&self, region: &impl Region, map: usize) -> Vec<usize> {
+    pub fn noted_words(&self, region: &impl Region, map: usize) -> Vec<usize> {
         self.0.noted_words(&self.loads(region), map)
     }
 
@@ -200,19 +221,13 @@ impl Maps {
 
     /// Store `value` as word `word` of map `map` (the discard plane's
     /// masking, `state/discard.rs`).
-    pub(super) fn put_word(&self, region: &mut impl Region, map: usize, word: usize, value: u64) {
+    pub fn put_word(&self, region: &mut impl Region, map: usize, word: usize, value: u64) {
         self.0.put_word(&mut self.stores(region), map, word, value);
     }
 
     /// Take blocks `first..first + count` out of map `map` (the discard
     /// plane's clearing by a write, `state/discard.rs`).
-    pub(super) fn remove_range(
-        &self,
-        region: &mut impl Region,
-        map: usize,
-        first: u64,
-        count: u64,
-    ) {
+    pub fn remove_range(&self, region: &mut impl Region, map: usize, first: u64, count: u64) {
         self.0
             .remove_range(&mut self.stores(region), map, first, count);
     }
@@ -238,7 +253,7 @@ impl Maps {
     }
 
     /// What a pass over map `map` costs, in words visited.
-    pub(super) fn weight(&self, region: &impl Region, map: usize) -> u64 {
+    pub fn weight(&self, region: &impl Region, map: usize) -> u64 {
         let region = self.loads(region);
         (0..self.0.summary_words())
             .map(|i| u64::from(self.0.summary_word(&region, map, i).count_ones()))
@@ -249,7 +264,7 @@ impl Maps {
     /// most `limit` of them (at least one); and the block after them in
     /// the maps, or `None` where there is none. A pass visits only the
     /// summary from `from` on and the words it names, until the limit.
-    pub(super) fn blocks_from(
+    pub fn blocks_from(
         &self,
         region: &impl Region,
         maps: &[usize],
@@ -294,7 +309,7 @@ impl Maps {
     /// only, and of the words it names those up to the first block: a
     /// slice bounds each look for a run's end so, and the slices of a
     /// cut read the summary once over (F4 of the review of #125).
-    pub(super) fn first_in(
+    pub fn first_in(
         &self,
         region: &impl Region,
         maps: &[usize],
@@ -305,7 +320,7 @@ impl Maps {
     }
 
     /// The blocks in any of `maps`, in order.
-    pub(super) fn blocks(&self, region: &impl Region, maps: &[usize]) -> Vec<u64> {
+    pub fn blocks(&self, region: &impl Region, maps: &[usize]) -> Vec<u64> {
         let mut words: Vec<usize> = maps
             .iter()
             .flat_map(|&map| self.noted_words(region, map))
