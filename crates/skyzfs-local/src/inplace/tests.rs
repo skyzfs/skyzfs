@@ -20,16 +20,22 @@ const WAIT: Duration = Duration::from_secs(60);
 /// No two planted defects share a bit, in [`Mutants`] or in
 /// [`MoreMutants`]: with one shared, planting either plants both, and a
 /// test that catches one does not say which. Read from the source, as two
-/// branches that each take a free bit merge without a conflict.
+/// branches that each take a free bit merge without a conflict. The cut
+/// state's defects take their numbers in `skyzfs-proved`, so both files
+/// are read, into one list of bits.
 #[test]
 fn each_planted_defect_has_a_bit_of_its_own() {
-    let source = include_str!("../inplace.rs");
+    let sources = [
+        include_str!("../inplace.rs"),
+        include_str!("../../../skyzfs-proved/src/state/planted.rs"),
+    ];
     for (kind, bits) in [("u128", 128), ("u32", 32)] {
         let mut taken = std::collections::BTreeMap::new();
-        for line in source.lines() {
+        for line in sources.iter().flat_map(|source| source.lines()) {
+            let line = line.trim();
             let Some((name, bit)) = line
-                .trim()
                 .strip_prefix("pub(crate) const ")
+                .or_else(|| line.strip_prefix("pub const "))
                 .and_then(|rest| rest.split_once(&format!(": {kind} = 1 << ")))
             else {
                 continue;
