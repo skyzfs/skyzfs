@@ -18,7 +18,9 @@
 #   frag   a volume of 24 GiB, filled to about 75% and churned
 #          (tests/kernel/churn.py: overwrites, new files, deletes)
 # RS_SIZE_GB, RS_DATASETS, RS_SNAPSHOTS, RS_FILES, RS_FILL_PCT and
-# RS_CHURN_GB override a cell's figures.
+# RS_CHURN_GB override a cell's figures. RS_SOURCE_ONLY=1 makes the pool,
+# publishes it as the volume RS_SRC (scale-src) and ends there, with no
+# restore: restore-profile.sh clones it itself.
 #
 # The pool is made once, at an origin with no delay: loaded, uploaded,
 # published by the real agent, exported, its serve stopped. Then
@@ -118,7 +120,10 @@ MNT=$WORK/mnt
 PGLOG=$WORK/pglog/pg.log
 PGU=postgres
 POOL=rscale
-SRC=scale-src
+SRC=${RS_SRC:-scale-src}
+SOURCE_ONLY=${RS_SOURCE_ONLY:-0}
+[[ $SRC =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "RS_SRC: '$SRC'"
+[[ $SOURCE_ONLY =~ ^[01]$ ]] || die "RS_SOURCE_ONLY is 0 or 1"
 
 mkdir -p "$OUT" "$WORK"
 chmod 0755 "$WORK"
@@ -528,7 +533,7 @@ dfline start
 arc_cap || { phase_fail setup "the ARC cap"; exit 2; }
 if source_up; then
     [ -z "${RS_MINIO_DIR:-}" ] || bash "$MINIO_SH" usage "$RS_MINIO_DIR" "$RS_BUCKET" > "$OUT/minio-usage.txt" 2>&1 || true
-    legs
+    [ "$SOURCE_ONLY" = 1 ] || legs
 fi
 [ ! -s "$OUT/phase-errors.tsv" ] || exit 2
 exit 0
