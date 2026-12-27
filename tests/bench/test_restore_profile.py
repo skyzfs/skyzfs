@@ -288,10 +288,19 @@ class Calls(unittest.TestCase):
         self.assertAlmostEqual(dict(s['phases'])['present.map read ends -> end'], 0.0501, 6)
 
     def test_a_request_under_way_at_the_ready_line_has_no_answer(self):
-        s = self.crossing(f'11 100.200000 sendto(10<TCP:[{B}]>, "GET /b/v/x HTTP/1.1\\r\\n"..., 90, 0, NULL, 0) = 90 <0.000100>',
-                          f'11 100.290000 recvfrom(10<TCP:[{B}]>, "HTTP/1.1 200 OK\\r\\n"..., 8192, 0, NULL, NULL) = 100 <0.050000>')
-        self.assertEqual((s['requests'], s['unanswered'], s['got']), (3, 1, 1204))
-        self.assertAlmostEqual(s['under_way_s'], 0.040, 6)
+        send = f'11 100.200000 sendto(10<TCP:[{B}]>, "GET /b/v/x HTTP/1.1\\r\\n"..., 90, 0, NULL, 0) = 90 <0.000100>'
+        head = f'11 100.226000 recvfrom(10<TCP:[{B}]>, "HTTP/1.1 200 OK\\r\\n"..., 8192, 0, NULL, NULL) = 80 <0.000100>'
+        body = f'11 100.{{}} recvfrom(10<TCP:[{B}]>, "x"..., 8192, 0, NULL, NULL) = 100 <0.050000>'
+        # The one read crosses; the body's does, its head was read before;
+        # the body's begins after the ready line only.
+        for lines in ([send, body.format('290000')], [send, head, body.format('290000')], [send, head, body.format('310000')]):
+            s = self.crossing(*lines)
+            self.assertEqual((s['requests'], s['unanswered'], s['got']), (3, 1, 1204))
+            self.assertAlmostEqual(s['under_way_s'], 0.040, 6)
+            self.assertEqual(dict(s['marks'])['last answer'], 0.07)
+        # Read whole before it: an answer.
+        s = self.crossing(send, head, body.format('240000'))
+        self.assertEqual((s['requests'], s['unanswered'], s['got']), (4, 0, 1384))
 
 
 class Script(unittest.TestCase):

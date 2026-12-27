@@ -597,7 +597,7 @@ def requests(cs, port=9000):
             now[conn]['sent'] += n
         elif n and conn in now:
             r = now[conn]
-            r.update(got=r['got'] + n, end=c['t'] + c['took'], answered=True)
+            r.update(got=r['got'] + n, end=c['t'] + (c['took'] or 0), answered=True)
     return out
 
 
@@ -672,8 +672,10 @@ def of_calls(cs, serve):
         if not ends:
             raise Bad('no end of the clone in the trace')
     end = ends[0]
+    # A request is answered in the window when the last read of its answer
+    # ended there: the reads past END are looked at for that.
+    reqs = [r if r['end'] is None or r['end'] <= end else {**r, 'answered': False} for r in requests(cs) if r['begin'] <= end]
     cs = window(cs, end)
-    reqs = requests(cs)
     done = [r for r in reqs if r['answered']]
     syncs = {}
     for c in cs:
