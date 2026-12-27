@@ -1464,6 +1464,7 @@ check_d() {
             for n in $(seq 1 60); do st1=$(pool_state skzd-d1); [ "$st1" = ONLINE ] && break; sleep 1; done
             obs device_back_without_clear "zed $(zed_state); the kept device answers again: pool $st0, then $st1 after $n s without zpool clear"
             before=$(grep -c . "$WORK/d1.record" || true)
+            rec d1_before_clear "$(zfs_spin_say)"
             clear_variant d1
             lim 120 zpool clear skzd-d1 > "$OUT/d1-clear.log" 2>&1; rc=$?
             for n in $(seq 1 30); do st1=$(pool_state skzd-d1); [ "$st1" = ONLINE ] && break; sleep 1; done
@@ -1564,6 +1565,7 @@ check_d_shorter() {
     if ! return_kept d3 "$dir" "$WORK/d3-older.img"; then
         obs returned_device_with_older_content "not run: the device did not get a server again (ublk recover rc ${RK_RC:-none}, state $(ublk_state "$BDEV"))"; return
     fi
+    rec d3_before_clear "$(zfs_spin_say)"
     lim 120 zpool clear skzd-d3 > "$OUT/d3-clear.log" 2>&1; rc=$?
     sleep 10
     st=$(pool_state skzd-d3)
