@@ -1018,8 +1018,9 @@ candidate fixes; none of the fixes has been tried.
 1. **The present map at 4 TiB** (skyzfs/skyzfs#418, hosted runners,
    10 ms origin). The clone writes one 4 KiB page in three of the map
    (331 MiB) and syncs it: the sync took 4.0 to 12.5 s. A start from a
-   cold cache reads the file back (3.2 to 3.5 s; a restore's own start
-   finds it cached) and walks 2^30 blocks one by one (0.6 to 1.1 s).
+   cold cache reads the file back (4.0 to 4.3 s as traced, of which 3.2
+   to 3.5 s blocked in the read; a restore's own start finds it cached)
+   and walks 2^30 blocks one by one (0.6 to 1.1 s).
    Candidates: write no more of a new volume's map than it needs (a
    format change: today a page never written refuses the start); walk it
    a word at a time; load its pages after the device is up, with each
@@ -1027,9 +1028,12 @@ candidate fixes; none of the fixes has been tried.
    absent would return old base data) and the header checks and take-up
    done before serving.
 2. **Datasets** (skyzfs/skyzfs#412): the agent rolls back and mounts one
-   at a time, about 320 s with 1000. Candidates: in parallel, or mount on
+   at a time: 320 s to the first read with 1000 (rollback 33 s, mount
+   75 s of it). Candidates: in parallel, or mount on
    first use. That defers mounts only: design §5.4 needs every rollback
    before any mount.
-3. **The pool's snapshot list** (#412): 152 s with 11,011, of which the
-   list and holds take 79 s and the steps from log to rollback 56 s. Candidates:
+3. **The pool's snapshot list** (#412): 152 s to the
+   first read with 11,011, of which the checks before the log (the
+   snapshot list and holds among them) take 79 s and the steps from log
+   to rollback 56 s. Candidates:
    read only what the restore needs; D10 keeps the pool's set small.
