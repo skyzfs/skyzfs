@@ -236,6 +236,12 @@ class Calls(unittest.TestCase):
         self.assertAlmostEqual(p['present.map sync begins -> present.map sync ends'], 0.3, 6)
         self.assertAlmostEqual(sum(p.values()), s['window_s'], 3)
 
+    def test_a_send_that_sent_nothing_is_no_request(self):
+        failed = (f'10 100.019000 sendto(9<TCP:[{A}]>, "GET /b/v/refs/snap HTTP/1.1\\r\\n"..., 200, 0, NULL, 0) = -1 EAGAIN '
+                  '(Resource temporarily unavailable) <0.000010>\n')
+        s = rp.of_calls(rp.calls(STRACE[:2] + [failed] + STRACE[2:]), False)
+        self.assertEqual((s['requests'], s['unanswered'], s['sent']), (3, 0, 650))
+
     def test_two_requests_at_once_are_not_added(self):
         self.assertEqual(rp.union([(0, 3), (1, 2), (2, 5), (7, 8)]), 6)
         self.assertEqual(rp.union([]), 0)

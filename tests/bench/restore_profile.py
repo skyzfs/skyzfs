@@ -585,6 +585,11 @@ def requests(cs, port=9000):
         conn = connection(c['args'], port)
         if conn is None or c['name'] not in SENDS | RECVS:
             continue
+        # A send that sent nothing (EAGAIN) is tried again: its line names
+        # the request, which is not yet on the wire. One still under way has
+        # no result and counts.
+        if c['name'] in SENDS and c['ret'] is not None and c['ret'] <= 0:
+            continue
         n = max(c['ret'] or 0, 0)
         if c['name'] in SENDS:
             m = REQUEST.search(c['args'])
