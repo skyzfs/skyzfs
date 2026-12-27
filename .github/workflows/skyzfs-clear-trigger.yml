@@ -16,8 +16,8 @@ on:
   workflow_dispatch:
     inputs:
       builds:
-        description: "a JSON list: ubuntu (2.4.1), 2.4.4 (unfixed, built from source), 2.4.5 (fixed)"
-        default: '["ubuntu","2.4.4","2.4.5"]'
+        description: "a JSON list: ubuntu (2.4.1), 2.4.4, 2.4.5-unfixed (2.4.5 with the fix taken out), 2.4.5"
+        default: '["ubuntu","2.4.4","2.4.5-unfixed","2.4.5"]'
       jobs:
         description: "jobs for each build, 1 to 20"
         default: "10"
@@ -31,9 +31,9 @@ permissions:
   contents: read
 
 env:
-  BUILDS: ${{ inputs.builds || '["ubuntu","2.4.4","2.4.5"]' }}
-  JOBS: ${{ inputs.jobs || '2' }}
-  TRIALS: ${{ inputs.trials || '3' }}
+  BUILDS: ${{ inputs.builds || '["ubuntu","2.4.4","2.4.5-unfixed","2.4.5"]' }}
+  JOBS: ${{ inputs.jobs || '10' }}
+  TRIALS: ${{ inputs.trials || '10' }}
 
 jobs:
   plan:
@@ -47,7 +47,7 @@ jobs:
         run: |
           [[ $JOBS =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "::error::jobs is 1 to 20: '$JOBS'"; exit 64; }
           [[ $TRIALS =~ ^([1-9]|[1-4][0-9]|50)$ ]] || { echo "::error::trials is 1 to 50: '$TRIALS'"; exit 64; }
-          jq -e 'length > 0 and (. - ["ubuntu","2.4.4","2.4.5"] == []) and (unique | length) == length' <<< "$BUILDS" || { echo "::error::builds is a JSON list of ubuntu, 2.4.4, 2.4.5: $BUILDS"; exit 64; }
+          jq -e 'length > 0 and (. - ["ubuntu","2.4.4","2.4.5-unfixed","2.4.5"] == []) and (unique | length) == length' <<< "$BUILDS" || { echo "::error::builds is a JSON list of ubuntu, 2.4.4, 2.4.5-unfixed, 2.4.5: $BUILDS"; exit 64; }
           echo "numbers=$(jq -nc --argjson n "$JOBS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
           echo "builds=$(jq -c . <<< "$BUILDS")" >> "$GITHUB_OUTPUT"
 
@@ -58,6 +58,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      max-parallel: 14
       matrix:
         build: ${{ fromJSON(needs.plan.outputs.builds) }}
         n: ${{ fromJSON(needs.plan.outputs.numbers) }}
@@ -71,9 +72,9 @@ jobs:
         run: sudo tests/kernel/zfs-module.sh '${{ matrix.build }}' "$PWD/out" /mnt/skz-zfs-module
       - name: The trials
         run: sudo tests/kernel/clear-trigger.sh "$PWD/out" /mnt/skz-clear-trigger "$TRIALS"
-      - name: What the source does
+      - name: Read rights for the artifact
         if: always()
-        run: sudo chmod -R a+rX out; cat out/txg_sync_thread.c || true
+        run: sudo chmod -R a+rX out || true
       - uses: actions/upload-artifact@v6
         if: always()
         with:

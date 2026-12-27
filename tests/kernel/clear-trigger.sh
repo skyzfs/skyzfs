@@ -37,6 +37,8 @@ mkdir -p "$OUT" "$WORK" || exit 2
 OUT=$(cd "$OUT" && pwd); WORK=$(cd "$WORK" && pwd)
 # shellcheck source=tests/lib/lim.sh
 . "$HERE/../lib/lim.sh"
+# shellcheck source=tests/lib/gnu-dd.sh
+. "$HERE/../lib/gnu-dd.sh"
 # shellcheck source=tests/kernel/klog.sh
 . "$HERE/klog.sh"
 # shellcheck source=tests/kernel/zfs-stuck.sh
@@ -70,7 +72,7 @@ trial() { # number: writes the facts; "error" is the rig's own failure
         -O mountpoint="$mnt" -O compression=off -O atime=off -O primarycache=metadata \
         "$pool" "$DEV" > "$OUT/create-$1.log" 2>&1 || { rec error "zpool create: $(tail -n 1 "$OUT/create-$1.log")"; return; }
     for i in $(seq 1 $READERS); do
-        lim 120 dd if=/dev/urandom of="$mnt/f$i" bs=1M count=16 conv=fsync status=none || { rec error "the files could not be written"; return; }
+        lim 120 "$DD" if=/dev/urandom of="$mnt/f$i" bs=1M count=16 conv=fsync status=none || { rec error "the files could not be written"; return; }
     done
     lim 120 zpool sync "$pool" || { rec error "zpool sync before the readers"; return; }
     for i in $(seq 1 $READERS); do
@@ -98,7 +100,7 @@ trial() { # number: writes the facts; "error" is the rig's own failure
     sleep 5
     rec spin_before_clear "$(zfs_spin_say)"
     dm_to linear || { rec error "the device could not be brought back"; return; }
-    if lim 30 dd if="$DEV" of=/dev/null bs=1M count=8 iflag=direct status=none 2>/dev/null; then rec device_back ok; else rec device_back "does not read"; fi
+    if lim 30 "$DD" if="$DEV" of=/dev/null bs=1M count=8 iflag=direct status=none 2> "$OUT/back-$1.log"; then rec device_back ok; else rec device_back "does not read: $(tail -n 1 "$OUT/back-$1.log")"; fi
     t0=$(now_ms)
     lim $CLEAR_S zpool clear "$pool" > "$OUT/clear-$1.log" 2>&1; rc=$?
     rec clear_rc "$rc"
@@ -112,7 +114,7 @@ trial() { # number: writes the facts; "error" is the rig's own failure
     fi
     for i in $(seq 1 300); do st=$(pool_state "$pool"); [ "$st" != ONLINE ] || break; sleep 0.1; done
     rec state_after_clear "$st"
-    if lim 60 dd if=/dev/zero of="$mnt/after" bs=1M count=4 conv=fsync status=none 2>/dev/null; then rec write_after_clear ok; else rec write_after_clear "failed or not done in 60 s"; fi
+    if lim 60 "$DD" if=/dev/zero of="$mnt/after" bs=1M count=4 conv=fsync status=none 2>/dev/null; then rec write_after_clear ok; else rec write_after_clear "failed or not done in 60 s"; fi
     klog_since "$mark" > "$OUT/kernel-$1.log" || rec kernel_log lost
     helpers_stop
     # Not `wait`: lim's children are this shell's too.

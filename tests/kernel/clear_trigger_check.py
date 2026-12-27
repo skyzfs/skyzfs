@@ -4,6 +4,7 @@
   clear_trigger_check.py trial FACTS      one word for one trial
   clear_trigger_check.py module FACTS     exit 0 if the loaded module is the one asked for
   clear_trigger_check.py source TXG_C     what txg_sync does while suspended: bare, waits, unknown
+  clear_trigger_check.py undo TXG_C       take the fix out of the source, in place
   clear_trigger_check.py jobs DIR JOBS TRIALS BUILD...
                                           the counts for each build and the verdict
 
@@ -30,7 +31,11 @@ import re
 import sys
 
 # The builds, and whether each has the fix of openzfs/zfs#19815.
-FIXED = {"ubuntu": False, "2.4.4": False, "2.4.5": True}
+FIXED = {"ubuntu": False, "2.4.4": False, "2.4.5-unfixed": False, "2.4.5": True}
+BARE = re.compile(r"if \(spa_suspended\(spa\)\)\s*\{?\s*continue;")
+# The fix as 2.4.5 has it: a timed wait, which lets go of tx_sync_lock.
+WAITS = re.compile(r"if \(spa_suspended\(spa\) && !tx->tx_exiting\) \{\s*"
+                   r"txg_thread_wait\(tx, &cpr, &tx->tx_sync_more_cv, hz\);\s*continue;\s*\}")
 SPIN = 0.8        # of the ticks: a thread that spins uses about all
 REPRODUCES = 0.8  # of the first trials of an unfixed build have to hang
 
@@ -92,11 +97,14 @@ def source_word(text):
     if not m:
         return "unknown"
     body = re.sub(r"/\*.*?\*/", " ", m.group(0), flags=re.S)
-    if "spa_suspended(spa)" not in body:
-        return "unknown"
-    if re.search(r"if \(spa_suspended\(spa\)\)\s*\{?\s*continue;", body):
-        return "bare"
-    return "waits"
+    found = {w for w, r in (("bare", BARE), ("waits", WAITS)) if r.search(body)}
+    return found.pop() if len(found) == 1 else "unknown"
+
+
+def undo(text):
+    """The source with the fix put back to the bare continue; None if it is not there once."""
+    text, n = WAITS.subn("if (spa_suspended(spa))\n\t\t\tcontinue;", text)
+    return text if n == 1 and source_word(text) == "bare" else None
 
 
 def module_fault(f):
@@ -113,7 +121,7 @@ def module_fault(f):
         if src != f.get("ubuntu_module_srcversion"):
             return "the loaded module is not Ubuntu's"
         return "" if version.startswith("2.4.1-") else "Ubuntu's module is %s, not 2.4.1" % version
-    if not version.startswith(build + "-"):
+    if not version.startswith(build.removesuffix("-unfixed") + "-"):
         return "the loaded module is %s, not %s" % (version, build)
     if src != f.get("built_module_srcversion"):
         return "the loaded module's source version is %s, the built one's %s" % (src, f.get("built_module_srcversion"))
@@ -248,6 +256,15 @@ def main(argv):
     if len(argv) == 3 and argv[1] == "source":
         with open(argv[2], encoding="utf-8") as f:
             print(source_word(f.read()))
+        return 0
+    if len(argv) == 3 and argv[1] == "undo":
+        with open(argv[2], encoding="utf-8") as f:
+            text = undo(f.read())
+        if text is None:
+            print("the fix is not in %s as 2.4.5 has it" % argv[2], file=sys.stderr)
+            return 2
+        with open(argv[2], "w", encoding="utf-8") as f:
+            f.write(text)
         return 0
     if len(argv) >= 6 and argv[1] == "jobs" and set(argv[5:]) <= set(FIXED):
         status, lines = judge(argv[2], int(argv[3]), int(argv[4]), argv[5:])

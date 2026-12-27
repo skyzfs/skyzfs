@@ -6,7 +6,9 @@
 #
 # BUILD is "ubuntu" (the module of the runner's own kernel packages) or
 # a name in the table below: OpenZFS's release tarball, its checksum
-# pinned, built for the running kernel. Only the module is built. The
+# pinned, built for the running kernel. 2.4.5-unfixed is 2.4.5 with
+# the one block of openzfs/zfs#19815 put back as it was, so that the fix
+# is all that differs from 2.4.5. Only the module is built. The
 # commands stay Ubuntu's in every build, so that the module is all that
 # differs. Modules in the tree cannot be taken for the built ones:
 # they are unloaded, the built files are loaded by path, and the
@@ -26,7 +28,7 @@ die() { rec error "$1"; echo "::error::$1"; exit 2; }
 case $BUILD in
     ubuntu) VERSION="" SHA="" ;;
     2.4.4) VERSION=2.4.4 SHA=8be81dedc0c0ec38728248151a33b8cbc78b042bc27a913279009bd735faa6149ad5b4a2db5811d25f4a03820dd398e14f59a4aec07f6bd4bc39405190c4e4ad ;;
-    2.4.5) VERSION=2.4.5 SHA=unknown ;;
+    2.4.5|2.4.5-unfixed) VERSION=2.4.5 SHA=d21eb5e33d9cdba18a2d26d4e0ee885faa95ac2f55a6d550ee9ca9050a64ef841e1e6c2b0cdd42beccb629e4fb2dfbdfe4322261741c8837a2e77cde2569ad1b ;;
     *) echo "no such build: $BUILD"; exit 64 ;;
 esac
 rec build "$BUILD"
@@ -44,10 +46,13 @@ if [ "$BUILD" != ubuntu ]; then
     net_try curl -fsSL --max-time 300 -o "$tarball" "https://github.com/openzfs/zfs/releases/download/zfs-$VERSION/zfs-$VERSION.tar.gz" || die "the release tarball could not be downloaded"
     got=$(sha512sum "$tarball" | cut -d' ' -f1)
     rec tarball_sha512 "$got"
-    [ "$got" = "$SHA" ] || [ "$SHA" = unknown ] || die "the tarball's checksum is $got"
+    [ "$got" = "$SHA" ] || die "the tarball's checksum is $got"
     mkdir -p "$WORK/src" || die "no directory for the source"
     tar xzf "$tarball" -C "$WORK/src" || die "the tarball does not unpack"
     src=$WORK/src/zfs-$VERSION
+    if [ "$BUILD" = 2.4.5-unfixed ]; then
+        python3 -I "$HERE/clear_trigger_check.py" undo "$src/module/zfs/txg.c" || die "the fix could not be taken out of the source"
+    fi
     awk '/^txg_sync_thread\(/ { p = 1 } p { print } p && /^}/ { exit }' "$src/module/zfs/txg.c" > "$OUT/txg_sync_thread.c"
     rec source_when_suspended "$(python3 -I "$HERE/clear_trigger_check.py" source "$src/module/zfs/txg.c")"
     ( cd "$src" && ./configure --with-config=kernel ) > "$OUT/configure.log" 2>&1 || die "configure failed: $(tail -n 1 "$OUT/configure.log")"
