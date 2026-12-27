@@ -27,14 +27,17 @@
 # both cells.
 #
 # OUT/runs/CELL.ROUND.MODE.WHAT/ holds a run; the clone made before the cold
-# serve is in the round's name with a `c`. Exit 2 where a run failed or its
-# trace could not be read.
+# serve is in the round's name with a `c`. WORK is empty or not there: what
+# is under it is removed. Exit 2 where a run failed, the page cache could
+# not be dropped before one (it is not made) or its trace could not be read.
 set -uo pipefail
 
 OUT=${1:?usage: restore-profile.sh OUT WORK}
 WORK=${2:?usage: restore-profile.sh OUT WORK}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PY=$HERE/restore_profile.py
+# shellcheck source=/dev/null
+. "$HERE/../lib/lim.sh"
 
 die() { echo "restore-profile.sh: $*" >&2; exit 64; }
 for v in SKYZFSD SKYZFSD_SYM PERF; do [ -x "${!v:-}" ] || die "$v is not an executable"; done
@@ -50,7 +53,11 @@ CALLS_H=${RP_CALLS_H:-/usr/include/x86_64-linux-gnu/asm/unistd_64.h}
 [[ $DELAY =~ ^(0|[1-9][0-9]{0,2})$ ]] || die "RP_DELAY is 0 to 999: '$DELAY'"
 for m in $MODES; do [[ $m =~ ^(plain|sym|events|cpu|calls)$ ]] || die "RP_MODES: '$m'"; done
 [ -f "$CALLS_H" ] || die "no $CALLS_H (the numbers of the system calls)"
+DROP_CACHES=/proc/sys/vm/drop_caches
+COLD_LIMIT_S=300
 [ ! -e "$OUT/runs" ] || die "$OUT holds an earlier run's results"
+# Everything this script removes is under WORK and of its own making.
+[ -z "$(ls -A "$WORK" 2> /dev/null)" ] || die "$WORK is not empty: what it holds is not touched"
 ENDPOINT=${RS_ENDPOINT:-http://127.0.0.1:9000}
 export AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-minioadmin}
 export AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-minioadmin}
@@ -60,7 +67,18 @@ mkdir -p "$OUT/runs" "$WORK"
 : > "$OUT/errors.tsv"
 log() { echo "profile $(date +%T) $*" | tee -a "$OUT/progress.txt" >&2; }
 failed() { printf '%s\t%s\n' "$1" "$2" >> "$OUT/errors.tsv"; echo "profile: $1: $2" >&2; }
-cold() { sync; echo 3 > /proc/sys/vm/drop_caches; }
+drop_caches() { echo 3 > "$DROP_CACHES"; }
+# The page cache written out and dropped, for the run named $1. Where that
+# failed the run is not made: it would read what the one before it left.
+# A sync that waits for the disk does not die of SIGKILL and timeout(1)
+# would wait with it: lim leaves it behind.
+cold() {
+    local rc=0
+    lim "$COLD_LIMIT_S" sync || rc=$?
+    [ "$rc" = 0 ] || { failed "$1" "not run, the page cache was not dropped: sync ended $rc (124: not in $COLD_LIMIT_S s)"; return 1; }
+    lim "$COLD_LIMIT_S" drop_caches || rc=$?
+    [ "$rc" = 0 ] || { failed "$1" "not run, the page cache was not dropped: the write to $DROP_CACHES ended $rc"; return 1; }
+}
 # One run, bounded: one that hangs all the same is a failure and not the end.
 run_one() { timeout -k 10 1500 python3 -I "$PY" run "$@" < /dev/null; }
 
@@ -89,12 +107,12 @@ one() {
     rm -rf --one-file-system -- "${w:?}"
     mkdir -p "$w/run"
     log "$n"
-    cold
+    cold "$n clone and serve" || { BAD=$((BAD + 1)); return 0; }
     run_one --what clone --mode "$mode" --dir "$OUT/runs/$cell.$r.$mode.clone" --perf "$PERF" -- \
         "$bin" clone --dir "$w/vol" --endpoint "$ENDPOINT" --bucket "$RS_BUCKET" --volume "p-$n" --from "scale-$cell" \
         --snapshot "${NAME[$cell]}" --manifest-out "$w/manifest" --run-dir "$w/run" || { BAD=$((BAD + 1)); return 0; }
     [ -f "$OUT/files-$cell.txt" ] || stat -c '%n %s bytes %b blocks of %B' "$w"/vol/* > "$OUT/files-$cell.txt"
-    [ "$kind" = warm ] || cold
+    [ "$kind" = warm ] || cold "$n serve" || { BAD=$((BAD + 1)); return 0; }
     run_one --what "serve-$kind" --mode "$mode" --dir "$OUT/runs/$cell.$r.$mode.serve-$kind" --perf "$PERF" -- \
         "$bin" serve --dir "$w/vol" --run-dir "$w/run" || BAD=$((BAD + 1))
     rm -rf --one-file-system -- "${w:?}"

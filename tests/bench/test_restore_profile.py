@@ -3,12 +3,15 @@
 
 Each summing rule has a planted fault it has to show: a moment booked
 twice or not at all, a lost event, a trace cut before the ready line, a
-request cut in two or never answered, a call that never began, a run that
-failed.
+request cut in two or never answered, a call that never began, a call
+under way at the ready line, a run that failed. Those of
+restore-profile.sh: files in its WORK, a page cache that is not dropped.
 """
 import gzip
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -108,6 +111,17 @@ class Timeline(unittest.TestCase):
         self.assertEqual(self.split(SYNC, 20)['window_s'], 0.02)
         with self.assertRaisesRegex(rp.Bad, 'before the ready line'):
             self.split(SYNC, 50)
+        # Cut anywhere before it, a switch off the CPU as the last event too:
+        # the wait after that would be a guess.
+        for n in range(1, len(SYNC)):
+            with self.assertRaisesRegex(rp.Bad, 'before the ready line'):
+                self.split(SYNC[:n], 50)
+
+    def test_a_clone_ends_with_its_exit(self):
+        # Planted: cut in its sync, the clone would read as one of 12 ms.
+        for n in range(3, len(SYNC)):
+            with self.assertRaisesRegex(rp.Bad, 'no end of the clone'):
+                self.split(SYNC[:n])
 
     def test_the_first_event_is_the_main_threads(self):
         with self.assertRaisesRegex(rp.Bad, 'main thread'):
@@ -246,6 +260,122 @@ class Calls(unittest.TestCase):
         s = rp.of_calls(rp.calls(STRACE[:12] + [ready] + STRACE[13:]), True)
         self.assertAlmostEqual(s['window_s'], 0.3001, 6)
         self.assertEqual(s['syncs'], {})
+
+    def crossing(self, *lines):
+        """A serve whose ready line comes at 0.3001 s, LINES put before it."""
+        ready = '10 100.300000 write(1<pipe:[5]>, "ready /dev/ublkb0\\n", 18) = 18 <0.000100>\n'
+        s = rp.of_calls(rp.calls([*STRACE[:12], *(ln + '\n' for ln in lines), ready, *STRACE[13:]]), True)
+        self.assertAlmostEqual(sum(t for _, t in s['phases']), s['window_s'], 6)
+        self.assertEqual(s['marks'][-1], ['end', 0.3001])
+        return s
+
+    def test_a_sync_under_way_at_the_ready_line_counts_up_to_it(self):
+        whole = '11 100.200000 fdatasync(8</w/vol/present.map>) = 0 <0.300000>'
+        # Its end is after the ready line, or the trace has none.
+        for ln in (whole, '11 100.200000 fdatasync(8</w/vol/present.map> <unfinished ...>'):
+            s = self.crossing(ln)
+            self.assertEqual({k: [n, round(t, 6)] for k, (n, t) in s['syncs'].items()}, {'fdatasync present.map': [1, 0.1001]})
+            self.assertIn('present.map sync begins -> end', dict(s['phases']))
+            self.assertNotIn('present.map sync ends', dict(s['marks']))
+        s = self.crossing(whole.replace('0.300000', '0.050000'))
+        self.assertAlmostEqual(dict(s['phases'])['present.map sync ends -> end'], 0.0501, 6)
+
+    def test_reads_under_way_at_the_ready_line_have_not_ended(self):
+        read = '11 100.{} pread64(8</w/vol/present.map>, "x"..., 4096, 0) = 4096 <{}>'
+        s = self.crossing(read.format('200000', '0.300000'), read.format('210000', '0.010000'))
+        self.assertIn('present.map read begins -> end', dict(s['phases']))
+        s = self.crossing(read.format('200000', '0.050000'), read.format('210000', '0.010000'))
+        self.assertAlmostEqual(dict(s['phases'])['present.map read ends -> end'], 0.0501, 6)
+
+    def test_a_request_under_way_at_the_ready_line_has_no_answer(self):
+        s = self.crossing(f'11 100.200000 sendto(10<TCP:[{B}]>, "GET /b/v/x HTTP/1.1\\r\\n"..., 90, 0, NULL, 0) = 90 <0.000100>',
+                          f'11 100.290000 recvfrom(10<TCP:[{B}]>, "HTTP/1.1 200 OK\\r\\n"..., 8192, 0, NULL, NULL) = 100 <0.050000>')
+        self.assertEqual((s['requests'], s['unanswered'], s['got']), (3, 1, 1204))
+        self.assertAlmostEqual(s['under_way_s'], 0.040, 6)
+
+
+class Script(unittest.TestCase):
+    """restore-profile.sh with the tools made up."""
+
+    SH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'restore-profile.sh')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = tmp.name
+        with open(self.SH, encoding='utf-8') as f:
+            self.sh = f.read()
+
+    def start(self):
+        """The script up to its checks' end: its status and words."""
+        env = dict(os.environ, RS_BUCKET='b', RP_CALLS_H='/dev/null', **{k: '/bin/true' for k in ('SKYZFSD', 'SKYZFSD_SYM', 'PERF')})
+        sh = self.sh[:self.sh.index('ENDPOINT=')].replace('"$(id -u)" = 0', '0 = 0').replace('$(dirname "$0")', os.path.dirname(self.SH))
+        sh = sh.replace('[ -f "$CALLS_H" ]', '[ -e "$CALLS_H" ]')
+        r = subprocess.run(['bash', '-c', sh, 'x', self.top + '/out', self.top + '/work'], env=env, capture_output=True, text=True, check=False)
+        return r.returncode, r.stderr
+
+    def test_a_work_with_files_in_it_is_refused_and_kept(self):
+        self.assertEqual(self.start(), (0, ''))
+        os.makedirs(self.top + '/work')
+        self.assertEqual(self.start(), (0, ''))
+        # What the script removes before its first clone.
+        os.makedirs(self.top + '/work/clone')
+        with open(self.top + '/work/clone/mine', 'w', encoding='utf-8'):
+            pass
+        rc, err = self.start()
+        self.assertEqual(rc, 64)
+        self.assertIn('is not empty', err)
+        self.assertTrue(os.path.exists(self.top + '/work/clone/mine'))
+
+    def one(self, kind, sync='return 0', drop='/dev/null'):
+        """one() of KIND: what was run, errors.tsv and the count of failed
+        runs. SYNC is the body of sync, N its count of calls."""
+        parts = [re.search(rf'^{n}\(\) (\{{ .*? \}}\n|\{{\n(.*\n)*?\}}\n)', self.sh, re.M).group(0) for n in ('failed', 'drop_caches', 'cold', 'one')]
+        for n in ('out/runs', 'work'):
+            os.makedirs(os.path.join(self.top, n), exist_ok=True)
+        r = subprocess.run(['bash', '-c', f"""set -uo pipefail
+. {os.path.dirname(self.SH)}/../lib/lim.sh
+OUT={self.top}/out WORK={self.top}/work SKYZFSD=d SKYZFSD_SYM=s PERF=p ENDPOINT=e RS_BUCKET=b BAD=0 MOST_BAD=6
+DROP_CACHES={drop} COLD_LIMIT_S=1
+declare -A NAME=([base]=n)
+log() {{ :; }}; stat() {{ :; }}
+run_one() {{ echo "ran $2"; }}
+sync() {{ echo x >> {self.top}/syncs; local N; N=$(wc -l < {self.top}/syncs); {sync}; }}
+""" + ''.join(parts) + f'one base 1 plain {kind}; echo "bad $BAD"'], capture_output=True, text=True, check=False)
+        self.assertIn('bad ', r.stdout, r.stderr)
+        with open(self.top + '/out/errors.tsv', 'a+', encoding='utf-8') as f:
+            f.seek(0)
+            return r.stdout.split('\n')[:-1], f.read()
+
+    def test_a_dropped_cache_and_its_runs(self):
+        self.assertEqual(self.one('cold'), (['ran clone', 'ran serve-cold', 'bad 0'], ''))
+        self.assertEqual(self.one('warm'), (['ran clone', 'ran serve-warm', 'bad 0'], ''))
+
+    def test_a_cache_that_is_not_dropped_gives_no_run(self):
+        # A write that fails, and a file that cannot be opened to write.
+        for n, drop in enumerate(('/dev/full', '/proc/version/none'), 1):
+            for kind in ('warm', 'cold'):
+                ran, errors = self.one(kind, drop=drop)
+                self.assertEqual(ran, ['bad 1'], (drop, kind))
+            self.assertEqual(errors.count('the page cache was not dropped: the write to'), 2 * n)
+        ran, errors = self.one('cold', sync='return 5')
+        self.assertEqual(ran, ['bad 1'])
+        self.assertIn('sync ended 5', errors)
+
+    def test_a_serve_after_a_cache_that_stayed_is_not_made(self):
+        # The clone's drop works and the one between the two does not.
+        ran, errors = self.one('cold', sync='[ "$N" = 1 ]')
+        self.assertEqual(ran, ['ran clone', 'bad 1'])
+        self.assertTrue(errors.startswith('base-1-plain-cold serve\tnot run'), errors)
+        # And the summary says it and does not end 0.
+        text, rc = rp.summary(self.top + '/out')
+        self.assertEqual(rc, 2)
+        self.assertIn('base-1-plain-cold serve: not run', text)
+
+    def test_a_sync_that_does_not_end_is_given_up(self):
+        ran, errors = self.one('warm', sync='exec sleep 60')
+        self.assertEqual(ran, ['bad 1'])
+        self.assertIn('sync ended 124', errors)
 
 
 class Summary(unittest.TestCase):

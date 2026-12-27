@@ -41,7 +41,8 @@ it. The modes:
   calls (requests(), syncs(), marks()): each HTTP request on a connection
       to the store, from its first byte sent to its answer's last byte
       read; the time with at least one under way; each sync by file; and the
-      moments that divide the run.
+      moments that divide the run. What is still under way at the run's
+      end (a call of another thread) counts up to it and has no end.
 
 Every table of the summary says which mode its figures come from. Only
 `plain` is untraced with the build that ships.
@@ -342,10 +343,14 @@ def timeline(evs, end_ns=None):
         raise Bad('no events')
     pid = evs[0][1]
     if end_ns is not None:
-        if evs[-1][0] < end_ns and evs[-1][3] != 'out':
+        # The serve is stopped after its ready line: its whole trace has
+        # events past it, and one without them was cut, whatever its last is.
+        if evs[-1][0] < end_ns:
             raise Bad('the trace ends before the ready line')
         evs = [e for e in evs if e[0] <= end_ns]
     else:
+        if not any(e[1] == pid and e[3:] == ('enter', 'exit_group') for e in evs):
+            raise Bad('no end of the clone in the trace')
         end_ns = max(e[0] for e in evs if e[1] == pid)
         evs = [e for e in evs if e[0] <= end_ns]
     if not any(e[3] in ('in', 'out', 'preempted') for e in evs):
@@ -530,7 +535,7 @@ SYNCS = ('fsync', 'fdatasync', 'sync_file_range', 'fallocate', 'ftruncate')
 def calls(lines):
     """strace -f -ttt -T -yy -> [{'pid','t','name','args','ret','took'}],
     in the order they began; a call cut in two lines is put together, one
-    that never ended has ret None and took 0."""
+    that never ended has ret None and took None."""
     out, open_ = [], {}
     for ln in lines:
         ln = ln.rstrip('\n')
@@ -544,7 +549,7 @@ def calls(lines):
             m = CALL.match(ln)
             if not m:
                 continue
-            c = {'pid': int(m.group(1)), 't': float(m.group(2)), 'name': m.group(3), 'args': m.group(4), 'ret': None, 'took': 0.0}
+            c = {'pid': int(m.group(1)), 't': float(m.group(2)), 'name': m.group(3), 'args': m.group(4), 'ret': None, 'took': None}
             out.append(c)
             rest = m.group(4)
             if rest.endswith('<unfinished ...>'):
@@ -555,8 +560,15 @@ def calls(lines):
         if d:
             c['args'] = d.group(1)
             c['ret'] = int(d.group(2), 0) if d.group(2) != '?' else None
-            c['took'] = float(d.group(4) or 0)
+            c['took'] = float(d.group(4)) if d.group(4) else None
     return out
+
+
+def window(cs, end):
+    """The calls that began by END. One still under way there (it ended
+    later, or never) is given the time up to END and no result."""
+    return [c if c['took'] is not None and c['t'] + c['took'] <= end else {**c, 'ret': None, 'took': end - c['t'], 'cut': True}
+            for c in cs if c['t'] <= end]
 
 
 def connection(args, port):
@@ -609,7 +621,8 @@ def path_of(args):
 
 
 def marks(cs, reqs, end):
-    """The moments that divide the run, in order: [(name, t)]."""
+    """The moments that divide the run, in order: [(name, t)], from the
+    calls of window(): one that is cut there has a begin and no end."""
     first = {}
 
     def at(name, t):
@@ -622,8 +635,6 @@ def marks(cs, reqs, end):
     reads = {}
     for c in cs:
         t, name = c['t'], c['name']
-        if t > end:
-            break
         if name == 'openat' and c['ret'] is not None and c['ret'] >= 0:
             m = re.search(r'"([^"]*)"', c['args'])
             f = os.path.basename(m.group(1)) if m else ''
@@ -631,13 +642,16 @@ def marks(cs, reqs, end):
                 at(f'{f} {"made" if "O_CREAT" in c["args"] else "opened"}', t)
         elif name in ('fdatasync', 'fsync') and path_of(c['args']) == 'present.map':
             at('present.map sync begins', t)
-            at('present.map sync ends', t + c['took'])
+            if not c.get('cut'):
+                at('present.map sync ends', t + c['took'])
         elif name == 'pread64' and path_of(c['args']) == 'present.map':
             reads.setdefault('first', t)
-            reads['last'] = t + c['took']
+            reads['last'] = max(reads.get('last', 0), t + c['took'])
+            reads['cut'] = reads.get('cut') or c.get('cut')
     if reads:
         at('present.map read begins', reads['first'])
-        at('present.map read ends', reads['last'])
+        if not reads['cut']:
+            at('present.map read ends', reads['last'])
     if answered:
         at('last answer', max(r['end'] for r in answered))
     at('end', end)
@@ -650,7 +664,7 @@ def of_calls(cs, serve):
     if not cs:
         raise Bad('no calls')
     if serve:
-        ends = [c['t'] + c['took'] for c in cs if c['name'] == 'write' and re.match(r'1<[^>]*>, "ready ', c['args'])]
+        ends = [c['t'] + (c['took'] or 0) for c in cs if c['name'] == 'write' and re.match(r'1<[^>]*>, "ready ', c['args'])]
         if not ends:
             raise Bad('no ready line in the trace')
     else:
@@ -658,8 +672,8 @@ def of_calls(cs, serve):
         if not ends:
             raise Bad('no end of the clone in the trace')
     end = ends[0]
-    cs = [c for c in cs if c['t'] <= end]
-    reqs = [r for r in requests(cs) if r['end'] is None or r['end'] <= end]
+    cs = window(cs, end)
+    reqs = requests(cs)
     done = [r for r in reqs if r['answered']]
     syncs = {}
     for c in cs:
