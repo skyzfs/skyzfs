@@ -15,12 +15,14 @@ mod common;
 
 use common::*;
 use skynbd_store::{FaultOp, FaultWhen};
-use skyzfs_local::inplace::CutsTakenUp;
+use skyzfs_local::inplace::{CutsTakenUp, InPlace, Plant};
+use skyzfs_local::sim::SimDisk;
 use skyzfs_upload::Step;
 
-/// The volume: 512 blocks, eight regions of the intent map. The labels
-/// are in the first two and the last two.
-const MIB: u64 = 2;
+/// The volume: 2048 blocks, 32 regions of the intent map. The labels are in
+/// the first two and the last two, and the pool's root blocks in the
+/// seventeenth and after.
+const MIB: u64 = 8;
 /// A block in a region with no part of a label, and its byte.
 const DATA: u64 = 300;
 const BYTE: u8 = 0xD1;
@@ -72,6 +74,13 @@ async fn trimmed(case: &str) -> (Fixture, Up) {
     (fx, up)
 }
 
+/// A driver of the store started after a loss of the cut state
+/// ([`Fixture::start_imported`]).
+fn imported(fx: &mut Fixture) -> Up {
+    let store = fx.start_imported(false);
+    fx.driver(store, 16)
+}
+
 /// The first byte of block [`DATA`] in object storage.
 async fn data_uploaded(fx: &Fixture) -> u8 {
     fx.uploaded().await.content[(DATA * BLOCK) as usize]
@@ -115,16 +124,16 @@ async fn rewound_then_lost(rewind: Rewind, loss: Loss) -> Option<u8> {
     let store = match loss {
         Loss::Reboot => {
             fx.state_lost(up);
-            fx.start()
+            fx.start_imported(false)
         }
         Loss::PowerCut => {
             fx.power_cut_of_the_map(up);
-            fx.start()
+            fx.start_imported(false)
         }
         Loss::Failure => {
             fx.fail_at(up.local(), LABEL);
             fx.died(up);
-            fx.start_acknowledging(true)
+            fx.start_imported(true)
         }
     };
     assert!(
@@ -212,7 +221,7 @@ async fn a_kill_before_a_rewinds_first_cut_does_not_forget_the_rewind() {
     }
     fx.state_lost(up);
 
-    let mut up = fx.driver(fx.start(), 16);
+    let mut up = imported(&mut fx);
     fx.group_anew(up.local(), 12);
     up.run().await.expect("the upload after the reboot");
     assert_eq!(data_uploaded(&fx).await, BYTE, "{case}");
@@ -231,7 +240,7 @@ async fn a_whole_cut_held_from_before_a_rewind_does_not_hide_it() {
     // A state with nothing known: its first cut is whole. The pool trims
     // the block again, so that cut holds it as a hole.
     fx.rebooted(up);
-    let mut up = fx.driver(fx.start(), 16);
+    let mut up = imported(&mut fx);
     fx.discard(up.local(), DATA, 1);
     fx.group(up.local(), 10);
     assert!(up.local().cut_is_whole(1), "{case}");
@@ -254,7 +263,7 @@ async fn a_whole_cut_held_from_before_a_rewind_does_not_hide_it() {
     }
     fx.state_lost(up);
 
-    let mut up = fx.driver(fx.start(), 16);
+    let mut up = imported(&mut fx);
     fx.group_anew(up.local(), 12);
     up.run().await.expect("the upload after the reboot");
     assert_eq!(data_uploaded(&fx).await, BYTE, "{case}");
@@ -273,7 +282,7 @@ async fn a_kill_before_the_first_cut_of_a_state_does_not_forget_the_rewind() {
         let case = format!("no cut yet, the flush {flush}");
         let (mut fx, up) = trimmed(&case).await;
         fx.state_lost(up);
-        let mut up = fx.driver(fx.start(), 16);
+        let mut up = imported(&mut fx);
         fx.wrote(DATA, BYTE);
         fx.labels_anew(up.local(), 9);
         fx.died(up);
@@ -302,7 +311,7 @@ async fn two_starts_before_the_first_cut_of_a_state_do_not_forget_the_rewind() {
     let case = "two starts, every region changed";
     let (mut fx, up) = trimmed(case).await;
     fx.state_lost(up);
-    let mut up = fx.driver(fx.start(), 16);
+    let mut up = imported(&mut fx);
     fx.wrote(DATA, BYTE);
     for region in 0..MIB * SIZE / BLOCK / 64 {
         fx.write(up.local(), region * 64 + 1, 0x77);
@@ -451,21 +460,21 @@ async fn returned(back: Return, around: Around) -> Option<u8> {
         }
         Around::RebootBefore => {
             fx.state_lost(up);
-            fx.driver(fx.start(), 16)
+            imported(&mut fx)
         }
         Around::PowerCutBefore => {
             fx.power_cut_of_the_map(up);
-            fx.driver(fx.start(), 16)
+            imported(&mut fx)
         }
         Around::RebootAndKillBefore => {
             fx.state_lost(up);
-            let up = fx.driver(fx.start(), 16);
+            let up = imported(&mut fx);
             fx.died(up);
             fx.driver(fx.start(), 16)
         }
         Around::RebootTwice => {
             fx.state_lost(up);
-            let mut up = fx.driver(fx.start(), 16);
+            let mut up = imported(&mut fx);
             fx.group_anew(up.local(), 10);
             up.run().await.expect("the new history goes on");
             fx.discard(up.local(), DATA, 1);
@@ -473,7 +482,7 @@ async fn returned(back: Return, around: Around) -> Option<u8> {
             up.run().await.expect("the second trim");
             fx.assert_uploaded(11, &case).await;
             fx.state_lost(up);
-            fx.driver(fx.start(), 16)
+            imported(&mut fx)
         }
         _ => up,
     };
@@ -494,12 +503,12 @@ async fn returned(back: Return, around: Around) -> Option<u8> {
         }
         Around::RebootUncut => {
             fx.state_lost(up);
-            fx.driver(fx.start(), 16)
+            imported(&mut fx)
         }
         Around::RebootCut => {
             fx.flush(up.local(), first);
             fx.state_lost(up);
-            fx.driver(fx.start(), 16)
+            imported(&mut fx)
         }
         _ => {
             fx.flush(up.local(), first);
@@ -542,64 +551,120 @@ async fn a_return_to_the_abandoned_history_uploads_every_block_it_reaches() {
     assert_eq!(wrong, []);
 }
 
-/// The known limit beside [`returned`], kept in view until it is closed:
-/// a rewind of one group, from 12 to 11, writes group 13, above every
-/// group seen, and an import back to group 12 before the pool has written
-/// another writes group 14. Neither is seen as a change of the history
-/// (`inplace/cuts.rs`, "What (R) does not see"), so object storage keeps,
-/// or gets, the hole of a trim made in the new history, and group 12
-/// reaches the block. This asserts the wrong result, zeros: a change that
-/// closes a case fails here, and that case then belongs in [`returned`].
+/// A rewind of one group, from 12 to 11, writes group 13, above every group
+/// seen, and an import back to group 12 before the pool has written another
+/// writes group 14. The groups' numbers show neither (`inplace/cuts.rs`,
+/// "What the groups' numbers do not show"); what each import reads does
+/// (`inplace/imports.rs`), so each makes the next cut whole, and object
+/// storage holds the block that a trim made in the new history took from
+/// group 12, which reaches it.
 #[tokio::test]
-async fn a_rewind_of_one_group_and_the_import_back_are_not_seen() {
-    let mut read = Vec::new();
-    // The trim comes before the rewind's cut and is committed with it, or
-    // after it and is committed with the import's; the daemon serves on,
-    // or its cut state is lost before the import back.
-    for (before, lost) in [(true, false), (true, true), (false, false)] {
-        let mut fx = Fixture::sized(93, MIB).await;
-        let mut up = fx.driver(fx.start(), 16);
-        fx.write(up.local(), DATA, BYTE);
-        for txg in 7..13 {
-            fx.group(up.local(), txg);
-            up.run().await.expect("an upload before the rewind");
-        }
-        if before {
-            fx.discard(up.local(), DATA, 1);
-        }
-        let mark = up.local().cuts().rewound;
-        fx.group_anew(up.local(), 13);
-        let rewind_marked = up.local().cuts().rewound != mark;
-        up.run().await.expect("the cut after the rewind");
-        if !before {
-            fx.discard(up.local(), DATA, 1);
-        }
-        if lost {
-            fx.state_lost(up);
-            up = fx.driver(fx.start(), 16);
-        }
-        let mark = up.local().cuts().rewound;
-        fx.wrote(DATA, BYTE);
-        fx.group_anew(up.local(), 14);
-        up.run().await.expect("the cut after the import back");
-        let held = fx.read_all(up.local());
-        assert!(held == fx.now, "the image keeps the block");
-        let return_marked = up.local().cuts().rewound != mark;
-        // Head is the import's cut, so the byte is that cut's and not left
-        // from the one before.
-        let uploaded = fx.uploaded().await;
-        assert_eq!(uploaded.group, Some(14), "{before}, {lost}: head's group");
-        let byte = uploaded.content[(DATA * BLOCK) as usize];
-        read.push((before, lost, byte, rewind_marked, return_marked));
+async fn a_rewind_of_one_group_and_the_import_back_are_seen() {
+    assert_eq!(rewound_by_one_group(false).await, [(BYTE, true, true); 5]);
+}
+
+/// The defect: with the check off (`serve --plant no-import-check`) neither
+/// is seen, and object storage reads zeros there.
+#[tokio::test]
+async fn a_rewind_of_one_group_is_missed_with_no_check_of_the_imports() {
+    assert_eq!(rewound_by_one_group(true).await, [(0, false, false); 5]);
+}
+
+/// What becomes of the daemon before the import back
+/// ([`rewound_by_one_group`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// It serves on.
+    ServesOn,
+    /// It is killed between the import back and its uberblock.
+    Killed,
+    /// It dies and its cut state is lost, the pool in use.
+    StateLost,
+    /// The machine is restarted: the state is lost, and the device is made
+    /// anew.
+    Rebooted,
+}
+
+/// The cases of [`a_rewind_of_one_group_and_the_import_back_are_seen`], with
+/// the check of the imports off where `off`: the byte that object storage
+/// holds of the block, and whether the rewind and the import back moved the
+/// publish mark. The trim comes before the rewind's cut and is committed
+/// with it, or after it and is committed with the import's: there a start
+/// in between forgets the trim, and the import's cut has the content.
+async fn rewound_by_one_group(off: bool) -> [(u8, bool, bool); 5] {
+    let mut read = [(0, false, false); 5];
+    let cases = [
+        (true, Then::ServesOn),
+        (true, Then::Killed),
+        (true, Then::StateLost),
+        (true, Then::Rebooted),
+        (false, Then::ServesOn),
+    ];
+    for (read, (before, then)) in read.iter_mut().zip(cases) {
+        *read = rewound_by_one_group_and_back(before, then, off).await;
     }
-    assert_eq!(
-        read,
-        [
-            (true, false, 0, false, false),
-            (true, true, 0, false, false),
-            (false, false, 0, false, false),
-        ]
-    );
+    read
+}
+
+/// `store` with the check of the imports off, where `off`.
+fn checking(mut store: InPlace<SimDisk>, off: bool) -> InPlace<SimDisk> {
+    if off {
+        assert!(store.plant(Plant::NoImportCheck));
+    }
+    store
+}
+
+/// One of [`rewound_by_one_group`]'s cases.
+async fn rewound_by_one_group_and_back(before: bool, then: Then, off: bool) -> (u8, bool, bool) {
+    let case = format!("trim before the cut: {before}, {then:?}, off: {off}");
+    let mut fx = Fixture::sized(93, MIB).await;
+    let mut up = fx.driver(checking(fx.start(), off), 16);
+    fx.write(up.local(), DATA, BYTE);
+    for txg in 7..13 {
+        fx.group(up.local(), txg);
+        up.run().await.expect("an upload before the rewind");
+    }
+    fx.import(up.local(), 11, false);
+    if before {
+        fx.discard(up.local(), DATA, 1);
+    }
+    let mark = up.local().cuts().rewound;
+    fx.group_anew(up.local(), 13);
+    let rewind_marked = up.local().cuts().rewound != mark;
+    up.run().await.expect("the cut after the rewind");
+    if !before {
+        fx.discard(up.local(), DATA, 1);
+    }
+    if matches!(then, Then::StateLost | Then::Rebooted) {
+        fx.state_lost(up);
+        let store = if then == Then::StateLost {
+            fx.start()
+        } else {
+            fx.start_created()
+        };
+        up = fx.driver(checking(store, off), 16);
+    }
+    fx.import(up.local(), 12, false);
+    if then == Then::Killed {
+        fx.died(up);
+        up = fx.driver(checking(fx.start(), off), 16);
+    }
+    let mark = up.local().cuts().rewound;
+    fx.wrote(DATA, BYTE);
+    fx.group_anew(up.local(), 14);
+    up.run().await.expect("the cut after the import back");
+    let held = fx.read_all(up.local());
+    assert!(held == fx.now, "{case}: the image keeps the block");
+    let return_marked = up.local().cuts().rewound != mark;
+    // Head is the import's cut, so the byte is that cut's and not left
+    // from the one before.
+    let uploaded = fx.uploaded().await;
+    assert_eq!(uploaded.group, Some(14), "{case}: head's group");
+    let byte = uploaded.content[(DATA * BLOCK) as usize];
+    if !off {
+        fx.assert_uploaded(14, &case).await;
+    }
+    (byte, rewind_marked, return_marked)
 }
 
 /// The new history reaches the abandoned top, group 12, or passes it,
@@ -636,7 +701,7 @@ async fn a_power_cut_before_the_new_top_is_durable_does_not_forget_the_abandoned
         up.run().await.expect("the cut of group 11");
         fx.power_cut_of_the_image(up);
 
-        let mut up = fx.driver(fx.start(), 16);
+        let mut up = imported(&mut fx);
         fx.now = fx.read_all(up.local());
         assert_eq!(fx.now[(DATA * BLOCK) as usize], BYTE, "{case}: kept");
         fx.group_anew(up.local(), 13);

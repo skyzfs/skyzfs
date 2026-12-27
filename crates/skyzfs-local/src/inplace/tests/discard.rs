@@ -413,9 +413,12 @@ fn start_planted(
         opened.device_taken_over();
     }
     opened.plant_more(more);
-    opened
+    let mut store = opened
         .start_with(None, Mutants(0))
-        .expect("the in-place store")
+        .expect("the in-place store");
+    // Imported, and seen to go on (`tests/imports.rs`).
+    store.as_if_imported();
+    store
 }
 
 /// How a store started after a death in a rewind's step comes up, where

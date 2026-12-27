@@ -2,12 +2,14 @@
 """Tests of the channel rig's check (publish_check.py): no kernel, no object store."""
 import hashlib
 import os
+import struct
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cut_daemon_check  # noqa: E402
+import import_reads  # noqa: E402
 import nodeb_check  # noqa: E402
 import publish_check as pc  # noqa: E402
 from cut_check import RigError  # noqa: E402
@@ -119,6 +121,12 @@ class Tables(unittest.TestCase):
             },
             'ptrimnw': {'q1': ('done ',)},            # the plants change the cuts' content, not the answers
             'ptrimkd': {'q2': ('done ',)},
+            # Back by one group (design §5.2): the publish that waits is
+            # refused; on a control either answer, ctl_*_refused judges it.
+            'plist': {'l1': ('pending after',), 'l1-end': ('refused rewound',), 'l2': ('done ',)},
+            'plistnc': {'l1': ('pending after',), 'l1-end': ('pending after', 'refused rewound'), 'l2': ('done ',)},
+            'pback': {'w1': ('pending after',), 'w1-end': ('refused rewound',), 'q1': ('done ',)},
+            'pbacknc': {'w1': ('pending after',), 'w1-end': ('pending after', 'refused rewound'), 'q1': ('done ',)},
             'pretire': {                              # retire (M2.7b-1)
                 'e1': ('done ',),
                 'e2': ('done ',),
@@ -155,14 +163,20 @@ class Tables(unittest.TestCase):
             'ptrim': {'q1': 'q1', 'q2': 'q2'},
             'ptrimnw': {'q1': 'q1'},
             'ptrimkd': {'q2': 'q2'},
+            'plist': {'l2': 'l2'},
+            'plistnc': {'l2': 'l2'},
+            'pback': {'q1': 'q1'},
+            'pbacknc': {'q1': 'q1'},
             'pretire': {'e2': 'e2'},
             'pkillret': {},
         })
         # t5 expired, t3 never asked validly, f1 ended by the rewind's
         # mark, c1 withdrawn, tw withdrawn before the kill, a2 withdrawn,
-        # e1 and k1 retired, e9 never published.
+        # e1 and k1 retired, e9 never published, l1 and w1 ended by an
+        # import that went back (or, on a control, of a group far above).
         self.assertEqual(pc.ABSENT, {'pplain': ('t5', 't3'), 'prewindf': ('f1',), 'prewindc': ('c1',),
-                                     'pkill': ('tw',), 'passist': ('a2',), 'pretire': ('e1', 'e9', 'e3'),
+                                     'pkill': ('tw',), 'passist': ('a2',), 'plist': ('l1',), 'plistnc': ('l1',),
+                                     'pback': ('w1',), 'pbacknc': ('w1',), 'pretire': ('e1', 'e9', 'e3'),
                                      'pkillret': ('k1',)})
         # A look at a name published must name its row.
         self.assertEqual(pc.LOOKS, {'pplain': {'t1': 't1-look'}, 'pkillpub': {'p1': 'p1-look'}})
@@ -189,12 +203,16 @@ class Tables(unittest.TestCase):
         # the rewind, phase b holds its discards through it; each control
         # runs the phase its plant is caught on.
         self.assertEqual(pc.TRIM_PHASES, {'ptrim': {'a': 'q1', 'b': 'q2'}, 'ptrimnw': {'a': 'q1'},
-                                          'ptrimkd': {'b': 'q2'}})
+                                          'ptrimkd': {'b': 'q2'}, 'pback': {'a': 'q1'}, 'pbacknc': {'a': 'q1'}})
         # rewind-not-whole leaves the holes and makes no whole cut;
         # rewind-keeps-d makes the whole cut, with the holes in it.
         self.assertEqual(pc.TRIM_CONTROLS, {
             'ptrimnw': ('rewind-not-whole', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'CAUGHT'}),
-            'ptrimkd': ('rewind-keeps-d', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'SAME'})})
+            'ptrimkd': ('rewind-keeps-d', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'SAME'}),
+            # The numbers show the return after the trim: SAME, on purpose.
+            'pbacknc': ('no-import-check', {'nodeb': 'SAME', 'trimmed': 'SAME', 'whole': 'SAME'})})
+        self.assertEqual(pc.BACKS, {'plist': 'l1', 'plistnc': 'l1', 'pback': 'w1', 'pbacknc': 'w1'})
+        self.assertEqual(pc.BACK_CONTROLS, ('plistnc', 'pbacknc'))
         self.assertEqual(pc.TRIM_CAUGHT_AT, ('import', 'mount', 'files', 'copies'))
         for course, phases in pc.TRIM_PHASES.items():
             self.assertEqual(set(phases.values()), set(pc.PUBLISHED[course]), course)
@@ -811,6 +829,28 @@ def hash_of(k):
     return hashlib.sha256(data_of(k)).digest()[:8].hex()
 
 
+def root_at(group):
+    """The byte of ub_of(GROUP)'s root block."""
+    return (4 << 20) + group * 4096
+
+
+def ub_of(group):
+    """The uberblock of GROUP, 4 KiB, its root one block at root_at(GROUP)."""
+    rootbp = [8, (root_at(group) - (4 << 20)) // 512] + [0] * 4 + [7 << 16] + [0] * 9
+    b = struct.pack('<5Q16Q', 0x00bab10c, 5000, group, 1, 1000 + group, *rootbp)
+    return b + bytes(4096 - len(b))
+
+
+# The four rings of the 1 MiB device that the fixtures are of, as an
+# import reads them.
+RINGS = [('r', (k * 256 + 128) << 10, 128 << 10) for k in range(4)]
+
+
+def import_of(group):
+    """The reads of an import that opens GROUP's state (events)."""
+    return RINGS + [('r', root_at(group), 4096)]
+
+
 def trim_log(events, pid='100'):
     """A trim course's request log and marks -> (requests.tsv, marks.tsv).
 
@@ -818,7 +858,8 @@ def trim_log(events, pid='100'):
     BLOCK; ('z', BLOCK, N) a write-zeroes; ('t', BYTE, BYTES) a discard;
     ('c', NUMBER, GROUP[, False]) a flush and the cut counted at its
     barrier (False: it opens only as a rewind); ('m', NAME) the rig's
-    mark."""
+    mark; ('u', GROUP) an uberblock written (ub_of) to its slot of the
+    first label's ring; ('r', BYTE, BYTES) a read."""
     log, marks, ns, tag = [f'1000\t{pid}\tstart\t0\t-\t-\t-\t64'], [], 1000, 0
 
     def line(*f):
@@ -839,6 +880,13 @@ def trim_log(events, pid='100'):
             line('commit', tag, 'write_zeroes', ev[1] * 8, ev[2] * 8, ev[2] * 4096)
         elif ev[0] == 't':
             line('recv', tag, 'discard', ev[1] // 512, ev[2] // 512, '-')
+        elif ev[0] == 'u':
+            sec, b = ((128 << 10) + ev[1] % 32 * 4096) // 512, ub_of(ev[1])
+            line('recv', tag, 'write', sec, 8, '-')
+            line('label', tag, 'write', sec, 8, b.hex())
+            line('applied', tag, 'write', sec, 8, 4096, hashlib.sha256(b).digest()[:8].hex())
+        elif ev[0] == 'r':
+            line('recv', tag, 'read', ev[1] // 512, ev[2] // 512, '-')
         elif ev[0] == 'c':
             line('recv', tag, 'flush', 0, 0, '-')
             line('barrier', tag, 'flush', '-', '-', '-')
@@ -1065,6 +1113,72 @@ class Trim(unittest.TestCase):
                           '-T 9 loads the best one below it'])
         self.assertEqual(pc.landed_at('', 9), ['zdb -lu read nothing before the import'])
         self.assertEqual(pc.landed_at('no label\n', 9), ['no uberblock in the labels before the import: no label'])
+
+
+class ImportReads(unittest.TestCase):
+    """import_reads.py: what each import read, from the request log."""
+
+    def kinds(self, *events, dev=1 << 20):
+        log, _ = trim_log([e for ev in events for e in (ev if isinstance(ev, list) else [ev])])
+        lines = [ln for inst in cut_daemon_check.parse_log(log) for ln in inst['lines']]
+        return [(kind, group) for _, kind, group, _, _ in import_reads.passes(lines, dev)]
+
+    def test_what_the_first_read_after_a_pass_says(self):
+        u = [('u', 10), ('u', 11)]
+        self.assertEqual(self.kinds(u, import_of(11)), [('newest', 11)])
+        self.assertEqual(self.kinds(u, import_of(10)), [('older', 10)])
+        self.assertEqual(self.kinds(u, import_of(9)), [('other', None)])
+        # Each pass by itself: a listing, then an import that goes back.
+        self.assertEqual(self.kinds(u, import_of(11), import_of(10)), [('newest', 11), ('older', 10)])
+        # Only the first read counts, and a state written later is the newest.
+        self.assertEqual(self.kinds(u, import_of(10), ('r', root_at(11), 4096), ('u', 12), import_of(12),
+                                    import_of(11)), [('older', 10), ('newest', 12), ('older', 11)])
+
+    def test_what_is_no_import(self):
+        u = [('u', 10), ('u', 11)]
+        self.assertEqual(self.kinds(u, RINGS), [])
+        self.assertEqual(self.kinds(u, RINGS[:3], ('r', root_at(10), 4096)), [])
+        self.assertEqual(self.kinds(u, RINGS, ('w', 2000, 1), ('r', root_at(10), 4096)), [])
+        self.assertEqual(self.kinds(u, RINGS, ('z', 2000, 1), ('r', root_at(10), 4096)), [])
+        # A read or a write of a label is not outside one, and a discard says nothing.
+        self.assertEqual(self.kinds(u, RINGS, ('r', 0, 4096), ('u', 12), ('t', 2000 * 4096, 4096),
+                                    ('r', root_at(11), 4096)), [('older', 11)])
+
+    def test_only_a_whole_copy_is_a_root(self):
+        u = [('u', 10), ('u', 11)]
+        for off, n in ((root_at(11), 8192), (root_at(11) + 512, 512), (root_at(10), 8192)):
+            self.assertEqual(self.kinds(u, RINGS, ('r', off, n)), [('other', None)], (off, n))
+        # A gang block's copy, and one with no address, are none.
+        self.assertEqual(import_reads.root_copies([8, 5 | 1 << 63, 0, 5, 8, 7] + [15 << 16] + [0] * 9),
+                         {((4 << 20) + 7 * 512, 8192)})
+
+    def test_between_the_pairs_of_labels_is_outside(self):
+        """On a larger device, whose last labels lie at its end."""
+        dev, u = 64 << 20, [('u', 10)]
+        rings = [('r', lo + (128 << 10), 128 << 10) for lo in (0, 256 << 10, dev - (512 << 10), dev - (256 << 10))]
+        self.assertEqual(self.kinds(u, rings, ('r', root_at(10), 4096), dev=dev), [('newest', 10)])
+        self.assertEqual(self.kinds(u, rings, ('r', 512 << 10, 4096), dev=dev), [('other', None)])
+        self.assertEqual(self.kinds(u, rings, ('r', dev - (512 << 10), 4096), dev=dev), [])
+
+
+class Back(unittest.TestCase):
+    """The courses that go back by one group: their judges."""
+
+    def test_the_count_must_grow(self):
+        key = pc.BACK_KEY
+        self.assertEqual(pc.counted_back({key: '1'}, {key: '2'}), [])
+        self.assertIn('1 before the import and 1 after', pc.counted_back({key: '1'}, {key: '1'})[0])
+        for b, a in (({}, {key: '1'}), ({key: '1'}, {})):
+            with self.assertRaises(RigError):
+                pc.counted_back(b, a)
+
+    def test_the_first_cut_after_the_import(self):
+        log, marks = trim_log([('c', 1, 10), ('c', 2, 12), ('m', 'x'), ('c', 3, 11), ('c', 4, 13)])
+        since = cut_daemon_check.read_marks(marks)[0][0]
+        inst = cut_daemon_check.parse_log(log)
+        self.assertEqual(pc.first_cut_after(inst, since), (3, 11, 12))
+        self.assertEqual(pc.first_cut_after(inst, 0), (1, 10, None))
+        self.assertIsNone(pc.first_cut_after(inst, 10 ** 9))
 
 
 def zdb_labels(*txgs, config=50):

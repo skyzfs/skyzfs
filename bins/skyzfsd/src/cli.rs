@@ -270,6 +270,7 @@ pub const HOOKS_USAGE: &str = "test hooks of this build (feature test-hooks):
                  [--plant d-by-c-summary|rewind-keeps-d|rewind-not-whole]...
                  [--plant no-rewind-start-check]... [--kill-at-freeze mark]
                  (discard tracking's, M4.2: on a complete volume that holds cuts)
+                 [--plant no-import-check]... (on a volume that holds cuts)
                  [--kill-at-sweep manifest:N|commit:N|node:N|seg:N] (M4.4)
                  [--plant sweep-parent-not-rooted|sweep-pins-not-rooted]...
                  [--plant sweep-reader-not-rooted|sweep-reader-never-expires]...
@@ -1873,6 +1874,10 @@ pub enum Plant {
     /// `no-rewind-start-check` (M4.2): the start does not check whether
     /// the newest cut it takes up follows a rewind.
     NoRewindStartCheck,
+    /// `no-import-check` (design §5.2): no import of the pool is judged by
+    /// what it reads, so a rewind is known by the groups' numbers alone.
+    /// On any volume that holds cuts.
+    NoImportCheck,
 }
 
 impl Plant {
@@ -1895,6 +1900,7 @@ impl Plant {
             Plant::RewindKeepsD => "rewind-keeps-d",
             Plant::RewindNotWhole => "rewind-not-whole",
             Plant::NoRewindStartCheck => "no-rewind-start-check",
+            Plant::NoImportCheck => "no-import-check",
         }
     }
 
@@ -3077,8 +3083,8 @@ fn kill_at_freeze(given: &Given) -> Result<bool, UsageError> {
 }
 
 /// `--plant`: `hold-error`, `no-fallback`, `no-evict`, `no-wake`,
-/// `no-start-check` or `punch-first`, hydration's, or discard
-/// tracking's.
+/// `no-start-check` or `punch-first`, hydration's, discard
+/// tracking's, or `no-import-check`.
 fn plant(text: &str) -> Result<Plant, UsageError> {
     match text {
         "hold-error" => Ok(Plant::HoldError),
@@ -3097,12 +3103,13 @@ fn plant(text: &str) -> Result<Plant, UsageError> {
         "rewind-keeps-d" => Ok(Plant::RewindKeepsD),
         "rewind-not-whole" => Ok(Plant::RewindNotWhole),
         "no-rewind-start-check" => Ok(Plant::NoRewindStartCheck),
+        "no-import-check" => Ok(Plant::NoImportCheck),
         _ => Err(UsageError::Value(
             "--plant".into(),
             "expected hold-error, no-fallback, no-evict, no-wake, no-start-check, punch-first, \
              promote-map-first, hydrate-evicts, hydrate-overwrites, discard-keeps-on-write, \
              give-no-mask, d-not-cleared-at-let-go, d-by-c-summary, rewind-keeps-d, \
-             rewind-not-whole, no-rewind-start-check, or with --sweep a sweep's: \
+             rewind-not-whole, no-rewind-start-check, no-import-check, or with --sweep a sweep's: \
              sweep-parent-not-rooted, sweep-pins-not-rooted, sweep-reader-not-rooted, \
              sweep-reader-never-expires, sweep-bottom-up, sweep-lost-ignored, \
              sweep-unsure-ignored, sweep-basepin-not-rooted, sweep-known-not-rooted, \

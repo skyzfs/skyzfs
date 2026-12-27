@@ -149,7 +149,7 @@
 //!   groups above it. (It writes its first uberblock soon after: this
 //!   takes an import that goes back to group *X* to write one by *X*+2,
 //!   as the recorded pools do, 39 after `-T 37`. That is above the
-//!   newest cut's group, and so not seen, where that cut is of *X*+1.
+//!   newest cut's group, and so not seen here, where that cut is of *X*+1.
 //!   The wait of two groups before ZFS trims what a group freed does not
 //!   make this safe: blocks that only an abandoned history has are free
 //!   in the new one from its first group, and can be trimmed at once.
@@ -157,7 +157,7 @@
 //!   history, passed over *X* and so is whole: it holds every block as
 //!   content, with no hole from before it. Where *X*+1 followed *X* in
 //!   one history, what it freed is not trimmed before *X*+3. The case
-//!   left is under "What (R) does not see", the rewind of one group.) The
+//!   left is the rewind of one group, below.) The
 //!   abandoned groups are those in the rings, and the top seen when the
 //!   newest cut was counted, whose place in this volume's rings may be
 //!   written over while the node's log device, which has labels too,
@@ -182,7 +182,10 @@
 //!   sees that in the rings, and makes the next cut whole and marks it
 //!   (`InPlace::check_rewind_at_start`).
 //!
-//!   What (R) does not see:
+//!   What the groups' numbers do not show. Each of these is seen by what
+//!   the import reads (`imports.rs`, design §5.2, "An import that goes back
+//!   is known by what it reads"), and does what a rewind does; with the
+//!   check planted off (`no-import-check`) each is missed:
 //!   - **A return whose group is the one after the newest cut's**: an
 //!     import that finds the abandoned top at that group, cannot open
 //!     it, and goes back past the newest cut of the new history to
@@ -193,46 +196,22 @@
 //!     two groups below the first, and not the next one, so where the
 //!     rings skip groups it can load one well below, from before a trim.
 //!     The new history writes that group too, at each step of every
-//!     fall, and nothing in the uberblock tells the two apart. For the
-//!     top's group alone the store could fire there always, for one
-//!     whole cut more at each `-T` whose new history reaches it; for the
-//!     groups below, one for each.
+//!     fall, and nothing in the uberblock tells the two apart.
 //!   - **A rewind of one group, and the import back.** `-T` to the group
 //!     before the newest cut's, *N*, writes *N*+1, above every group
-//!     seen, and moves neither the trigger nor the mark. An import back
-//!     to *N* before the pool has written another group then writes
-//!     *N*+2 and is not seen either. Object storage would keep, or get,
-//!     holes that the pool needs in two ways: the cut of *N*+1 held a trim
-//!     of blocks that only *N* reaches and was committed, whether the cut
-//!     state is lost after it or not; or the trim came after that cut and
-//!     the daemon lives on, so that the next cut, the import's, carries
-//!     it. One more group written closes both, since *N*+2 is then a
-//!     group already seen.
-//!
-//!     The simulated disk does both where the discard is put there by
-//!     hand (`a_rewind_of_one_group_and_the_import_back_are_not_seen` in
-//!     `skyzfs-upload/tests/rewind.rs`). OpenZFS mostly should not: by
-//!     the source of 2.4.1, a `zpool trim` that an import resumes first
-//!     waits for groups after the open one to sync (`vdev_trim_thread`),
-//!     autotrim trims only what was freed since the import, and a plain
-//!     `zpool export` writes a group. `zpool export -F` does not make it
-//!     write one (`spa_export_common`, `hardforce`), and autotrim goes on
-//!     over the groups of an idle pool, which write no uberblock: a pool
-//!     rewound by one group, idle long enough for autotrim to trim what
-//!     *N*+1 freed, exported by `-F` and imported at *N* is a way there.
-//!     That is analysis and was not run. The default is to accept this
-//!     limit; the decision is with the project's owner
-//!     (`docs/skyzfs-m4-notes.md` has what a fix would take, which closes
-//!     the case of a lost state alone).
-//!
-//!     The mark that stays is the channel's gap too: a publish of a
-//!     snapshot taken in *N*, asked before the rewind and not yet
-//!     carried, can be carried by the cut of *N*+1, which lacks it
-//!     (`a_publish_asked_with_no_hold_is_carried_over_a_rewind_of_one_group`
-//!     in `skyzfs-upload/tests/publish.rs`). The agent does not get
-//!     there: it asks only once its hold is placed, which is a group
-//!     after the snapshot's, so a rewind of one group from there still
-//!     has the snapshot.
+//!     seen. An import back to *N* before the pool has written another
+//!     group then writes *N*+2. With a trim between of blocks that only
+//!     *N* reaches, object storage would keep, or get, holes that the
+//!     pool needs; and a publish of a snapshot taken in *N*, asked before
+//!     the rewind with no hold and not yet carried, could be carried by
+//!     the cut of *N*+1, which lacks it
+//!     (`a_rewind_of_one_group_is_missed_with_no_check_of_the_imports`
+//!     in `skyzfs-upload/tests/rewind.rs`). By the source of OpenZFS
+//!     2.4.1 the trim can come there: a plain `zpool export` writes a
+//!     group, `zpool export -F` does not make it write one
+//!     (`spa_export_common`, `hardforce`), and autotrim goes on over the
+//!     groups of an idle pool, which write no uberblock. That is analysis;
+//!     the publish rig has the course.
 //!   - **A return to a group that only the log device's labels hold**,
 //!     after a restart: the start reads this volume's rings alone. It
 //!     takes a new history that wrote over that group's slot here, so 32
@@ -241,16 +220,17 @@
 //!     --rewind-to-checkpoint` writes the checkpointed uberblock as the
 //!     group after the last (OpenZFS 2.4.1, `spa_ld_checkpoint_rewind`:
 //!     `checkpoint.ub_txg = spa->spa_uberblock.ub_txg + 1`), above every
-//!     group before it, so no cut is marked. The agent guards it: its
-//!     premise refuses a pool with a checkpoint, and every check reads
-//!     that again (M2.6b; the lead's decision D1 on #140). A checkpoint
-//!     taken after `pool@t` holds `pool@t`, so a rewind to it publishes
-//!     the snapshot asked for. One taken before `pool@t` exists when the
-//!     snapshot is taken and is caught by the agent's premise check at
-//!     Taken, after the snapshot (S1 of the review of #140; D4 of
-//!     #142's). Nothing is left for a publish under way (design §5.2):
-//!     a checkpoint taken while the agent is down comes after its
-//!     snapshot, so a rewind to it keeps `pool@t`.
+//!     group before it. The uberblock says so itself, in its checkpoint
+//!     field. The agent guards it besides: its premise refuses a pool with
+//!     a checkpoint, and every check reads that again (M2.6b; the lead's
+//!     decision D1 on #140).
+//!
+//! - **No cut is made while the pool goes back.** From the read that
+//!   shows an import going back to the next state's first uberblock a flush
+//!   leaves the mark (`imports.rs`): the import may have written over
+//!   blocks that only the mark's group used. A publish that waits then is
+//!   refused `rewound` at that uberblock's own cut, or ends at its own
+//!   deadline where none comes.
 //!
 //! Each rule has a defect among [`Mutants`] and a test that fails with
 //! it (`tests/cuts.rs`). The recorded pools of M2.T1 hold the parser,
@@ -277,9 +257,11 @@
 //!   volume is still a complete pool, and the group only delays a
 //!   publish. Rule (R) marks such a cut, so the publishes asked before
 //!   it are refused and asked anew.
-//! - **It can err high in one case: a cut made during an import** (the
+//! - **It could err high in one case: a cut made during an import** (the
 //!   review's read of the amended §5.2, in the implementation notes
-//!   under M2, "The read of these rules"). A mark left from before the
+//!   under M2, "The read of these rules"). Where the import goes back no
+//!   such cut is made since `imports.rs`; where it goes on, nothing that
+//!   the mark's group needs is written over. A mark left from before the
 //!   import, an uberblock applied with no flush received after it, is
 //!   taken by the first flush the import sends, before the import's own
 //!   first uberblock. After a rewind import, writes of the import may by
@@ -331,10 +313,12 @@
 use std::collections::BTreeMap;
 
 use skyzfs_blk::{Op, RequestId};
+use skyzfs_proved::state::NOTE_WORDS;
 use skyzfs_uberblock::{
     is_repeat, ByteOrder, Labels, Rank, State, Uberblock, View, RING_SIZE, SLOT_MIN,
 };
 
+use super::imports::{Imports, Why};
 use super::Mutants;
 
 /// An applied uberblock naming `state` with no place in a ring: a mark
@@ -350,7 +334,17 @@ fn mark_of(state: State) -> Uberblock {
             timestamp: 0,
             seq: 0,
         },
+        checkpoint: 0,
         slot: None,
+    }
+}
+
+/// The rings as an import is judged by them: the view where it knows them
+/// all, and otherwise with what requests have read since the start.
+fn rings_of<'a>(view: &'a View, read_since: &'a Option<View>) -> &'a View {
+    match read_since {
+        Some(rings) if !view.is_known() => rings,
+        _ => view,
     }
 }
 
@@ -378,8 +372,9 @@ pub struct Cuts {
     /// The number of the newest cut that may follow a rewind: whose
     /// group is not above the highest group the store has seen since its
     /// start in another state, or that may be a return to the history a
-    /// rewind abandoned, or that is the first since the uberblock of
-    /// either was written, or the count the store started with if
+    /// rewind abandoned, or that follows an import that went back by what
+    /// it read (`imports.rs`), or that is the first since the uberblock of
+    /// any of these was written, or the count the store started with if
     /// that is higher; 0 where neither is, so that no request is below
     /// it (work package M2.6a). A publish asked after a lower count is
     /// refused `rewound`.
@@ -445,6 +440,9 @@ pub(crate) enum Event {
     /// abandoned, or a rewind began before it whose groups have passed
     /// the top since (`.1`, false).
     Rewind(u64, bool),
+    /// The first uberblock of a state of group `.0` was applied, and an
+    /// import went back before it (`imports.rs`), for the reasons `.1`.
+    WentBack(u64, Why),
 }
 
 /// The highest group the store has seen since its start (rule (R)).
@@ -478,6 +476,15 @@ pub(crate) struct CutRule {
     /// The uberblocks in the rings, as the start read them and the
     /// writes applied since changed them.
     view: View,
+    /// The rings with what requests read of them since the start added to
+    /// the view: what an import is judged by where the view does not know
+    /// them all (`imports.rs`, "The rings that the start did not read").
+    /// `None` until a request has read a part of one then.
+    read_since: Option<View>,
+    /// The reads of a ring received while the rings were not all known,
+    /// by request, each with its offset: with no write to a ring under way,
+    /// and none received since.
+    ring_reads: BTreeMap<RequestId, u64>,
     /// The mark: the latest uberblock applied that was not a repeat,
     /// with no flush received since.
     mark: Option<Uberblock>,
@@ -510,6 +517,8 @@ pub(crate) struct CutRule {
     /// cut has been counted since: the next one is marked as a rewind's
     /// and fires the trigger, whatever its own mark is by then.
     rewinding: bool,
+    /// The imports, told by what they read (`imports.rs`).
+    pub(crate) imports: Imports,
     cuts: Cuts,
     watching: Watching,
     /// What the cut state is to record, not yet taken.
@@ -533,6 +542,8 @@ impl CutRule {
             mutants,
             changes: BTreeMap::new(),
             view,
+            read_since: None,
+            ring_reads: BTreeMap::new(),
             mark: None,
             newest: None,
             previous: None,
@@ -542,6 +553,7 @@ impl CutRule {
             abandoned: None,
             fallen: 0,
             rewinding: false,
+            imports: Imports::default(),
             cuts: Cuts::default(),
             watching: Watching::default(),
             events: Vec::new(),
@@ -572,6 +584,21 @@ impl CutRule {
         self.mark = mark.map(mark_of);
     }
 
+    /// The start took up what the cut state recorded
+    /// ([`CutRule::restore`]), on a device that it took over or not. Go on
+    /// with the imports' note, `kept` where one was taken up
+    /// (`imports.rs`). `mark` is the mark the cut state had, which is of
+    /// the last state written also where the device it was applied to is
+    /// gone.
+    pub(crate) fn begin_imports(
+        &mut self,
+        kept: Option<[u64; NOTE_WORDS]>,
+        taken_over: bool,
+        mark: Option<State>,
+    ) {
+        self.imports.begin(kept, taken_over, mark.or(self.newest));
+    }
+
     /// As if an uberblock write naming `state` had been applied whole,
     /// with no place in a ring: the conformance harness's marks, which
     /// must not write into the blocks the suite reads (`harness.rs`).
@@ -581,6 +608,7 @@ impl CutRule {
         if self.marks(&state) {
             self.mark = Some(mark_of(state));
             self.events.push(Event::Mark(id, state));
+            self.imports.written(state, false);
         }
         self.previous = Some(state);
     }
@@ -642,6 +670,25 @@ impl CutRule {
     /// The store has received request `id`, in the order it receives
     /// them.
     pub(crate) fn received(&mut self, id: RequestId, op: &Op) {
+        match op {
+            Op::Read { offset, buf } => {
+                let len = buf.len() as u64;
+                let rings = rings_of(&self.view, &self.read_since);
+                self.imports.read(&self.labels, rings, *offset, len);
+                if !rings.is_known()
+                    && self.imports.on()
+                    && self.changes.is_empty()
+                    && self.labels.reaches_a_ring(*offset, len)
+                {
+                    self.ring_reads.insert(id, *offset);
+                }
+            }
+            Op::Write { offset, data } => {
+                self.imports.write(&self.labels, *offset, data.len() as u64);
+            }
+            Op::WriteZeroes { offset, len } => self.imports.write(&self.labels, *offset, *len),
+            Op::Flush | Op::Discard { .. } => {}
+        }
         let (offset, len, found) = match op {
             Op::Write { offset, data } => {
                 if !self.labels.reaches_a_ring(*offset, data.len() as u64) {
@@ -664,7 +711,8 @@ impl CutRule {
                 (*offset, *len, Vec::new())
             }
             Op::Flush => {
-                let Some(uberblock) = self.mark.take() else {
+                let keeps = |mark: &mut Uberblock| !self.imports.keeps_the_mark(&mark.state);
+                let Some(uberblock) = self.mark.take_if(keeps) else {
                     return;
                 };
                 if self.mutants.has(Mutants::CUT_AT_RECEIPT) {
@@ -677,6 +725,10 @@ impl CutRule {
             }
             _ => return,
         };
+        if !self.imports.learns_over_writes() {
+            // What they read may be from before this write.
+            self.ring_reads.clear();
+        }
         let change = Change { offset, len, found };
         if self.mutants.has(Mutants::MARK_AT_RECEIPT) {
             // The defect: marked as received, not as applied.
@@ -708,16 +760,50 @@ impl CutRule {
         }
     }
 
+    /// Read `id` returned `data`: where it is of a ring that the start did
+    /// not read, the imports are judged by it.
+    pub(crate) fn has_read(&mut self, id: RequestId, data: &[u8]) {
+        let Some(offset) = self.ring_reads.remove(&id) else {
+            return;
+        };
+        if self.imports.learns_no_ring() {
+            return;
+        }
+        let found = self.found(offset, data);
+        self.read_since
+            .get_or_insert_with(|| self.view.clone())
+            .changed(offset, data.len() as u64, &found);
+    }
+
+    /// The rings as an import is judged by them now.
+    #[cfg(test)]
+    pub(crate) fn rings_by_reads(&self) -> &View {
+        rings_of(&self.view, &self.read_since)
+    }
+
     /// Request `id` has ended, however: what it carried and did not use
     /// is forgotten.
     pub(crate) fn ended(&mut self, id: RequestId) {
+        self.ring_reads.remove(&id);
         self.changes.remove(&id);
         self.carrying.remove(&id);
     }
 
     fn apply(&mut self, id: RequestId, change: Change) {
+        // By the rings as they are before the write.
+        let went_back: Vec<Why> = change
+            .found
+            .iter()
+            .map(|uberblock| {
+                let rings = rings_of(&self.view, &self.read_since);
+                self.imports.why(rings, uberblock)
+            })
+            .collect();
         self.view.changed(change.offset, change.len, &change.found);
-        for uberblock in change.found {
+        if let Some(rings) = &mut self.read_since {
+            rings.changed(change.offset, change.len, &change.found);
+        }
+        for (uberblock, why) in change.found.into_iter().zip(went_back) {
             if !uberblock.verified() {
                 continue;
             }
@@ -731,6 +817,10 @@ impl CutRule {
                 if !self.mutants.has(Mutants::MARK_BEFORE_WHOLE) {
                     self.events.push(Event::Mark(id, state));
                 }
+                if why.any() && self.rewinding {
+                    self.events.push(Event::WentBack(state.txg, why));
+                }
+                self.imports.written(state, why.any() && !self.rewinding);
             }
             self.previous = Some(state);
         }
@@ -836,17 +926,19 @@ impl CutRule {
     }
 
     /// Whether write `id`, received and not yet applied, carries an
-    /// uberblock that would mark a cut the rewind trigger fires at: once
+    /// uberblock that would mark a cut the rewind trigger fires at, or the
+    /// first of a state that an import went back for (`imports.rs`): once
     /// it is on the disk, the pool there is the rewound one, whether a
     /// flush ever cuts it or not. A repeat (a multihost write that still
     /// carries the group before) does not.
     pub(crate) fn begins_a_rewind(&self, id: RequestId) -> bool {
+        let rings = rings_of(&self.view, &self.read_since);
         self.changes.get(&id).is_some_and(|change| {
             change.found.iter().any(|uberblock| {
                 let fires = self.fires(&uberblock.state);
                 uberblock.verified()
                     && uberblock.counts()
-                    && (fires.0 || fires.1)
+                    && (fires.0 || fires.1 || self.imports.why(rings, uberblock).any())
                     && self.marks(&uberblock.state)
             })
         })
@@ -909,10 +1001,10 @@ impl CutRule {
         self.newest = Some(state);
         self.cuts.count += 1;
         let by_group = self.mutants.has(Mutants::ORDER_BY_GROUP);
-        let mut itself = self.view.chosen(&state, by_group);
+        let mut chosen = self.view.chosen(&state, by_group);
         if self.mutants.has(Mutants::ITSELF_BY_RANK) {
             // The defect: uberblocks compared, not states.
-            itself = itself
+            chosen = chosen
                 && self
                     .view
                     .uberblocks()
@@ -921,7 +1013,7 @@ impl CutRule {
         let cut = Cut {
             number: self.cuts.count,
             group: state.txg,
-            itself,
+            itself: chosen,
         };
         let follows = self.follows_a_rewind(&state);
         let rewound = if self.mutants.has(Mutants::REWIND_BY_PREVIOUS) {
@@ -949,7 +1041,7 @@ impl CutRule {
         self.events.push(Event::Cut(id, cut, state));
         self.falling = follows;
         self.abandoned = self.top.map(|top| top.txg).filter(|&top| state.txg < top);
-        if self.abandoned.is_some() || (follows && !itself) {
+        if self.abandoned.is_some() || (follows && !chosen) {
             self.fallen = cut.number;
         }
         self.watching.tell(Seen::Cut(id, cut));

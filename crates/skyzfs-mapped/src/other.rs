@@ -25,6 +25,11 @@ impl Mapped {
         ))
     }
 
+    /// Fails: see the crate's documentation.
+    pub fn open_grown(path: &Path, words: usize, _from: usize) -> io::Result<(Self, Opened)> {
+        Self::open(path, words)
+    }
+
     /// The region's length, in words.
     pub fn words(&self) -> usize {
         match self.never {}
