@@ -186,6 +186,21 @@ is "the bound's cause is read before the load stops" \
     "$(sed -n '/^    catchup_txt bound_hit$/,/^    stop_and_judge /p' "$SCRIPT" | grep -c 'eff_check.py" bound "\$OUT"')" 1
 is "a full store's cause is read before the load stops" \
     "$(sed -n '/^store_full() {/,/^}/p' "$SCRIPT" | sed -n '/eff_check.py" store "\$OUT"/,/stop_and_judge/p' | grep -c stop_and_judge)" 1
+# The refs bodies, decoded when a full store is read: a refs PUT refused 412
+# is told by its body (eff_check.refused_races).
+is "a full store's refs bodies are decoded before its cause is read" \
+    "$(sed -n '/^store_full() {/,/^}/p' "$SCRIPT" | grep -oE '^    decode_bodies$|eff_check.py" store' | tr -d ' ' | tr '\n' ' ')" \
+    'decode_bodies eff_check.py"store '
+eval "$(sed -n '/^decode_bodies() {/,/^}/p' "$SCRIPT")"
+db=$T/decode; mkdir -p "$db/refs-bodies" "$db/refs-decoded"
+echo one > "$db/refs-bodies/11.bin"; echo bad > "$db/refs-bodies/13.bin"; : > "$db/refs-bodies/13.incomplete"
+printf '#!/bin/sh\n[ "$1 $2 $4" = "decode-refs --file --plain" ] || exit 9\ncat "$3"\n! grep -q bad "$3" || exit 4\n' > "$db/nodeb"
+chmod +x "$db/nodeb"
+(set -euo pipefail; OUT=$db NODEB=$db/nodeb decode_bodies); is "decode_bodies: a body it cannot decode is no error" "$?" 0
+is "decode_bodies: each body, its lines and its status" \
+    "$(cd "$db/refs-decoded" && grep . -- * | tr '\n' ' ')" "11.rc:0 11.tsv:one 13.rc:4 13.tsv:bad "
+rm -rf "$db/refs-bodies"
+(set -euo pipefail; OUT=$db NODEB=false decode_bodies); is "decode_bodies: no body kept" "$?" 0
 is "a full store in the catch-up is recorded" "$(sed -n '/^store_full() {/,/^}/p' "$SCRIPT" | grep -c 'catchup_txt store_full')" 1
 is "the catch-up wait checks the store at every poll" \
     "$(sed -n '/^t_wait=\$SECONDS$/,/^done$/p' "$SCRIPT" | grep -c '^    store_check catchup || store_full catchup$')" 1
