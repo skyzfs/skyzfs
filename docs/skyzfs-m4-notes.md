@@ -996,3 +996,11 @@ locked bucket.
 3. **Recovery.** A way to read the bucket as of a time before an attack
    (earlier versions of `refs`, objects hidden by delete markers), with a
    rehearsal.
+
+## Backlog: restore of pools with much metadata (the owner, 2026-12-27)
+
+Not scheduled. M3's 30 s restore bar is read as volume size only (design
+§9). The agent mounts datasets one at a time and reads the whole snapshot
+list and its holds before the log: measured in skyzfs/skyzfs#412 at about
+320 s with 1000 datasets and 152 s with 11,011 snapshots (10 ms origin,
+against 5 s for the base case). Faster mounting and snapshot listing.
