@@ -4209,7 +4209,9 @@ fn a_named_region_of_version_3_is_lengthened() {
 
 /// A state begun in a region of a version 2 state's length is of
 /// version 2, with no hole set whatever the image's holes; one begun
-/// in a region of version 3's length has the set.
+/// in a region of version 3's length is of version 3 and has the set, with
+/// no place for the imports' note; and in one of this version's length it
+/// has both.
 #[test]
 fn a_state_begun_in_a_region_of_version_2s_length_is_of_version_2() {
     let bound = 2 * BLOCK_SIZE;
@@ -4231,18 +4233,23 @@ fn a_state_begun_in_a_region_of_version_2s_length_is_of_version_2() {
     let number = state.freeze(&marked(1), true);
     assert!((0..BLOCKS).all(|b| state.read(number, b) == Some(Read::Image)));
 
-    let region = MemRegion::new(words_for(BLOCKS, records_for(bound)));
-    let state = CutState::begin_with(
-        region.clone(),
-        SIZE,
-        bound,
-        OWNER,
-        Mutants(0),
-        None,
-        Some(&hole_ranges()),
-    );
-    assert_eq!(region.load(at::VERSION), VERSION);
-    assert_eq!(state.figures().holes, Holes::Held);
+    for version in [3, VERSION] {
+        let region = MemRegion::new(words_of(version, BLOCKS, records_for(bound)));
+        let mut state = CutState::begin_with(
+            region.clone(),
+            SIZE,
+            bound,
+            OWNER,
+            Mutants(0),
+            None,
+            Some(&hole_ranges()),
+        );
+        assert_eq!(region.load(at::VERSION), version);
+        assert_eq!(state.figures().holes, Holes::Held);
+        assert_eq!(state.note(), None);
+        state.set_note([1, 2, 3]);
+        assert_eq!(state.note(), (version == 4).then_some([1, 2, 3]));
+    }
 }
 
 /// A state begun from an intent map, with only what it names counted as
@@ -4937,7 +4944,7 @@ fn a_region_shorter_than_its_state_claims_is_refused() {
 /// as few. P4: the words multiplied with nothing said of an overflow.
 #[test]
 fn a_region_that_claims_any_number_of_records_is_refused() {
-    for version in [OLDEST_READ, VERSION] {
+    for version in OLDEST_READ..=VERSION {
         let words = words_of(version, BLOCKS, records_for(REFUSING_BOUND));
         let mut region = MemRegion::new(words);
         drop(begun_in(&region));
