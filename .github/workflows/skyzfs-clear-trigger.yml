@@ -1,0 +1,102 @@
+name: skyzfs-clear-trigger
+
+# Does `zpool clear` hang on a pool that suspended (openzfs/zfs#19512,
+# fixed by openzfs/zfs#19815 in 2.4.5)? The same trigger on Ubuntu's
+# ZFS module and on modules built from OpenZFS's releases, one build a
+# job, each checked to be the module that is loaded. Dispatch only.
+#
+# The trigger: tests/kernel/clear-trigger.sh. The module:
+# tests/kernel/zfs-module.sh. The judge: clear_trigger_check.py, whose
+# table FIXED says what each build should do. A hang cannot be killed
+# and takes the machine's ZFS with it, so a job ends at its first; the
+# number of hangs is the number of jobs that ended so. Exit 1 is a
+# verdict (the trigger does not hang an unfixed build, or a fixed one
+# hangs), exit 2 the rig's own error.
+on:
+  workflow_dispatch:
+    inputs:
+      builds:
+        description: "a JSON list: ubuntu (2.4.1), 2.4.4 (unfixed, built from source), 2.4.5 (fixed)"
+        default: '["ubuntu","2.4.4","2.4.5"]'
+      jobs:
+        description: "jobs for each build, 1 to 20"
+        default: "10"
+      trials:
+        description: "trials in each job, which ends at its first hang, 1 to 50"
+        default: "10"
+  push:
+    branches: [skyzfs-testing-clear-trigger]
+
+permissions:
+  contents: read
+
+env:
+  BUILDS: ${{ inputs.builds || '["ubuntu","2.4.4","2.4.5"]' }}
+  JOBS: ${{ inputs.jobs || '2' }}
+  TRIALS: ${{ inputs.trials || '3' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      numbers: ${{ steps.plan.outputs.numbers }}
+      builds: ${{ steps.plan.outputs.builds }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: plan
+        run: |
+          [[ $JOBS =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "::error::jobs is 1 to 20: '$JOBS'"; exit 64; }
+          [[ $TRIALS =~ ^([1-9]|[1-4][0-9]|50)$ ]] || { echo "::error::trials is 1 to 50: '$TRIALS'"; exit 64; }
+          jq -e 'length > 0 and (. - ["ubuntu","2.4.4","2.4.5"] == []) and (unique | length) == length' <<< "$BUILDS" || { echo "::error::builds is a JSON list of ubuntu, 2.4.4, 2.4.5: $BUILDS"; exit 64; }
+          echo "numbers=$(jq -nc --argjson n "$JOBS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+          echo "builds=$(jq -c . <<< "$BUILDS")" >> "$GITHUB_OUTPUT"
+
+  trials:
+    name: ${{ matrix.build }}, job ${{ matrix.n }}
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON(needs.plan.outputs.builds) }}
+        n: ${{ fromJSON(needs.plan.outputs.numbers) }}
+    steps:
+      - uses: actions/checkout@v6
+      # While the names of the image's package mirrors do not resolve,
+      # use a mirror outside ubuntu.com (tests/lib/apt-fallback.sh).
+      - name: Package mirrors
+        run: bash tests/lib/apt-fallback.sh
+      - name: The module
+        run: sudo tests/kernel/zfs-module.sh '${{ matrix.build }}' "$PWD/out" /mnt/skz-zfs-module
+      - name: The trials
+        run: sudo tests/kernel/clear-trigger.sh "$PWD/out" /mnt/skz-clear-trigger "$TRIALS"
+      - name: What the source does
+        if: always()
+        run: sudo chmod -R a+rX out; cat out/txg_sync_thread.c || true
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: clear-trigger-${{ matrix.build }}-${{ matrix.n }}
+          path: out/
+          retention-days: 90
+
+  judge:
+    needs: [plan, trials]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          path: all
+          pattern: clear-trigger-*
+      - name: The counts and the verdict
+        run: |
+          mkdir -p all
+          for d in all/clear-trigger-*; do [ ! -d "$d" ] || mv "$d" "all/${d#all/clear-trigger-}"; done
+          mapfile -t builds < <(jq -r '.[]' <<< "$BUILDS")
+          rc=0
+          python3 tests/kernel/clear_trigger_check.py jobs all "$JOBS" "$TRIALS" "${builds[@]}" > summary.md || rc=$?
+          { echo "## zpool clear on a suspended pool"; echo; cat summary.md; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

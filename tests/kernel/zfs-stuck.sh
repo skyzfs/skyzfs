@@ -83,9 +83,10 @@ zfs_stuck_say() {
 # and the tasks that wait in the kernel inside zio_suspend, in one line.
 # It judges nothing.
 #
-# The hang of check d's `zpool clear` is openzfs/zfs#19512, in every ZFS
-# from 2.3.0 to 2.4.4 (fixed in 2.4.5): txg_sync_thread() goes round
-# with a bare `continue` while the pool is suspended, never sleeps, and
+# The hang of check d's `zpool clear` is openzfs/zfs#19512, in ZFS
+# 2.2.4 to 2.2.12, 2.3.0 to 2.3.9 and 2.4.0 to 2.4.4 (fixed in 2.3.10
+# and 2.4.5): txg_sync_thread() goes round with a bare `continue` while
+# the pool is suspended, never sleeps, and
 # holds tx_sync_lock. zio_suspend() takes that lock (txg_wait_kick), so
 # the pool's one z_null_int thread waits there for good; the probe that
 # `zpool clear` waits for needs that thread, and only the clear would
