@@ -105,7 +105,8 @@ has "a command that ran out says it too" "$(zfs_stuck_say)" "CPU time: 648066 0 
 # A stack that takes 2 s to read, while the first txg_sync is busy: it
 # is idle in the pause, and only the pause counts.
 ticks 648066 txg_sync R 7 5000
-out=$(lim() { shift; pass 2000000; ticks 648066 txg_sync R 7 5200; "$@"; }
+# Only the last waiter's stack is slow: it comes after txg_sync in /proc.
+out=$(lim() { shift; case $* in *651016*) pass 2000000; ticks 648066 txg_sync R 7 5200 ;; esac; "$@"; }
       zs_pause() { pass 1000000; }
       zfs_spin_say)
 has "a slow stack read is not in the measurement" "$out" "CPU time: 648066 0 of 100 ticks"
