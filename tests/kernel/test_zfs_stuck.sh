@@ -22,11 +22,18 @@ has() { # name got part
 }
 OUT=$T; LOG=$T/log
 dmesg() { cat "$LOG"; }
+# The stat of a task: pid comm state utime stime
+ticks() { echo "$1 ($2) $3 2 0 0 0 -1 69238848 0 0 0 0 $4 $5 0 0 20 0 1 0 100 0 0" > "$T/proc/$1/stat"; }
+# The clock of zfs_spin_say, in microseconds: it stands still but for pass.
+echo 1000000 > "$T/now"
+zs_now() { cat "$T/now"; }
+pass() { echo $(($(cat "$T/now") + $1)) > "$T/now"; }
+zs_pause() { :; }
 # A task: pid comm state [stack function]
 task() {
     mkdir -p "$T/proc/$1"
     echo "$2" > "$T/proc/$1/comm"
-    echo "$1 ($2) $3 1 1 1" > "$T/proc/$1/stat"
+    ticks "$1" "$2" "$3" 0 0
     printf '[<0>] __schedule+0x2a4/0x8e0\n[<0>] %s+0x8c/0x168 [zfs]\n[<0>] zfsdev_ioctl+0x74/0x120 [zfs]\n' "${4:-schedule}" > "$T/proc/$1/stack"
 }
 ZS_PROC=$T/proc
@@ -59,11 +66,11 @@ cat > "$LOG" <<'LOGEOF'
 LOGEOF
 
 out=$(zfs_stuck_say skz-rig-mark-9-9)
-is "the whole line" "$out" "zpool processes waiting in the kernel: 5 (3 for the namespace lock; 405179 in txg_wait_synced, 405492 in spa_config_enter); txg_sync threads' states: SR; the kernel since the mark: 3 hung-task reports, txg_sync shown 3 times and running in 2 of them, lock owners named: txg_sync:403031 x2, zpool:405492 x1"
+is "the whole line" "$out" "zpool processes waiting in the kernel: 5 (3 for the namespace lock; 405179 in txg_wait_synced, 405492 in spa_config_enter); txg_sync threads' states: SR; the kernel since the mark: 3 hung-task reports, txg_sync shown 3 times and running in 2 of them, lock owners named: txg_sync:403031 x2, zpool:405492 x1; txg_sync threads' CPU time: 302208 0 of 0 ticks, 403031 0 of 0 ticks; tasks waiting in zio_suspend: none"
 has "the owners lose the kernel's full stop" "$out" "txg_sync:403031 x2"
 
 out=$(zfs_stuck_say)
-is "with no mark, no kernel half" "$out" "zpool processes waiting in the kernel: 5 (3 for the namespace lock; 405179 in txg_wait_synced, 405492 in spa_config_enter); txg_sync threads' states: SR"
+is "with no mark, no kernel half" "$out" "zpool processes waiting in the kernel: 5 (3 for the namespace lock; 405179 in txg_wait_synced, 405492 in spa_config_enter); txg_sync threads' states: SR; txg_sync threads' CPU time: 302208 0 of 0 ticks, 403031 0 of 0 ticks; tasks waiting in zio_suspend: none"
 out=$(zfs_stuck_say skz-rig-mark-0-0)
 has "a mark not in the log is said to be lost" "$out" "; the kernel log since the mark is lost"
 
@@ -77,6 +84,42 @@ has "a log with no report says none" "$out" "; the kernel since the mark: 0 hung
 rm -rf "$T/proc"; task 600 zpool S; task 601 sshd D
 out=$(zfs_stuck_say skz-rig-mark-9-9)
 has "nothing stuck" "$out" "zpool processes waiting in the kernel: 0; txg_sync threads' states: none; the kernel since the mark: 3"
+
+# The spin of openzfs/zfs#19512, planted: over the pause one txg_sync
+# uses every tick and another, waiting on a pool that is only suspended,
+# none; the two tasks that wait for its lock in zio_suspend are named,
+# and one in D elsewhere is not. A thread that ends meanwhile, or whose
+# times cannot be read, is not counted as idle.
+rm -rf "$T/proc"
+task 648066 txg_sync R; ticks 648066 txg_sync R 7 5000
+task 648067 txg_sync D; ticks 648067 txg_sync D 3 40
+task 648031 z_null_int D zio_suspend
+task 651016 "spa_async" D zio_suspend
+task 651005 cat D zio_wait
+zs_pause() { pass 1000000; ticks 648066 txg_sync R 8 5099; }
+out=$(zfs_spin_say)
+has "a txg_sync that spins" "$out" "CPU time: 648066 100 of 100 ticks"
+has "one that waits used none" "$out" ", 648067 0 of 100 ticks;"
+has "the tasks the lock holds up" "$out" "; tasks waiting in zio_suspend: z_null_int 648031, spa_async 651016"
+has "a command that ran out says it too" "$(zfs_stuck_say)" "CPU time: 648066 0 of 100 ticks"
+# A stack that takes 2 s to read, while the first txg_sync is busy: it
+# is idle in the pause, and only the pause counts.
+ticks 648066 txg_sync R 7 5000
+# Only the last waiter's stack is slow: it comes after txg_sync in /proc.
+out=$(lim() { shift; case $* in *651016*) pass 2000000; ticks 648066 txg_sync R 7 5200 ;; esac; "$@"; }
+      zs_pause() { pass 1000000; }
+      zfs_spin_say)
+has "a slow stack read is not in the measurement" "$out" "CPU time: 648066 0 of 100 ticks"
+ticks 648066 txg_sync R 7 5000
+zs_pause() { rm "$T/proc/648066/stat"; echo "648067 (txg_sync) D 2" > "$T/proc/648067/stat"; }
+has "times that cannot be read are not none" "$(zfs_spin_say)" "CPU time: 648066 not read, 648067 not read;"
+zs_pause() { :; }
+# Check d takes the measurement before each of its clears.
+RIG=$HERE/daemon-rig.sh
+# shellcheck disable=SC2016  # the text of the script, not expanded
+is "check d measures before d.1's clear" "$(grep -A2 '^ *rec d1_before_clear "$(zfs_spin_say)"$' "$RIG" | grep -c 'lim 120 zpool clear skzd-d1 ')" 1
+# shellcheck disable=SC2016  # as above
+is "and before d.3's" "$(grep -A1 '^ *rec d3_before_clear "$(zfs_spin_say)"$' "$RIG" | grep -c 'lim 120 zpool clear skzd-d3 ')" 1
 
 # A stack read that never returns (a fifo with no writer, as a read of
 # the stack of a task that cannot be looked at): the line still comes,
@@ -96,7 +139,7 @@ if kill -0 "$p" 2>/dev/null; then
 fi
 wait "$p" 2>/dev/null
 out=$(cat "$T/fifo.out"); e=$(( $(date +%s) - s ))
-is "a stack that cannot be read" "$out" "zpool processes waiting in the kernel: 1 (0 for the namespace lock; 700 in ?); txg_sync threads' states: none"
+is "a stack that cannot be read" "$out" "zpool processes waiting in the kernel: 1 (0 for the namespace lock; 700 in ?); txg_sync threads' states: none; txg_sync threads' CPU time: none; tasks waiting in zio_suspend: none"
 if [ "$e" -le 10 ]; then echo "ok   it returns within the limit ($e s)"; else echo "FAIL it took $e s"; fails=$((fails + 1)); fi
 
 # The mark (M1.T32): written by the first call that finds a zpool
