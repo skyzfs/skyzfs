@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Tests of restore_profile.py on made-up traces (no perf, no kernel).
+
+Each summing rule has a planted fault it has to show: a moment booked
+twice or not at all, a lost event, a trace cut before the ready line, a
+request cut in two or never answered, a call that never began, a run that
+failed.
+"""
+import gzip
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import restore_profile as rp  # noqa: E402
+
+NAMES = {0: 'read', 1: 'write', 18: 'pwrite64', 60: 'exit', 75: 'fdatasync', 202: 'futex', 232: 'epoll_wait'}
+
+
+def ev(ms, what, tid=10, comm='skyzfsd'):
+    """A line as `perf script` prints it, MS after 100 s."""
+    ns = ms * 10**6
+    return f' {comm} 10/{tid} [001] {100 + ns // 10**9}.{ns % 10**9:09d}: {what}\n'
+
+
+def enter(ms, n, **kw):
+    return ev(ms, f'raw_syscalls:sys_enter: NR {n} (1, 7f, 3, 0, 0, 0)', **kw)
+
+
+def leave(ms, n, **kw):
+    return ev(ms, f'raw_syscalls:sys_exit: NR {n} = 0', **kw)
+
+
+def switch(ms, how, **kw):
+    return ev(ms, 'PERF_RECORD_SWITCH ' + how, **kw)
+
+
+SYNC = [leave(0, 59), enter(10, 75), switch(12, 'OUT'), switch(30, 'IN'), leave(31, 75), enter(40, 231)]
+
+
+class Timeline(unittest.TestCase):
+    def split(self, lines, end_ms=None):
+        s = rp.timeline(rp.events(lines, {**NAMES, 231: 'exit_group'}), None if end_ms is None else 100 * 10**9 + end_ms * 10**6)
+        # The rule itself: the parts add up to the window, whatever they are.
+        self.assertAlmostEqual(sum(s['parts'].values()), s['window_s'], 9)
+        return s
+
+    def ms(self, s):
+        return {k: round(v * 1000) for k, v in s['parts'].items()}
+
+    def test_a_sync_is_split_into_its_cpu_and_its_wait(self):
+        s = self.split(SYNC)
+        self.assertEqual(self.ms(s), {'main thread on its CPU, its own code': 19, 'main thread on its CPU, in fdatasync': 3,
+                                      'main thread blocked in fdatasync': 18})
+        self.assertEqual([round(x, 6) for x in s['calls']['fdatasync']], [1, 0.003, 0.018])
+
+    def test_a_missed_switch_moves_the_time(self):
+        # Planted: without the switch out, the wait reads as CPU time.
+        s = self.split([ln for ln in SYNC if not ln.rstrip().endswith('OUT')])
+        self.assertNotIn('main thread blocked in fdatasync', self.ms(s))
+        # So an event perf lost is an error, and so is a trace with none.
+        with self.assertRaisesRegex(rp.Bad, 'lost'):
+            self.split(SYNC[:2] + [ev(11, 'PERF_RECORD_LOST lost 7')] + SYNC[2:])
+        with self.assertRaisesRegex(rp.Bad, 'no switch'):
+            self.split([ln for ln in SYNC if 'SWITCH' not in ln])
+
+    def test_a_wait_is_the_other_threads_where_one_works(self):
+        w = {'tid': 11, 'comm': 'skyzfsd-start'}
+        lines = [leave(0, 59), enter(1, 202), switch(2, 'IN', **w), switch(2, 'OUT'), enter(5, 75, **w), switch(6, 'OUT', **w),
+                 switch(9, 'IN', **w), leave(9, 75, **w), enter(10, 232, **w), switch(11, 'OUT', **w), switch(20, 'IN'), leave(20, 202),
+                 enter(21, 231)]
+        self.assertEqual(self.ms(self.split(lines)), {
+            'main thread on its CPU, its own code': 2, 'main thread on its CPU, in futex': 1,
+            'skyzfsd-start on its CPU, its own code': 4, 'skyzfsd-start on its CPU, in fdatasync': 1,
+            'skyzfsd-start blocked in fdatasync': 3, 'skyzfsd-start on its CPU, in epoll_wait': 1,
+            'everything waits, main thread in futex': 9})
+
+    def test_a_thread_that_ended_is_not_blocked_for_ever(self):
+        w = {'tid': 11, 'comm': 'w'}
+        lines = [leave(0, 59), enter(1, 202), switch(1, 'IN', **w), switch(1, 'OUT'), enter(2, 60, **w), switch(3, 'OUT', **w),
+                 switch(9, 'IN'), leave(9, 202), enter(10, 231)]
+        self.assertEqual(self.ms(self.split(lines))['everything waits, main thread in futex'], 6)
+        # Planted: the same thread without its exit is one blocked in a call.
+        lines[4] = enter(2, 0, **w)
+        self.assertEqual(self.ms(self.split(lines))['w blocked in read'], 6)
+
+    def test_preempted_and_faulting_are_told_apart(self):
+        s = self.split([leave(0, 59), switch(1, 'OUT preempt'), switch(4, 'IN'), switch(5, 'OUT'), switch(7, 'IN'), enter(8, 231)])
+        self.assertEqual(self.ms(s), {'main thread on its CPU, its own code': 3, 'main thread ready, no CPU': 3,
+                                      'main thread blocked in a page fault': 2})
+
+    def test_the_ready_line_cuts_a_serve(self):
+        self.assertEqual(self.split(SYNC, 20)['window_s'], 0.02)
+        with self.assertRaisesRegex(rp.Bad, 'before the ready line'):
+            self.split(SYNC, 50)
+
+    def test_the_first_event_is_the_main_threads(self):
+        with self.assertRaisesRegex(rp.Bad, 'main thread'):
+            rp.events([leave(0, 1, tid=11)] + SYNC, NAMES)
+
+    def test_call_names(self):
+        self.assertEqual(rp.call_names('#define __NR_read 0\n#define __NR_pwrite64 18\n#define X 1\n'), {0: 'read', 18: 'pwrite64'})
+
+
+CPU = '''\
+skyzfsd 10/10 99.000000001: PERF_RECORD_MMAP2 10/10: [0x5500000(0x2000) @ 0x1000 08:01 12 34]: r-xp /t/skyzfsd
+skyzfsd 10/10 99.000000001: PERF_RECORD_MMAP2 10/10: [0x5600000(0x2000) @ 0x3000 08:01 12 34]: r--p /t/skyzfsd
+
+skyzfsd 10/10 100.001000000: cpu-clock:ppp: 
+\t         5500010 <skyzfs_local::inplace::present::Slot as core::clone::Clone>::clone (/t/skyzfsd)
+\t         5500100 skyzfsd::commands::clone::h0123456789abcdef (/t/skyzfsd)
+
+skyzfsd 10/10 100.002000000: cpu-clock:ppp: 
+\tffffffff81000010 clear_page_erms ([kernel.kallsyms])
+\tffffffff81000020 asm_exc_page_fault ([kernel.kallsyms])
+\t         5500020 core::ptr::drop_in_place::<skyzfs_local::Buf> (/t/skyzfsd)
+\t         5500100 skyzfsd::commands::clone::h0123456789abcdef (/t/skyzfsd)
+
+skyzfsd 10/10 100.003000000: cpu-clock:ppp: 
+\tffffffff81000030 ext4_da_write_begin ([kernel.kallsyms])
+\tffffffff81000040 __x64_sys_pwrite64 ([kernel.kallsyms])
+\t    7f0000000040 __pwrite64 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+\t         5500100 skyzfsd::commands::clone::h0123456789abcdef (/t/skyzfsd)
+
+worker 10/12 100.004000000: cpu-clock:ppp: 
+\t    7f0000000050 memcpy (/usr/lib/x86_64-linux-gnu/libc.so.6)
+
+skyzfsd 10/10 100.900000000: cpu-clock:ppp: 
+\t         5500010 late (/t/skyzfsd)
+'''.splitlines(keepends=True)
+READELF = '''\
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x000900 0x000900 R   0x1000
+  LOAD           0x001000 0x0000000000002000 0x0000000000002000 0x002000 0x002000 R E 0x1000
+'''
+
+
+class Functions(unittest.TestCase):
+    def test_the_samples_are_summed_once_each(self):
+        sams, maps = rp.samples(CPU)
+        self.assertEqual(maps, [(10, 0x5500000, 0x2000, 0x1000, '/t/skyzfsd')])
+        s = rp.functions(sams, 10, 100 * 10**9, 100 * 10**9 + 10**8, lambda ip, leaf: None)
+        # The last sample is past the end and is not counted.
+        self.assertEqual(s['samples'], 4)
+        self.assertEqual({(w, f): n for w, f, n in s['parts']}, {
+            ('its own code', '<skyzfs_local::inplace::present::Slot as core::clone::Clone>::clone'): 1,
+            ('in a page fault', 'skyzfsd::commands::clone'): 1, ('in pwrite64', 'skyzfsd::commands::clone'): 1,
+            ('worker: its own code', '(none of ours on the chain)'): 1})
+        self.assertEqual(sum(n for *_, n in s['parts']), s['samples'])
+        self.assertEqual(sum(n for *_, n in s['leaves']), s['samples'])
+        self.assertIn(['in pwrite64', 'ext4_da_write_begin', 1], s['leaves'])
+
+    def test_lost_samples_are_an_error(self):
+        with self.assertRaisesRegex(rp.Bad, 'lost'):
+            rp.samples(CPU + ['skyzfsd 10/10 100.5: PERF_RECORD_LOST lost 3\n'])
+
+    def test_a_symbol_loses_its_hashes(self):
+        self.assertEqual(rp.clean('skyzfsd[5a11f59f1be42c43]::commands::clone'), 'skyzfsd::commands::clone')
+        self.assertEqual(rp.clean('a::<[u8]>::f::h0123456789abcdef'), 'a::<[u8]>::f')
+
+    def test_an_inlined_function_is_put_back(self):
+        sams, maps = rp.samples(CPU)
+        segs = rp.segments(READELF)
+        x = rp.address(0x5500010, 10, maps, segs)
+        # File offset 0x1010 is address 0x2010 there: the two differ.
+        self.assertEqual(x, 0x2010)
+        self.assertIsNone(rp.address(0x5600010, 10, maps, segs))
+        self.assertIsNone(rp.address(0x5500010, 11, maps, segs))
+        got = rp.parse_addr2line('0x0000000000002010\nskyzfs_local::seal\ncrc.rs:1\nskyzfsd::commands::clone::h0123456789abcdef\nc.rs:2\n'
+                                 '0x0000000000002020\n??\n??:0\n')
+        self.assertEqual(got, {0x2010: ['skyzfs_local::seal', 'skyzfsd::commands::clone'], 0x2020: []})
+        s = rp.functions(sams[:1], 10, 0, 1 << 62, lambda ip, leaf: got.get(x) if leaf else None)
+        self.assertEqual(s['parts'], [['its own code', 'skyzfs_local::seal', 1]])
+
+
+A, B = '127.0.0.1:41000->127.0.0.1:9000', '127.0.0.1:41002->127.0.0.1:9000'
+STRACE = f'''\
+10 100.000000 execve("/t/skyzfsd", ["skyzfsd", "clone"], 0x7f) = 0 <0.001000>
+10 100.010000 connect(9<TCP:[77]>, {{sa_family=AF_INET, sin_port=htons(9000), sin_addr=inet_addr("127.0.0.1")}}, 16) = -1 EINPROGRESS (Operation now in progress) <0.000100>
+10 100.020000 sendto(9<TCP:[{A}]>, "GET /b/v/refs/snap HTTP/1.1\\r\\n"..., 200, 0, NULL, 0) = 200 <0.000100>
+11 100.021000 writev(10<TCP:[{B}]>, [{{iov_base="PUT /b/v/sb/0 HTTP/1.1\\r\\n"..., iov_len=300}}, {{iov_base="xx", iov_len=50}}], 2) = 350 <0.000100>
+10 100.030000 recvfrom(9<TCP:[{A}]>, 0x7f, 8192, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable) <0.000010>
+10 100.040000 recvfrom(9<TCP:[{A}]>,  <unfinished ...>
+11 100.045000 recvfrom(10<TCP:[{B}]>, "HTTP/1.1 200 OK\\r\\n"..., 8192, 0, NULL, NULL) = 100 <0.001000>
+10 100.041000 <... recvfrom resumed>"HTTP/1.1 200 OK\\r\\n"..., 8192, 0, NULL, NULL) = 1000 <0.001000>
+10 100.050000 recvfrom(9<TCP:[{A}]>, "more", 8192, 0, NULL, NULL) = 24 <0.000000>
+10 100.060000 sendto(9<TCP:[{A}]>, "HEAD /b/v/sb/0 HTTP/1.1\\r\\n"..., 100, 0, NULL, 0) = 100 <0.000100>
+10 100.070000 recvfrom(9<TCP:[{A}]>, "HTTP/1.1 404 Not Found\\r\\n"..., 8192, 0, NULL, NULL) = 80 <0.000000>
+10 100.080000 openat(AT_FDCWD</>, "/w/vol/present.map", O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0666) = 8</w/vol/present.map> <0.000100>
+10 100.200000 fdatasync(8</w/vol/present.map>) = 0 <0.300000>
+10 100.500000 fsync(8</w/vol>) = 0 <0.010000>
+10 100.600000 exit_group(0) = ?
+10 100.600100 +++ exited with 0 +++
+'''.splitlines(keepends=True)
+
+
+class Calls(unittest.TestCase):
+    def test_requests_syncs_and_phases(self):
+        s = rp.of_calls(rp.calls(STRACE), False)
+        self.assertEqual((s['requests'], s['unanswered'], s['sent'], s['got'], s['connects']), (3, 0, 650, 1204, 1))
+        # 20 to 50 ms (two at once, counted once) and 60 to 70 ms.
+        self.assertAlmostEqual(s['under_way_s'], 0.040, 6)
+        self.assertEqual(s['syncs'], {'fdatasync present.map': [1, 0.3], 'fsync vol': [1, 0.01]})
+        p = dict(s['phases'])
+        self.assertAlmostEqual(p['present.map made -> present.map sync begins'], 0.12, 6)
+        self.assertAlmostEqual(p['present.map sync begins -> present.map sync ends'], 0.3, 6)
+        self.assertAlmostEqual(sum(p.values()), s['window_s'], 3)
+
+    def test_two_requests_at_once_are_not_added(self):
+        self.assertEqual(rp.union([(0, 3), (1, 2), (2, 5), (7, 8)]), 6)
+        self.assertEqual(rp.union([]), 0)
+
+    def test_a_request_with_no_answer_is_said(self):
+        cut = [ln for ln in STRACE if ' 404 ' not in ln]
+        s = rp.of_calls(rp.calls(cut), False)
+        self.assertEqual((s['requests'], s['unanswered']), (2, 1))
+
+    def test_what_cannot_be_read_is_an_error(self):
+        with self.assertRaisesRegex(rp.Bad, 'never began'):
+            rp.calls([ln for ln in STRACE if 'unfinished' not in ln])
+        with self.assertRaisesRegex(rp.Bad, 'before any request'):
+            rp.of_calls(rp.calls([ln.replace('"GET /b', '"/b') for ln in STRACE]), False)
+        with self.assertRaisesRegex(rp.Bad, 'no end'):
+            rp.of_calls(rp.calls(STRACE[:-2]), False)
+        with self.assertRaisesRegex(rp.Bad, 'no ready line'):
+            rp.of_calls(rp.calls(STRACE), True)
+
+    def test_a_serve_ends_at_its_ready_line(self):
+        ready = '10 100.300000 write(1<pipe:[5]>, "ready /dev/ublkb0\\n", 18) = 18 <0.000100>\n'
+        s = rp.of_calls(rp.calls(STRACE[:12] + [ready] + STRACE[13:]), True)
+        self.assertAlmostEqual(s['window_s'], 0.3001, 6)
+        self.assertEqual(s['syncs'], {})
+
+
+class Summary(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = tmp.name
+
+    def put(self, name, wall, split=None, why=''):
+        d = os.path.join(self.out, 'runs', name)
+        os.makedirs(d)
+        with open(os.path.join(d, 'run.json'), 'w', encoding='utf-8') as f:
+            json.dump({'ok': not why, 'why': why, 'wall_s': wall, 'user_s': 1, 'sys_s': 0.5}, f)
+        if split:
+            with open(os.path.join(d, 'split.json'), 'w', encoding='utf-8') as f:
+                json.dump(split, f)
+
+    def test_medians_cell_beside_cell(self):
+        for i, (b, v) in enumerate([(1, 10), (2, 20), (9, 90)]):
+            self.put(f'base.{i}.plain.clone', b)
+            self.put(f'v4t.{i}.plain.clone', v)
+        self.put('base.0.events.clone', 2.5, {'window_s': 2, 'outside_s': 0.5, 'parts': {'x': 1.5, 'y': 0.5}, 'calls': {'futex': [1, 0, 1], 'fsync': [2, 0, 0.25]}})
+        text, rc = rp.summary(self.out)
+        self.assertEqual(rc, 0, text)
+        self.assertIn('| plain | 1.00 2.00 9.00 **2.00** | 10.00 20.00 90.00 **20.00** |', text)
+        self.assertIn('| sum of the medians | 2.500 | NA |', text)
+        self.assertIn('| wall, the same runs | 2.500 | NA |', text)
+        self.assertIn('| fsync | 0.250 | 2 | NA | 0 |', text)
+
+    def test_what_is_not_shown_is_said(self):
+        rows = rp.grouped(['a'], {'a': {'x': 3, 'y': 2, 'z': 1}}, 1)
+        self.assertEqual(rows, [['x', '3.000'], ['2 smaller', '3.000']])
+
+    def test_failed_and_missing_runs_end_2(self):
+        self.assertEqual(rp.summary(self.out)[1], 2)
+        self.put('base.0.plain.clone', None, why='ended 1: no space')
+        text, rc = rp.summary(self.out)
+        self.assertEqual(rc, 2)
+        self.assertIn('ended 1: no space', text)
+
+    def test_a_trace_not_split_ends_2(self):
+        self.put('base.0.cpu.clone', 1)
+        self.assertEqual(rp.summary(self.out)[1], 2)
+
+    def test_the_trace_is_read_from_its_file(self):
+        p = os.path.join(self.out, 's.gz')
+        with gzip.open(p, 'wt') as f:
+            f.writelines(SYNC)
+        self.assertEqual(len(rp.events(rp.zlines(p), NAMES)), len(SYNC))
+
+
+class Run(unittest.TestCase):
+    def one(self, what, code):
+        with tempfile.TemporaryDirectory() as d:
+            rc = rp.main(['run', '--what', what, '--mode', 'plain', '--dir', d, '--', sys.executable, '-c', code])
+            with open(os.path.join(d, 'run.json'), encoding='utf-8') as f:
+                return rc, json.load(f)
+
+    def test_a_clone_is_timed_to_its_end(self):
+        rc, r = self.one('clone', 'import time; time.sleep(0.3)')
+        self.assertEqual((rc, r['ok']), (0, True))
+        self.assertGreater(r['wall_s'], 0.3)
+
+    def test_a_serve_is_timed_to_its_ready_line(self):
+        rc, r = self.one('serve-warm', 'import signal, sys, time; signal.signal(15, lambda *_: sys.exit(0)); '
+                         'print("ready /dev/x", flush=True); time.sleep(60)')
+        self.assertEqual((rc, r['ok']), (0, True), r)
+        self.assertLess(r['wall_s'], 30)
+
+    def test_a_failure_is_one(self):
+        self.assertEqual(self.one('clone', 'raise SystemExit(3)')[0], 2)
+        rc, r = self.one('serve-cold', 'print("not yet")')
+        self.assertEqual((rc, r['why']), (2, 'no ready line'))
+
+
+if __name__ == '__main__':
+    unittest.main()

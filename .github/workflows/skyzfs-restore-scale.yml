@@ -15,6 +15,13 @@ name: skyzfs-restore-scale
 # the cells side by side. Each cell has a runner of its own: compare the
 # counts freely and the times with that in mind.
 #
+# The cell `profile` is another measurement: the cells RP_CELLS (base,v4t)
+# one beside the other on one runner, `skyzfsd clone` and the clone's serve
+# start (warm and cold) untraced and split from inside by perf and strace
+# (tests/bench/restore-profile.sh, restore_profile.py). amd64 only, and
+# not part of the default. Ask for it alone: cells ["profile"], env
+# RP_ROUNDS=3 RP_DELAY=10 RP_MODES=plain,sym,events,cpu,calls.
+#
 # Exit 1: a restore ended non-zero, its file was not read or a dataset was
 # not mounted; exit 2: a step of the rig failed or a restore did not run.
 # The table `Limits` says what was met either way.
@@ -26,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       cells:
-        description: "a JSON list of base v1t v4t d1000 s1000 f2m frag"
+        description: "a JSON list of base v1t v4t d1000 s1000 f2m frag, or [\"profile\"] alone"
         default: '["base","v1t","v4t","d1000","s1000","f2m","frag"]'
       images:
         description: "a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
@@ -49,7 +56,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: python3 tests/bench/test_restore_scale.py -v
-      - run: shellcheck tests/bench/restore-scale.sh
+      - run: python3 tests/bench/test_restore_profile.py -v
+      - run: shellcheck tests/bench/restore-scale.sh tests/bench/restore-profile.sh
 
   cell:
     name: ${{ matrix.cell }}, ${{ matrix.image }}
@@ -122,14 +130,41 @@ jobs:
             echo "LAUNCHER=$PWD/target/release/skyzfs-reguid-launch"; } >> "$GITHUB_ENV"
           git rev-parse HEAD > "$OUT/commit.txt"
           # The build's own files, which nothing below needs.
-          rm -rf target/release/deps target/release/build target/release/.fingerprint ~/.cargo/registry
+          rm -rf target/release/deps target/release/build target/release/.fingerprint
+          [ "${{ matrix.cell }}" = profile ] || rm -rf ~/.cargo/registry
+      - name: Install perf, build skyzfsd with symbols
+        if: matrix.cell == 'profile'
+        run: |
+          sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" binutils llvm > "$OUT/setup-perf.log" 2>&1 \
+            || { tail -n 20 "$OUT/setup-perf.log"; echo "**Exit 2**: perf did not install." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
+          perf=$(command -v perf)
+          sudo "$perf" version --build-options
+          sudo "$perf" record -q --switch-events -e raw_syscalls:sys_enter -c 1 -o "$RUNNER_TEMP/p1" -- true
+          sudo "$perf" record -q -F 997 -e cpu-clock -g -o "$RUNNER_TEMP/p2" -- true
+          echo "PERF=$perf" >> "$GITHUB_ENV"
+          # The release profile, with debug information and frame pointers.
+          CARGO_PROFILE_RELEASE_DEBUG=1 RUSTFLAGS="-C force-frame-pointers=yes" \
+            cargo build --release --locked -p skyzfsd --target-dir "$RUNNER_TEMP/target-sym"
+          mv "$RUNNER_TEMP/target-sym/release/skyzfsd" "$RUNNER_TEMP/skyzfsd-sym"
+          rm -rf "$RUNNER_TEMP/target-sym" ~/.cargo/registry
+          echo "SKYZFSD_SYM=$RUNNER_TEMP/skyzfsd-sym" >> "$GITHUB_ENV"
       - name: MinIO image
         run: bash tests/lib/minio-image.sh
       - name: MinIO
         run: |
           bash tests/bench/minio.sh up "$RUNNER_TEMP/minio-data" "$BUCKET" || {
             echo "**Exit 2**: MinIO did not come up (the rig's own error)." >> "$GITHUB_STEP_SUMMARY"; exit 2; }
+      - name: The profile
+        if: matrix.cell == 'profile'
+        timeout-minutes: 325
+        run: |
+          # shellcheck disable=SC2086  # NAME=VALUE words
+          sudo env SKYZFSD="$SKYZFSD" SKYZFSD_SYM="$SKYZFSD_SYM" PERF="$PERF" AGENT="$AGENT_BIN" LAUNCHER="$LAUNCHER" REGUID="$REGUID" \
+            RS_BUCKET="$BUCKET" RS_MINIO_DIR="$RUNNER_TEMP/minio-data" RS_IMAGE="${{ matrix.image }}" \
+            AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
+            $RIG_ENV bash tests/bench/restore-profile.sh "$OUT" /var/lib/skz-scale
       - name: The cell
+        if: matrix.cell != 'profile'
         timeout-minutes: 325
         run: |
           # shellcheck disable=SC2086  # NAME=VALUE words
@@ -144,10 +179,12 @@ jobs:
           {
             echo "Image ${{ matrix.image }}, commit $(cat "$OUT/commit.txt" 2>/dev/null), env \`${RIG_ENV:-none}\`"
             echo
-            grep -E '^(nproc|MemTotal|df|machine|kernel|cpu|arc_max)' "$OUT/facts.txt" 2>/dev/null | sed 's/^/    /'
+            cat "$OUT/facts.txt" "$OUT/source-base/facts.txt" 2>/dev/null | grep -E '^(nproc|MemTotal|df|machine|kernel|cpu|arc_max)' | sed 's/^/    /'
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-          python3 -I tests/bench/restore_scale.py summary "$OUT" --summary "$GITHUB_STEP_SUMMARY"
+          tool=restore_scale.py
+          [ "${{ matrix.cell }}" != profile ] || tool=restore_profile.py
+          python3 -I "tests/bench/$tool" summary "$OUT" --summary "$GITHUB_STEP_SUMMARY"
       - name: Stop MinIO
         if: always()
         run: bash tests/bench/minio.sh down "$RUNNER_TEMP/minio-data" || true
@@ -161,7 +198,7 @@ jobs:
   compare:
     name: all cells
     needs: cell
-    if: always() && needs.unit.result != 'failure'
+    if: always() && needs.unit.result != 'failure' && !contains(inputs.cells, '"profile"')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
