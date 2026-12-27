@@ -162,9 +162,11 @@ impl Rig {
         let stale = opened.stale_map_removed();
         let (fetch, control) = FakeFetch::new(self.remote());
         opened.serve_cache(Box::new(fetch), boot);
-        let store = opened
+        let mut store = opened
             .start_with(None, Mutants(0))
             .map_err(|e| e.to_string())?;
+        // Imported, and seen to go on (`tests/imports.rs`).
+        store.as_if_imported();
         Ok((store, control, stale))
     }
 

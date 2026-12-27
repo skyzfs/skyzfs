@@ -6,8 +6,8 @@ Usage: publish_check.py NAME DIR LOG BASE DEV_BYTES [LOG_DEVICE_IMAGE]
 
 Called by tests/kernel/cut-record.sh as its CUT_CHECK after each of the
 publish courses (pplain, prewind, prewindf, prewindc, pkill, pkillman,
-pkillpub, pchannel, passist, ptrim, ptrimnw, ptrimkd, pretire,
-pkillret), recorded through the
+pkillpub, pchannel, passist, ptrim, ptrimnw, ptrimkd, plist, plistnc,
+pback, pbacknc, pretire, pkillret), recorded through the
 daemon with its uploads (CUT_UPLOAD=1). LOG is the daemon's request log;
 BASE is `-`. Environment: as nodeb_check.py's
 (SKZ_NODEB, SKZ_S3_ENDPOINT, SKZ_S3_BUCKET and the keys). The volume in
@@ -39,6 +39,9 @@ What the course left in DIR:
   PHASE-after-status.txt, a-holed-row.txt, b-down-status.txt and
   b-rewound-status.txt (cut-record.sh's ptrim_* say when each is read);
   serve.log, which names a plant;
+- back-top.txt, back-labels.txt, back-status.txt, back-after-status.txt
+  and back-list.txt (plist, plistnc, pback, pbacknc; cut-record.sh's
+  back_rewind says when each is read);
 - rewind-f.txt (prewindf): what was zeroed of the newest group's root
   block, and `imported with -F` or `-FX` (on the daemon -F alone is
   refused: the labels' config is of the damaged group);
@@ -132,7 +135,8 @@ rewind (PHASE-rewind) and not written or discarded again up to the
 published cut. The rewound pool goes up to the abandoned top a group at
 a time (premise_T_no_group_passed_over), since a cut that passes over an
 abandoned group is whole again and would mend what the rewind's own whole
-cut left out. For each name T published after a rewind: node B's
+cut left out. In phase a a cut counted while rows.tsv shows nothing of the
+rewound history committed is not one of them (passed_over). For each name T published after a rewind: node B's
 stages with zdb first (pin_T_nodeb), the case's blocks as written in
 node B's image (pin_T_trimmed_as_written), a whole cut uploaded after
 the rewind (pin_T_whole_after_rewind, `uploaded_whole` in PHASE-status.txt
@@ -144,6 +148,32 @@ ptrimnw runs phase a with `rewind-not-whole` and ptrimkd phase b with
 and `_whole`, CAUGHT or SAME as TRIM_CONTROLS says, and a line that
 differs fails the run. No sweep runs: sweeps are opt-in (`serve
 --sweep`, #313).
+
+An import that goes back by one group (plist, pback; design §5.2, "An
+import that goes back is known by what it reads"): the first group that
+`zpool import -T N-1` writes is above every group before it, so the
+groups' numbers do not show it (premise_back_numbers_do_not_show_it, from
+the cut lines), and the daemon must know it by what the import read: a
+publish that waits is ended `refused rewound` (pin_answer_l1-end,
+pin_answer_w1-end) and an import that read an older state's root is
+counted (pin_back_counted, `cut_back_older`). The kernel's side is read
+from the request log apart from the daemon's judgement
+(import_reads.py): from the mark back-rewind to that import's end, its
+first cut or its mark session-K-ready, the first root block read that is
+not the newest state's was that of group N-1
+(premise_back_read_the_older_root).
+In plist a listing by `zpool import` comes just before
+(premise_back_listed, and in the request log a pass that read the newest
+root), and the pool as rewound uploads a whole cut (pin_back_whole) and
+publishes l2. In pback files are trimmed after the import and the pool
+then goes back to N, which reaches them: ptrim's lines for phase a judge
+q1, published there, and that import is counted too
+(pin_back_return_counted), and read the root of N (DIR/a-txg) between the
+mark a-rewind and its own end (premise_back_return_read_the_older_root). Their controls, plistnc and pbacknc (`serve
+--plant no-import-check`), must differ (`ctl_no-import-check_*` CAUGHT):
+the publish waits on, and nothing is counted. pbacknc's three trim lines
+are SAME (TRIM_CONTROLS): a trim takes more than one group, so the import
+back writes a group already seen, and the numbers show that one.
 
 A publish waiting for its cut across a rewind import (prewindf: the
 newest group's root block zeroed, then `zpool import -F`, which on this
@@ -294,12 +324,13 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cut_daemon_check  # noqa: E402
+import import_reads  # noqa: E402
 import nodeb_check  # noqa: E402
 import publish_agent  # noqa: E402
 from cut_check import RigError  # noqa: E402
 
 COURSES = ('pplain', 'prewind', 'prewindf', 'prewindc', 'pkill', 'pkillman', 'pkillpub', 'pchannel', 'passist',
-           'ptrim', 'ptrimnw', 'ptrimkd', 'pretire', 'pkillret')
+           'ptrim', 'ptrimnw', 'ptrimkd', 'plist', 'plistnc', 'pback', 'pbacknc', 'pretire', 'pkillret')
 
 # How the first try at asking T anew after a kill ended (cut-record.sh's
 # pland), where that was not T's end: a kill between an uberblock and its
@@ -433,6 +464,13 @@ EXPECTED = {
     },
     'ptrimnw': {'q1': ('done ',)},
     'ptrimkd': {'q2': ('done ',)},
+    # Back by one group (design §5.2): the publish that waits is ended by
+    # what the import read. The controls' second answers are judged by
+    # ctl_no-import-check_refused.
+    'plist': {'l1': ('pending after',), 'l1-end': ('refused rewound',), 'l2': ('done ',)},
+    'plistnc': {'l1': ('pending after',), 'l1-end': ('pending after', 'refused rewound'), 'l2': ('done ',)},
+    'pback': {'w1': ('pending after',), 'w1-end': ('refused rewound',), 'q1': ('done ',)},
+    'pbacknc': {'w1': ('pending after',), 'w1-end': ('pending after', 'refused rewound'), 'q1': ('done ',)},
     'pchannel': {
         'nu': ('refused no-upload',),
         'version': ('refused version',),
@@ -458,6 +496,10 @@ PUBLISHED = {
     'ptrim': {'q1': 'q1', 'q2': 'q2'},
     'ptrimnw': {'q1': 'q1'},
     'ptrimkd': {'q2': 'q2'},
+    'plist': {'l2': 'l2'},
+    'plistnc': {'l2': 'l2'},
+    'pback': {'q1': 'q1'},
+    'pbacknc': {'q1': 'q1'},
     'pretire': {'e2': 'e2'},                  # e1 is retired, and e2 kept
     'pkillret': {},
 }
@@ -466,7 +508,8 @@ PUBLISHED = {
 # cuts went, one retired, one asked to be retired and never published,
 # one asked to be retired while its publish pended and then withdrawn.
 ABSENT = {'pplain': ('t5', 't3'), 'prewindf': ('f1',), 'prewindc': ('c1',), 'pkill': ('tw',),
-          'passist': ('a2',), 'pretire': ('e1', 'e9', 'e3'), 'pkillret': ('k1',)}
+          'passist': ('a2',), 'plist': ('l1',), 'plistnc': ('l1',), 'pback': ('w1',), 'pbacknc': ('w1',),
+          'pretire': ('e1', 'e9', 'e3'), 'pkillret': ('k1',)}
 # The names published -> the label of a `look` at them, whose `snap`
 # answer must name the row node B read (pin_T_look).
 LOOKS = {'pplain': {'t1': 't1-look'}, 'pkillpub': {'p1': 'p1-look'}}
@@ -510,7 +553,8 @@ RETIRES = {'pretire': [[('e1', 'refused other', 'e2', 'e1'), ('e1', 'retired', '
 # the name published after its rewind. Phase a commits the trim's holes
 # before the rewind; phase b holds the trim's discards through it, with
 # object storage down.
-TRIM_PHASES = {'ptrim': {'a': 'q1', 'b': 'q2'}, 'ptrimnw': {'a': 'q1'}, 'ptrimkd': {'b': 'q2'}}
+TRIM_PHASES = {'ptrim': {'a': 'q1', 'b': 'q2'}, 'ptrimnw': {'a': 'q1'}, 'ptrimkd': {'b': 'q2'},
+               'pback': {'a': 'q1'}, 'pbacknc': {'a': 'q1'}}
 # The controls, each a plant of `serve --plant` on its own setup and
 # serve: course -> the plant, and for each of the three trim lines
 # whether the plant must fail it (CAUGHT) or leave it as on the daemon as
@@ -523,7 +567,17 @@ TRIM_CONTROLS = {
     # The held cuts abandoned and the whole mark made, the discards kept:
     # the whole cut holds the trim's blocks as holes.
     'ptrimkd': ('rewind-keeps-d', {'nodeb': 'CAUGHT', 'trimmed': 'CAUGHT', 'whole': 'SAME'}),
+    # The check of the imports off: the return after the trim is a rewind
+    # by the groups' numbers too (more than one group came between), so
+    # the content is as on the daemon as built. BACKS judges what is not.
+    'pbacknc': ('no-import-check', {'nodeb': 'SAME', 'trimmed': 'SAME', 'whole': 'SAME'}),
 }
+# The courses that go back by one group: the publish that waits across
+# the import. BACK_PLANT is the plant of the two that are controls.
+BACKS = {'plist': 'l1', 'plistnc': 'l1', 'pback': 'w1', 'pbacknc': 'w1'}
+BACK_CONTROLS = ('plistnc', 'pbacknc')
+BACK_PLANT = 'no-import-check'
+BACK_KEY = 'cut_back_older'
 # Where node B must catch a trim control: blocks of the pool read as
 # zeros, as nodeb_check's control `hole`.
 TRIM_CAUGHT_AT = ('import', 'mount', 'files', 'copies')
@@ -1281,7 +1335,26 @@ def stall_held(down, export, rewound, down_at, first):
     return bad
 
 
-def passed_over(dcuts, t, rewind, since, number):
+def before_a_commit(rows, dcuts, state, first):
+    """rows.tsv (cut_watch.py: node B's looks at head's row) -> the
+    numbers of the cuts of DCUTS counted while no cut of the rewound
+    history was committed: before a look at which the row of cut state
+    STATE named a cut before number FIRST, the first of that history. A
+    line's time is the look's end, so a look counts from the end of the
+    one before it: it began after every cut counted until then."""
+    until, ended = None, None
+    for ln in rows.splitlines():
+        f = ln.split('\t')
+        if len(f) != 4 or not f[0].isdigit():
+            raise RigError(f'rows.tsv: not a time, head, row and lease: {ln!r}')
+        row = f[2].split()
+        if ended is not None and len(row) == 3 and row[0] == state and row[1].isdigit() and int(row[1]) < first:
+            until = ended
+        ended = int(f[0])
+    return {c['number'] for c in dcuts if until is not None and c['ns'] < until}
+
+
+def passed_over(dcuts, t, rewind, since, number, uncommitted=frozenset()):
     """The premise that the rewind's own whole cut is the one judged. A
     cut that passes over the number of a group the rewind abandoned may be
     of an import back to that history, so the daemon makes it whole again
@@ -1296,14 +1369,18 @@ def passed_over(dcuts, t, rewind, since, number):
     before). In phase a the store is up, and it is the import's return (a
     mark session-K-ready): the import's own groups skip some (T+2 and T+4,
     run 51878011270: 11 and 13 over 12), milliseconds apart, before a
-    whole cut can be committed."""
+    whole cut can be committed. The last of them, T+6, came 24 to 41 ms after
+    that mark in run 52088449817. In pback it passes over T+5, which the
+    import at N-1 wrote. So phase a also leaves out the cuts UNCOMMITTED
+    (before_a_commit): node B's row still named a cut from before the
+    rewind once they had been counted."""
     abandoned = sorted({c['txg'] for c in dcuts if c['prefix'] < rewind and c['txg'] > t})
     bad, newest = [], None
     for c in dcuts:
         if c['prefix'] < rewind:
             continue
         over = [g for g in abandoned if newest is not None and newest < g < c['txg']]
-        if over and c['prefix'] > since:
+        if over and c['prefix'] > since and c['number'] not in uncommitted:
             bad.append(f"cut {c['number']} of group {c['txg']}, after group {newest}, passed over "
                        f"{', '.join(map(str, over))} of the abandoned history: it is whole again")
         newest = c['txg']
@@ -1457,7 +1534,14 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
             since = min((i for m, i in at.items() if re.fullmatch(back, m) and i > at[f'{phase}-rewind']), default=None)
             if since is None:
                 raise RigError(f"no mark {which} after {phase}'s rewind in marks.tsv")
-            bad = passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], since, cut['number'])
+            uncommitted = set()
+            first = next((c['number'] for c in dcuts if c['prefix'] > at[f'{phase}-rewind']), None)
+            if phase == 'a' and first is not None:
+                was = cut_daemon_check.read_row(text_of('a-holed-row.txt'), 'a-holed-row.txt')['cut']
+                if was is not None:
+                    uncommitted = before_a_commit(text_of('rows.tsv', need=False), dcuts, was[0], int(first))
+            bad = passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], since, cut['number'],
+                              uncommitted)
             premise(f'premise_{t}_no_group_passed_over', not bad, '; '.join(bad) or
                     f"no cut from {'the import' if phase == 'a' else 'the store'}'s return to cut {cut['number']} passed "
                     "over an abandoned group: no later whole cut mended the rewind's")
@@ -1476,6 +1560,124 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
             premise(f'premise_{t}_held_through_the_rewind', not bad, '; '.join(bad) or
                     'nothing committed from the store\'s stop until the rewound pool was at the abandoned top, cuts held '
                     'at the export, and the trim after the stop: its discards were never let go before the rewind')
+    return rc
+
+
+def counted_back(before, after):
+    """The statuses around an import that read an older state's root ->
+    [what is wrong]: BACK_KEY must have grown."""
+    b, a = before.get(BACK_KEY, ''), after.get(BACK_KEY, '')
+    if not (b.isdigit() and a.isdigit()):
+        raise RigError(f'{BACK_KEY} before the import {b or "none"}, after it {a or "none"}: a daemon from before '
+                       'status version 33')
+    return [] if int(a) > int(b) else [f'{BACK_KEY} {b} before the import and {a} after it: not known as going back']
+
+
+def first_cut_after(instances, since):
+    """The first cut line after the monotonic ns SINCE -> (number, group,
+    the highest group of the cut lines before it, or None), or None."""
+    top = None
+    for inst in instances:
+        for ln in inst['lines']:
+            if ln['event'] == 'cut' and ln['sectors'].isdigit() and ln['result'].isdigit():
+                if ln['ns'] > since:
+                    return int(ln['sectors']), int(ln['result']), top
+                top = int(ln['result']) if top is None else max(top, int(ln['result']))
+    return None
+
+
+def import_window(marks, instances, name):
+    """The import that the mark NAME comes before (MARKS: (ns, name)) ->
+    (from, to), monotonic ns: from that mark to the import's end, the
+    first cut line after it or the mark session-K-ready, whichever comes
+    first. What an import reads to choose its state it reads before both."""
+    since = next((ns for ns, m in marks if m == name), None)
+    if since is None:
+        raise RigError(f'no mark {name} in marks.tsv')
+    ends = [ns for ns, m in marks if ns > since and re.fullmatch(r'session-\d+-ready', m)]
+    ends += [ln['ns'] for inst in instances for ln in inst['lines'] if ln['event'] == 'cut' and ln['ns'] > since]
+    if not ends:
+        raise RigError(f'no cut and no mark session-K-ready after the mark {name}: the import has no end')
+    return since, min(ends)
+
+
+def read_root_of(reads, window, group):
+    """Whether the import in WINDOW (import_window) opened GROUP, by READS
+    (import_reads.passes): its first root read that is not of the newest
+    state is of GROUP -> (so, what it read)."""
+    went = [(kind, of) for ns, kind, of, _, _ in reads if window[0] < ns < window[1]]
+    back = next((read for read in went if read[0] != 'newest'), None)
+    return back == ('older', group), \
+        ', '.join(f'{kind} {of}' if of is not None else kind for kind, of in went[:4]) or 'no state'
+
+
+def back_lines(name, ends, instances, dev_bytes, marks, text_of, put, holds, premise):
+    """The lines of the courses that go back by one group (BACKS), through
+    main's PUT, HOLDS and PREMISE -> the exit that a control asks for (1
+    where one of its lines is not CAUGHT). MARKS: marks.tsv's text."""
+    t, control = BACKS[name], name in BACK_CONTROLS
+    before, after = status_of(text_of('back-status.txt')), status_of(text_of('back-after-status.txt'))
+    end = ends.get(f'{t}-end', '')
+    judged = {'refused': [] if end.startswith('refused rewound') else [f'{t} ended {end!r} after the import'],
+              'counted': counted_back(before, after)}
+    good = {'refused': f'{t}, which waited across the import, ended {end!r}',
+            'counted': f'{BACK_KEY} {before.get(BACK_KEY)} before the import, {after.get(BACK_KEY)} after it'}
+    if name.startswith('plist'):
+        judged['whole'] = judge_whole(before, after)
+        good['whole'] = (f"uploaded_whole {before.get('uploaded_whole')} before the import, "
+                         f"{after.get('uploaded_whole')} once l2 was published")
+    else:
+        b, a = status_of(text_of('a-status.txt')), status_of(text_of('a-after-status.txt'))
+        judged['return_counted'] = counted_back(b, a)
+        good['return_counted'] = f'{BACK_KEY} {b.get(BACK_KEY)} before the import back, {a.get(BACK_KEY)} after it'
+    rc = 0
+    for k, bad in judged.items():
+        if not control:
+            holds(f'pin_back_{k}', bad, 'server', good[k])
+            continue
+        put(f'ctl_{BACK_PLANT}_{k}', 'CAUGHT' if bad else 'SAME', 'check',
+            f"{'; '.join(bad) or good[k]} (expected: CAUGHT{'' if bad else '; DIFFERS'})")
+        rc = rc if bad else 1
+    if name.startswith('plist'):            # pback's is trim_lines'
+        planted = sorted(set(PLANTED.findall(text_of('serve.log', need=False))))
+        premise('premise_plant', planted == ([BACK_PLANT] if control else []),
+                f"serve.log plants {', '.join(planted) or 'nothing'}")
+        listed = text_of('back-list.txt')
+        premise('premise_back_listed', re.search(r'^\s*pool: \S', listed, re.M) is not None,
+                f'`zpool import` before the import said: {flat(listed)[:200] or "nothing"}')
+    top = text_of('back-top.txt').strip()
+    if not top.isdigit():
+        raise RigError(f'back-top.txt: not a group: {top!r}')
+    top = int(top)
+    txgs = label_txgs(text_of('back-labels.txt'))
+    premise('premise_back_by_one_group', bool(txgs) and max(txgs) == top and top - 1 in txgs,
+            f'the labels before `import -T {top - 1}` had groups {", ".join(map(str, sorted(set(txgs))[-4:])) or "none"}: '
+            f'the newest {top}, and the one before it')
+    marks = cut_daemon_check.read_marks(marks)
+    window = import_window(marks, instances, 'back-rewind')
+    lines = [ln for inst in instances for ln in inst['lines']]
+    reads = import_reads.passes(lines, dev_bytes)
+    ok, went = read_root_of(reads, window, top - 1)
+    premise('premise_back_read_the_older_root', ok,
+            f'from the mark back-rewind to that import\'s end the request log has root reads of {went}: the first not '
+            f'of the newest must be of group {top - 1}')
+    if name.startswith('pback'):
+        t = text_of('a-txg').strip()
+        if not t.isdigit():
+            raise RigError(f'a-txg: not a group: {t!r}')
+        ok, went = read_root_of(reads, import_window(marks, instances, 'a-rewind'), int(t))
+        premise('premise_back_return_read_the_older_root', ok,
+                f'from the mark a-rewind to that import\'s end the request log has root reads of {went}: the first not '
+                f'of the newest must be of group {t}')
+    if name.startswith('plist'):
+        ended = [ns for ns, m in marks if m.endswith('-end') and ns < window[0]]
+        listing = [kind for ns, kind, _, _, _ in reads if ended and ended[-1] < ns < window[0]]
+        premise('premise_back_listing_read_the_newest_root', listing[-1:] == ['newest'],
+                f'between the export and the import the request log has root reads of: {", ".join(listing) or "none"}')
+    cut = first_cut_after(instances, window[0])
+    premise('premise_back_numbers_do_not_show_it', cut is not None and cut[2] is not None and cut[1] > cut[2],
+            'no cut was counted after the import' if cut is None else
+            f'the first cut after the import, {cut[0]}, is of group {cut[1]}, the highest before it {cut[2]}')
     return rc
 
 
@@ -1616,7 +1818,9 @@ def main():
             if t in trim.values():
                 # zdb first: a control's image, damaged by its plant, is
                 # never imported (nodeb_check, #201's B9). Judged below.
-                seen = nb.verify(vol, f'snap/{t}', t, want, damaged=name in TRIM_CONTROLS, userland_first=True)
+                seen = nb.verify(vol, f'snap/{t}', t, want,
+                                 damaged=TRIM_CONTROLS.get(name, (None, {}))[1].get('nodeb') == 'CAUGHT',
+                                 userland_first=True)
                 phase = next(p for p, q in trim.items() if q == t)
                 blocks, trims, cut = trim_case(records, dcuts, phase, row['number'] if isinstance(row, dict) else -1)
                 trim_seen[t] = (phase, seen, blocks, trims, cut, image_hashes(nb.image, blocks), row)
@@ -1647,6 +1851,10 @@ def main():
         if trim:
             # Called first: its pins set rc through holds as it goes.
             ctl = trim_lines(name, trim, trim_seen, records, dcuts, text_of, put, holds, premise)
+            rc = max(rc, ctl)
+        if name in BACKS:
+            ctl = back_lines(name, ends, instances, int(sys.argv[5]), text_of('marks.tsv'), text_of, put, holds,
+                             premise)
             rc = max(rc, ctl)
         if name == 'pkill':
             tw, tk = published.get('tw'), published.get('tk')

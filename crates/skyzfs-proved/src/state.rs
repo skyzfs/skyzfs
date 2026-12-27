@@ -185,6 +185,17 @@
 //! daemon that did not look at the cut (`hydrate.rs`, "The cuts across
 //! it").
 //!
+//! # What the pool's imports read
+//!
+//! [`NOTE_WORDS`] words at the region's end hold the store's note of what
+//! was read of the uberblock rings, and after them, since the newest
+//! uberblock (version 4; design §5.2, "An import that goes back is known
+//! by what it reads"; `inplace/imports.rs` in `skyzfs-local` says what they
+//! mean). To the state they are words that it keeps
+//! ([`CutState::set_note`]). A state that a daemon from before them kept
+//! has none, and neither has one just begun: a start tells the two from a
+//! note that says nothing ([`CutState::note`]).
+//!
 //! # The region, and its size
 //!
 //! The state lives in a [`Region`] of 64-bit words, which a death of the
@@ -209,7 +220,7 @@
 //! in the flat layout of the maps, a summary bit for every 64 of them,
 //! 130 MiB for a TiB at 4 KiB blocks; 16 bytes for each block of the
 //! bound on the copies; and a bit for each 64 KiB of the hole set, 2 MiB
-//! for a TiB (version 3, M2.4e).
+//! for a TiB (version 3, M2.4e). The note of version 4 is three words.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -237,15 +248,28 @@ pub const MAGIC: u64 = u64::from_le_bytes(*b"SKYZCUT1");
 /// The version of the region's format this code writes. Version 2
 /// (M2.4) added the state's name, [`CutState::id`]; version 3 (M2.4e)
 /// the image's holes at the state's beginning, in words after the
-/// records (see the module documentation). A state of version 2 is
+/// records (see the module documentation); version 4 the note of what the
+/// pool's imports read, in words after the holes. A state of version 2 is
 /// still read and kept as it is, with no holes, and a state begun in a
-/// region of a version 2 state's length is of version 2
-/// ([`CutState::begin_with`]). A state of version 1 is not read: its
+/// region of an older version's length is of that version
+/// ([`CutState::begin_with`]). A state of version 3 is read, and becomes
+/// one of version 4 where a start takes it up in a region with room for the
+/// note ([`CutState::take_up`]), which a start sees to (`Taken::open` in
+/// `skyzfs-local`). A state of version 1 is not read: its
 /// volume counts as changed once, as for any state that is not taken
 /// up.
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
 /// The oldest version of the region's format this code reads.
 pub const OLDEST_READ: u64 = 2;
+/// The version from which a state has the hole set.
+const HOLES_SINCE: u64 = 3;
+/// The version from which a state has the imports' note.
+const NOTE_SINCE: u64 = 4;
+/// The words of the imports' note: the store's flags, then its bits.
+pub const NOTE_WORDS: usize = 3;
+/// The bit of the note's first word that says a daemon keeps the note: the
+/// region is zeros until one does.
+const NOTE_KEPT: u64 = 1 << 63;
 /// The blocks of a chunk of the hole set: 64 KiB. A chunk is a hole
 /// only where all of it was one (M2.4e).
 pub const HOLE_BLOCKS: u64 = 16;
@@ -352,14 +376,17 @@ pub fn words_for(blocks: u64, records: usize) -> usize {
 }
 
 /// The words a state of `version` needs: a state of version 3 has the
-/// hole set after its records.
+/// hole set after its records, and one of version 4 the imports' note
+/// after that.
 pub fn words_of(version: u64, blocks: u64, records: usize) -> usize {
-    let words = at::HEADER + Maps::words(blocks) + records * RECORD_WORDS;
-    if version >= 3 {
-        words + HOLE_HEADER + hole_words(blocks)
-    } else {
-        words
+    let mut words = holes_base(blocks, records);
+    if version >= HOLES_SINCE {
+        words += HOLE_HEADER + hole_words(blocks);
     }
+    if version >= NOTE_SINCE {
+        words += NOTE_WORDS;
+    }
+    words
 }
 
 /// The chunks of the hole set of a volume of `blocks` blocks.
@@ -372,10 +399,15 @@ pub fn hole_words(blocks: u64) -> usize {
     hole_chunks(blocks).div_ceil(64) as usize
 }
 
-/// Where the hole set begins in a state of version 3: after the
-/// records.
+/// Where the hole set begins in a state that has one: after the records.
 fn holes_base(blocks: u64, capacity: usize) -> usize {
     at::HEADER + Maps::words(blocks) + capacity * RECORD_WORDS
+}
+
+/// Where the imports' note begins in a state that has one: after the hole
+/// set.
+fn note_base(blocks: u64, capacity: usize) -> usize {
+    words_of(NOTE_SINCE - 1, blocks, capacity)
 }
 
 /// The hole set's bits for `holes`, ranges of blocks as `(first,
@@ -704,6 +736,8 @@ pub struct CutState<R: Region> {
     capacity: usize,
     /// Where the hole set begins: none in a state of version 2.
     holes_base: Option<usize>,
+    /// Where the imports' note begins: none in a state from before it.
+    note_base: Option<usize>,
     bound: u64,
     mutants: Mutants,
     /// Where each block's records are, by block.
@@ -838,9 +872,9 @@ impl<R: Region> CutState<R> {
     /// before the state is marked as one. With `holes` `None`, or
     /// `changed` given, the state has no hole set.
     ///
-    /// The state is of the version the region has room for: a region of
-    /// a version 2 state's length, which a start keeps as it was, holds
-    /// a state of version 2, with no hole set (coding's reading, M2.4e:
+    /// The state is of the newest version the region has room for: a region
+    /// of a version 2 state's length, which a start keeps as it was, holds
+    /// a state of version 2, with no hole set and no note (coding's reading, M2.4e:
     /// it needs no new way for a start to fail, and the region lies on
     /// tmpfs, so that the next boot makes it anew).
     pub fn begin_with(
@@ -898,11 +932,10 @@ impl<R: Region> CutState<R> {
     ) -> Self {
         let blocks = size / BLOCK_SIZE;
         let capacity = records_for(bound);
-        let version = if region.words() >= words_of(VERSION, blocks, capacity) {
-            VERSION
-        } else {
-            OLDEST_READ
-        };
+        let version = (OLDEST_READ..=VERSION)
+            .rev()
+            .find(|&version| region.words() >= words_of(version, blocks, capacity))
+            .unwrap_or(OLDEST_READ);
         for i in 0..region.words() {
             if region.load(i) != 0 {
                 region.store(i, 0);
@@ -932,7 +965,7 @@ impl<R: Region> CutState<R> {
         if changed.is_none() || whole {
             region.store(at::WHOLE, 1);
         }
-        if let (None, Some(holes), true) = (changed, holes, version >= 3) {
+        if let (None, Some(holes), true) = (changed, holes, version >= HOLES_SINCE) {
             let base = holes_base(blocks, capacity);
             let bits = hole_bits(blocks, holes);
             let mut chunks = 0;
@@ -1060,9 +1093,24 @@ impl<R: Region> CutState<R> {
     /// while it finishes leaves a state the next start takes up and
     /// finishes; one lost before leaves the token it found, which the
     /// next start no longer finds.
+    ///
+    /// A state of version 3 becomes one of version 4 where the region has
+    /// room for the note: the note's words are zeros, which is no note,
+    /// before the store of the version, and nothing else of the state is
+    /// changed.
     pub fn take_up(mut self, start: [u8; 16]) -> Self {
         for (i, word) in id_words(start).into_iter().enumerate() {
             self.store(at::START + i, word);
+        }
+        if self.load(at::VERSION) == NOTE_SINCE - 1
+            && self.region.words() >= words_of(NOTE_SINCE, self.blocks, self.capacity)
+        {
+            let base = note_base(self.blocks, self.capacity);
+            for i in 0..NOTE_WORDS {
+                self.store(base + i, 0);
+            }
+            self.store(at::VERSION, NOTE_SINCE);
+            self.note_base = Some(base);
         }
         self.settle();
         self
@@ -1084,7 +1132,8 @@ impl<R: Region> CutState<R> {
             maps: Maps::new(at::HEADER as u32, blocks),
             records_base: at::HEADER + Maps::words(blocks),
             capacity,
-            holes_base: (version >= 3).then(|| holes_base(blocks, capacity)),
+            holes_base: (version >= HOLES_SINCE).then(|| holes_base(blocks, capacity)),
+            note_base: (version >= NOTE_SINCE).then(|| note_base(blocks, capacity)),
             bound,
             mutants,
             by_block: BTreeMap::new(),
@@ -1163,6 +1212,38 @@ impl<R: Region> CutState<R> {
         Parts {
             first: (self.load(at::COUNT) >> OPEN_SHIFT) as usize,
             also: (also != NO_MAP).then_some(also as usize),
+        }
+    }
+
+    // ---- the imports' note ----
+
+    /// The note of what the pool's imports read, as [`CutState::set_note`]
+    /// left it. `None` where no daemon has kept one: in a state just begun,
+    /// and in one from before the note.
+    pub fn note(&self) -> Option<[u64; NOTE_WORDS]> {
+        let base = self.note_base?;
+        let mut note = [0; NOTE_WORDS];
+        for (i, word) in note.iter_mut().enumerate() {
+            *word = self.load(base + i);
+        }
+        let kept = note[0] & NOTE_KEPT != 0;
+        note[0] &= !NOTE_KEPT;
+        kept.then_some(note)
+    }
+
+    /// Record the note, before the request that changed it is answered: the
+    /// first word first, so a death in between leaves its flags as they are
+    /// to be, and bits of before. Its top bit is the state's. A state with
+    /// no room for a note keeps none.
+    pub fn set_note(&mut self, note: [u64; NOTE_WORDS]) {
+        let Some(base) = self.note_base else {
+            return;
+        };
+        let [first, rest @ ..] = note;
+        for (i, word) in [first | NOTE_KEPT].into_iter().chain(rest).enumerate() {
+            if self.load(base + i) != word {
+                self.store(base + i, word);
+            }
         }
     }
 

@@ -64,9 +64,17 @@ pub(super) fn uberblock_write(label: usize, txg: u64, root: u64) -> Op {
 
 /// The write of `data`, one slot, at `offset`, with its label checksum
 /// as ZFS's write of a slot puts it there.
-pub(super) fn slot_write(offset: u64, mut data: Buf) -> Op {
+pub(super) fn slot_write(offset: u64, data: Buf) -> Op {
+    Op::Write {
+        offset,
+        data: seal_slot(offset, data),
+    }
+}
+
+/// One slot `data` with its label checksum for its place at `offset`.
+pub(super) fn seal_slot(offset: u64, mut data: Buf) -> Buf {
     seal(&mut data, offset, ByteOrder::Little);
-    Op::Write { offset, data }
+    data
 }
 
 /// A ring's 4 KiB slots.
@@ -1132,17 +1140,19 @@ fn a_return_to_the_abandoned_history_is_marked() {
     }
 }
 
-/// What rule (R) does not see (the module docs): a rewind to a
+/// What the groups' numbers do not show (the module docs): a rewind to a
 /// checkpoint. `zpool import --rewind-to-checkpoint` writes the
 /// checkpointed uberblock, with its root, as the group after the last:
 /// here the pool is checkpointed at group 10 (root 1), goes on to groups
 /// 11 and 12, and is rewound to the checkpoint, which writes group 13
-/// with root 1. No cut is marked. The agent's premise, which refuses a
-/// pool with a checkpoint, is the guard (the lead's decision D1 on
-/// #140). A change of the rule that marks it shows here, and the docs
-/// change with it.
+/// with root 1. No cut is marked by the numbers: the uberblock here has no
+/// checkpoint field, which is what tells the store
+/// (`tests/imports.rs`, R4), and the agent's premise refuses a pool with a
+/// checkpoint besides (the lead's decision D1 on #140). A change of the
+/// rule on the numbers that marks it shows here, and the docs change with
+/// it.
 #[test]
-fn a_rewind_to_a_checkpoint_is_not_marked() {
+fn a_rewind_to_a_checkpoint_is_not_marked_by_its_numbers() {
     let disk = created(26, 0);
     let mut store = start(&disk, 0, false).unwrap();
     let mut seen = Vec::new();
@@ -1333,9 +1343,14 @@ fn start_syncing_header(
     if coming.taken_over {
         opened.device_taken_over();
     }
-    opened
+    let mut store = opened
         .start_with(None, Mutants(mutants))
-        .expect("the in-place store")
+        .expect("the in-place store");
+    // The pool was imported on this device, and the check of its imports
+    // saw it go on: these tests are of the other rules
+    // (`tests/imports.rs` has that check's).
+    store.as_if_imported();
+    store
 }
 
 /// Group `txg`'s uberblock to the four labels, then the flush after it,

@@ -1715,8 +1715,8 @@ fn a_new_states_first_cut_holds_the_whole_volume() {
 
 /// The locked region for a TiB at 4 KiB blocks with the default bound:
 /// 130 MiB of maps and their summaries, 16 MiB of records, 2 MiB of the
-/// hole set (a bit for 64 KiB, M2.4e), and a header. A state of version
-/// 2 has no hole set.
+/// hole set (a bit for 64 KiB, M2.4e), the imports' note, and a header. A
+/// state of version 2 has no hole set, and one of version 3 no note.
 #[test]
 fn the_state_of_a_tebibyte_takes_148_mib() {
     const MIB: u64 = 1 << 20;
@@ -1729,7 +1729,14 @@ fn the_state_of_a_tebibyte_takes_148_mib() {
     let all = words_for(blocks, records_for(bound)) as u64 * 8;
     assert_eq!(maps / MIB, 130, "maps: {maps} bytes");
     assert_eq!((old - maps) / MIB, 16, "records: {} bytes", old - maps);
-    assert_eq!(all - old, 2 * MIB + 16, "the hole set: {} bytes", all - old);
+    let unnoted = words_of(3, blocks, records_for(bound)) as u64 * 8;
+    assert_eq!(
+        unnoted - old,
+        2 * MIB + 16,
+        "the hole set: {} bytes",
+        unnoted - old
+    );
+    assert_eq!(all - unnoted, 24, "the imports' note");
     assert!(all - 148 * MIB < 4096, "header: {} bytes", all - 148 * MIB);
 }
 
@@ -4097,6 +4104,107 @@ fn a_region_of_version_3_is_read_as_it_was_written() {
     assert_eq!(state.map(4), [20, 33, 64, 130, 190]);
     assert_eq!(holes(&state), (Holes::Dropped, 8, true));
     assert_eq!((region.load(at::VERSION), region.load(298)), (3, 2));
+}
+
+/// A region of version 4 (`state/region-v4.txt`) is read as it was
+/// written: all that version 3 holds, and the imports' note after it. The
+/// defects: the note's words at another place, and its first word's top bit
+/// not kept apart.
+#[test]
+fn a_region_of_version_4_is_read_as_it_was_written() {
+    let note = [0b1001, 5, (1 << 63) | 9];
+    let recorded = Recorded::of(include_str!("region-v4.txt"));
+    let records = records_for(REFUSING_BOUND);
+    assert_eq!(recorded.region.words(), words_of(4, BLOCKS, records));
+    let state = recorded.read_as_written();
+    let f = state.figures();
+    assert_eq!((f.holes, f.hole_chunks), (Holes::Held, 8));
+    assert_eq!(state.note(), Some(note));
+    let state = state.take_up(*b"a later start...");
+    assert_eq!(state.note(), Some(note), "taken up");
+
+    // The state of version 3 of the same cuts, in a region that a start
+    // made longer: read as version 3, and one of version 4 once it is taken
+    // up, with no note until one is kept. Then the words are the same.
+    let older = Recorded::of(include_str!("region-v3.txt"));
+    let mut grown = MemRegion::new(recorded.region.words());
+    for at in 0..older.region.words() {
+        grown.store(at, older.region.load(at));
+    }
+    let view = || {
+        CutState::view(grown.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state is read")
+    };
+    let mut state = view();
+    state.set_note(note);
+    assert_eq!(state.note(), None, "not taken up: no place for a note");
+    let mut state = view().take_up(OWNER.start);
+    assert_eq!((grown.load(at::VERSION), state.note()), (4, None));
+    state.set_note(note);
+    assert_eq!(state.note(), Some(note));
+    for at in (0..2).chain(298..grown.words()) {
+        assert_eq!(grown.load(at), recorded.region.load(at), "word {at}");
+    }
+    // A death at each store of the taking up leaves a state that the next
+    // start reads, of the version before or of this one with no note.
+    quiet_deaths();
+    for death in 0..8 {
+        let region = MemRegion::new(recorded.region.words());
+        let mut to = region.clone();
+        for at in 0..older.region.words() {
+            to.store(at, older.region.load(at));
+        }
+        region.die_at(death);
+        let state = CutState::view(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state is read");
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.take_up(OWNER.start);
+        }));
+        region.revive();
+        assert!(died.is_err(), "store {death}");
+        let state = CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state is read");
+        assert_eq!(region.load(at::VERSION), 4, "store {death}");
+        assert_eq!((state.note(), state.count()), (None, 4), "store {death}");
+    }
+}
+
+/// A named region that holds a state of version 3, at that version's
+/// length, is lengthened by the imports' note and kept, with every word as
+/// it was and zeros after them. Were it made anew, the update of a daemon
+/// would lose its cut state, and its held cuts with it. A file of version 3
+/// at another length is made anew.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_region_of_version_3_is_lengthened() {
+    let recorded = Recorded::of(include_str!("region-v3.txt"));
+    let words = recorded.region.words();
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("cuts");
+    let hold = crate::inplace::HoldCuts {
+        region: crate::inplace::CutRegion::Named(path.clone()),
+        boot: BOOT,
+        bound: Some(REFUSING_BOUND),
+        intent_region: None,
+        intent_header_sync: false,
+    };
+    let open = || Taken::open(&hold, SIZE, OWNER.volume, None, [9; 16]).expect("the region");
+    let bytes: Vec<u8> = (0..words)
+        .flat_map(|at| recorded.region.load(at).to_le_bytes())
+        .collect();
+    for (bytes, kept) in [(&bytes[..], true), (&bytes[..bytes.len() - 8], false)] {
+        std::fs::write(&path, bytes).expect("the file");
+        let taken = open();
+        assert_eq!((taken.kept, taken.found_version), (kept, Some(3)));
+        assert_eq!(taken.region.words(), words + 3);
+        for at in 0..words + 3 {
+            let want = if kept { recorded.region.load(at) } else { 0 };
+            assert_eq!(taken.region.load(at), want, "word {at}");
+        }
+    }
 }
 
 /// A state begun in a region of a version 2 state's length is of

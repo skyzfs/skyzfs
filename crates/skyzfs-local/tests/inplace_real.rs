@@ -861,7 +861,7 @@ fn a_cut_state_of_version_1_is_refused_for_its_version() {
 /// version's, for each kind of header (review of M2.4b-1, G4): it names
 /// the version only where the file has the state's magic and a version
 /// the start does not read, whatever the file's length; a file of a
-/// version it reads (this one, 3, and 2, M2.4e) at a length that is not
+/// version it reads (this one, 4, and 3 and 2, M2.4e) at a length that is not
 /// that version's own, or of another magic, is "not there with the
 /// volume's length". In each case it begins a new state, the file has
 /// this version's full length again, and the start after takes that
@@ -891,13 +891,16 @@ fn the_start_names_the_version_of_a_cut_state_only_where_it_is_another() {
     let mut other_magic = with(1, full - 16);
     other_magic[0] ^= 1;
     const ABSENT: &str = "the region was not there with the volume's length";
-    // This version is 3, and the start reads 2 as well. A state of
-    // version 2 is shorter than this version's by the hole set's words,
-    // three at least, so a file two words shorter than `full` is of
-    // neither version's length.
-    let cases: [(&str, Vec<u8>, &str); 11] = [
+    // This version is 4, and the start reads 3 and 2 as well. A state of
+    // version 3 is three words shorter than this version's (the note of
+    // what an import read), and one of version 2 by the hole set's words
+    // besides, so a file two words shorter than `full` is of no version's
+    // length. (One of version 3 at `full` is not among the cases: a start
+    // killed between lengthening it and storing its version leaves that,
+    // and the next takes it up.)
+    let cases: [(&str, Vec<u8>, &str); 12] = [
         (
-            "version 1, of version 3's length",
+            "version 1, of this version's length",
             with(1, full),
             "of version 1,",
         ),
@@ -908,9 +911,10 @@ fn the_start_names_the_version_of_a_cut_state_only_where_it_is_another() {
         ),
         ("version 1, its header alone", with(1, 16), "of version 1,"),
         ("version 0", with(0, full - 16), "of version 0,"),
-        ("version 4", with(4, full - 16), "of version 4,"),
+        ("version 5", with(5, full - 16), "of version 5,"),
+        ("version 4, two words shorter", with(4, full - 16), ABSENT),
+        ("version 4, a byte shorter", with(4, full - 1), ABSENT),
         ("version 3, two words shorter", with(3, full - 16), ABSENT),
-        ("version 3, a byte shorter", with(3, full - 1), ABSENT),
         ("version 2, two words shorter", with(2, full - 16), ABSENT),
         ("another magic", other_magic, ABSENT),
         ("the magic alone", with(1, 8), ABSENT),
