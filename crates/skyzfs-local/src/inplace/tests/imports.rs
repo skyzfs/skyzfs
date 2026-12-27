@@ -6,10 +6,13 @@
 //! first 4 MiB, lies on it. A state's root block has a block of its own,
 //! unless a course says otherwise.
 
+use std::sync::Arc;
+
 use skyzfs_uberblock::{ByteOrder, Labels, RING_SIZE};
 
 use super::cuts::{seal_slot, stamped, ON_CALLER, SLOT, TEST_BOUND, TEST_INTENT_REGION};
 use super::*;
+use crate::fetch::{BaseContent, FakeFetch};
 use crate::inplace::imports::{ImportFigures, ImportMutants};
 
 const MIB: u64 = 1 << 20;
@@ -68,6 +71,9 @@ enum Act {
     From(At, u64),
     /// The first bytes of label 0 read, which hold no ring.
     Config,
+    /// The four labels' configurations read, as `zpool import` scans a
+    /// device (`zpool_read_label`): 112 KiB from 16 KiB on in each, no ring.
+    Scan,
     /// A block written, or written as zeros, or discarded, outside the
     /// labels.
     Write,
@@ -94,6 +100,8 @@ use Act::*;
 /// The store under a course.
 struct Rig {
     disk: SimDisk,
+    /// The base of a `cache` volume; `None` for a `complete` one.
+    base: Option<BaseContent>,
     region: state::MemRegion,
     mutants: u32,
     store: Option<InPlace<SimDisk>>,
@@ -111,6 +119,27 @@ impl Rig {
     /// A new volume, and a store on a device it made, with `mutants` of
     /// the imports' check planted.
     fn new(mutants: u32) -> Self {
+        Self::on(mutants, None)
+    }
+
+    /// A `cache` volume made of a base that has groups 7 to 12, with none of
+    /// it present: as `skyzfs-agent restore` makes one.
+    fn restored(mutants: u32) -> Self {
+        let mut image = vec![0u8; SIZE as usize];
+        for ring in Labels::for_size(SIZE).rings() {
+            for txg in 7..=NEWEST {
+                let offset = ring.start + txg % 32 * SLOT;
+                let slot = seal_slot(offset, At(txg, 0).uberblock(0));
+                image[offset as usize..][..SLOT as usize].copy_from_slice(&slot);
+            }
+        }
+        let base: BaseContent = Arc::new(move |block, into: &mut [u8]| {
+            into.copy_from_slice(&image[(block * BLOCK) as usize..][..into.len()]);
+        });
+        Self::on(mutants, Some(base))
+    }
+
+    fn on(mutants: u32, base: Option<BaseContent>) -> Self {
         let disk = SimDisk::new(400);
         disk.set_write_unit(BLOCK);
         disk.set_page_size(BLOCK);
@@ -121,9 +150,14 @@ impl Rig {
             base: Base::Empty,
             write_unit: 4096,
         };
-        create(&disk, &config).expect("the volume");
+        if base.is_some() {
+            create_cache(&disk, &config, [7; 32]).expect("the cache volume");
+        } else {
+            create(&disk, &config).expect("the volume");
+        }
         let mut rig = Self {
             disk,
+            base,
             region: region_of_8_mib(),
             mutants,
             store: None,
@@ -149,6 +183,10 @@ impl Rig {
         let mut opened = Opened::open(self.disk.clone(), held, options)
             .map_err(|(e, _)| e)
             .expect("opens");
+        if let Some(base) = &self.base {
+            let (fetch, _control) = FakeFetch::new(base.clone());
+            opened.serve_cache(Box::new(fetch), state::tests::BOOT);
+        }
         if taken_over {
             opened.device_taken_over();
         }
@@ -164,6 +202,16 @@ impl Rig {
     fn gone(&mut self) {
         self.store = None;
         self.disk.kill();
+    }
+
+    /// The cut state as a daemon from before the note left it, in a file
+    /// since grown.
+    fn without_the_note(&mut self) {
+        let end = state::Region::words(&self.region);
+        for word in end - 3..end {
+            state::Region::store(&mut self.region, word, 0);
+        }
+        state::Region::store(&mut self.region, state::at::VERSION, 3);
     }
 
     fn run(&mut self, op: Op) {
@@ -219,6 +267,11 @@ impl Rig {
             Root(state) => self.read(state.root(), BLOCK),
             From(state, blocks) => self.read(state.root(), blocks * BLOCK),
             Config => self.read(0, 4 * BLOCK),
+            Scan => {
+                for ring in rings {
+                    self.read(ring - 28 * BLOCK, 28 * BLOCK);
+                }
+            }
             Write => self.run(Op::Write {
                 offset: elsewhere,
                 data: Buf::filled(1, 0x51),
@@ -377,6 +430,11 @@ fn courses() -> Vec<(&'static str, Vec<Act>, Made)> {
             OLDER,
         ),
         ("a pass and nothing after it", vec![Pass, NEXT], ON),
+        (
+            "a scan by `zpool import` of a pool that is live",
+            vec![Scan, Scan, Root(BEFORE), NEXT],
+            ON,
+        ),
         // Each pass by itself, and one that goes back is enough.
         (
             "passes with nothing between them, then on",
@@ -559,12 +617,14 @@ fn a_new_pool_is_no_import_that_went_back() {
     assert_eq!(unseen(ImportMutants::NEW_POOL_COUNTED), 1, "not noticed");
 }
 
-/// From the read that shows the pool going back, a cut does not open as
-/// itself, so it carries no publish: one that a mark of before the import
-/// makes. The mark's own state and the image's are as ever.
+/// From the read that shows the pool going back no flush makes a cut, of a
+/// mark that was left from before the import: the import can have written
+/// over what the mark's group needs. The mark waits, and the next daemon
+/// makes no cut of it either, until the next state's first uberblock.
+/// The steps after it are the next state's: its cut is counted next.
 #[test]
-fn a_cut_made_while_the_pool_goes_back_does_not_open_as_itself() {
-    let itself = |mutants: u32, steps: &[Act]| {
+fn no_cut_is_made_while_the_pool_goes_back() {
+    let cuts = |mutants: u32, steps: &[Act]| {
         let mut rig = Rig::new(mutants);
         for txg in 7..NEWEST {
             rig.group(At(txg, 0));
@@ -572,17 +632,152 @@ fn a_cut_made_while_the_pool_goes_back_does_not_open_as_itself() {
         for &step in steps {
             rig.step(step);
         }
-        rig.store().cuts().newest.map(|cut| (cut.group, cut.itself))
+        let store = rig.store();
+        let held: Vec<_> = store.held_cuts().iter().map(|cut| cut.state.txg).collect();
+        let newest = store.cuts().newest.expect("a cut");
+        assert_eq!(held.last().copied().unwrap_or(NEWEST - 1), newest.group);
+        (newest.number, held, newest.itself)
     };
-    let back = [Labels(TOP), Pass, Root(BEFORE), Flush];
-    let on = [Labels(TOP), Pass, Root(TOP), Flush];
-    let after = [Labels(TOP), Flush, Pass, Root(BEFORE), NEXT, Flush];
-    assert_eq!(itself(0, &back), Some((NEWEST, false)));
-    assert_eq!(itself(0, &on), Some((NEWEST, true)));
-    assert_eq!(itself(0, &after), Some((NEWEST + 1, true)));
+    let none = || (5, vec![], true);
+    let made = || (6, vec![NEWEST], true);
+    let back = [Labels(TOP), Pass, Root(BEFORE), Write, Flush, Flush];
+    let killed = [Labels(TOP), Pass, Root(BEFORE), Died, Write, Flush];
+    let elsewhere = [Labels(TOP), Pass, From(BEFORE, 3), Write, Flush];
+    let on = [Labels(TOP), Pass, Root(TOP), Write, Flush];
+    // Not of an import: a mark that a killed daemon left is cut.
+    let left = [Labels(TOP), Died, Flush];
+    assert_eq!(cuts(0, &back), none());
+    assert_eq!(cuts(0, &killed), none());
+    assert_eq!(cuts(0, &elsewhere), none());
+    assert_eq!(cuts(0, &on), made());
+    assert_eq!(cuts(0, &left), made());
+    // The next state's cut, by the count the one after the last made, and
+    // whole.
+    for steps in [&back[..], &killed[..]] {
+        let steps: Vec<_> = steps.iter().copied().chain([NEXT, Flush]).collect();
+        assert_eq!(cuts(0, &steps), (6, vec![NEWEST + 1], true));
+        assert!(course(0, &steps[1..]).whole);
+    }
+    for steps in [&back[..], &killed[..]] {
+        assert_eq!(
+            cuts(ImportMutants::MARK_TAKEN, steps),
+            made(),
+            "not noticed"
+        );
+    }
     assert_eq!(
-        itself(ImportMutants::CUT_CARRIES, &back),
-        Some((NEWEST, true)),
+        cuts(ImportMutants::NOTE_NOT_STORED, &killed),
+        made(),
+        "not noticed"
+    );
+}
+
+/// The same of a mark taken over with no note: a daemon that could not note
+/// it can have seen an import go back since the mark.
+#[test]
+fn a_mark_taken_over_with_no_note_is_not_cut() {
+    let cuts = |mutants: u32| {
+        let mut rig = Rig::new(mutants);
+        for txg in 7..NEWEST {
+            rig.group(At(txg, 0));
+        }
+        for step in [Labels(TOP), Pass, Root(BEFORE), Write] {
+            rig.step(step);
+        }
+        rig.gone();
+        rig.without_the_note();
+        rig.start(true);
+        assert_eq!(rig.store().cuts_at_start(), Some(&CutsTakenUp::TakenUp));
+        rig.step(Flush);
+        let before = rig.store().cuts().count;
+        rig.step(NEXT);
+        rig.step(Flush);
+        let newest = rig.store().cuts().newest.expect("a cut");
+        assert_eq!((newest.number, newest.group), (before + 1, NEWEST + 1));
+        before
+    };
+    assert_eq!(cuts(0), 5);
+    assert_eq!(cuts(ImportMutants::UNNOTED_IGNORED), 6, "not noticed");
+}
+
+/// The first import of a restored `cache` volume, whose rings the start did
+/// not read, is judged by what its own reads returned: one that goes on
+/// changes nothing, and the blocks it only read are in no cut; one that
+/// goes back is known. The same where the daemon is killed on the way.
+#[test]
+fn a_restored_volume_s_first_import_is_judged_by_the_rings_it_reads() {
+    let first = |mutants: u32, steps: &[Act]| {
+        let mut rig = Rig::restored(mutants);
+        assert_eq!(rig.store().rings_unread().len(), 4);
+        for &step in steps {
+            rig.step(step);
+        }
+        rig.step(NEXT);
+        rig.step(Flush);
+        let store = rig.store();
+        let ImportFigures { older, other, .. } = store.import_figures();
+        let map = store.cut_map(store.held_cuts().last().expect("a cut").number);
+        let read_only =
+            map.contains(&(TOP.root() / BLOCK)) || map.contains(&(BEFORE.root() / BLOCK));
+        assert_eq!(map.len() == 4, !read_only, "{} blocks", map.len());
+        ((older, other), read_only)
+    };
+    let on = [Pass, Root(TOP)];
+    assert_eq!(first(0, &on), ((0, 0), false));
+    assert_eq!(
+        first(0, &[Pass, Root(TOP), Pass, Root(TOP)]),
+        ((0, 0), false)
+    );
+    // The start makes the next cut of a state that has made none whole, with
+    // what is present then (`InPlace::rewind_begun_before`), import or not.
+    assert_eq!(first(0, &[Pass, Died, Root(TOP)]), ((0, 0), true));
+    assert_eq!(first(0, &[Pass, Root(BEFORE)]), ((1, 0), true));
+    assert_eq!(first(0, &[Pass, Died, Root(BEFORE)]), ((1, 0), true));
+    assert_eq!(
+        first(ImportMutants::RINGS_NOT_LEARNED, &on),
+        ((0, 1), true),
+        "not noticed"
+    );
+}
+
+/// What a read of a ring returns is not taken for what the ring holds where
+/// a write to a ring was under way or was received before the read ended:
+/// the read may be of before it.
+#[test]
+fn a_ring_read_beside_a_write_is_not_learned() {
+    use crate::inplace::cuts::CutRule;
+    // Every ring read by one request each, and a write of the newest state's
+    // slot in the first; what the reads return is from before it.
+    let opens = |mutants: u32, write_first: bool| {
+        let mut rule = CutRule::new(SIZE, Mutants(0));
+        rule.begin_imports(None, false, None);
+        rule.imports.plant(ImportMutants(mutants));
+        let rings = rule.rings();
+        let offset = rings[0].0 + NEWEST % 32 * SLOT;
+        let write = Op::Write {
+            offset,
+            data: seal_slot(offset, TOP.uberblock(0)),
+        };
+        if write_first {
+            rule.received(RequestId(9), &write);
+        }
+        for (id, &(offset, len)) in rings.iter().enumerate() {
+            let buf = Buf::zeroed((len / BLOCK) as usize);
+            rule.received(RequestId(id as u64), &Op::Read { offset, buf });
+        }
+        if !write_first {
+            rule.received(RequestId(9), &write);
+        }
+        rule.applied(RequestId(9));
+        for (id, &(_, len)) in rings.iter().enumerate() {
+            rule.has_read(RequestId(id as u64), &vec![0; len as usize]);
+        }
+        rule.rings_by_reads().is_known()
+    };
+    assert!(!opens(0, false));
+    assert!(!opens(0, true));
+    assert!(
+        opens(ImportMutants::LEARNED_OVER_WRITES, false),
         "not noticed"
     );
 }
@@ -614,22 +809,31 @@ fn the_store_says_why_a_pool_counts_as_gone_back() {
     assert!(said.contains("took the device over with no note"), "{said}");
 }
 
-/// A daemon killed at any store of the cut state between the read of an
-/// older root and the cut of the state that follows leaves a next one that
-/// makes a whole cut and moves the mark, whatever the kernel hands it
-/// again.
-#[test]
-fn a_death_at_any_store_of_the_import_loses_nothing_of_it() {
+/// The import of [`BEFORE`] and the cut of the state that follows, with a
+/// daemon killed at each store of the cut state in turn and the next
+/// one handed the request again. Where `uncut`, the newest state is
+/// a mark that the import finds, and the import's own flush comes before
+/// its uberblock. The deaths, and those after which a cut was missing,
+/// not whole, or not the pool's.
+fn deaths_in_an_import(mutants: u32, uncut: bool) -> (u64, Vec<(u64, String)>) {
     state::tests::quiet_deaths();
-    let mut deaths = 0;
+    let (mut deaths, mut wrong) = (0, Vec::new());
     for death in 0.. {
-        let mut rig = Rig::new(0);
+        let mut rig = Rig::new(mutants);
         for txg in 7..=NEWEST {
-            rig.group(At(txg, 0));
+            if uncut && txg == NEWEST {
+                rig.step(Labels(At(txg, 0)));
+            } else {
+                rig.group(At(txg, 0));
+            }
         }
+        let before = rig.store().cuts().count;
         rig.step(Pass);
         rig.region.die_at(death);
-        let mut steps = vec![Root(BEFORE), NEXT, Flush];
+        let mut steps = vec![Root(BEFORE), Write, Flush, NEXT, Flush];
+        if !uncut {
+            steps.drain(1..3);
+        }
         let mut left = steps.clone();
         let lived = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for step in steps.drain(..) {
@@ -652,18 +856,40 @@ fn a_death_at_any_store_of_the_import_loses_nothing_of_it() {
             }
         }
         let store = rig.store();
-        let newest = store.cuts().newest.expect("a cut");
-        assert_eq!(newest.group, NEWEST + 1, "death {death}");
+        let cuts = store.cuts();
+        let newest = cuts.newest.expect("a cut");
         let held = store.held_cuts();
-        let cut = held.last().expect("held");
-        assert_eq!(cut.number, newest.number, "death {death}");
-        assert!(store.cut_is_whole(cut.number), "death {death}: whole");
-        assert_eq!(store.cuts().rewound, cut.number, "death {death}: the mark");
+        let as_it_is = (newest.number, newest.group) == (before + 1, NEWEST + 1)
+            && held.last().is_some_and(|cut| cut.number == newest.number)
+            && store.cut_is_whole(newest.number)
+            && cuts.rewound == newest.number;
+        if !as_it_is {
+            wrong.push((death, format!("{cuts:?}, held {held:?}")));
+        }
         if !died {
             break;
         }
     }
-    assert!(deaths > 20, "{deaths} stores");
+    (deaths, wrong)
+}
+
+/// A daemon killed at any store of the cut state between the read of an
+/// older root and the cut of the state that follows leaves a next one that
+/// makes a whole cut and moves the mark, whatever the kernel hands it
+/// again; and none makes a cut of the state that the import left.
+#[test]
+fn a_death_at_any_store_of_the_import_loses_nothing_of_it() {
+    for uncut in [false, true] {
+        let (deaths, wrong) = deaths_in_an_import(0, uncut);
+        assert_eq!(wrong, [], "uncut {uncut}");
+        assert!(deaths > 20, "{deaths} stores");
+        // The next state's mark stored, and the note not yet: its flush
+        // would cut nothing.
+        let (_, wrong) = deaths_in_an_import(ImportMutants::NOTE_OF_ANY_MARK, uncut);
+        assert!(!wrong.is_empty(), "uncut {uncut}: not noticed");
+    }
+    let (_, wrong) = deaths_in_an_import(ImportMutants::MARK_TAKEN, true);
+    assert!(!wrong.is_empty(), "not noticed");
 }
 
 /// A state of version 3 in a region with room for the note is taken up:
@@ -679,12 +905,7 @@ fn a_state_from_before_the_note_is_taken_up() {
     rig.step(Flush);
     let held = rig.store().held_cuts();
     rig.gone();
-    // As a daemon from before the note left it, in a file since grown.
-    let end = state::Region::words(&rig.region);
-    for word in end - 3..end {
-        state::Region::store(&mut rig.region, word, 0);
-    }
-    state::Region::store(&mut rig.region, state::at::VERSION, 3);
+    rig.without_the_note();
     rig.start(true);
     assert_eq!(rig.store().cuts_at_start(), Some(&CutsTakenUp::TakenUp));
     assert_eq!(rig.store().held_cuts(), held, "the cuts held stay");

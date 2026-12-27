@@ -1796,17 +1796,24 @@ async fn a_publish_asked_with_no_hold_is_refused_over_a_rewind_of_one_group() {
     }
 }
 
-/// A cut made in an import that goes back, before the import's first
-/// uberblock: group 13 was written and not flushed when the pool was
-/// lost, and the import by `-T 12` sends a flush. The cut is of group 13, and
-/// the import may have written over what that group needs, so it carries no
-/// publish. `t`, asked before, waits; the import's uberblock refuses it,
+/// No cut is made in an import that goes back, before the import's first
+/// uberblock: group 13 was written and not flushed when the pool was lost.
+/// The import by `-T 12` writes over block 101, which only group 13 used,
+/// and flushes that before its own uberblock, as ZFS does. A cut of group
+/// 13 there would hold a block that is not its own, so head stays at group
+/// 12, also where the daemon is killed on the way, and block 101 is in the
+/// next cut. `t`, asked before, waits; the import's uberblock refuses it,
 /// or, where none follows, its deadline ends it. The import that goes on
 /// sends the same flush, and there the cut carries `t`.
 #[tokio::test]
 async fn a_cut_made_in_an_import_that_goes_back_carries_no_publish() {
-    for (opens, follows) in [(12, true), (12, false), (13, false)] {
-        let case = format!("an import of group {opens}, its uberblock {follows}");
+    for (opens, follows, killed) in [
+        (12, true, false),
+        (12, true, true),
+        (12, false, false),
+        (13, false, false),
+    ] {
+        let case = format!("an import of group {opens}, its uberblock {follows}, killed {killed}");
         let mut fx = Fixture::sized(67, 8).await;
         let mut store = fx.start();
         fx.write(&mut store, 100, 0x12);
@@ -1815,30 +1822,77 @@ async fn a_cut_made_in_an_import_that_goes_back_carries_no_publish() {
         up.run().await.expect("cut 1");
         assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted, "{case}");
         up.run().await.expect("the lookup");
+        fx.write(up.local(), 101, 0x13);
         fx.labels(up.local(), 13);
         fx.import(up.local(), opens, false);
-        fx.flush(up.local(), 13);
-        up.run().await.expect("the cut in the import");
-        let row = published(&fx, "t", &case).await;
+        if killed {
+            fx.died(up);
+            up = driver(&fx, fx.start());
+            assert_eq!(ask_now(&mut up, "t", 12), Answer::Accepted, "{case}");
+            up.run().await.expect("the lookup again");
+        }
         if opens == 13 {
-            assert_eq!(row.expect("published").row.cut.group, 13, "{case}");
+            fx.flush(up.local(), 13);
+            up.run().await.expect("the cut in the import");
+            fx.assert_uploaded(13, &case).await;
+            let snapshot = published(&fx, "t", &case).await.expect("published");
+            assert_eq!(snapshot.row.cut.group, 13, "{case}");
             continue;
         }
-        assert!(row.is_none(), "{case}");
-        assert_eq!(up.publishes().progress("t"), Progress::Pending, "{case}");
-        if follows {
-            fx.group_anew(up.local(), 14);
-        } else {
-            let later = tokio::time::Instant::now() + EXPIRY_DEFAULT;
-            up.publishing().expire(later);
+        fx.write(up.local(), 101, 0x14);
+        // Every flush, not the first alone.
+        for _ in 0..2 {
+            fx.run_flush(up.local());
+            assert_eq!(up.local().cuts().count, 1, "{case}");
+            up.run().await.expect("nothing to upload");
+            fx.assert_uploaded(12, &case).await;
         }
-        up.run().await.expect("after it");
+        assert!(published(&fx, "t", &case).await.is_none(), "{case}");
+        assert_eq!(up.publishes().progress("t"), Progress::Pending, "{case}");
         let ended = if follows {
             Progress::Refused(Refusal::Rewound)
         } else {
+            let later = tokio::time::Instant::now() + EXPIRY_DEFAULT;
+            up.publishing().expire(later);
+            up.run().await.expect("the deadline");
+            assert_eq!(
+                up.publishes().progress("t"),
+                Progress::Expired,
+                "{case}: at the deadline"
+            );
+            fx.assert_uploaded(12, &case).await;
             Progress::Expired
         };
+        // The next state's cut has what was written meanwhile.
+        fx.group_anew(up.local(), 14);
+        up.run().await.expect("the next cut");
+        fx.assert_uploaded(14, &case).await;
         assert_eq!(up.publishes().progress("t"), ended, "{case}");
         assert!(published(&fx, "t", &case).await.is_none(), "{case}");
     }
+}
+
+/// A cut of group 13 held when an import goes back to 12 is the volume
+/// before the import: it can still be uploaded, and block 101, which the
+/// import writes over, is in it as group 13 wrote it. The flushes of the
+/// import neither replace it nor add a cut.
+#[tokio::test]
+async fn a_cut_held_from_before_an_import_that_goes_back_is_whole() {
+    let mut fx = Fixture::sized(68, 8).await;
+    let mut store = fx.start();
+    fx.write(&mut store, 100, 0x12);
+    fx.group(&mut store, 12);
+    let mut up = driver(&fx, store);
+    up.run().await.expect("cut 1");
+    fx.write(up.local(), 101, 0x13);
+    fx.group(up.local(), 13);
+    fx.import(up.local(), 12, false);
+    fx.write(up.local(), 101, 0x14);
+    fx.run_flush(up.local());
+    assert_eq!(up.local().cuts().count, 2);
+    up.run().await.expect("cut 2");
+    fx.assert_uploaded(13, "held").await;
+    fx.group_anew(up.local(), 14);
+    up.run().await.expect("cut 3");
+    fx.assert_uploaded(14, "after").await;
 }

@@ -584,8 +584,13 @@ impl Fixture {
     /// A flush with no uberblock before it: it cuts the mark held, group
     /// `txg`'s.
     pub fn flush(&mut self, store: &mut InPlace<SimDisk>, txg: u64) {
-        self.run(store, Op::Flush);
+        self.run_flush(store);
         self.at.insert(txg, self.now.clone());
+    }
+
+    /// A flush that is to cut nothing.
+    pub fn run_flush(&mut self, store: &mut InPlace<SimDisk>) {
+        self.run(store, Op::Flush);
     }
 
     /// [`Fixture::group_anew`]'s uberblocks, and no flush.

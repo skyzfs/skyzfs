@@ -225,12 +225,12 @@
 //!     a checkpoint, and every check reads that again (M2.6b; the lead's
 //!     decision D1 on #140).
 //!
-//! - **A cut counted while the pool goes back does not open as itself.**
-//!   From the read that shows an import going back to the next state's
-//!   first uberblock the volume may be whole in neither history, so such a
-//!   cut says so and carries no publish. What waits then is refused
-//!   `rewound` at that uberblock's own cut, or ends at its own deadline where none
-//!   comes.
+//! - **No cut is made while the pool goes back.** From the read that
+//!   shows an import going back to the next state's first uberblock a flush
+//!   leaves the mark (`imports.rs`): the import may have written over
+//!   blocks that only the mark's group used. A publish that waits then is
+//!   refused `rewound` at that uberblock's own cut, or ends at its own
+//!   deadline where none comes.
 //!
 //! Each rule has a defect among [`Mutants`] and a test that fails with
 //! it (`tests/cuts.rs`). The recorded pools of M2.T1 hold the parser,
@@ -257,9 +257,11 @@
 //!   volume is still a complete pool, and the group only delays a
 //!   publish. Rule (R) marks such a cut, so the publishes asked before
 //!   it are refused and asked anew.
-//! - **It can err high in one case: a cut made during an import** (the
+//! - **It could err high in one case: a cut made during an import** (the
 //!   review's read of the amended §5.2, in the implementation notes
-//!   under M2, "The read of these rules"). A mark left from before the
+//!   under M2, "The read of these rules"). Where the import goes back no
+//!   such cut is made since `imports.rs`; where it goes on, nothing that
+//!   the mark's group needs is written over. A mark left from before the
 //!   import, an uberblock applied with no flush received after it, is
 //!   taken by the first flush the import sends, before the import's own
 //!   first uberblock. After a rewind import, writes of the import may by
@@ -334,6 +336,15 @@ fn mark_of(state: State) -> Uberblock {
         },
         checkpoint: 0,
         slot: None,
+    }
+}
+
+/// The rings as an import is judged by them: the view where it knows them
+/// all, and otherwise with what requests have read since the start.
+fn rings_of<'a>(view: &'a View, read_since: &'a Option<View>) -> &'a View {
+    match read_since {
+        Some(rings) if !view.is_known() => rings,
+        _ => view,
     }
 }
 
@@ -465,6 +476,15 @@ pub(crate) struct CutRule {
     /// The uberblocks in the rings, as the start read them and the
     /// writes applied since changed them.
     view: View,
+    /// The rings with what requests read of them since the start added to
+    /// the view: what an import is judged by where the view does not know
+    /// them all (`imports.rs`, "The rings that the start did not read").
+    /// `None` until a request has read a part of one then.
+    read_since: Option<View>,
+    /// The reads of a ring received while the rings were not all known,
+    /// by request, each with its offset: with no write to a ring under way,
+    /// and none received since.
+    ring_reads: BTreeMap<RequestId, u64>,
     /// The mark: the latest uberblock applied that was not a repeat,
     /// with no flush received since.
     mark: Option<Uberblock>,
@@ -522,6 +542,8 @@ impl CutRule {
             mutants,
             changes: BTreeMap::new(),
             view,
+            read_since: None,
+            ring_reads: BTreeMap::new(),
             mark: None,
             newest: None,
             previous: None,
@@ -651,7 +673,15 @@ impl CutRule {
         match op {
             Op::Read { offset, buf } => {
                 let len = buf.len() as u64;
-                self.imports.read(&self.labels, &self.view, *offset, len);
+                let rings = rings_of(&self.view, &self.read_since);
+                self.imports.read(&self.labels, rings, *offset, len);
+                if !rings.is_known()
+                    && self.imports.on()
+                    && self.changes.is_empty()
+                    && self.labels.reaches_a_ring(*offset, len)
+                {
+                    self.ring_reads.insert(id, *offset);
+                }
             }
             Op::Write { offset, data } => {
                 self.imports.write(&self.labels, *offset, data.len() as u64);
@@ -681,7 +711,8 @@ impl CutRule {
                 (*offset, *len, Vec::new())
             }
             Op::Flush => {
-                let Some(uberblock) = self.mark.take() else {
+                let keeps = |mark: &mut Uberblock| !self.imports.keeps_the_mark(&mark.state);
+                let Some(uberblock) = self.mark.take_if(keeps) else {
                     return;
                 };
                 if self.mutants.has(Mutants::CUT_AT_RECEIPT) {
@@ -694,6 +725,10 @@ impl CutRule {
             }
             _ => return,
         };
+        if !self.imports.learns_over_writes() {
+            // What they read may be from before this write.
+            self.ring_reads.clear();
+        }
         let change = Change { offset, len, found };
         if self.mutants.has(Mutants::MARK_AT_RECEIPT) {
             // The defect: marked as received, not as applied.
@@ -725,9 +760,31 @@ impl CutRule {
         }
     }
 
+    /// Read `id` returned `data`: where it is of a ring that the start did
+    /// not read, the imports are judged by it.
+    pub(crate) fn has_read(&mut self, id: RequestId, data: &[u8]) {
+        let Some(offset) = self.ring_reads.remove(&id) else {
+            return;
+        };
+        if self.imports.learns_no_ring() {
+            return;
+        }
+        let found = self.found(offset, data);
+        self.read_since
+            .get_or_insert_with(|| self.view.clone())
+            .changed(offset, data.len() as u64, &found);
+    }
+
+    /// The rings as an import is judged by them now.
+    #[cfg(test)]
+    pub(crate) fn rings_by_reads(&self) -> &View {
+        rings_of(&self.view, &self.read_since)
+    }
+
     /// Request `id` has ended, however: what it carried and did not use
     /// is forgotten.
     pub(crate) fn ended(&mut self, id: RequestId) {
+        self.ring_reads.remove(&id);
         self.changes.remove(&id);
         self.carrying.remove(&id);
     }
@@ -737,9 +794,15 @@ impl CutRule {
         let went_back: Vec<Why> = change
             .found
             .iter()
-            .map(|uberblock| self.imports.why(&self.view, uberblock))
+            .map(|uberblock| {
+                let rings = rings_of(&self.view, &self.read_since);
+                self.imports.why(rings, uberblock)
+            })
             .collect();
         self.view.changed(change.offset, change.len, &change.found);
+        if let Some(rings) = &mut self.read_since {
+            rings.changed(change.offset, change.len, &change.found);
+        }
         for (uberblock, why) in change.found.into_iter().zip(went_back) {
             if !uberblock.verified() {
                 continue;
@@ -869,12 +932,13 @@ impl CutRule {
     /// flush ever cuts it or not. A repeat (a multihost write that still
     /// carries the group before) does not.
     pub(crate) fn begins_a_rewind(&self, id: RequestId) -> bool {
+        let rings = rings_of(&self.view, &self.read_since);
         self.changes.get(&id).is_some_and(|change| {
             change.found.iter().any(|uberblock| {
                 let fires = self.fires(&uberblock.state);
                 uberblock.verified()
                     && uberblock.counts()
-                    && (fires.0 || fires.1 || self.imports.why(&self.view, uberblock).any())
+                    && (fires.0 || fires.1 || self.imports.why(rings, uberblock).any())
                     && self.marks(&uberblock.state)
             })
         })
@@ -949,9 +1013,7 @@ impl CutRule {
         let cut = Cut {
             number: self.cuts.count,
             group: state.txg,
-            // One made while an import takes the pool back may be whole in
-            // neither history (`imports.rs`).
-            itself: chosen && !self.imports.went_back(),
+            itself: chosen,
         };
         let follows = self.follows_a_rewind(&state);
         let rewound = if self.mutants.has(Mutants::REWIND_BY_PREVIOUS) {

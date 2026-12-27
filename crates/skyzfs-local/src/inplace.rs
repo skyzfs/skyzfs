@@ -2064,6 +2064,9 @@ impl<D: Dir> InPlace<D> {
     }
 
     fn complete(&mut self, id: RequestId, result: Result<(), BlkError>, buf: Option<Buf>) {
+        if let (Ok(()), Some(data)) = (&result, &buf) {
+            self.cuts.has_read(id, data);
+        }
         self.cuts.ended(id);
         let keep_longest = !self.more.has(MoreMutants::HELD_LONGEST_NOT_KEPT);
         self.space.completed(id, keep_longest);

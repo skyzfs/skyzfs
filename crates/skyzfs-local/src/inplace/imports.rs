@@ -49,14 +49,28 @@
 //!   every held cut goes, the next cut holds the whole volume, and the
 //!   publish mark moves to it.
 //! - **From the read that shows the pool going back until that
-//!   uberblock**, a cut counted does not open as itself
-//!   ([`Imports::went_back`]), so no publish is given it. It can be made
-//!   in an import, of a mark left from before: the import may have written
-//!   over blocks of the mark's group, and the volume is then whole in
-//!   neither history. A publish that waits goes on waiting. The cut
+//!   uberblock**, no flush makes a cut ([`Imports::keeps_the_mark`]). A
+//!   mark can be left from before the import, of an uberblock with no
+//!   flush after it. ZFS writes the blocks of the import's first group and
+//!   flushes them before it writes that group's uberblock, and what only
+//!   the mark's group used is free in the state opened, so by that flush
+//!   those blocks can have been written over. A cut there would name a
+//!   group whose blocks the volume no longer holds, so it is not made, and
+//!   nothing of it is held or uploaded. The mark stays, here and in the cut
+//!   state, and so does the note, so the next daemon makes none either.
+//!   What was written since the cut before stays in the open map, which
+//!   the next cut takes: the one of that uberblock, which is whole.
+//!   The cuts held from before the import stay, and can be uploaded until
+//!   that uberblock: each is the volume at an instant before the read, and
+//!   the blocks written over since are copied aside for it. A flush
+//!   received before the read makes its cut for the same reason.
+//!   A publish that waits goes on waiting. The cut
 //!   of that uberblock refuses it `rewound`; where none follows, as after `zdb -e -t` on an
 //!   exported pool, it ends at its own deadline (`Request::expiry` in
 //!   `skyzfs-upload`), as it would with no cut coming.
+//! - **The same holds of a mark taken over with no note** (R3), until the
+//!   next state's first uberblock: an import may have gone back since the
+//!   mark, seen by a daemon that could not note it.
 //!
 //! # The note
 //!
@@ -66,7 +80,10 @@
 //! import's read leaves it to the next. A read the kernel hands over again
 //! changes nothing. A new note begins once the next state's first
 //! uberblock is applied, and that is stored after the uberblock's mark: a
-//! death in between costs one whole cut more and misses nothing.
+//! death in between costs one whole cut more and misses nothing. The first
+//! word also names the state that the note began after, by a hash of
+//! it ([`tag`]): the mark found then is not that state, so the import
+//! that the note speaks of came before it, and a flush takes it.
 //!
 //! A device made anew begins its passes anew, but what the note says of
 //! going back stays: no state has been written since.
@@ -75,13 +92,23 @@
 //! begun: the cut state says that the next cut is whole, and a start takes
 //! that for one (`InPlace::rewind_begun_before`).
 //!
+//! # The rings that the start did not read
+//!
+//! A `cache` volume's rings can be absent at the start, which does not
+//! fetch them (`InPlace::read_rings`): a volume restored a moment ago is
+//! one, and its cut state is new, so no newest state is known either. The
+//! import reads the rings before it reads a root, and what those reads
+//! return is what the volume holds, so the import is judged by it
+//! ([`super::cuts::CutRule::has_read`]). It is left out where a write to a
+//! ring was under way or came before the read ended. It serves this check
+//! alone: whether a cut opens as itself is still told by the rings as the
+//! start read them and the writes since. Without it the first import of
+//! every restored volume counted as R2, and the whole cut that followed
+//! uploaded every block that the import had only read (in the cache rig's
+//! courses, 430 to 510 blocks more than were written: run 52088449763).
+//!
 //! # Limits
 //!
-//! - A `cache` volume whose rings were absent at the start, with its cut
-//!   state lost (a volume restored a moment ago is one): the start does
-//!   not know what they hold (`InPlace::read_rings`), so the first import
-//!   counts as going back. It costs little there: the cut state counts
-//!   every present block as changed already.
 //! - A cut state of version 2, or one with no room for the note, keeps
 //!   none: each take-over of it costs one whole cut until a state is begun
 //!   anew.
@@ -127,11 +154,19 @@ impl ImportMutants {
     pub(crate) const LATER_PASS_FORGIVES: u32 = 1 << 10;
     /// Where two states had a root at one address, a read is of the older.
     pub(crate) const OLDER_FIRST: u32 = 1 << 11;
-    /// A cut counted while the pool goes back can carry a publish.
-    pub(crate) const CUT_CARRIES: u32 = 1 << 12;
+    /// A flush takes the mark while the pool goes back, and makes a cut.
+    pub(crate) const MARK_TAKEN: u32 = 1 << 12;
     /// The rings are not looked at for R3: a new pool's first uberblock
     /// counts as an import that went back.
     pub(crate) const NEW_POOL_COUNTED: u32 = 1 << 13;
+    /// The note keeps every mark, also one of a state written after what
+    /// the note says.
+    pub(crate) const NOTE_OF_ANY_MARK: u32 = 1 << 14;
+    /// What a request reads of a ring that the start did not read is not
+    /// looked at.
+    pub(crate) const RINGS_NOT_LEARNED: u32 = 1 << 15;
+    /// It is, also where a write to a ring came before the read ended.
+    pub(crate) const LEARNED_OVER_WRITES: u32 = 1 << 16;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -152,6 +187,31 @@ mod flag {
     pub(super) const MADE: u64 = 1 << 3;
     /// The device was taken over with no note (R3).
     pub(super) const UNNOTED: u64 = 1 << 4;
+    /// Every one of them; the word's [`super::tag`] is above.
+    pub(super) const ALL: u64 = (1 << 5) - 1;
+}
+
+/// Where the first word's [`tag`] begins, and its bits. The word's top bit
+/// is the cut state's (`skyzfs_proved::state`).
+const TAG_SHIFT: u32 = 8;
+const TAG_BITS: u32 = 48;
+
+/// A state's name in the note: the same for the same state, and all but
+/// surely another for another. Two that share one cost a cut not
+/// made, and no wrong one. 0 for no state.
+fn tag(state: Option<&State>) -> u64 {
+    let Some(state) = state else {
+        return 0;
+    };
+    // FNV-1a, a word at a time, folded.
+    let hash = std::iter::once(&state.txg).chain(&state.root).fold(
+        0xcbf2_9ce4_8422_2325_u64,
+        |hash, word| {
+            let mixed = (hash ^ word).wrapping_mul(0x0100_0000_01b3);
+            mixed ^ (mixed >> 32)
+        },
+    );
+    hash & ((1 << TAG_BITS) - 1)
 }
 
 /// The note's bits, one a block of a ring, in the labels' order.
@@ -246,6 +306,9 @@ pub(crate) struct Imports {
     changed: bool,
     /// The last state written, where it is known.
     newest: Option<State>,
+    /// The state that the note's flags are of what came after
+    /// ([`tag`]).
+    since: u64,
 }
 
 impl Imports {
@@ -262,7 +325,16 @@ impl Imports {
         self.on = true;
         self.newest = newest;
         self.changed = true;
-        let [word, read @ ..] = kept.unwrap_or([flag::UNNOTED, 0, 0]);
+        let [word, read @ ..] = match kept {
+            Some([word, first, second]) => {
+                self.since = word >> TAG_SHIFT;
+                [word & flag::ALL, first, second]
+            }
+            None => {
+                self.since = tag(self.newest.as_ref());
+                [flag::UNNOTED, 0, 0]
+            }
+        };
         if taken_over {
             self.word = word;
             self.read = read;
@@ -305,15 +377,41 @@ impl Imports {
     pub(crate) fn take_note(&mut self) -> Option<[u64; NOTE_WORDS]> {
         let changed = std::mem::take(&mut self.changed);
         let [first, second] = self.read;
-        (changed && !self.mutants.has(ImportMutants::NOTE_NOT_STORED))
-            .then_some([self.word, first, second])
+        (changed && !self.mutants.has(ImportMutants::NOTE_NOT_STORED)).then_some([
+            self.word | (self.since << TAG_SHIFT),
+            first,
+            second,
+        ])
     }
 
-    /// A pass has shown the pool going back, and no state has been written
-    /// since: a cut counted now is not known to be whole.
-    pub(crate) fn went_back(&self) -> bool {
-        let off = ImportMutants::CUT_CARRIES | ImportMutants::UNJUDGED;
-        self.word & (flag::OLDER | flag::OTHER) != 0 && !self.mutants.has(off)
+    /// Whether imports are judged: where the store holds cuts.
+    pub(crate) fn on(&self) -> bool {
+        self.on
+    }
+
+    /// The defect [`ImportMutants::RINGS_NOT_LEARNED`].
+    pub(crate) fn learns_no_ring(&self) -> bool {
+        self.mutants.has(ImportMutants::RINGS_NOT_LEARNED)
+    }
+
+    /// The defect [`ImportMutants::LEARNED_OVER_WRITES`].
+    pub(crate) fn learns_over_writes(&self) -> bool {
+        self.mutants.has(ImportMutants::LEARNED_OVER_WRITES)
+    }
+
+    /// Whether a flush received now is to leave `mark`, the last state
+    /// written, and make no cut: an import has gone back since it, or it
+    /// was taken over with no note. The volume may no longer hold every
+    /// block of the mark's group.
+    pub(crate) fn keeps_the_mark(&self, mark: &State) -> bool {
+        let mut flags = flag::OLDER | flag::OTHER;
+        if !self.mutants.has(ImportMutants::UNNOTED_IGNORED) {
+            flags |= flag::UNNOTED;
+        }
+        let off = ImportMutants::MARK_TAKEN | ImportMutants::UNJUDGED;
+        let of_this_mark =
+            self.since == tag(Some(mark)) || self.mutants.has(ImportMutants::NOTE_OF_ANY_MARK);
+        self.word & flags != 0 && of_this_mark && !self.mutants.has(off)
     }
 
     /// The store received a read of `len` bytes at `offset`.
@@ -372,6 +470,9 @@ impl Imports {
             flag::OTHER
         };
         self.word = (self.word & !(flag::PASS | flag::MADE)) | went;
+        if went != 0 {
+            self.since = tag(self.newest.as_ref());
+        }
         self.changed = true;
     }
 
@@ -418,6 +519,8 @@ impl Imports {
     /// counts.
     pub(crate) fn written(&mut self, state: State, keep: bool) {
         self.newest = Some(state);
+        self.since = tag(Some(&state));
+        self.changed |= self.word != 0;
         if !keep {
             self.changed |= (self.word, self.read) != (0, NONE_READ);
             self.word = 0;
