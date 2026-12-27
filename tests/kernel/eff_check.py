@@ -134,10 +134,12 @@ PUT_COLS = ('seq', 'ns_begin', 'ns_end', 'method', 'key', 'offered', 'received',
 
 def read_put_log(path, limit=None):
     """put-log.tsv -> (requests sorted by seq, the total line or None). limit: read only the first lines
-    (the log as it was at the catch-up bound; a line written after it may be half there)."""
+    (the log as it was at the catch-up bound; a line written after it may be half there). Each request's
+    `line` is its place in the log: the proxy writes a line when a request ends and gives the seq when it
+    begins, so the two orders differ (first_lines)."""
     reqs, total = [], None
     lines = read_lines(path)
-    for ln in (lines if limit is None else lines[:limit]):
+    for n, ln in enumerate(lines if limit is None else lines[:limit], 1):
         w = ln.split('\t')
         if w[0] == 'total':
             if len(w) != 5:
@@ -149,12 +151,18 @@ def read_put_log(path, limit=None):
         r = dict(zip(PUT_COLS, w))
         for k in ('seq', 'ns_begin', 'ns_end', 'offered', 'received', 'wire'):
             r[k] = int(r[k])
+        r['line'] = n
         reqs.append(r)
     reqs.sort(key=lambda r: r['seq'])
     seqs = [r['seq'] for r in reqs]
     if len(set(seqs)) != len(seqs):
         raise RigError('two proxy lines with one seq')
     return reqs, total
+
+
+def first_lines(puts, n):
+    """The requests of the log's first N lines (a stop's put_lines), in seq order."""
+    return [r for r in puts if r['line'] <= n]
 
 
 def decoded_state(lines):
@@ -869,6 +877,16 @@ def backlog_rows(run, cls, swaps):
             ('backlog_map', 'INFO', mapb, "map_data_bytes of the backlog's commits")]
 
 
+def one_holder(run, seqs):
+    """Whether the refs bodies SEQS name one lease: the same holder at the same epoch, the expiry apart. A
+    release, a take, or another holder's write is none. None in SEQS is the empty state."""
+    owners = [(run['decoded'].get(s) or EMPTY)['owner'] for s in seqs]
+    return all(o is not None and o[:-1] == owners[0][:-1] for o in owners)
+
+
+HOLDERS = 'the lease is not one holder\'s at one epoch over the refused PUT, its base, its winner and its retry'
+
+
 def refused_swaps(run, cls, swaps, h, bad, used=None):
     """Which of BAD, the PUTs charged to cut H that are not ok and no planned fault, are H's swap refused 412
     behind a lease renewal: the renewal took the refs version the swap was built on, the store refused the
@@ -900,6 +918,9 @@ def refused_swaps(run, cls, swaps, h, bad, used=None):
             rest.append((r, f"a swap to {(c['new_head'] or 'none')[:16]} refused 412, and no ok retry of it in "
                             'its cut'))
             continue
+        if not one_holder(run, (r['seq'], c['base_seq'], won['seq'], swaps[h])):
+            rest.append((r, f'a swap refused 412, and {HOLDERS}'))
+            continue
         used.add(won['seq'])
         matched.append(r)
     return matched, rest
@@ -910,7 +931,9 @@ def refused_races(run, bad):
     uploader's own other writer -> (those, [(put, why not)]). A cut's swap and the lease's renewal are two
     conditional writes of one object, and the loser reads it again and writes again: no fault, and nothing of
     the store. A swap: as refused_swaps, its own retry ok after it. A renewal: an ok swap took its version,
-    and a renewal after it is ok. One winner accounts for one refusal. Everything else is in the rest."""
+    and the next lease write after it is ok and its retry. All four bodies of a race (the refused PUT, its
+    base, its winner, its retry) name one holder at one epoch: a release or a take is no renewal. One winner
+    accounts for one refusal. Everything else is in the rest."""
     if not bad:
         return [], []
     cls = classify(run)
@@ -929,8 +952,12 @@ def refused_races(run, bad):
                         and w['ns_begin'] < r['ns_end'] and cls[w['seq']]['base_seq'] == c['base_seq']), None)
             if won is None:
                 rest.append((r, 'a renewal refused 412, and no ok swap of its own took its refs version'))
-            elif not any(w['seq'] > r['seq'] and cls[w['seq']]['kind'] == 'lease' for w in oks):
+                continue
+            again = next((w['seq'] for w in oks if w['seq'] > r['seq'] and cls[w['seq']]['kind'] == 'lease'), None)
+            if again is None:
                 rest.append((r, 'a renewal refused 412, and no ok renewal after it'))
+            elif not one_holder(run, (r['seq'], c['base_seq'], won['seq'], again)):
+                rest.append((r, f'a renewal refused 412, and {HOLDERS}'))
             else:
                 used.add(won['seq'])
                 matched.append(r)
@@ -1586,7 +1613,7 @@ def bound_cause(c, st, notes, puts, prefix, refs_key):
     'upload errors', 'proxy faults' or 'counters missing'. The text names the bound, head's group and G,
     upload_state, upload_errors, the uploader's last error and the refused PUTs by status, with the counts
     (the same words in the summary, rig-error.txt and the NOT MEASURED line)."""
-    at = puts[:c['put_lines']]
+    at = first_lines(puts, c['put_lines'])
     notes = notes[:c['proxy_notes']]
     missing, errors, _, text = uploader_at(st, notes, at, prefix, refs_key, 'at the bound')
     cause = ('counters missing: ' + ', '.join(missing) if missing else 'upload errors' if errors > 0
@@ -1609,7 +1636,7 @@ def store_cause(run):
     cause: the retry is in the log. Any other refused status, errors beyond the 507s (with no 507, every
     error), a proxy fault or a missing counter are (docs/skyzfs-m4-t0c-plan.md §2; the review of #310)."""
     s, st = run['store'], run['status_close']
-    at = run['puts'][:s['put_lines']]
+    at = first_lines(run['puts'], s['put_lines'])
     notes = run['notes'][:s['proxy_notes']]
     missing, errors, _, text = uploader_at(st, notes, at, run['prefix'], run['refs_key'], 'at the stop')
     n507 = len(refused_507(run))
@@ -1653,7 +1680,7 @@ def judge_hit(run):
     cause, text = bound_cause(c, st, run['notes'], run['puts'], run['prefix'], run['refs_key'])
     if cause:
         raise RigError(text)
-    seg = [r for r in run['puts'][:c['put_lines']] if r['method'] == 'PUT'
+    seg = [r for r in first_lines(run['puts'], c['put_lines']) if r['method'] == 'PUT'
            and kind_of(r['key'], run['prefix'], run['refs_key']) == 'segment']
     by = {}
     for r in seg:

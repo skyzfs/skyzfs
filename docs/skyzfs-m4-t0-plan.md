@@ -234,7 +234,8 @@ For each commit N of the window, after the window has closed, the live pool has 
 
 - it is a swap by its body (§3), refused with status 412;
 - an `ok` lease renewal took its refs version: the renewal has the same base, and began before the refusal was answered. One renewal accounts for one refusal, since the uploader reads the refs again after each;
-- the `ok` swap of the cut it is charged to is its retry: the same refs, pins and meta rows, the owner's expiry apart.
+- the `ok` swap of the cut it is charged to is its retry: the same refs, pins and meta rows, the owner's expiry apart;
+- the refused swap, its base, the renewal and the retry name one holder of the lease at one epoch: a release or a take is no renewal.
 
 The pin's line and `lost_swaps_refused` give their count and bytes. `ctl_lost_figure` reads NOT APPLICABLE where the pin fails on the run's own figure, since it could then show nothing; the run has failed already.
 

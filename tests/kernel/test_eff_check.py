@@ -154,7 +154,8 @@ class Fx:
         cols = eff_check.PUT_COLS
         puts = [r for r in self.lines if r['method'] == 'PUT']
         with open(os.path.join(d, 'put-log.tsv'), 'w') as f:
-            for i, r in enumerate(self.lines):
+            # In the order the requests ended: seq order, but for a line with `done` (a place in it).
+            for i, r in sorted(enumerate(self.lines), key=lambda x: x[1].get('done', x[1]['seq'])):
                 r = {'ns_begin': i * 10, 'ns_end': i * 10 + 5, **r}
                 f.write('\t'.join(str(r[c]) for c in cols) + '\n')
             f.write('total\t%d\t%d\t%d\t%d\n' % (len(puts), sum(r['offered'] for r in puts) + self.total_delta,
@@ -1084,6 +1085,15 @@ class TestPlantedPins(unittest.TestCase):
             fx.order.append(h)
         self.fails(base(swap=swap), 'u_lost_attributed', 'no ok retry')
 
+    def test_u_lost_attributed_a_race_whose_lease_is_not_one_holders_fails(self):
+        for line in ('owner\tnode-b:m\t1\t5000', 'owner\tnode-a:m\t2\t5000', 'owner\tnone'):
+            for back in (0, 2):                 # the retry; the renewal that won
+                def swap(fx, h):
+                    raced_swap(fx, h)
+                    seq = max(fx.bodies) - back
+                    fx.bodies[seq] = fx.bodies[seq][:-1] + [line]
+                self.fails(base(swap=swap), 'u_lost_attributed', "not one holder's at one epoch")
+
     def test_u_lost_attributed_a_swap_refused_with_another_status_fails(self):
         for status in ('503', '500', '409'):
             def swap(fx, h):
@@ -1903,6 +1913,34 @@ class TestStoreFullRaces(unittest.TestCase):
         code, _, summary = judge_store(fx)
         self.assertEqual(code, 2)
         self.assertIn('which no ok PUT of the refs key in the log answered', summary)
+
+    def test_a_412_written_before_an_earlier_requests_line_is_read(self):
+        # The proxy writes a line when a request ends: a GET that began before the refused swap and ends after it
+        # has the later line. The stop's put_lines counts lines, so the 412 is in them and the GET is not.
+        def swap(fx, h):
+            fx.get(REFS)
+            fx.lines[-1]['done'] = fx.lines[-1]['seq'] + 1.5
+            refused_swap(fx, h, fx.etag)
+        fx = raced_store(swap)
+        fx.store['put_lines'] = len(fx.lines) - 1
+        self.error(fx, words='no ok swap to it after')
+
+    def test_a_race_whose_lease_is_not_one_holders_is_the_rigs_error(self):
+        def owner(seq_of, line):
+            def change(fx):
+                refused = next(r['seq'] for r in fx.lines if r['outcome'] == 'refused')
+                seq = {'base': max(s for s in fx.bodies if s < refused - 1), 'before': refused - 1,
+                       'refused': refused, 'retry': refused + 1}[seq_of]
+                fx.bodies[seq] = fx.bodies[seq][:-1] + [line]
+            return change
+        for race in (raced_swap, raced_renewal):
+            for seq_of in ('base', 'before', 'refused', 'retry'):
+                # Another holder, another epoch, a release.
+                for line in ('owner\tnode-b:m\t1\t5000', 'owner\tnode-a:m\t2\t5000', 'owner\tnone'):
+                    with self.subTest(race=race.__name__, seq_of=seq_of, line=line):
+                        fx = raced_store(race)
+                        owner(seq_of, line)(fx)
+                        self.error(fx, words="not one holder's at one epoch")
 
     def test_a_body_kept_after_the_decoding_is_no_error(self):
         # The proxy still runs while the bodies are decoded: a refs PUT after it has no decoding, at the stop
