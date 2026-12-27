@@ -1006,8 +1006,23 @@ locked bucket.
 
 ## Backlog: restore of pools with much metadata (the owner, 2026-12-27)
 
-Not scheduled. M3's 30 s restore bar is read as volume size only (design
-§9). The agent mounts datasets one at a time and reads the whole snapshot
-list and its holds before the log: measured in skyzfs/skyzfs#412 at about
-320 s with 1000 datasets and 152 s with 11,011 snapshots (10 ms origin,
-against 5 s for the base case). Faster mounting and snapshot listing.
+M3's 30 s restore bar is read as volume size only (design §9); the costs
+of datasets and snapshots are in the section below.
+
+## Backlog: a restore ready for I/O as soon as possible (design D11)
+
+The owner's goal of 2026-12-27. Not scheduled. Measured costs and
+candidate fixes; none of the fixes has been tried.
+
+1. **The present map at 4 TiB** (skyzfs/skyzfs#418, hosted runners,
+   10 ms origin). The clone writes one 4 KiB page in three of the map
+   (331 MiB) and syncs it: the sync took 4.0 to 12.5 s. A start reads the
+   file back (3.2 to 3.5 s from a cold cache) and walks 2^30 blocks one
+   by one (0.6 to 1.1 s). Candidates: write no more of a new volume's map
+   than it needs; walk it a word at a time; load it after the device is
+   up.
+2. **Datasets** (skyzfs/skyzfs#412): the agent rolls back and mounts one
+   at a time, about 320 s with 1000. Candidates: in parallel, or mount on
+   first use.
+3. **The pool's snapshot list** (#412): 152 s with 11,011. Candidates:
+   read only what the restore needs; D10 keeps the pool's set small.
