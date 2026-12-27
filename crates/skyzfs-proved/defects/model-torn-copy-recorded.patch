@@ -1,0 +1,24 @@
+The defect: the copy that failed is recorded like those before it, so a
+cut reads a slot that may hold anything (the note,
+docs/fip-0001-stage2-model.md, P12).
+
+This is of the model of the cut state, which no test runs. The patch
+changes one comparison; with `b <= fail - 1` it is proved.
+
+Proof: skyzfs_proved::cuts::proof::recording_keeps
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..f75c4a31 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -604,7 +604,7 @@ impl State {
+             records: Seq::new(self.region.records.len(), |r: int| {
+                 let old = self.region.records[r];
+                 match self.copied_to(from, to, slot, r) {
+-                    Some(b) if b < fail && reached(r) >= 1 => Record {
++                    Some(b) if b <= fail && reached(r) >= 1 => Record {
+                         block: if reached(r) >= 2 { Some(b) } else { old.block },
+                         lo: self.wanted(b, lo(b))->0,
+                         hi: self.region.count + 1,

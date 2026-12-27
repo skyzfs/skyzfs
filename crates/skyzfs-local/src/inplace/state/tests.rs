@@ -438,7 +438,7 @@ impl World {
     fn check_holes(&self) -> Result<(), String> {
         let held = self.state.held();
         let needed = held.iter().any(|c| c.lo == 0)
-            || (held.is_empty() && self.state.load(at::OPEN_LO) == 0);
+            || (held.is_empty() && self.region.load(at::OPEN_LO) == 0);
         let want = match (self.holes, needed) {
             (false, _) => Holes::None,
             (true, true) => Holes::Held,
@@ -789,7 +789,7 @@ impl World {
             .iter()
             .map(|c| (c.number, c.lo, c.phase))
             .collect();
-        self.rules.open_lo = self.state.load(at::OPEN_LO);
+        self.rules.open_lo = self.region.load(at::OPEN_LO);
         self.flushing = self
             .state
             .held()
@@ -1627,7 +1627,7 @@ fn a_state_past_the_most_cuts_a_start_takes_up_is_refused() {
         } else {
             begun_in(&region)
         };
-        assert_eq!(state.open().first != 0, open_moved);
+        assert_eq!(open_map(&region) != 0, open_moved);
         drop(state);
         let taken = |mutants: u128| {
             CutState::view(
@@ -4369,7 +4369,7 @@ fn cuts_of_large_numbers_read_as_the_volume_at_their_instants() {
     for made in [(1 << 16) - 3, (1 << 31) - 4] {
         let mut region = refusing_region();
         let (state, mut io) = first_uploaded(&region);
-        let open = state.open().first as u64;
+        let open = open_map(&region);
         drop(state);
         region.store(at::COUNT, made | (open << OPEN_SHIFT));
         region.store(at::OPEN_LO, made);
@@ -4925,8 +4925,13 @@ fn a_change_made_again_after_a_death_copies_each_block_once() {
 
 /// Count the whole volume as changed in the open epoch, as a mismatch
 /// does once no cut is held, here also with cuts held.
-fn mark_the_open_epoch(state: &mut CutState<MemRegion>) {
-    state.store(at::WHOLE, state.epoch());
+fn mark_the_open_epoch(state: &CutState<MemRegion>, region: &MemRegion) {
+    region.clone().store(at::WHOLE, state.count() + 1);
+}
+
+/// The number of the open map of the state in `region`.
+fn open_map(region: &MemRegion) -> u64 {
+    region.load(at::COUNT) >> OPEN_SHIFT
 }
 
 /// The cut that [`CutState::whole_held`] names, which asks and stores
@@ -4954,7 +4959,7 @@ fn the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole() {
         None,
         "cut 1 was the whole one"
     );
-    mark_the_open_epoch(&mut state);
+    mark_the_open_epoch(&state, &region);
     assert!([2, 3, 4].iter().all(|&cut| !state.is_whole_cut(cut)));
     assert_eq!(named_whole(&state, &region), Some(4), "of 2, 3 and 4");
     state.flushed(4);
@@ -4983,7 +4988,8 @@ fn the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole() {
 ///
 /// Defects: the map is filled with a cut held, where the open epoch is
 /// whole or where a held cut is; or with no cut held where the open epoch
-/// is not whole.
+/// is not whole. CS331 to CS334: some blocks are left out, or the bits go
+/// into another map.
 #[test]
 fn the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole() {
     let stores_nothing = |state: &mut CutState<MemRegion>, region: &MemRegion, what: &str| {
@@ -5014,7 +5020,7 @@ fn the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole() {
     for (_, block) in held {
         io.disk.image[block as usize] = 1000 + block;
     }
-    mark_the_open_epoch(&mut state);
+    mark_the_open_epoch(&state, &region);
     stores_nothing(&mut state, &region, "cuts held and the open epoch whole");
     for (_, block) in held {
         write_block(&mut state, &mut io, block, 2000 + block);
@@ -5028,12 +5034,106 @@ fn the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole() {
     }
 
     // With the cuts gone the same state is filled, and the next cut has
-    // every block.
+    // every block in its map. The map is asked for under a `cache`
+    // volume's rules: a whole cut of a `complete` volume lists every
+    // block, whatever its map holds.
     state.flushed(4);
     assert!(state.release(2) && state.release(4));
     state.hold_every_block_if_whole();
     let cut = state.freeze(&marked(5), true);
+    state.hold_present_only(true);
     assert_eq!(state.map(cut), (0..BLOCKS).collect::<Vec<_>>());
+}
+
+/// A cut that took the map of the abandoned whole one counts the whole
+/// volume in its place, though it is not the cut of the epoch marked: a
+/// promotion waits for it too. CS321: only the cut of that very epoch is
+/// found, so the promotion goes over a cut that leaves absent blocks to
+/// its base.
+#[test]
+fn a_cut_that_took_the_whole_cuts_map_is_the_whole_one_held() {
+    let region = refusing_region();
+    let mut state = CutState::begin_present(
+        region.clone(),
+        SIZE,
+        REFUSING_BOUND,
+        OWNER,
+        Mutants(0),
+        &[(3, 2)],
+    );
+    let mut io = refusing_disk();
+    for number in 1..=2 {
+        write_block(&mut state, &mut io, 6 + number, number);
+        assert_eq!(state.freeze(&marked(number), true), number);
+        state.flushed(number);
+        assert_eq!(named_whole(&state, &region), Some(1));
+    }
+    assert!(state.abandon_uploading(1));
+    assert!(state.is_whole_cut(2));
+    assert_eq!(named_whole(&state, &region), Some(2));
+}
+
+/// Once the open map is filled the next cut is still a whole one, names
+/// every block under a `cache` volume's rules, and reads as at its
+/// instant when the state is taken up as a `complete` volume's: in the
+/// state's first epoch, after the whole cut was let go into the open
+/// epoch, and after a mismatch with other cuts before it.
+///
+/// CS328: not filled after a whole cut was let go into the open epoch.
+/// CS329: not filled after a mismatch. CS331, CS332: the first or the
+/// last block left out. CS334: the blocks put in map 0.
+#[test]
+fn the_cut_after_the_open_map_is_filled_holds_every_block() {
+    let present = [(3, 2)];
+    for case in ["first epoch", "whole cut let go", "mismatch"] {
+        let region = refusing_region();
+        let mut state = CutState::begin_present(
+            region.clone(),
+            SIZE,
+            REFUSING_BOUND,
+            OWNER,
+            Mutants(0),
+            &present,
+        );
+        let mut io = refusing_disk();
+        if case != "first epoch" {
+            assert_eq!(state.freeze(&marked(1), true), 1);
+            state.flushed(1);
+        }
+        match case {
+            "whole cut let go" => assert!(state.abandon_uploading(1)),
+            "mismatch" => {
+                assert!(state.release(1));
+                assert!(state.abandon_all_present(&present).is_empty());
+            }
+            _ => {}
+        }
+        for block in 0..BLOCKS {
+            io.disk.image[block as usize] = 1000 + block;
+        }
+        state.hold_every_block_if_whole();
+        let number = state.count() + 1;
+        assert_eq!(state.freeze(&marked(number), true), number, "{case}");
+        state.flushed(number);
+        assert!(state.is_whole_cut(number), "{case}");
+        assert_eq!(state.map(number), (0..BLOCKS).collect::<Vec<_>>(), "{case}");
+        // Writes under the `cache` volume's rules, then the start as a
+        // `complete` volume.
+        for block in [0, 1, 5, BLOCKS - 1] {
+            write_block(&mut state, &mut io, block, 1);
+        }
+        drop(state);
+        let state = CutState::restore(region, SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state");
+        for block in 0..BLOCKS {
+            assert_eq!(
+                content_of(&state, &io, number, block),
+                1000 + block,
+                "{case}, block {block}"
+            );
+        }
+    }
 }
 
 /// A state of version 2 vouches for no whole cut, whoever asks for it

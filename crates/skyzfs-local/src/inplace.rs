@@ -263,6 +263,8 @@ use crate::io::{Dir, File, NotBegun};
 use crate::store::{FailureObserver, Spent, Zeroes};
 use cuts::CutRule;
 use pool::{Done, Job, Pool};
+#[cfg(any(test, feature = "test-hooks"))]
+use skyzfs_proved::state::planted as proved;
 use skyzfs_uberblock::State;
 use state::CutState;
 
@@ -417,31 +419,40 @@ impl Mutants {
     /// The cut state's records of copies are kept in memory only: a
     /// copy is made and read, but a later instance does not know of it
     /// (M2.2, "no record of a copy").
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) const COPY_UNRECORDED: u128 = 1 << 41;
     /// A block is copied after the write that changes it, not before.
     pub(crate) const COPY_AFTER_OVERWRITE: u128 = 1 << 42;
     /// At the bound, the abandoned cut's map is dropped, not given on.
-    pub(crate) const ABANDONED_MAP_DROPPED: u128 = 1 << 43;
+    #[cfg(test)]
+    pub(crate) const ABANDONED_MAP_DROPPED: u128 = proved::Mutants::ABANDONED_MAP_DROPPED;
     /// A cut that replaces the one that waits does not take its map.
-    pub(crate) const REPLACED_MAP_DROPPED: u128 = 1 << 44;
+    #[cfg(test)]
+    pub(crate) const REPLACED_MAP_DROPPED: u128 = proved::Mutants::REPLACED_MAP_DROPPED;
     /// At the bound, every copy the abandoned cut needed is freed, those
     /// the cut that waits needs too.
-    pub(crate) const ABANDONED_COPIES_FREED: u128 = 1 << 45;
+    #[cfg(test)]
+    pub(crate) const ABANDONED_COPIES_FREED: u128 = proved::Mutants::ABANDONED_COPIES_FREED;
     /// Every copy a replaced cut needed is freed, those the cut that
     /// replaced it needs too.
-    pub(crate) const REPLACED_COPIES_FREED: u128 = 1 << 46;
+    #[cfg(test)]
+    pub(crate) const REPLACED_COPIES_FREED: u128 = proved::Mutants::REPLACED_COPIES_FREED;
     /// At the bound, the abandoned map goes to a cut whose flush is
     /// under way, though another waits.
-    pub(crate) const ABANDONED_TO_FLUSHING: u128 = 1 << 47;
+    #[cfg(test)]
+    pub(crate) const ABANDONED_TO_FLUSHING: u128 = proved::Mutants::ABANDONED_TO_FLUSHING;
     /// At the bound, with none waiting, the abandoned map goes to the
     /// open map though a cut's flush is under way.
-    pub(crate) const ABANDONED_TO_OPEN: u128 = 1 << 48;
+    #[cfg(test)]
+    pub(crate) const ABANDONED_TO_OPEN: u128 = proved::Mutants::ABANDONED_TO_OPEN;
     /// The cut that waits is replaced at the newer cut's instant, not
     /// when the newer cut's flush completes.
-    pub(crate) const REPLACED_AT_INSTANT: u128 = 1 << 49;
+    #[cfg(test)]
+    pub(crate) const REPLACED_AT_INSTANT: u128 = proved::Mutants::REPLACED_AT_INSTANT;
     /// A freeze that a death can split: the count moves on before the
     /// cut is recorded.
-    pub(crate) const FREEZE_SPLIT: u128 = 1 << 50;
+    #[cfg(test)]
+    pub(crate) const FREEZE_SPLIT: u128 = proved::Mutants::FREEZE_SPLIT;
     /// The mark is recorded in the cut state when the uberblock write is
     /// received, before it is whole.
     pub(crate) const MARK_BEFORE_WHOLE: u128 = 1 << 51;
@@ -449,16 +460,20 @@ impl Mutants {
     /// completion went to the transport.
     pub(crate) const MARK_AFTER_COMPLETION: u128 = 1 << 52;
     /// A map let go is not cleared, at a release or at a start.
-    pub(crate) const MAP_NOT_CLEARED: u128 = 1 << 55;
+    #[cfg(test)]
+    pub(crate) const MAP_NOT_CLEARED: u128 = proved::Mutants::MAP_NOT_CLEARED;
     /// A cut state begun in another boot is taken up.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) const BOOT_UNCHECKED: u128 = 1 << 56;
     /// A cut state that has made more cuts than a start takes up
     /// ([`state::MOST_CUTS_AT_START`]) is taken up.
-    pub(crate) const COUNT_UNCHECKED: u128 = 1 << 53;
+    #[cfg(test)]
+    pub(crate) const COUNT_UNCHECKED: u128 = proved::Mutants::COUNT_UNCHECKED;
     /// A cut state kept under another start token is taken up: the
     /// volume was opened after the instance that kept it. A token has
     /// no order, so this is also the state trusted on the token of a
     /// start older than the last: every state of this volume names one.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) const START_UNCHECKED: u128 = 1 << 62;
     /// An open that holds no cuts leaves the start token as it found it.
     pub(crate) const START_KEPT_WITHOUT_CUTS: u128 = 1 << 1;
@@ -466,6 +481,7 @@ impl Mutants {
     /// failure marker, where it is written before.
     pub(crate) const START_AFTER_ACKNOWLEDGING: u128 = 1 << 63;
     /// A cut state of a volume with another identity is taken up.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) const IDENTITY_UNCHECKED: u128 = 1 << 60;
     /// The start does not sync the copies file before it trusts the
     /// state, or trusts it though the sync failed.
@@ -476,7 +492,8 @@ impl Mutants {
     pub(crate) const MARK_KEPT_ON_CREATED: u128 = 1 << 59;
     /// A copy that cannot be made fails the change, and so the volume,
     /// instead of letting go the cuts that need it.
-    pub(crate) const COPY_FAILURE_FAILS: u128 = 1 << 61;
+    #[cfg(test)]
+    pub(crate) const COPY_FAILURE_FAILS: u128 = proved::Mutants::COPY_FAILURE_FAILS;
     /// A write into a region whose bit the disk does not hold begins at
     /// once (M2.3).
     pub(crate) const INTENT_WRITE_UNCOVERED: u128 = 1 << 64;
@@ -508,6 +525,21 @@ impl Mutants {
     /// highest group seen: M2.6a's first form, which a cut whose group
     /// errs low followed by a rewind by `-F` gets past.
     pub(crate) const REWIND_BY_PREVIOUS: u128 = 1 << 75;
+    /// A cut above every group seen is the pool going on, also in a fall:
+    /// a return to the history that a rewind abandoned is not seen.
+    pub(crate) const RETURN_UNSEEN: u128 = 1 << 70;
+    /// A return to the abandoned history is told by the abandoned top
+    /// alone, not by the other groups in the rings: one to a lower group
+    /// of it, by `-T`, is missed.
+    pub(crate) const RETURN_BY_TOP_ONLY: u128 = 1 << 54;
+    /// A return to the abandoned history is told by the groups in the
+    /// rings alone: one to an abandoned top that the new history has
+    /// written over on this volume, and the pool's log device still
+    /// holds, is missed.
+    pub(crate) const RETURN_BY_RINGS_ONLY: u128 = 1 << 69;
+    /// A cut that may be a return to the abandoned history fires the
+    /// rewind trigger and does not move the rewind mark (rule (R)).
+    pub(crate) const RETURN_UNMARKED: u128 = 1 << 68;
     /// A read of the volume for the channel (`read_volume`) is made
     /// beside an overlapping write on the I/O threads, which it may see
     /// in part (work package M3.3).
@@ -735,20 +767,25 @@ impl MoreMutants {
     /// A write or a write-zeroes does not clear the discard bit of its
     /// blocks: a cut carries zeros for data written after a discard
     /// (M4.2, `serve --plant discard-keeps-on-write`).
-    pub(crate) const DISCARD_KEEPS_ON_WRITE: u32 = 1 << 8;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const DISCARD_KEEPS_ON_WRITE: u32 = proved::MoreMutants::DISCARD_KEEPS_ON_WRITE;
     /// A heir takes a donor's discard bits whole, not masked by its own
     /// changed blocks (M4.2, `serve --plant give-no-mask`).
-    pub(crate) const GIVE_NO_MASK: u32 = 1 << 9;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const GIVE_NO_MASK: u32 = proved::MoreMutants::GIVE_NO_MASK;
     /// A map let go keeps its discard bits: the next freeze's open map
     /// carries stale ones (M4.2, `serve --plant d-not-cleared-at-let-go`).
-    pub(crate) const D_NOT_CLEARED_AT_LET_GO: u32 = 1 << 10;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const D_NOT_CLEARED_AT_LET_GO: u32 = proved::MoreMutants::D_NOT_CLEARED_AT_LET_GO;
     /// The discard plane's clearing and moving walk the changed blocks'
     /// summary, not the plane's own (M4.2, `serve --plant
     /// d-by-c-summary`).
-    pub(crate) const D_BY_C_SUMMARY: u32 = 1 << 11;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const D_BY_C_SUMMARY: u32 = proved::MoreMutants::D_BY_C_SUMMARY;
     /// A rewind keeps every discard bit (M4.2, `serve --plant
     /// rewind-keeps-d`).
-    pub(crate) const REWIND_KEEPS_D: u32 = 1 << 12;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const REWIND_KEEPS_D: u32 = proved::MoreMutants::REWIND_KEEPS_D;
     /// A rewind clears every discard bit and abandons nothing: no whole
     /// mark (M4.2, `serve --plant rewind-not-whole`).
     pub(crate) const REWIND_NOT_WHOLE: u32 = 1 << 13;
@@ -758,11 +795,13 @@ impl MoreMutants {
     pub(crate) const NO_REWIND_START_CHECK: u32 = 1 << 14;
     /// A freeze leaves the open map's discard bits to the next cut (the
     /// plan's "`D` not frozen with the cut").
-    pub(crate) const DISCARD_NOT_FROZEN: u32 = 1 << 15;
+    #[cfg(test)]
+    pub(crate) const DISCARD_NOT_FROZEN: u32 = proved::MoreMutants::DISCARD_NOT_FROZEN;
     /// No copy is made for a block a held cut has discarded: after a
     /// restart, which forgets the bit, the cut reads the image's newer
     /// bytes.
-    pub(crate) const DISCARD_COPY_SKIPPED: u32 = 1 << 16;
+    #[cfg(test)]
+    pub(crate) const DISCARD_COPY_SKIPPED: u32 = proved::MoreMutants::DISCARD_COPY_SKIPPED;
     /// A discard is noted as it is received, not as it is executed: one
     /// received behind a flush that waits lands in the cut that flush
     /// makes.
@@ -781,7 +820,8 @@ impl MoreMutants {
     /// A slice of a cut that reads holes as zeros does not count the
     /// discarded blocks in its limit: one slice walks a discarded range
     /// of any length, in one turn of the queue's thread.
-    pub(crate) const SLICE_DISCARDS_UNCOUNTED: u32 = 1 << 21;
+    #[cfg(test)]
+    pub(crate) const SLICE_DISCARDS_UNCOUNTED: u32 = proved::MoreMutants::SLICE_DISCARDS_UNCOUNTED;
     /// The uberblock that begins a rewind is written with the intent map
     /// as it is, as before the fix: a state begun anew before the rewind's
     /// whole cut is committed counts only the regions named since.
@@ -797,6 +837,14 @@ impl MoreMutants {
     /// in the cut state, which says so only at the rewind's first cut: a
     /// start in between has the mark alone to go by.
     pub(crate) const REWIND_NOT_STORED: u32 = 1 << 25;
+    /// A release while the newest cut is in a fall clears the regions as
+    /// any other does: a state begun anew takes a return to the abandoned
+    /// history for the pool going on.
+    pub(crate) const FALL_NAMES_CLEARED: u32 = 1 << 26;
+    /// A release asks whether the newest cut counted is out of the fall,
+    /// not whether the cut let go is: the uberblock over the abandoned top
+    /// need not be on the disk.
+    pub(crate) const FALL_ENDS_AT_THE_COUNT: u32 = 1 << 27;
 
     pub(crate) fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -1035,6 +1083,8 @@ pub struct InPlace<D: Dir> {
     more: MoreMutants,
     /// Discard tracking's figures (M4.2), since the start.
     discard_figures: DiscardFigures,
+    /// How often a rewind made a held cut go ([`InPlace::rewind_drops`]).
+    rewind_drops: u64,
     /// Whether the store notes discards in the cut state (M4.2): the
     /// volume's policy as the start read it, `complete`. A `cache`
     /// volume notes none, and a promotion to `complete` within a serve
@@ -1640,6 +1690,7 @@ impl<D: Dir> InPlace<D> {
             hydrate: hydrate::Hydrate::default(),
             more: parts.more,
             discard_figures: DiscardFigures::default(),
+            rewind_drops: 0,
             discards_on: parts.cache.is_none(),
             #[cfg(any(test, feature = "test-hooks"))]
             freeze_kill: None,
@@ -3519,6 +3570,11 @@ impl<D: Dir> InPlace<D> {
     /// whole volume counts as changed after every cut before. A cut from
     /// before the rewind is of no more use: the rewind's first cut would
     /// abandon it.
+    ///
+    /// An import that goes back to the history the rewind abandoned is a
+    /// rewind here too, and until the pool is out of its reach no release
+    /// clears a region ([`cuts::CutRule::falls`]): a state begun after
+    /// the loss of this one could not tell it from the pool going on.
     fn blocks_to_name(&mut self, id: RequestId, offset: u64, len: u64) -> (u64, u64) {
         if self.intent.is_none()
             || self.more.has(MoreMutants::REWIND_NOT_NAMED)
@@ -3855,8 +3911,9 @@ impl<D: Dir> InPlace<D> {
     }
 
     /// Cut `cut`, counted and not yet frozen, follows a rewind and is the
-    /// first of its fall, or its group is not above the cut before it
-    /// (M4.2, the plan's "A rewind makes the next cut whole"): the
+    /// first of its fall, or its group is not above the cut before it, or
+    /// it may be a return to the history a rewind abandoned (M4.2, the
+    /// plan's "A rewind makes the next cut whole"): the
     /// rewound pool may need blocks trimmed before the rewind, and holes
     /// of them may be in cuts already committed. Every held cut is
     /// abandoned, the open epoch is marked whole (every present block,
@@ -3892,7 +3949,9 @@ impl<D: Dir> InPlace<D> {
             }
             return;
         }
-        self.abandon_all_cuts();
+        if !self.abandon_all_cuts().is_empty() {
+            self.rewind_drops += 1;
+        }
     }
 
     /// The start's rewind check (M4.2): where the newest cut the state
@@ -3949,7 +4008,10 @@ impl<D: Dir> InPlace<D> {
     ///   looks the same. The price is one whole cut.
     fn rewind_begun_before(&self) -> bool {
         self.cuts_at_start == Some(CutsTakenUp::TakenUp)
-            && (self.state.as_ref().is_some_and(CutState::next_is_whole)
+            && (self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.next_is_whole())
                 || self
                     .mark_found
                     .is_some_and(|mark| self.cuts.mark_may_begin_a_rewind(&mark)))
@@ -3963,6 +4025,15 @@ impl<D: Dir> InPlace<D> {
         self.committed_cut()
             .filter(|base| Some(base.state) == id)
             .map_or(0, |base| base.number)
+    }
+
+    /// How often since the start a rewind, or a return to the history one
+    /// abandoned, made the held cuts go (`InPlace::rewind_whole`), the
+    /// one being uploaded first. The uploader compares it over a cut's
+    /// upload: a whole cut that went that way did not go at the bound, and
+    /// the next is taken at once.
+    pub fn rewind_drops(&self) -> u64 {
+        self.rewind_drops
     }
 
     /// Discard tracking's figures since the start (M4.2).
@@ -4024,14 +4095,17 @@ impl<D: Dir> InPlace<D> {
 
     /// The held cuts, oldest first.
     pub fn held_cuts(&self) -> Vec<HeldCut> {
-        self.state.as_ref().map(CutState::held).unwrap_or_default()
+        self.state
+            .as_ref()
+            .map(|state| state.held())
+            .unwrap_or_default()
     }
 
     /// The cut state's name (`CutState::id`), which the uploader puts in
     /// a cut's row with its number and group: the numbers of cuts begin
     /// again with each state. `None` for a store that holds no cut.
     pub fn cut_state_id(&self) -> Option<[u8; 16]> {
-        self.state.as_ref().map(CutState::id)
+        self.state.as_ref().map(|state| state.id())
     }
 
     /// The newest cut committed in object storage, as the intent map
@@ -4096,7 +4170,7 @@ impl<D: Dir> InPlace<D> {
     pub fn cut_figures(&self) -> CutFigures {
         self.state
             .as_ref()
-            .map(CutState::figures)
+            .map(|state| state.figures())
             .unwrap_or_default()
     }
 
@@ -4626,7 +4700,21 @@ impl<D: Dir> InPlace<D> {
         let Some(state) = self.state.as_ref() else {
             return true;
         };
-        let changed = state.changed_after(number);
+        // Until a cut out of the fall is let go, whose flush has ended, no
+        // region is cleared: an import can take the pool back to the
+        // abandoned history, which reaches blocks whose discard the new
+        // one has committed, and a state begun in between knows nothing
+        // of the fall. Not on a `cache` volume: it commits no discard as a
+        // hole, and it evicts no block of a named region.
+        let durable = if self.more.has(MoreMutants::FALL_ENDS_AT_THE_COUNT) {
+            self.cuts.cuts().count
+        } else {
+            number
+        };
+        let falls = self.discards_on
+            && self.cuts.falls(durable)
+            && !self.more.has(MoreMutants::FALL_NAMES_CLEARED);
+        let changed = state.changed_after(number).filter(|_| !falls);
         let id = state.id();
         let Some(intent) = &mut self.intent else {
             return true;

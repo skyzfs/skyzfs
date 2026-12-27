@@ -1,0 +1,26 @@
+The defect: a cut that takes over the map of the one before keeps its own
+`lo` (the note, docs/fip-0001-stage2-model.md, P17). It would be uploaded
+as a difference from a cut that never got there, and the blocks of the
+map that it took would be counted in the wrong epochs.
+
+This is of the model of the cut state, which no test runs. The patch
+changes the value of one store; the lower of the two, written with the
+comparison the other way round, is proved.
+
+Proof: skyzfs_proved::cuts::stores::take_cut
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..0fd2be9f 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -216,7 +216,7 @@ impl Region {
+         match heir {
+             Heir::Cut(i) => self.with_cut(i, Cut {
+                 also: Some(m),
+-                lo: if lo < self.cuts[i].lo { lo } else { self.cuts[i].lo },
++                lo: self.cuts[i].lo,
+                 ..self.cuts[i]
+             }),
+             Heir::Open => Region { also: Some(m), ..self },

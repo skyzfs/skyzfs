@@ -5,7 +5,8 @@ name: skyzfs-daemon-rig
 # line. Parameters; kill -9 under load; a second serve; an orderly
 # stop; the conformance suite of skyzfs-blk through the block device; a
 # failed volume; one request held for minutes; a disk that fails under
-# the in-place store's home image (check g, M1.T23). The job fails unless
+# the in-place store's home image (check g, M1.T23); a daemon killed
+# inside a write while that disk is suspended (g.5). The job fails unless
 # every pin and every control is as the table `EXPECTED` in
 # `tests/kernel/daemon_check.py` has it. All the logic is
 # `tests/kernel/daemon-rig.sh`.
@@ -56,7 +57,7 @@ on:
         description: "runner images, a JSON list: amd64 ubuntu-26.04 ubuntu-24.04, arm64 ubuntu-26.04-arm ubuntu-24.04-arm"
         default: '["ubuntu-26.04","ubuntu-24.04","ubuntu-26.04-arm"]'
       checks:
-        description: "which checks: a parameters, b kill under load, c the conformance suite, d a failed volume, e a held request, g a disk that fails under the daemon's home image (daemon only)"
+        description: "which checks: a parameters, b kill under load, c the conformance suite, d a failed volume, e a held request, g a disk that fails under the daemon's home image, and a daemon killed inside a write while that disk is suspended (daemon only)"
         default: "a b c d e g"
       kills:
         description: "kill -9 of the server under load, how many times"
@@ -134,6 +135,8 @@ jobs:
       - run: bash tests/kernel/test_daemon_fetch.sh
       - run: bash tests/kernel/test_daemon_forced.sh
       - run: bash tests/kernel/test_daemon_clear_variant.sh
+      - run: python3 tests/kernel/test_suspended_write.py -v
+      - run: bash tests/kernel/test_daemon_suspended.sh
 
   # Which servers this run drives; see the head of this file.
   plan:

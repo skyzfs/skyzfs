@@ -48,6 +48,11 @@ pub struct Uploadable {
     /// ends the publishes asked after a lower count, before this cut can
     /// be given to one (`crate::publish`).
     pub rewound: u64,
+    /// [`Local::rewind_drops`] when the cut was offered. Read with the
+    /// offer, and not by a call after it: a rewind between the two would
+    /// be in the count already, and the cut it dropped would seem to have
+    /// gone for another reason.
+    pub rewind_drops: u64,
 }
 
 /// A `cache` volume's base, as its present map records it (M3.1c).
@@ -158,6 +163,13 @@ pub trait Local {
     /// whole volume (`InPlace::abandon_all_cuts`). The cuts abandoned.
     async fn abandon_all(&mut self) -> Vec<u64>;
 
+    /// How often since the store's start a rewind of the pool, or a
+    /// return to the history one abandoned, made the held cuts go
+    /// (`InPlace::rewind_drops`). A cut offered with a lower count
+    /// ([`Uploadable::rewind_drops`]) that is gone went that way, or its
+    /// heir did. 0 where the store is no longer served.
+    async fn rewind_drops(&mut self) -> u64;
+
     /// A `cache` volume's present map records `change` and syncs its
     /// header (M3.1c): the pending cut before its head swap, or the base
     /// advanced to the commit after it. `Ok` once the header is durable;
@@ -227,6 +239,11 @@ pub trait Store {
     fn name_committed(&mut self, number: u64, group: u64) -> bool;
     /// [`Local::abandon_all`].
     fn abandon_all(&mut self) -> Vec<u64>;
+    /// [`Local::rewind_drops`]. By default 0: a store that sees no
+    /// rewind.
+    fn rewind_drops(&mut self) -> u64 {
+        0
+    }
     /// The store's count of cuts now ([`CutsNow`]), for the daemon's
     /// channel: not one of the uploader's calls, but asked at the desk
     /// beside them (`Desk::cuts_now`). It reads the store's state in
@@ -332,6 +349,10 @@ impl<S: Store> Local for S {
         Store::abandon_all(self)
     }
 
+    async fn rewind_drops(&mut self) -> u64 {
+        Store::rewind_drops(self)
+    }
+
     async fn change_base(&mut self, change: BaseChange) -> io::Result<()> {
         Store::begin_change_base(self, change)?;
         Store::base_changed(self, true).unwrap_or_else(|| Err(not_ended()))
@@ -365,6 +386,7 @@ impl<D: Dir> Store for InPlace<D> {
             base: self.committed_cut(),
             cache: Store::base_recorded(self),
             rewound: InPlace::cuts(self).rewound,
+            rewind_drops: InPlace::rewind_drops(self),
         })
     }
 
@@ -407,6 +429,10 @@ impl<D: Dir> Store for InPlace<D> {
 
     fn abandon_all(&mut self) -> Vec<u64> {
         self.abandon_all_cuts()
+    }
+
+    fn rewind_drops(&mut self) -> u64 {
+        InPlace::rewind_drops(self)
     }
 
     fn begin_change_base(&mut self, change: BaseChange) -> io::Result<()> {

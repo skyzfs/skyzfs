@@ -1,0 +1,25 @@
+The defect: a record is freed when no held cut has its block in its map,
+although a cut that counts the whole volume reads it (the note,
+docs/fip-0001-stage2-model.md, P10).
+
+This is of the model of the cut state, which no test runs. The patch
+changes one condition; with `reads`, and the cut held said once more, it
+is proved.
+
+Proof: skyzfs_proved::cuts::stores::needed_by_newest
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..cecb6da6 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -308,7 +308,7 @@ impl State {
+         let s = State { cache: told, ..self };
+         exists|i: int| #[trigger] self.region.held(i) && self.region.records[r].block is Some
+             && self.region.records_for(r, self.region.records[r].block->0, self.region.cuts[i].number)
+-            && s.reads(i, self.region.records[r].block->0)
++            && s.region.in_cut(i, self.region.records[r].block->0)
+     }
+ 
+     /// `free_unneeded`, for the records that `reached` names: one store

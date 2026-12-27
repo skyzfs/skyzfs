@@ -1,0 +1,25 @@
+The defect: a block whose copy failed gets its bit before the cuts that
+need it are gone, so that a death between the two leaves a cut that reads
+the image where a write may begin (the note,
+docs/fip-0001-stage2-model.md, P14).
+
+This is of the model of the cut state, which no test runs. The patch
+exchanges two calls; as two statements in the right order, it is proved.
+
+Proof: skyzfs_proved::cuts::proof::part_ends
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/cuts/model.rs b/crates/skyzfs-proved/src/cuts/model.rs
+index 7ef44e0c..e4c7c823 100644
+--- a/crates/skyzfs-proved/src/cuts/model.rs
++++ b/crates/skyzfs-proved/src/cuts/model.rs
+@@ -719,7 +719,7 @@ impl World {
+             (w.clear_written(from, to), to)
+         } else {
+             // The cuts that need the block go before its bit is set.
+-            let w = w.abandon_needing(fail).new_bits(fail, fail + 1);
++            let w = w.new_bits(fail, fail + 1).abandon_needing(fail);
+             (w.clear_written(from, fail + 1), fail + 1)
+         }
+     }

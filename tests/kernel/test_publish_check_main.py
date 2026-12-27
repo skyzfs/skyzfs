@@ -198,7 +198,7 @@ COURSES = {
     'pkill': {
         'ends': {'tw': 'pending after 7', 'tw-withdraw': 'withdrawn', 'tw-look': 'absent', 'tk': 'pending after 9',
                  'tw-after': 'unknown', 'tk-after': 'unknown', 'tk-again': 'refused rewound',
-                 'tk-anew': 'accepted', 'tk-end': 'done commit=' + commit_of('tk'), 'tw-last': 'unknown'},
+                 'tk-anew': 'accepted', 'tk-marked': 'none', 'tk-end': 'done commit=' + commit_of('tk'), 'tw-last': 'unknown'},
         'requests': {'tw': (7, 50, 20), 'tk': [(9, 80, 50), (11, 80, 50)]},
         'rows': {'tk': (12, 80)},
         'log': [(PID, [(8, 49, True), ('publish', 'withdraw', 'tw withdrawn'), (9, 50, True)]),
@@ -207,7 +207,7 @@ COURSES = {
                   'tw-status.txt': 'publish_withdrawn 1\npublish_pending 0\npublish_published 0\n'},
     },
     'pkillpub': {
-        'ends': {'p1': 'unknown', 'p1-after': 'unknown', 'p1-again': 'refused rewound', 'p1-anew': 'accepted',
+        'ends': {'p1': 'unknown', 'p1-after': 'unknown', 'p1-again': 'refused rewound', 'p1-anew': 'accepted', 'p1-marked': 'none',
                  'p1-end': 'refused taken',
                  # As node B's row of p1 reads (FakeNodeB): cut 8 of group 50 and its manifest.
                  'p1-look': look_of('p1', 8, 50)},
@@ -220,7 +220,7 @@ COURSES = {
         'between': 'p1',
     },
     'pkillman': {
-        'ends': {'m1': 'unknown', 'm1-after': 'unknown', 'm1-again': 'refused rewound', 'm1-anew': 'accepted',
+        'ends': {'m1': 'unknown', 'm1-after': 'unknown', 'm1-again': 'refused rewound', 'm1-anew': 'accepted', 'm1-marked': 'none',
                  'm1-end': 'done commit=' + commit_of('m1')},
         'requests': {'m1': [(7, 50, 50), (9, 50, 50)]},
         'rows': {'m1': (10, 50)},
@@ -312,7 +312,7 @@ COURSES = {
 # blocks as written; uploaded_whole passes its value before the rewind.
 PHASE_B = [('m', 'b-down'), ('m', 'b-begin'), ('w', 200, 4), ('c', 8, 16), ('m', 'b-end'), ('m', 'b-freed'),
            ('c', 9, 17), ('t', 200 * 4096, 4 * 4096), ('m', 'b-trimmed'), ('c', 10, 18), ('m', 'b-rewind'),
-           ('c', 11, 16, False), ('c', 12, 19), ('c', 13, 20)]
+           ('c', 11, 16, False), ('m', 'session-3-ready'), ('c', 12, 19), ('m', 'b-up'), ('c', 13, 20)]
 PLANT_LINE = 'skyzfsd: test hook --plant {}: planted, the store breaks this rule on purpose\n'
 TRIM_A = {'a-holed-row.txt': node_b_row(4, 13), 'a-top.txt': '13\n', 'a-txg': '9\n',
           'a-labels.txt': zdb_labels(8, 9, 12, 13),
@@ -533,6 +533,20 @@ class Pins(unittest.TestCase):
                     f.write(''.join(f'{k}\t{answer if k == label else v}\n' for k, v in rows))
             rc, lines = run_course(course, change)
             self.assertEqual((rc, lines[f'pin_answer_{label}'][0]), (1, 'FAILED'), course)
+
+    def test_one_mark_after_a_kill_is_allowed_and_a_second_ends_1(self):
+        """A kill between an uberblock and its flush marks the next
+        instance's first cut: the first ask anew may end `refused
+        rewound`. The last end must be the course's own, and no other
+        refusal is taken for the mark's."""
+        rewound = 'refused rewound a rewind may have been counted after the count asked from'
+        for course, t in (('pkill', 'tk'), ('pkillman', 'm1'), ('pkillpub', 'p1')):
+            rc, lines = run_course(course, answer(f'{t}-marked', rewound))
+            self.assertEqual((rc, lines[f'pin_answer_{t}-marked'][0]), (0, 'ok'), course)
+            rc, lines = run_course(course, answer(f'{t}-end', rewound))
+            self.assertEqual((rc, lines[f'pin_answer_{t}-end'][0]), (1, 'FAILED'), course)
+            rc, lines = run_course(course, answer(f'{t}-marked', 'refused store'))
+            self.assertEqual((rc, lines[f'pin_answer_{t}-marked'][0]), (1, 'FAILED'), course)
 
     def test_a_daemon_without_rule_r_at_the_ask_ends_1_with_its_own_log(self):
         """B2 of #141's review: the request log as such a daemon writes it
@@ -1322,6 +1336,13 @@ class Trim(unittest.TestCase):
         self.assertIn('-T 9 loads the best one below it', lines['premise_q1_imported_at_t'][1])
 
     def test_each_premise_that_does_not_hold_ends_2(self):
+        def marks(events):
+            log, text = trim_log(events, PID)
+
+            def change(d):
+                write('requests.tsv', log)(d)
+                write('marks.tsv', text)(d)
+            return change
         notrim = trim_log([e for e in PHASE_A + PHASE_B if e[0] != 't'], PID)[0]
         for course, key, change in (
                 ('ptrim', 'premise_plant', write('serve.log', PLANT_LINE.format('rewind-keeps-d'))),
@@ -1334,11 +1355,22 @@ class Trim(unittest.TestCase):
                  write('b-status.txt', 'uploaded 6\nuploaded_whole 2\ncuts_held 0\n')),
                 ('ptrim', 'premise_q1_imported_at_t', write('a-labels.txt', zdb_labels(8, 12, 41))),
                 ('ptrimkd', 'premise_q2_imported_at_t', write('b-labels.txt', zdb_labels(17))),
-                ('ptrimkd', 'premise_q2_imported_at_t', write('b-txg', '15\n'))):
+                ('ptrimkd', 'premise_q2_imported_at_t', write('b-txg', '15\n')),
+                # The store back before the cut past the top: that cut
+                # passed over the abandoned 17 and 18.
+                ('ptrimkd', 'premise_q2_no_group_passed_over',
+                 marks(PHASE_B[:13] + [PHASE_B[14], PHASE_B[13]] + PHASE_B[15:])),
+                # In phase a the store is up from the import on.
+                ('ptrimnw', 'premise_q1_no_group_passed_over',
+                 marks(PHASE_A[:12] + [PHASE_A[13], PHASE_A[12]] + PHASE_A[14:]))):
             rc, lines = run_course(course, change)
             self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
             # The lines judged before it stay in the table.
             self.assertTrue([k for k in lines if k.startswith(('pin_', 'ctl_'))], (course, key))
+        # No mark of the store's return.
+        rc, lines = run_course('ptrimkd', marks([e for e in PHASE_B if e != ('m', 'b-up')]))
+        self.assertEqual(rc, 2)
+        self.assertIn("no mark b-up after b's rewind", lines['rig_error'][1])
 
 
 if __name__ == '__main__':

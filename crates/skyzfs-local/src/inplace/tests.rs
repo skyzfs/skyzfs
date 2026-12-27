@@ -17,6 +17,39 @@ const BLOCK: u64 = 4096;
 /// time (see `InPlace::wait`).
 const WAIT: Duration = Duration::from_secs(60);
 
+/// No two planted defects share a bit, in [`Mutants`] or in
+/// [`MoreMutants`]: with one shared, planting either plants both, and a
+/// test that catches one does not say which. Read from the source, as two
+/// branches that each take a free bit merge without a conflict. The cut
+/// state's defects take their numbers in `skyzfs-proved`, so both files
+/// are read, into one list of bits.
+#[test]
+fn each_planted_defect_has_a_bit_of_its_own() {
+    let sources = [
+        include_str!("../inplace.rs"),
+        include_str!("../../../skyzfs-proved/src/state/planted.rs"),
+    ];
+    for (kind, bits) in [("u128", 128), ("u32", 32)] {
+        let mut taken = std::collections::BTreeMap::new();
+        for line in sources.iter().flat_map(|source| source.lines()) {
+            let line = line.trim();
+            let Some((name, bit)) = line
+                .strip_prefix("pub(crate) const ")
+                .or_else(|| line.strip_prefix("pub const "))
+                .and_then(|rest| rest.split_once(&format!(": {kind} = 1 << ")))
+            else {
+                continue;
+            };
+            let bit: u32 = bit.trim_end_matches(';').parse().expect("a bit");
+            assert!(bit < bits, "{name}: bit {bit} of {bits}");
+            if let Some(other) = taken.insert(bit, name) {
+                panic!("{name} and {other} share bit {bit}");
+            }
+        }
+        assert!(taken.len() > 20, "{kind}: {} read", taken.len());
+    }
+}
+
 /// Wait until a caller waits at a held sync of the disk: the event the
 /// marker's tests wait for. The bound only ends a test that would
 /// otherwise hang, as where the marker never reached its sync.

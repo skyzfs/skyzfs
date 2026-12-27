@@ -6,7 +6,17 @@ edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
 
+[features]
+# The defects that the tests and the rigs plant inside the cut state
+# (src/state/planted.rs). Never on in a build that serves data:
+# scripts/ci/planted_off.sh sees to it that no program has it by default.
+planted-defects = []
+
 [dependencies]
+# What the cut state copies blocks with (BLOCK_SIZE, and a buffer for
+# direct I/O), and the state of a pool that it records. Neither does I/O.
+skyzfs-blk = { workspace = true }
+skyzfs-uberblock = { workspace = true }
 # The intent map's page format and its reasons for distrust, which are not
 # proved.
 crc32c = { workspace = true }

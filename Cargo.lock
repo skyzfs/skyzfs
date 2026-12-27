@@ -4407,6 +4407,8 @@ name = "skyzfs-proved"
 version = "0.0.1"
 dependencies = [
  "crc32c",
+ "skyzfs-blk",
+ "skyzfs-uberblock",
  "thiserror 2.0.19",
  "vstd",
 ]
