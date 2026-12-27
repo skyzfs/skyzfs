@@ -160,7 +160,8 @@ class Functions(unittest.TestCase):
 
     def test_a_symbol_loses_its_hashes(self):
         self.assertEqual(rp.clean('skyzfsd[5a11f59f1be42c43]::commands::clone'), 'skyzfsd::commands::clone')
-        self.assertEqual(rp.clean('a::<[u8]>::f::h0123456789abcdef'), 'a::<[u8]>::f')
+        self.assertEqual(rp.clean('a::<[u8]>::f::h0123456789abcdef'), 'a::f')
+        self.assertEqual(rp.clean('<x::A as y::B<u8>>::f::<fn() -> z::C<u8>, d>::{closure#0}'), '<x::A as y::B<u8>>::f::{closure#0}')
 
     def test_an_inlined_function_is_put_back(self):
         sams, maps = rp.samples(CPU)
@@ -259,9 +260,23 @@ class Summary(unittest.TestCase):
         text, rc = rp.summary(self.out)
         self.assertEqual(rc, 0, text)
         self.assertIn('| plain | 1.00 2.00 9.00 **2.00** | 10.00 20.00 90.00 **20.00** |', text)
-        self.assertIn('| sum of the medians | 2.500 | NA |', text)
+        self.assertIn('| sum | 2.500 | NA |', text)
         self.assertIn('| wall, the same runs | 2.500 | NA |', text)
         self.assertIn('| fsync | 0.250 | 2 | NA | 0 |', text)
+
+    def test_a_part_of_one_run_alone_is_not_lost(self):
+        # Planted: with medians the thread's 0.3 s would be 0 and the
+        # parts would not add up to the wall time.
+        for i, parts in enumerate(({'x': 1.0}, {'x': 1.0}, {'x': 0.7, 'y': 0.3})):
+            self.put(f'base.{i}.events.clone', 1.0, {'parts': parts, 'calls': {}, 'before_s': 0, 'after_s': 0})
+        text = rp.summary(self.out)[0]
+        self.assertIn('| y | 0.100 |', text)
+        self.assertIn('| sum | 1.000 |', text)
+
+    def test_the_disk_is_the_one_asked_for(self):
+        t = '   8  0 sda 1 0 16 0 2 0 32 0 0 0 0\n   8  1 sda1 10 0 160 0 20 5 320 0 0 0 0\n'
+        self.assertEqual(rp.parse_diskstats(t, 8, 1), (20, 320 * 512, 10, 160 * 512))
+        self.assertIsNone(rp.parse_diskstats(t, 9, 1))
 
     def test_what_is_not_shown_is_said(self):
         rows = rp.grouped(['a'], {'a': {'x': 3, 'y': 2, 'z': 1}}, 1)

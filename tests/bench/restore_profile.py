@@ -167,7 +167,7 @@ def run(a):
     d, serve = a.dir, a.what != 'clone'
     os.makedirs(d, exist_ok=True)
     r = {'what': a.what, 'mode': a.mode, 'ok': False, 'why': ''}
-    before = os.times()
+    before, disk = os.times(), disk_of(d)
     with open(os.path.join(d, 'stderr.txt'), 'wb') as err:
         t0 = time.monotonic_ns()
         p = subprocess.Popen(wrapped(a.mode, a.perf, d, a.command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
@@ -189,6 +189,7 @@ def run(a):
                 r['why'] = 'no ready line'
             elif pid:
                 r['user_s'], r['sys_s'] = cpu_of(pid)
+                r['disk'] = disk and [y - x for x, y in zip(disk, disk_of(d))]
                 m = re.search(r'^read_bytes: (\d+)$', slurp(f'/proc/{pid}/io'), re.M)
                 r['read_bytes'] = int(m.group(1)) if m else None
             if pid:
@@ -204,6 +205,7 @@ def run(a):
         if not serve:
             end = time.monotonic_ns()
             after = os.times()
+            r['disk'] = disk and [y - x for x, y in zip(disk, disk_of(d))]
             if a.mode in ('plain', 'sym'):
                 r['user_s'] = after.children_user - before.children_user
                 r['sys_s'] = after.children_system - before.children_system
@@ -389,8 +391,21 @@ OURS = re.compile(r'<?&?(skyzfs\w*|skynbd\w*)::')
 
 
 def clean(sym):
-    """A symbol without its hash and its crates' (`core[1a2b..]::`)."""
-    return re.sub(r'::h[0-9a-f]{16}$|\[[0-9a-f]{10,16}\](?=::)', '', sym)
+    """A symbol without its hash, its crates' (`core[1a2b..]::`) and what it
+    is made for (`::<...>`)."""
+    sym = re.sub(r'::h[0-9a-f]{16}$|\[[0-9a-f]{10,16}\](?=::)', '', sym)
+    # And what it is made for (`f::<...>`), which can be a page long.
+    out, depth, i = [], 0, 0
+    while i < len(sym):
+        if depth == 0 and sym.startswith('::<', i):
+            depth, i = 1, i + 3
+            continue
+        if depth:
+            depth += {'<': 1, '>': 0 if sym[i - 1] == '-' else -1}.get(sym[i], 0)
+        else:
+            out.append(sym[i])
+        i += 1
+    return ''.join(out)
 
 
 def samples(lines):
@@ -747,6 +762,28 @@ def medians(dicts):
     return {k: median([d.get(k, 0) for d in dicts]) for k in keys}
 
 
+def means(dicts):
+    """{key: mean over the runs}, a run without the key counted as 0: the
+    means of parts that add up in each run add up too, medians do not (a
+    part that one run of three has has the median 0)."""
+    return {k: sum(d.get(k, 0) for d in dicts) / len(dicts) for k in {k for d in dicts for k in d}}
+
+
+def disk_of(path):
+    """What the disk under PATH has done: (writes, bytes written, reads,
+    bytes read) from /proc/diskstats, or None."""
+    dev = os.stat(path).st_dev
+    return parse_diskstats(slurp('/proc/diskstats'), os.major(dev), os.minor(dev))
+
+
+def parse_diskstats(text, major, minor):
+    for ln in text.splitlines():
+        w = ln.split()
+        if len(w) >= 10 and (w[0], w[1]) == (str(major), str(minor)):
+            return int(w[7]), int(w[9]) * 512, int(w[3]), int(w[5]) * 512
+    return None
+
+
 def grouped(cells, per_cell, limit, floor=0.0005):
     """Rows of key and one value a cell, the largest first; what is past
     LIMIT or under FLOOR is one row, so that nothing drops out unsaid."""
@@ -801,14 +838,20 @@ def summary(out):
                 body.append([f'{mode}, {name} CPU'] + [sec(median([r.get(key) for r, _ in got[c, mode, what]])) for c in cells])
         text += ['', 'CPU time as the kernel counts it, untraced (s, medians).'] + table(['', *cells], body)
 
+        body = []
+        for i, name in enumerate(('writes', 'MiB written', 'reads', 'MiB read')):
+            v = [median([r['disk'][i] for r, _ in got[c, 'plain', what] if r.get('disk')]) for c in cells]
+            body.append([name] + ['NA' if x is None else f'{x / (1 << 20):.1f}' if i % 2 else f'{x:g}' for x in v])
+        text += ['', 'What the disk did in that time, untraced (mode plain, medians; whoever asked for it).'] + table(['', *cells], body)
+
         ev = {c: [s for _, s in got[c, 'events', what]] for c in cells if got[c, 'events', what]}
         if ev:
-            per = {c: medians([{**s['parts'], 'outside: before the first event (launch)': s['before_s'],
+            per = {c: means([{**s['parts'], 'outside: before the first event (launch)': s['before_s'],
                                'outside: after the last event (the tracer ends)': s['after_s']} for s in v]) for c, v in ev.items()}
             body = grouped(cells, per, 24)
-            body.append(['sum of the medians'] + [sec(sum(per[c].values())) if c in per else 'NA' for c in cells])
-            body.append(['wall, the same runs'] + [sec(median([r['wall_s'] for r, _ in got[c, 'events', what]])) for c in cells])
-            text += ['', 'The timeline (mode events, traced; s, medians): in each run the parts add up to the wall time.'] + table(['part', *cells], body)
+            body.append(['sum'] + [sec(sum(per[c].values())) if c in per else 'NA' for c in cells])
+            body.append(['wall, the same runs'] + [sec(means([{'w': r['wall_s']} for r, _ in got[c, 'events', what]])['w'] if c in per else None) for c in cells])
+            text += ['', 'The timeline (mode events, traced; s, means): the parts add up to the wall time.'] + table(['part', *cells], body)
             per = {c: medians([{k: v2[1] + v2[2] for k, v2 in s['calls'].items() if k not in WAITS} for s in v]) for c, v in ev.items()}
             cnt = {c: medians([{k: v2[0] for k, v2 in s['calls'].items()} for s in v]) for c, v in ev.items()}
             body = []
