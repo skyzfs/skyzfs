@@ -2597,7 +2597,11 @@ rec_ptrimkd() {
 #   trimmed in the history that begins at N-1, their holes committed
 #   (ptrim_hole, ptrim's phase a), and the pool goes
 #   back once more, `zpool export -F` and `zpool import -T N`. Group N
-#   reaches A's blocks, so q1, published from it, must have them.
+#   reaches A's blocks, so q1, published from it, must have them. The
+#   import back writes N+2, N+4 and N+6, the last after it has returned,
+#   and passes over N+5, which the import at N-1 wrote: the check
+#   (passed_over) reads from rows.tsv that nothing of the rewound history
+#   was committed by then.
 #
 # plistnc and pbacknc are their controls, each its own setup and serve
 # with `--plant no-import-check`: the publish waits on and nothing is

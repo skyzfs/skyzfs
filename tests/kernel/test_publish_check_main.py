@@ -19,6 +19,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import cut_daemon_check  # noqa: E402
 import nodeb_check  # noqa: E402
 import publish_check as pc  # noqa: E402
 from test_publish_check import PHASE_A, RINGS, data_of, import_of, trim_log, zdb_labels  # noqa: E402
@@ -1439,8 +1440,11 @@ class Back(unittest.TestCase):
         self.assertEqual(rc, 0, lines)
         self.assertEqual(verdicts(lines, 'pin_answer_w1-end', 'pin_back_refused', 'pin_back_counted',
                                   'pin_back_return_counted', 'pin_w1_absent', *(f'pin_q1_{k}' for k in TRIM_PINS),
-                                  'premise_plant', 'premise_q1_hole_committed', 'premise_q1_imported_at_t'),
-                         ['ok'] * 12, lines)
+                                  'premise_plant', 'premise_q1_hole_committed', 'premise_q1_imported_at_t',
+                                  'premise_back_read_the_older_root', 'premise_back_return_read_the_older_root'),
+                         ['ok'] * 14, lines)
+        self.assertIn('root reads of newest 12, older 11:', lines['premise_back_read_the_older_root'][1])
+        self.assertIn('root reads of newest 16, older 12:', lines['premise_back_return_read_the_older_root'][1])
         self.assertFalse([k for k in lines if k.startswith('ctl_')])
         self.assertEqual(calls, [('q1', False)])
 
@@ -1507,6 +1511,75 @@ class Back(unittest.TestCase):
             rc, lines = run_course(course, change)
             self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
             self.assertTrue([k for k in lines if k.startswith(('pin_back_', 'ctl_'))], (course, key))
+
+    def test_each_import_is_judged_by_its_own_reads(self):
+        """Neither import's reads stand for the other's, in both courses
+        that make two: one missing, or of another state, ends 2."""
+        def log(events):
+            requests, text = trim_log(events, PID)
+            return both(write('requests.tsv', requests), write('marks.tsv', text))
+        n = len(import_of(12))
+        first, back = PBACK.index(('m', 'back-rewind')) + 1 + n, PBACK.index(('m', 'a-rewind')) + 1 + n
+        self.assertEqual((PBACK[first:first + n], PBACK[back:back + n]), (import_of(11), import_of(12)))
+        for course in ('pback', 'pbacknc'):
+            for key, at, reads, said in (
+                    ('premise_back_read_the_older_root', first, [], 'root reads of newest 12:'),
+                    ('premise_back_read_the_older_root', first, import_of(10), 'newest 12, older 10:'),
+                    ('premise_back_return_read_the_older_root', back, [], 'root reads of newest 16:'),
+                    ('premise_back_return_read_the_older_root', back, import_of(11), 'newest 16, older 11:')):
+                rc, lines = run_course(course, log(PBACK[:at] + reads + PBACK[at + n:]))
+                self.assertEqual((rc, lines.get(key, ('none',))[0]), (2, 'ERROR'), (course, key, lines.get(key)))
+                self.assertIn(said, lines[key][1])
+            # The first import's reads are not there and the return's are of
+            # the group that the first was to open: outside its window.
+            rc, lines = run_course(course, log(PBACK[:first] + PBACK[first + n:back] + import_of(11) + PBACK[back + n:]))
+            self.assertEqual((rc, lines['premise_back_read_the_older_root'][0]), (2, 'ERROR'))
+            # The return's come after its import's first cut.
+            late = PBACK.index(('c', 8, 13, False)) + 1
+            rc, lines = run_course(course, log(PBACK[:back] + PBACK[back + n:late] + import_of(12) + PBACK[late:]))
+            self.assertEqual((rc, lines['premise_back_return_read_the_older_root'][0]), (2, 'ERROR'))
+
+    def test_a_group_the_import_itself_passes_over_before_a_commit(self):
+        """The import back writes three groups, two apart, and the last can
+        come after its mark session-K-ready, over a group that the first
+        import wrote (run 52088449817). That mends nothing while node B
+        still reads a cut from before the rewind; once a cut of the rewound
+        history can have been committed, the premise does not hold."""
+        ev = PBACK[:PBACK.index(('c', 8, 13, False)) - 1] + synced(8, 14, False) + [('m', 'session-3-ready')] \
+            + synced(9, 16, False) + synced(10, 17) + synced(11, 18)
+        requests, text = trim_log(ev, PID)
+        cut = {f[6]: int(f[0]) for f in (ln.split('\t') for ln in requests.splitlines()) if f[2] == 'cut'}
+        key, row = 'premise_q1_no_group_passed_over', '{}\t{} 9\t{}\trunner 1 9\n'.format
+
+        def ends(looks):
+            rows = ''.join(row(ns, 'f' * 64, r) for ns, r in looks)
+            _, lines = run_course('pback', both(write('requests.tsv', requests), write('marks.tsv', text),
+                                                write('rows.tsv', rows)), rows={'q1': (11, 18)})
+            return lines.get(key, ('none', ''))
+        old, new = f'{S} 7 16', f'{S} 8 14'
+        after = cut['9'] + 1
+        self.assertEqual(ends([(1, old), (after, old), (after + 1, old), (after + 2, new)])[0], 'ok')
+        # The look after the cut began before it; a cut of the rewound
+        # history was there; another state's row; no looks.
+        for looks in ([(1, old), (after, old), (after + 1, new)], [(1, old), (after, new), (after + 1, new)],
+                      [(after, old), (after + 1, f'{"9" * 32} 7 16')], []):
+            got = ends(looks)
+            self.assertEqual(got[0], 'ERROR', looks)
+            self.assertIn('cut 9 of group 16, after group 14, passed over 15', got[1])
+
+    def test_an_import_ends_at_its_first_cut_or_its_ready_mark(self):
+        def window(events, name):
+            requests, text = trim_log(events, PID)
+            marks = cut_daemon_check.read_marks(text)
+            return pc.import_window(marks, cut_daemon_check.parse_log(requests), name), dict((m, ns) for ns, m in marks)
+        before = [('m', 'session-1-ready'), ('u', 10), ('c', 1, 10), ('m', 'a-rewind')]
+        (since, to), at = window(before + import_of(10) + [('m', 'session-2-ready'), ('u', 11), ('c', 2, 11)], 'a-rewind')
+        self.assertEqual((since, to), (at['a-rewind'], at['session-2-ready']))
+        (since, to), at = window(before + import_of(10) + [('u', 11), ('c', 2, 11), ('m', 'session-2-ready')], 'a-rewind')
+        self.assertTrue(at['a-rewind'] == since < to < at['session-2-ready'])
+        for events, name, why in ((before, 'a-rewind', 'the import has no end'), (before, 'b-rewind', 'no mark b-rewind')):
+            with self.assertRaisesRegex(pc.RigError, why):
+                window(events, name)
 
     def test_what_the_rig_cannot_read_is_its_error(self):
         for change, why in ((write('back-status.txt', 'uploaded_whole 1\n'), 'a daemon from before status version 33'),

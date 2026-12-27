@@ -135,7 +135,8 @@ rewind (PHASE-rewind) and not written or discarded again up to the
 published cut. The rewound pool goes up to the abandoned top a group at
 a time (premise_T_no_group_passed_over), since a cut that passes over an
 abandoned group is whole again and would mend what the rewind's own whole
-cut left out. For each name T published after a rewind: node B's
+cut left out. In phase a a cut counted while rows.tsv shows nothing of the
+rewound history committed is not one of them (passed_over). For each name T published after a rewind: node B's
 stages with zdb first (pin_T_nodeb), the case's blocks as written in
 node B's image (pin_T_trimmed_as_written), a whole cut uploaded after
 the rewind (pin_T_whole_after_rewind, `uploaded_whole` in PHASE-status.txt
@@ -157,8 +158,9 @@ publish that waits is ended `refused rewound` (pin_answer_l1-end,
 pin_answer_w1-end) and an import that read an older state's root is
 counted (pin_back_counted, `cut_back_older`). The kernel's side is read
 from the request log apart from the daemon's judgement
-(import_reads.py): after the mark back-rewind, the first root block read
-that is not the newest state's was that of group N-1
+(import_reads.py): from the mark back-rewind to that import's end, its
+first cut or its mark session-K-ready, the first root block read that is
+not the newest state's was that of group N-1
 (premise_back_read_the_older_root).
 In plist a listing by `zpool import` comes just before
 (premise_back_listed, and in the request log a pass that read the newest
@@ -166,7 +168,8 @@ root), and the pool as rewound uploads a whole cut (pin_back_whole) and
 publishes l2. In pback files are trimmed after the import and the pool
 then goes back to N, which reaches them: ptrim's lines for phase a judge
 q1, published there, and that import is counted too
-(pin_back_return_counted). Their controls, plistnc and pbacknc (`serve
+(pin_back_return_counted), and read the root of N (DIR/a-txg) between the
+mark a-rewind and its own end (premise_back_return_read_the_older_root). Their controls, plistnc and pbacknc (`serve
 --plant no-import-check`), must differ (`ctl_no-import-check_*` CAUGHT):
 the publish waits on, and nothing is counted. pbacknc's three trim lines
 are SAME (TRIM_CONTROLS): a trim takes more than one group, so the import
@@ -1332,7 +1335,26 @@ def stall_held(down, export, rewound, down_at, first):
     return bad
 
 
-def passed_over(dcuts, t, rewind, since, number):
+def before_a_commit(rows, dcuts, state, first):
+    """rows.tsv (cut_watch.py: node B's looks at head's row) -> the
+    numbers of the cuts of DCUTS counted while no cut of the rewound
+    history was committed: before a look at which the row of cut state
+    STATE named a cut before number FIRST, the first of that history. A
+    line's time is the look's end, so a look counts from the end of the
+    one before it: it began after every cut counted until then."""
+    until, ended = None, None
+    for ln in rows.splitlines():
+        f = ln.split('\t')
+        if len(f) != 4 or not f[0].isdigit():
+            raise RigError(f'rows.tsv: not a time, head, row and lease: {ln!r}')
+        row = f[2].split()
+        if ended is not None and len(row) == 3 and row[0] == state and row[1].isdigit() and int(row[1]) < first:
+            until = ended
+        ended = int(f[0])
+    return {c['number'] for c in dcuts if until is not None and c['ns'] < until}
+
+
+def passed_over(dcuts, t, rewind, since, number, uncommitted=frozenset()):
     """The premise that the rewind's own whole cut is the one judged. A
     cut that passes over the number of a group the rewind abandoned may be
     of an import back to that history, so the daemon makes it whole again
@@ -1347,14 +1369,18 @@ def passed_over(dcuts, t, rewind, since, number):
     before). In phase a the store is up, and it is the import's return (a
     mark session-K-ready): the import's own groups skip some (T+2 and T+4,
     run 51878011270: 11 and 13 over 12), milliseconds apart, before a
-    whole cut can be committed."""
+    whole cut can be committed. The last of them, T+6, came 24 to 41 ms after
+    that mark in run 52088449817. In pback it passes over T+5, which the
+    import at N-1 wrote. So phase a also leaves out the cuts UNCOMMITTED
+    (before_a_commit): node B's row still named a cut from before the
+    rewind once they had been counted."""
     abandoned = sorted({c['txg'] for c in dcuts if c['prefix'] < rewind and c['txg'] > t})
     bad, newest = [], None
     for c in dcuts:
         if c['prefix'] < rewind:
             continue
         over = [g for g in abandoned if newest is not None and newest < g < c['txg']]
-        if over and c['prefix'] > since:
+        if over and c['prefix'] > since and c['number'] not in uncommitted:
             bad.append(f"cut {c['number']} of group {c['txg']}, after group {newest}, passed over "
                        f"{', '.join(map(str, over))} of the abandoned history: it is whole again")
         newest = c['txg']
@@ -1508,7 +1534,14 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
             since = min((i for m, i in at.items() if re.fullmatch(back, m) and i > at[f'{phase}-rewind']), default=None)
             if since is None:
                 raise RigError(f"no mark {which} after {phase}'s rewind in marks.tsv")
-            bad = passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], since, cut['number'])
+            uncommitted = set()
+            first = next((c['number'] for c in dcuts if c['prefix'] > at[f'{phase}-rewind']), None)
+            if phase == 'a' and first is not None:
+                was = cut_daemon_check.read_row(text_of('a-holed-row.txt'), 'a-holed-row.txt')['cut']
+                if was is not None:
+                    uncommitted = before_a_commit(text_of('rows.tsv', need=False), dcuts, was[0], int(first))
+            bad = passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], since, cut['number'],
+                              uncommitted)
             premise(f'premise_{t}_no_group_passed_over', not bad, '; '.join(bad) or
                     f"no cut from {'the import' if phase == 'a' else 'the store'}'s return to cut {cut['number']} passed "
                     "over an abandoned group: no later whole cut mended the rewind's")
@@ -1553,6 +1586,31 @@ def first_cut_after(instances, since):
     return None
 
 
+def import_window(marks, instances, name):
+    """The import that the mark NAME comes before (MARKS: (ns, name)) ->
+    (from, to), monotonic ns: from that mark to the import's end, the
+    first cut line after it or the mark session-K-ready, whichever comes
+    first. What an import reads to choose its state it reads before both."""
+    since = next((ns for ns, m in marks if m == name), None)
+    if since is None:
+        raise RigError(f'no mark {name} in marks.tsv')
+    ends = [ns for ns, m in marks if ns > since and re.fullmatch(r'session-\d+-ready', m)]
+    ends += [ln['ns'] for inst in instances for ln in inst['lines'] if ln['event'] == 'cut' and ln['ns'] > since]
+    if not ends:
+        raise RigError(f'no cut and no mark session-K-ready after the mark {name}: the import has no end')
+    return since, min(ends)
+
+
+def read_root_of(reads, window, group):
+    """Whether the import in WINDOW (import_window) opened GROUP, by READS
+    (import_reads.passes): its first root read that is not of the newest
+    state is of GROUP -> (so, what it read)."""
+    went = [(kind, of) for ns, kind, of, _, _ in reads if window[0] < ns < window[1]]
+    back = next((read for read in went if read[0] != 'newest'), None)
+    return back == ('older', group), \
+        ', '.join(f'{kind} {of}' if of is not None else kind for kind, of in went[:4]) or 'no state'
+
+
 def back_lines(name, ends, instances, dev_bytes, marks, text_of, put, holds, premise):
     """The lines of the courses that go back by one group (BACKS), through
     main's PUT, HOLDS and PREMISE -> the exit that a control asks for (1
@@ -1595,23 +1653,28 @@ def back_lines(name, ends, instances, dev_bytes, marks, text_of, put, holds, pre
     premise('premise_back_by_one_group', bool(txgs) and max(txgs) == top and top - 1 in txgs,
             f'the labels before `import -T {top - 1}` had groups {", ".join(map(str, sorted(set(txgs))[-4:])) or "none"}: '
             f'the newest {top}, and the one before it')
-    since = [ns for ns, m in cut_daemon_check.read_marks(marks) if m == 'back-rewind']
-    if not since:
-        raise RigError('no mark back-rewind in marks.tsv')
+    marks = cut_daemon_check.read_marks(marks)
+    window = import_window(marks, instances, 'back-rewind')
     lines = [ln for inst in instances for ln in inst['lines']]
     reads = import_reads.passes(lines, dev_bytes)
-    went = [(kind, group) for ns, kind, group, _, _ in reads if ns > since[0]]
-    back = next(((kind, group) for kind, group in went if kind != 'newest'), None)
-    premise('premise_back_read_the_older_root', back == ('older', top - 1),
-            'after the mark back-rewind the request log has root reads of '
-            + (', '.join(f'{kind} {group}' for kind, group in went[:4]) or 'no state')
-            + f': the first not of the newest must be of group {top - 1}')
+    ok, went = read_root_of(reads, window, top - 1)
+    premise('premise_back_read_the_older_root', ok,
+            f'from the mark back-rewind to that import\'s end the request log has root reads of {went}: the first not '
+            f'of the newest must be of group {top - 1}')
+    if name.startswith('pback'):
+        t = text_of('a-txg').strip()
+        if not t.isdigit():
+            raise RigError(f'a-txg: not a group: {t!r}')
+        ok, went = read_root_of(reads, import_window(marks, instances, 'a-rewind'), int(t))
+        premise('premise_back_return_read_the_older_root', ok,
+                f'from the mark a-rewind to that import\'s end the request log has root reads of {went}: the first not '
+                f'of the newest must be of group {t}')
     if name.startswith('plist'):
-        ready = [ns for ns, m in cut_daemon_check.read_marks(marks) if m.endswith('-end') and ns < since[0]]
-        listing = [kind for ns, kind, _, _, _ in reads if ready and ready[-1] < ns < since[0]]
+        ended = [ns for ns, m in marks if m.endswith('-end') and ns < window[0]]
+        listing = [kind for ns, kind, _, _, _ in reads if ended and ended[-1] < ns < window[0]]
         premise('premise_back_listing_read_the_newest_root', listing[-1:] == ['newest'],
                 f'between the export and the import the request log has root reads of: {", ".join(listing) or "none"}')
-    cut = first_cut_after(instances, since[0])
+    cut = first_cut_after(instances, window[0])
     premise('premise_back_numbers_do_not_show_it', cut is not None and cut[2] is not None and cut[1] > cut[2],
             'no cut was counted after the import' if cut is None else
             f'the first cut after the import, {cut[0]}, is of group {cut[1]}, the highest before it {cut[2]}')
