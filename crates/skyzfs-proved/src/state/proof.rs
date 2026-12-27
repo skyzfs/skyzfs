@@ -20,6 +20,10 @@ verus! {
 proof fn parts_lie_apart(version: int, blocks: int, records: int)
     requires usize::BITS == 64, 0 <= blocks <= MOST, 0 <= records <= MOST,
     ensures
+        // The header's words, one after the other: the names have two each.
+        at::MAGIC < at::VERSION < at::BLOCKS < at::RECORDS < at::BOOT,
+        at::BOOT + 2 <= at::IDENTITY, at::IDENTITY + 2 <= at::START, at::START + 2 <= at::COUNT,
+        at::COUNT < at::OPEN_LO < at::WHOLE < at::ABANDONED < at::OPEN_ALSO < at::MARK_SEL < at::MARK,
         at::MARK + 2 * STATE_WORDS <= at::NEWEST_SEL < at::NEWEST,
         at::NEWEST + 2 * STATE_WORDS <= at::CUTS,
         forall|i: int, j: int| 0 <= i < j < HELD ==> #[trigger] cut_at(i) + CUT_WORDS <= #[trigger] cut_at(j),
