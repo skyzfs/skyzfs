@@ -83,18 +83,18 @@ zfs_stuck_say() {
 # and the tasks that wait in the kernel inside zio_suspend, in one line.
 # It judges nothing.
 #
-# The hang of check d's `zpool clear` is openzfs/zfs#19512, in ZFS
-# 2.2.4 to 2.2.12, 2.3.0 to 2.3.9 and 2.4.0 to 2.4.4 (fixed in 2.3.10
-# and 2.4.5): txg_sync_thread() goes round with a bare `continue` while
-# the pool is suspended, never sleeps, and
-# holds tx_sync_lock. zio_suspend() takes that lock (txg_wait_kick), so
-# the pool's one z_null_int thread waits there for good; the probe that
-# `zpool clear` waits for needs that thread, and only the clear would
-# end the suspension. A sampled state R does not show a spin and a
-# hung-task report names no lock. This does: a thread that spins used
-# about all of the ticks, one that waits used none, and the tasks in
-# zio_suspend are those the lock holds up. Taken before the clear, it
-# also says whether the pool was stuck before the clear was given.
+# The hang of check d's `zpool clear` is openzfs/zfs#19512. Which ZFS
+# releases have it is in docs/skyzfs-design.md §10. In those,
+# txg_sync_thread() goes round with a bare `continue` while the pool is
+# suspended, never sleeps, and holds tx_sync_lock. zio_suspend() takes
+# that lock (txg_wait_kick), so the pool's one z_null_int thread waits
+# there for good; the probe that `zpool clear` waits for needs that
+# thread, and only the clear would end the suspension. A sampled state R
+# does not show a spin and a hung-task report names no lock. This does:
+# a thread that spins used about all of the ticks, one that waits used
+# none, and the tasks in zio_suspend are those the lock holds up. Taken
+# before the clear, it also says whether the pool was stuck before the
+# clear was given.
 zfs_spin_say() {
     local proc=${ZS_PROC:-/proc} p c st t1 us hz said="" held="" i
     local -a pids=() before=() sampled=()

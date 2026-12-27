@@ -16,9 +16,13 @@
 #   goes through empty transaction groups that do no I/O, so txg_sync
 #   comes round its loop with a waiter on it, finds the pool suspended,
 #   and in an unfixed ZFS goes round for ever with tx_sync_lock held.
-# - Several readers. The root zio of each failed read is finished by the
-#   one z_null_int thread, which calls zio_suspend() and waits there for
-#   tx_sync_lock. The clear's probe needs that thread.
+# - One more read once the pool is suspended, of a file not read before.
+#   The root zio of a failed read is finished by the pool's one
+#   z_null_int thread, which calls zio_suspend() and waits there for
+#   tx_sync_lock. The clear's probe needs that thread. Without this read
+#   the reads in flight at the failure decide it: in run 52184732508
+#   txg_sync span in 169 of 177 trials of the unfixed builds, and the
+#   clear hung in 18 (in 15 of them behind z_null_int).
 #
 # Each trial is a new pool, and its facts are in OUT/trial-N.tsv (key,
 # tab, value). clear_trigger_check.py judges them, and this script goes
@@ -71,7 +75,7 @@ trial() { # number: writes the facts; "error" is the rig's own failure
     lim 120 zpool create -f -o ashift=12 -o cachefile=none -o failmode=wait \
         -O mountpoint="$mnt" -O compression=off -O atime=off -O primarycache=metadata \
         "$pool" "$DEV" > "$OUT/create-$1.log" 2>&1 || { rec error "zpool create: $(tail -n 1 "$OUT/create-$1.log")"; return; }
-    for i in $(seq 1 $READERS); do
+    for i in $(seq 1 $READERS) late; do
         lim 120 "$DD" if=/dev/urandom of="$mnt/f$i" bs=1M count=16 conv=fsync status=none || { rec error "the files could not be written"; return; }
     done
     lim 120 zpool sync "$pool" || { rec error "zpool sync before the readers"; return; }
@@ -87,9 +91,13 @@ trial() { # number: writes the facts; "error" is the rig's own failure
         HELPERS+=($!)
     done
     sleep 3
-    reads0=$(cat "$WORK/reads-$1-"* 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+    for i in $(seq 1 600); do # a runner's disk can stand still for some seconds
+        reads0=$(cat "$WORK/reads-$1-"* 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+        [ "$reads0" -lt $((READERS * 2)) ] || break
+        sleep 0.1
+    done
     rec reads_before_the_failure "$reads0"
-    [ "$reads0" -gt 0 ] || { rec error "no file was read in 3 s"; helpers_stop; return; }
+    [ "$reads0" -ge $((READERS * 2)) ] || { rec error "only $reads0 files were read in a minute: $(zfs_stuck_say)"; helpers_stop; return; }
     mark=$(klog_mark)
     t0=$(now_ms)
     dm_to error || { rec error "the device could not be made to fail"; helpers_stop; return; }
@@ -97,7 +105,12 @@ trial() { # number: writes the facts; "error" is the rig's own failure
     rec state_when_failing "$st"
     rec suspended_after_ms "$(($(now_ms) - t0))"
     if [ "$st" != SUSPENDED ]; then rec error "the pool did not suspend in 60 s"; dm_to linear; helpers_stop; return; fi
-    sleep 5
+    sleep 3
+    rec spin_when_suspended "$(zfs_spin_say)"
+    # The late read, of a file nobody has read: see the head.
+    cat "$mnt/flate" > /dev/null 2>> "$OUT/reader-$1.log" &
+    HELPERS+=($!)
+    sleep 2
     rec spin_before_clear "$(zfs_spin_say)"
     dm_to linear || { rec error "the device could not be brought back"; return; }
     if lim 30 "$DD" if="$DEV" of=/dev/null bs=1M count=8 iflag=direct status=none 2> "$OUT/back-$1.log"; then rec device_back ok; else rec device_back "does not read: $(tail -n 1 "$OUT/back-$1.log")"; fi
