@@ -17,7 +17,8 @@
 # - since MARK: the kernel's reports of hung tasks, how many times
 #   txg_sync was shown in them and how many of those it was running,
 #   and the owners they name of the locks waited on. A mark that is not
-#   in the log says so.
+#   in the log says so;
+# - what zfs_spin_say measures, below.
 #
 # Every read of a kernel stack is under a limit of 5 s (a stack read can
 # wait for the task). Needs lim (tests/lib/lim.sh), klog_since (klog.sh)
@@ -69,6 +70,7 @@ zfs_stuck_say() {
             k+="; the kernel log since the mark is lost"
         fi
     fi
+    k+="; $(zfs_spin_say)"
     if [ "$n_d" != 0 ]; then
         [ -z "${ZS_STACKS:-}" ] || zs_stacks "${ZS_WHERE:-}" >> "$ZS_STACKS" 2>&1
         if [ "$locks" != 0 ] && [ -n "${ZS_FILE:-}" ] && [ ! -s "$ZS_FILE" ]; then
@@ -76,6 +78,53 @@ zfs_stuck_say() {
         fi
     fi
     echo "$k"
+}
+# zfs_spin_say: the CPU time each txg_sync thread used over about 2 s,
+# and the tasks that wait in the kernel inside zio_suspend, in one line.
+# It judges nothing.
+#
+# The hang of check d's `zpool clear` is openzfs/zfs#19512, in every ZFS
+# from 2.3.0 to 2.4.4 (fixed in 2.4.5): txg_sync_thread() goes round
+# with a bare `continue` while the pool is suspended, never sleeps, and
+# holds tx_sync_lock. zio_suspend() takes that lock (txg_wait_kick), so
+# the pool's one z_null_int thread waits there for good; the probe that
+# `zpool clear` waits for needs that thread, and only the clear would
+# end the suspension. A sampled state R does not show a spin and a
+# hung-task report names no lock. This does: a thread that spins used
+# about all of the ticks, one that waits used none, and the tasks in
+# zio_suspend are those the lock holds up. Taken before the clear, it
+# also says whether the pool was stuck before the clear was given.
+zfs_spin_say() {
+    local proc=${ZS_PROC:-/proc} p c st t1 us hz said="" held="" i
+    local -a pids=() before=() sampled=()
+    for p in "$proc"/[0-9]*; do
+        c=$(cat "$p/comm" 2>/dev/null) || continue
+        if [ "$c" = txg_sync ]; then pids+=("${p##*/}"); continue; fi
+        # The zpool processes are zfs_stuck_say's: it names what they wait in.
+        [ "$c" != zpool ] || continue
+        st=$(sed 's/^.*) //' "$p/stat" 2>/dev/null | cut -c1)
+        [ "$st" = D ] || continue
+        if lim 5 cat "$p/stack" 2>/dev/null | grep -q ' zio_suspend+'; then held+="${held:+, }$c ${p##*/}"; fi
+    done
+    # Only now, after the stacks: reading one can take 5 s, and what a
+    # thread used in that time must not count against the pause.
+    for i in "${!pids[@]}"; do before[i]=$(zs_ticks "$proc/${pids[i]}"); sampled[i]=$(zs_now); done
+    [ "${#pids[@]}" = 0 ] || zs_pause
+    for i in "${!pids[@]}"; do
+        t1=$(zs_ticks "$proc/${pids[i]}")
+        us=$(($(zs_now) - sampled[i])); hz=$(getconf CLK_TCK)
+        said+="${said:+, }${pids[i]} "
+        if [ -n "${before[i]}" ] && [ -n "$t1" ]; then said+="$((t1 - before[i])) of $((us * hz / 1000000)) ticks"; else said+="not read"; fi
+    done
+    echo "txg_sync threads' CPU time: ${said:-none}; tasks waiting in zio_suspend: ${held:-none}"
+}
+# The tests put their own in the place of these two.
+zs_pause() { sleep 2; }
+zs_now() { echo "${EPOCHREALTIME/[.,]/}"; } # in microseconds
+# directory in /proc: the task's CPU time in ticks, utime + stime
+# (fields 14 and 15 of stat); empty when they cannot be read.
+zs_ticks() {
+    sed 's/^.*) //' "$1/stat" 2>/dev/null | awk 'NF >= 13 { print $12 + $13 }'
 }
 # zfs_stuck_since: prints where ZFS was marked stuck and exits 0, or
 # exits 1 when it was not (or when ZS_FILE is not set).
