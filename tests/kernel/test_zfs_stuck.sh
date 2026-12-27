@@ -24,6 +24,10 @@ OUT=$T; LOG=$T/log
 dmesg() { cat "$LOG"; }
 # The stat of a task: pid comm state utime stime
 ticks() { echo "$1 ($2) $3 2 0 0 0 -1 69238848 0 0 0 0 $4 $5 0 0 20 0 1 0 100 0 0" > "$T/proc/$1/stat"; }
+# The clock of zfs_spin_say, in microseconds: it stands still but for pass.
+echo 1000000 > "$T/now"
+zs_now() { cat "$T/now"; }
+pass() { echo $(($(cat "$T/now") + $1)) > "$T/now"; }
 zs_pause() { :; }
 # A task: pid comm state [stack function]
 task() {
@@ -92,12 +96,19 @@ task 648067 txg_sync D; ticks 648067 txg_sync D 3 40
 task 648031 z_null_int D zio_suspend
 task 651016 "spa_async" D zio_suspend
 task 651005 cat D zio_wait
-zs_pause() { sleep 1; ticks 648066 txg_sync R 8 5099; }
+zs_pause() { pass 1000000; ticks 648066 txg_sync R 8 5099; }
 out=$(zfs_spin_say)
-has "a txg_sync that spins" "$out" "CPU time: 648066 100 of 1"
-has "one that waits used none" "$out" ", 648067 0 of 1"
+has "a txg_sync that spins" "$out" "CPU time: 648066 100 of 100 ticks"
+has "one that waits used none" "$out" ", 648067 0 of 100 ticks;"
 has "the tasks the lock holds up" "$out" "; tasks waiting in zio_suspend: z_null_int 648031, spa_async 651016"
-has "a command that ran out says it too" "$(zfs_stuck_say)" "CPU time: 648066 0 of 1"
+has "a command that ran out says it too" "$(zfs_stuck_say)" "CPU time: 648066 0 of 100 ticks"
+# A stack that takes 2 s to read, while the first txg_sync is busy: it
+# is idle in the pause, and only the pause counts.
+ticks 648066 txg_sync R 7 5000
+out=$(lim() { shift; pass 2000000; ticks 648066 txg_sync R 7 5200; "$@"; }
+      zs_pause() { pass 1000000; }
+      zfs_spin_say)
+has "a slow stack read is not in the measurement" "$out" "CPU time: 648066 0 of 100 ticks"
 ticks 648066 txg_sync R 7 5000
 zs_pause() { rm "$T/proc/648066/stat"; echo "648067 (txg_sync) D 2" > "$T/proc/648067/stat"; }
 has "times that cannot be read are not none" "$(zfs_spin_say)" "CPU time: 648066 not read, 648067 not read;"

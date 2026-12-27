@@ -95,28 +95,32 @@ zfs_stuck_say() {
 # zio_suspend are those the lock holds up. Taken before the clear, it
 # also says whether the pool was stuck before the clear was given.
 zfs_spin_say() {
-    local proc=${ZS_PROC:-/proc} p c st t0 t1 us hz said="" held="" i
-    local -a pids=() before=()
+    local proc=${ZS_PROC:-/proc} p c st t1 us hz said="" held="" i
+    local -a pids=() before=() sampled=()
     for p in "$proc"/[0-9]*; do
         c=$(cat "$p/comm" 2>/dev/null) || continue
-        if [ "$c" = txg_sync ]; then pids+=("${p##*/}"); before+=("$(zs_ticks "$p")"); continue; fi
+        if [ "$c" = txg_sync ]; then pids+=("${p##*/}"); continue; fi
         # The zpool processes are zfs_stuck_say's: it names what they wait in.
         [ "$c" != zpool ] || continue
         st=$(sed 's/^.*) //' "$p/stat" 2>/dev/null | cut -c1)
         [ "$st" = D ] || continue
         if lim 5 cat "$p/stack" 2>/dev/null | grep -q ' zio_suspend+'; then held+="${held:+, }$c ${p##*/}"; fi
     done
-    t0=${EPOCHREALTIME/[.,]/}
+    # Only now, after the stacks: reading one can take 5 s, and what a
+    # thread used in that time must not count against the pause.
+    for i in "${!pids[@]}"; do before[i]=$(zs_ticks "$proc/${pids[i]}"); sampled[i]=$(zs_now); done
     [ "${#pids[@]}" = 0 ] || zs_pause
     for i in "${!pids[@]}"; do
         t1=$(zs_ticks "$proc/${pids[i]}")
-        us=$((${EPOCHREALTIME/[.,]/} - t0)); hz=$(getconf CLK_TCK)
+        us=$(($(zs_now) - sampled[i])); hz=$(getconf CLK_TCK)
         said+="${said:+, }${pids[i]} "
         if [ -n "${before[i]}" ] && [ -n "$t1" ]; then said+="$((t1 - before[i])) of $((us * hz / 1000000)) ticks"; else said+="not read"; fi
     done
     echo "txg_sync threads' CPU time: ${said:-none}; tasks waiting in zio_suspend: ${held:-none}"
 }
-zs_pause() { sleep 2; } # the tests put their own in its place
+# The tests put their own in the place of these two.
+zs_pause() { sleep 2; }
+zs_now() { echo "${EPOCHREALTIME/[.,]/}"; } # in microseconds
 # directory in /proc: the task's CPU time in ticks, utime + stime
 # (fields 14 and 15 of stat); empty when they cannot be read.
 zs_ticks() {
