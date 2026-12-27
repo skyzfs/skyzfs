@@ -1031,5 +1031,5 @@ candidate fixes; none of the fixes has been tried.
    first use. That defers mounts only: design §5.4 needs every rollback
    before any mount.
 3. **The pool's snapshot list** (#412): 152 s with 11,011, of which the
-   list and holds take 79 s and 56 s come after the import. Candidates:
+   list and holds take 79 s and the steps from log to rollback 56 s. Candidates:
    read only what the restore needs; D10 keeps the pool's set small.
