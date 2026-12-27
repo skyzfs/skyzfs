@@ -1,0 +1,22 @@
+The defect: a bound below one block leaves room for no record, so no copy
+can be made and every write under a held cut lets the cut go (rule P48 of
+docs/fip-0001-stage2-model.md, CS007 of docs/fip-0001-stage2-defects.md).
+With one at least the code is proved.
+
+Proof: skyzfs_proved::state::records_for
+Package: skyzfs-local
+Test: inplace::state::tests::a_bound_below_a_block_has_room_for_one_record
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..fc012c1f 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -478,7 +478,7 @@ pub fn records_for(bound: u64) -> (records: usize)
+     ensures records == room_for(bound as int),
+ {
+     let records = (bound / BLOCK_SIZE) as usize;
+-    if records == 0 { 1 } else { records }
++    records
+ }
+ 
+ /// Where a held cut stands.

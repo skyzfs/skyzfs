@@ -46,9 +46,10 @@ home=${VERUS_HOME:-$root/target/verus}
 verus=$home/$VERUS_VERSION/verus-x86-linux
 tmp=$(mktemp -d)
 applied=""
-# The files that a patch with no proof may touch. The verifier does not
-# look at src/state.rs and src/state/ either, for now (TRUSTED.md): a
-# defect there waits for the proof that is to notice it.
+# The files that a patch with no proof may touch. There are parts of
+# src/state.rs and src/state/ that the verifier does not look at either,
+# for now (TRUSTED.md): a defect there waits for the proof that is to
+# notice it.
 unproved="crates/skyzfs-proved/src/intent/format.rs"
 # The files that are a model, or what is stated of it, and no code.
 models="crates/skyzfs-proved/src/cuts/model.rs

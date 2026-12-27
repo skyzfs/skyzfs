@@ -1,0 +1,24 @@
+The defect: a begin of a `cache` volume's state with nothing known of its
+base does not count the whole volume as changed, though it counts every
+present block. Its first cut then goes up as a delta of the committed cut
+and not of the present map's base (rules P49 and P51 of
+docs/fip-0001-stage2-model.md, CS022 of docs/fip-0001-stage2-defects.md).
+With `|| whole` the code is proved.
+
+Proof: skyzfs_proved::state::CutState::begin_marked
+Package: skyzfs-local
+Test: inplace::tests::cache::a_cache_volumes_start_with_no_intent_map_cuts_onto_the_present_base
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..019b73c0 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1169,7 +1169,7 @@ impl<R: Region> CutState<R> {
+             put_changed(&mut region, &maps, Ghost(blocks as int), changed);
+         }
+         let ghost v = region.view();
+-        if changed.is_none() || whole {
++        if changed.is_none() {
+             region.store(at::WHOLE, 1);
+         }
+         if let (None, Some(holes), true) = (changed, holes, version >= 3) {

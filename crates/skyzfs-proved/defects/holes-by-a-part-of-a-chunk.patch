@@ -1,0 +1,23 @@
+The defect: a chunk of the image counts as a hole where a hole begins
+inside it. The blocks before the hole read as zeros in the whole cut, and
+lose what they hold (rule P63 of docs/fip-0001-stage2-model.md, CS029 of
+docs/fip-0001-stage2-defects.md). With the chunk rounded up the code is
+proved.
+
+Proof: skyzfs_proved::state::hole_bits
+Package: skyzfs-local
+Test: inplace::state::tests::a_chunk_is_a_hole_only_where_all_of_it_is
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..c651b53c 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -447,7 +447,7 @@ pub fn hole_bits(blocks: u64, holes: &[(u64, u64)]) -> (bits: Vec<u64>)
+         let (first, count) = holes[j];
+         let end = first.saturating_add(count);
+         let end = if end < blocks { end } else { blocks };
+-        let mut chunk = first / HOLE_BLOCKS + if first.is_multiple_of(HOLE_BLOCKS) { 0 } else { 1 };
++        let mut chunk = first / HOLE_BLOCKS;
+         let ghost (before, from) = (bits@, chunk as int);
+         while chunk < chunks && (if chunk * HOLE_BLOCKS + HOLE_BLOCKS < blocks { chunk * HOLE_BLOCKS + HOLE_BLOCKS } else { blocks }) <= end
+             invariant

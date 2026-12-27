@@ -156,7 +156,7 @@ use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 pub mod format;
-mod proof;
+pub(crate) mod proof;
 pub mod spec;
 
 #[cfg(verus_keep_ghost)]
@@ -873,7 +873,11 @@ impl IntentMap {
         }
         proof {
             and_or();
-            assert(self@ =~~= old(self)@.written());
+            let (now, then) = (self@, old(self)@.written());
+            assert(now.dirty =~= then.dirty && now.durable =~= then.durable);
+            assert(now.unsynced =~= then.unsynced);
+            assert(now.syncing =~~= then.syncing);
+            assert(now =~~= then);
         }
         writes
     }

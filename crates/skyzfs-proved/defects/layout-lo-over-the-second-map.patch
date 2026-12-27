@@ -1,0 +1,21 @@
+The defect: a held cut's `lo` lies in its map word over the number of the
+map that the cut is taking (rule P1 of docs/fip-0001-stage2-model.md). With
+`lo` above both numbers the code is proved.
+
+Proof: skyzfs_proved::state::Parts::with_lo
+Package: skyzfs-local
+Test: inplace::state::tests::cuts_of_large_numbers_read_as_the_volume_at_their_instants
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..7b968acd 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -318,7 +318,7 @@ const COUNT_MASK: u64 = 0xff_ffff_ffff_ffff;
+ /// itself; then its state.
+ pub const CUT_WORDS: usize = 4 + STATE_WORDS;
+ /// Where a cut's `lo` lies in its map word.
+-const LO_SHIFT: u32 = 16;
++const LO_SHIFT: u32 = 8;
+ /// The bit of the newest state's selector that says the newest cut
+ /// opens as itself. The status reads it after that cut is let go, when
+ /// no held cut has the flag any more.

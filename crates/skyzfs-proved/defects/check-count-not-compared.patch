@@ -1,0 +1,24 @@
+The defect: a start takes up a state whatever its count of cuts is. A
+record keeps the numbers of cuts in 32 bits, so past 2^32 a cut reads
+copies that are not its own (rule P4 of docs/fip-0001-stage2-model.md, its
+question 1). It is also the flag COUNT_UNCHECKED of the tests, which
+skyzfs-local plants around the cut state. With MOST_CUTS_AT_START the code
+is proved.
+
+Proof: skyzfs_proved::state::CutState::check
+Package: skyzfs-local
+Test: inplace::state::tests::a_state_past_the_most_cuts_a_start_takes_up_is_refused
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..c7235b63 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1233,7 +1233,7 @@ impl<R: Region> CutState<R> {
+             return Err(Refused::Start);
+         }
+         let made = count_in(region);
+-        if made > MOST_CUTS_AT_START {
++        if made > COUNT_MASK {
+             return Err(Refused::Count(made));
+         }
+         Ok((blocks, records as usize, version))

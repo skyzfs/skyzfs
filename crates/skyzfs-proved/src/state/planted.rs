@@ -7,9 +7,10 @@
 //! other build each question below is answered `false` by the compiler, so
 //! the branch that it guards is not in the program: `scripts/ci/planted_off.sh`
 //! sees to it that no program has the feature by default. The module is
-//! here for as long as [`super`] is not proved: proved code carries no
-//! such branch, and what a test still needs then becomes a patch in
-//! `defects/`.
+//! here for as long as a part of [`super`] is not proved: proved code
+//! carries no such branch. What a test still needs of a defect there is
+//! planted around the cut state (below), and a patch in `defects/` makes the
+//! defect itself.
 //!
 //! Defects that need no place inside the cut state are planted around it, by
 //! `skyzfs-local` (`inplace/state/planted.rs`). Its own lists of defects have
@@ -42,9 +43,6 @@ impl Mutants {
     pub const REPLACED_AT_INSTANT: u128 = 1 << 49;
     /// At a freeze the count moves on before the cut is recorded.
     pub const FREEZE_SPLIT: u128 = 1 << 50;
-    /// A state that has made more than [`super::MOST_CUTS_AT_START`] cuts
-    /// is taken up.
-    pub const COUNT_UNCHECKED: u128 = 1 << 53;
     /// A map let go is not cleared, at a release or at a start.
     pub const MAP_NOT_CLEARED: u128 = 1 << 55;
     /// A copy that cannot be made fails the change.

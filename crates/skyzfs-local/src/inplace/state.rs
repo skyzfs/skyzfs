@@ -18,12 +18,14 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use skyzfs_blk::BLOCK_SIZE;
+use skyzfs_proved::region::{self, Words};
 use skyzfs_proved::state as proved;
 #[cfg(test)]
 use {
     proved::{
         hole_bits, hole_chunks, hole_words, maps::Maps, MOST_CUTS_AT_START, OPEN_SHIFT, RUN_LOOK,
     },
+    skyzfs_proved::region::Region as _,
     skyzfs_uberblock::{State, ROOT_WORDS},
     std::io,
 };
@@ -105,16 +107,16 @@ impl MemRegion {
     }
 }
 
-impl Region for MemRegion {
-    fn words(&self) -> usize {
-        self.mem().words.len()
-    }
-
+impl Words for MemRegion {
     fn load(&self, at: usize) -> u64 {
         let mut mem = self.mem();
         mem.loads += 1;
         mem.words.get(at).copied().unwrap_or(0)
     }
+}
+
+impl region::Region for MemRegion {
+    type Rest = ();
 
     fn store(&mut self, at: usize, value: u64) {
         let mut mem = self.mem();
@@ -132,6 +134,12 @@ impl Region for MemRegion {
     }
 }
 
+impl Region for MemRegion {
+    fn words(&self) -> usize {
+        self.mem().words.len()
+    }
+}
+
 /// The region a store's cut state lives in ([`super::CutRegion`]).
 #[derive(Debug)]
 pub enum StoreRegion {
@@ -142,25 +150,31 @@ pub enum StoreRegion {
     Mapped(skyzfs_mapped::Mapped),
 }
 
-impl Region for StoreRegion {
-    fn words(&self) -> usize {
-        match self {
-            StoreRegion::Memory(region) => region.words(),
-            StoreRegion::Mapped(region) => region.words(),
-        }
-    }
-
+impl Words for StoreRegion {
     fn load(&self, at: usize) -> u64 {
         match self {
             StoreRegion::Memory(region) => region.load(at),
             StoreRegion::Mapped(region) => region.load(at),
         }
     }
+}
+
+impl region::Region for StoreRegion {
+    type Rest = ();
 
     fn store(&mut self, at: usize, value: u64) {
         match self {
             StoreRegion::Memory(region) => region.store(at, value),
             StoreRegion::Mapped(region) => region.store(at, value),
+        }
+    }
+}
+
+impl Region for StoreRegion {
+    fn words(&self) -> usize {
+        match self {
+            StoreRegion::Memory(region) => region.words(),
+            StoreRegion::Mapped(region) => region.words(),
         }
     }
 }
@@ -311,6 +325,8 @@ pub struct Medium<R> {
     region: R,
     #[cfg(any(test, feature = "test-hooks"))]
     unrecorded: planted::Unrecorded,
+    #[cfg(any(test, feature = "test-hooks"))]
+    uncounted: planted::Uncounted,
 }
 
 impl<R: Region> Medium<R> {
@@ -323,22 +339,27 @@ impl<R: Region> Medium<R> {
             region,
             #[cfg(any(test, feature = "test-hooks"))]
             unrecorded: planted::Unrecorded::new(mutants),
+            #[cfg(any(test, feature = "test-hooks"))]
+            uncounted: planted::Uncounted::default(),
         }
     }
 }
 
-impl<R: Region> Region for Medium<R> {
-    fn words(&self) -> usize {
-        self.region.words()
-    }
-
+impl<R: Region> Words for Medium<R> {
     fn load(&self, at: usize) -> u64 {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(value) = self.unrecorded.load(at) {
             return value;
         }
-        self.region.load(at)
+        let word = self.region.load(at);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let word = self.uncounted.load(at, word);
+        word
     }
+}
+
+impl<R: Region> region::Region for Medium<R> {
+    type Rest = ();
 
     fn store(&mut self, at: usize, value: u64) {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -346,6 +367,12 @@ impl<R: Region> Region for Medium<R> {
             return;
         }
         self.region.store(at, value);
+    }
+}
+
+impl<R: Region> Region for Medium<R> {
+    fn words(&self) -> usize {
+        self.region.words()
     }
 }
 
@@ -382,6 +409,12 @@ impl<R: Region> std::fmt::Debug for CutState<R> {
     }
 }
 
+/// Whether `region` has the words that a begin asks for: those of a state
+/// of the oldest version. [`Taken::open`] gives no shorter one.
+fn has_room(region: &impl Region, size: u64, bound: u64) -> bool {
+    region.words() >= words_of(OLDEST_READ, size / BLOCK_SIZE, records_for(bound))
+}
+
 impl<R: Region> CutState<R> {
     fn over(state: proved::CutState<Medium<R>>) -> Self {
         Self {
@@ -411,6 +444,7 @@ impl<R: Region> CutState<R> {
         changed: Option<&[(u64, u64)]>,
         holes: Option<&[(u64, u64)]>,
     ) -> Self {
+        debug_assert!(has_room(&region, size, bound));
         Self::over(proved::CutState::begin_with(
             Medium::over(region, mutants),
             size,
@@ -431,6 +465,7 @@ impl<R: Region> CutState<R> {
         mutants: Mutants,
         present: &[(u64, u64)],
     ) -> Self {
+        debug_assert!(has_room(&region, size, bound));
         let mut state = Self::over(proved::CutState::begin_present(
             Medium::over(region, mutants),
             size,
@@ -453,15 +488,20 @@ impl<R: Region> CutState<R> {
     ) -> Result<Self, (RegionError, R)> {
         #[cfg(any(test, feature = "test-hooks"))]
         let owner = planted::owner_taken(&region, owner, mutants);
-        proved::CutState::view(
-            Medium::over(region, mutants),
+        let medium = Medium::over(region, mutants);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let checked = medium.uncounted.during_check(mutants);
+        let view = proved::CutState::view(
+            medium,
             size,
             bound,
             owner,
             proved::planted::Mutants(mutants.0),
-        )
-        .map(Self::over)
-        .map_err(|(e, medium)| (e, medium.region))
+        );
+        #[cfg(any(test, feature = "test-hooks"))]
+        checked.over();
+        view.map(Self::over)
+            .map_err(|(e, medium)| (e, medium.region))
     }
 
     /// The region, given back

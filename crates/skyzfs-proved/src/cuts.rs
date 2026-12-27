@@ -2,8 +2,9 @@
 //! it (`docs/fip-0001-stage2-model.md`, "the note").
 //!
 //! **Nothing here runs, and nothing here is about words.** The cut state
-//! itself is [`crate::state`], of which nothing is proved yet. This module
-//! was written before it moved here, to find out whether the theorem can be proved:
+//! itself is [`crate::state`], of which only the layout, the begin and the
+//! check of a start are proved yet. This module was written before it moved
+//! here, to find out whether the theorem can be proved:
 //!
 //! > after a death at any store, and in the middle of any write, every
 //! > held cut reads as the volume was at its instant.

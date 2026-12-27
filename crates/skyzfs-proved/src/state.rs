@@ -2,21 +2,22 @@
 //! reads as the volume was at its instant (design §5.2, "What a cut
 //! needs from the store", and D7; work package M2.2).
 //!
-//! **Nothing here is proved yet.** The module came from `skyzfs-local` as
-//! it was (FIP-0001 stage 2, `docs/fip-0001-stage2-model.md` §4), and the
-//! verifier does not look at it: `TRUSTED.md` has the row, which goes when
-//! the last of it is proved. Until then its tests alone speak for it.
-//! They are `skyzfs-local`'s (`inplace/state/tests.rs`), and so are the
-//! regions that a state lives in and the file of the daemon's own. What
-//! the tests plant in it is in [`planted`], and a shipped daemon has none
-//! of it.
+//! **A part of it is proved** (FIP-0001 stage 2,
+//! `docs/fip-0001-stage2-model.md`; [`spec`] has what): where everything
+//! lies in the region, what a begin leaves there whole or not at all, and
+//! which region a start takes up. The rest is marked
+//! `verifier::external`, and its tests alone speak for it until it is
+//! proved too: `TRUSTED.md` has the rows. The tests are `skyzfs-local`'s
+//! (`inplace/state/tests.rs`), and so are the regions that a state lives in
+//! and the file of the daemon's own. What the tests plant in the part that
+//! is not proved is in [`planted`], and a shipped daemon has none of it.
 //!
 //! # What it records
 //!
 //! - **The count of cuts and the epochs.** The changes after cut *n*−1's
 //!   instant and up to cut *n*'s are epoch *n*, and the open epoch is
 //!   the count plus one.
-//! - **Maps of changed blocks**, one bit a block ([`BLOCK_SIZE`]): one
+//! - **Maps of changed blocks**, one bit a block (`BLOCK_SIZE`): one
 //!   for each held cut and one open map, [`MAPS`] in all. A write or a
 //!   write-zeroes sets the block's bit in the open map. A **freeze** at
 //!   a cut's instant is one store: the word that holds the count also
@@ -214,26 +215,57 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use skyzfs_blk::BLOCK_SIZE;
 use skyzfs_uberblock::{State, ROOT_WORDS};
+use vstd::prelude::*;
 
 use maps::Maps;
 use planted::{MoreMutants, Mutants};
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+mod error;
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+mod held;
+mod proof;
+pub mod spec;
+
+pub use error::RegionError;
+use held::Held;
+pub use held::HeldCut;
+
+#[cfg(verus_keep_ghost)]
+use {
+    crate::{
+        intent::{proof::tally_past, spec::tally},
+        maps::proof::no_bits,
+    },
+    proof::*,
+    spec::*,
+};
+
+// The verifier sees no constant of another crate, so three stand here
+// again, and the compiler holds them to the ones they stand for.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+const _: () = {
+    assert!(BLOCK_SIZE == skyzfs_blk::BLOCK_SIZE);
+    assert!(STATE_WORDS == 1 + ROOT_WORDS);
+    assert!(MAGIC == u64::from_le_bytes(*b"SKYZCUT1"));
+};
+
+verus! {
+
 /// Where the state lives: words that a death leaves as the last store
-/// left them.
-pub trait Region: Send {
+/// left them ([`crate::region`]), and how many there are.
+pub trait Region: crate::region::Region + Send {
     /// Its length, in words.
-    fn words(&self) -> usize;
-    /// The word at `at`.
-    fn load(&self, at: usize) -> u64;
-    /// Store `value` at `at`. The stores of one thread are seen by a
-    /// later instance in the order they were made.
-    fn store(&mut self, at: usize, value: u64);
+    fn words(&self) -> (words: usize)
+        ensures words == self.view().len();
 }
 
+/// The bytes of a block (`skyzfs_blk::BLOCK_SIZE`).
+const BLOCK_SIZE: u64 = 4096;
+
 /// The region's magic: `SKYZCUT1`.
-pub const MAGIC: u64 = u64::from_le_bytes(*b"SKYZCUT1");
+pub const MAGIC: u64 = 0x3154_5543_5a59_4b53;
 /// The version of the region's format this code writes. Version 2
 /// (M2.4) added the state's name, [`CutState::id`]; version 3 (M2.4e)
 /// the image's holes at the state's beginning, in words after the
@@ -261,7 +293,7 @@ const HOLE_HEADER: usize = 2;
 const NO_HOLES_VOUCHED: u64 = 3;
 
 /// The words of a pool state: its group, then its root block pointer.
-const STATE_WORDS: usize = 1 + ROOT_WORDS;
+pub const STATE_WORDS: usize = 17;
 /// Held cuts at most: the one being uploaded, the one that waits, and
 /// the one whose flush is under way (D7).
 pub const HELD: usize = 3;
@@ -273,16 +305,18 @@ pub const MAPS: usize = HELD + 1;
 /// cuts of the serve have the other half (FIP-0001 stage 2, question 1).
 /// The last cut that reads right is 2^32 - 2: a copy made after cut
 /// 2^32 - 1 is recorded in an epoch that does not fit.
-pub const MOST_CUTS_AT_START: u64 = 1 << 31;
+pub const MOST_CUTS_AT_START: u64 = 0x8000_0000;
 /// No map, in a word that names maps.
-const NO_MAP: u64 = 0xff;
+pub const NO_MAP: u64 = 0xff;
 /// Where the open map's number lies in the word of the count.
 pub const OPEN_SHIFT: u32 = 56;
+/// The count of cuts, in the same word.
+const COUNT_MASK: u64 = 0xff_ffff_ffff_ffff;
 /// A held cut's words: its number; its map word (the first part in the
 /// low byte, a second part being taken in the next, and its `lo` above
 /// them, so that a taking is one store); its phase; whether it opens as
 /// itself; then its state.
-const CUT_WORDS: usize = 4 + STATE_WORDS;
+pub const CUT_WORDS: usize = 4 + STATE_WORDS;
 /// Where a cut's `lo` lies in its map word.
 const LO_SHIFT: u32 = 16;
 /// The bit of the newest state's selector that says the newest cut
@@ -347,14 +381,20 @@ pub mod at {
 
 /// The words a state needs for a volume of `blocks` blocks with room
 /// for `records` records: what is locked.
-pub fn words_for(blocks: u64, records: usize) -> usize {
+pub fn words_for(blocks: u64, records: usize) -> (words: usize)
+    requires usize::BITS == 64, blocks <= MOST, records <= MOST,
+    ensures words == words_needed(VERSION as int, blocks as int, records as int),
+{
     words_of(VERSION, blocks, records)
 }
 
 /// The words a state of `version` needs: a state of version 3 has the
 /// hole set after its records.
-pub fn words_of(version: u64, blocks: u64, records: usize) -> usize {
-    let words = at::HEADER + Maps::words(blocks) + records * RECORD_WORDS;
+pub fn words_of(version: u64, blocks: u64, records: usize) -> (words: usize)
+    requires usize::BITS == 64, blocks <= MOST, records <= MOST,
+    ensures words == words_needed(version as int, blocks as int, records as int),
+{
+    let words = holes_base(blocks, records);
     if version >= 3 {
         words + HOLE_HEADER + hole_words(blocks)
     } else {
@@ -363,44 +403,82 @@ pub fn words_of(version: u64, blocks: u64, records: usize) -> usize {
 }
 
 /// The chunks of the hole set of a volume of `blocks` blocks.
-pub fn hole_chunks(blocks: u64) -> u64 {
-    blocks.div_ceil(HOLE_BLOCKS)
+pub fn hole_chunks(blocks: u64) -> (chunks: u64)
+    ensures chunks == chunks_of(blocks as int),
+{
+    blocks / HOLE_BLOCKS + if blocks.is_multiple_of(HOLE_BLOCKS) { 0 } else { 1 }
 }
 
 /// The words of the hole set's bits, a bit a chunk.
-pub fn hole_words(blocks: u64) -> usize {
-    hole_chunks(blocks).div_ceil(64) as usize
+pub fn hole_words(blocks: u64) -> (words: usize)
+    requires usize::BITS == 64,
+    ensures words == set_words_of(blocks as int),
+{
+    let chunks = hole_chunks(blocks);
+    (chunks / 64 + if chunks.is_multiple_of(64) { 0 } else { 1 }) as usize
 }
 
 /// Where the hole set begins in a state of version 3: after the
 /// records.
-fn holes_base(blocks: u64, capacity: usize) -> usize {
+fn holes_base(blocks: u64, capacity: usize) -> (base: usize)
+    requires usize::BITS == 64, blocks <= MOST, record_at(blocks as int, capacity as int) <= usize::MAX,
+    ensures base == record_at(blocks as int, capacity as int),
+{
     at::HEADER + Maps::words(blocks) + capacity * RECORD_WORDS
 }
 
 /// The hole set's bits for `holes`, ranges of blocks as `(first,
 /// count)`: a chunk's bit is set where one range holds all of the
 /// chunk's blocks inside the volume.
-pub fn hole_bits(blocks: u64, holes: &[(u64, u64)]) -> Vec<u64> {
-    let mut bits = vec![0u64; hole_words(blocks)];
+pub fn hole_bits(blocks: u64, holes: &[(u64, u64)]) -> (bits: Vec<u64>)
+    requires usize::BITS == 64, blocks <= MOST,
+    ensures bits@.len() == set_words_of(blocks as int), names_holes(bits@, blocks as int, holes@),
+{
+    let mut bits: Vec<u64> = vec![0u64; hole_words(blocks)];
     let chunks = hole_chunks(blocks);
-    for &(first, count) in holes {
-        let end = first.saturating_add(count).min(blocks);
-        let mut chunk = first.div_ceil(HOLE_BLOCKS);
-        while chunk < chunks && (chunk * HOLE_BLOCKS + HOLE_BLOCKS).min(blocks) <= end {
-            if let Some(word) = bits.get_mut((chunk / 64) as usize) {
-                *word |= 1 << (chunk % 64);
-            }
+    let mut j: usize = 0;
+    proof { no_bits(); }
+    while j < holes.len()
+        invariant
+            usize::BITS == 64, blocks <= MOST, chunks == chunks_of(blocks as int), bits@.len() == set_words_of(blocks as int), j <= holes.len(),
+            names_holes(bits@, blocks as int, holes@.take(j as int)),
+        decreases holes.len() - j,
+    {
+        let (first, count) = holes[j];
+        let end = first.saturating_add(count);
+        let end = if end < blocks { end } else { blocks };
+        let mut chunk = first / HOLE_BLOCKS + if first.is_multiple_of(HOLE_BLOCKS) { 0 } else { 1 };
+        let ghost (before, from) = (bits@, chunk as int);
+        while chunk < chunks && (if chunk * HOLE_BLOCKS + HOLE_BLOCKS < blocks { chunk * HOLE_BLOCKS + HOLE_BLOCKS } else { blocks }) <= end
+            invariant
+                usize::BITS == 64, blocks <= MOST, chunks == chunks_of(blocks as int), bits@.len() == set_words_of(blocks as int), from <= chunk,
+                end == if first + count < blocks { first + count } else { blocks as int },
+                from == (first + 15) / 16,
+                forall|c: int| from <= c < chunk ==> #[trigger] hole_chunk(blocks as int, (first, count), c),
+                forall|c: int| 0 <= c < 64 * bits@.len() ==> #[trigger] has_bit(bits@, c) == (has_bit(before, c) || from <= c < chunk),
+            decreases chunks - chunk,
+        {
+            let at = (chunk / 64) as usize;
+            let word = bits[at];
+            proof { set_bit(bits@, chunk as int); }
+            bits.set(at, word | (1u64 << (chunk % 64)));
             chunk += 1;
         }
+        proof { hole_added(before, bits@, blocks as int, holes@, j as int, from, chunk as int); }
+        j += 1;
     }
+    proof { assert(holes@.take(j as int) =~= holes@); }
     bits
 }
 
 /// How many records a state keeps room for, with a bound of `bound`
 /// bytes: one for each block of copies the bound allows.
-pub fn records_for(bound: u64) -> usize {
-    ((bound / BLOCK_SIZE) as usize).max(1)
+pub fn records_for(bound: u64) -> (records: usize)
+    requires usize::BITS == 64,
+    ensures records == room_for(bound as int),
+{
+    let records = (bound / BLOCK_SIZE) as usize;
+    if records == 0 { 1 } else { records }
 }
 
 /// Where a held cut stands.
@@ -415,7 +493,9 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn code(self) -> u64 {
+    fn code(self) -> (code: u64)
+        ensures phase_of(code) == self,
+    {
         match self {
             Phase::Flushing => 0,
             Phase::Waiting => 1,
@@ -423,7 +503,9 @@ impl Phase {
         }
     }
 
-    fn of(code: u64) -> Phase {
+    fn of(code: u64) -> (phase: Phase)
+        ensures phase == phase_of(code),
+    {
         match code {
             1 => Phase::Waiting,
             2 => Phase::Uploading,
@@ -432,20 +514,7 @@ impl Phase {
     }
 }
 
-/// A held cut, as the state records it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HeldCut {
-    /// Its number in the count of cuts.
-    pub number: u64,
-    /// Its map is the changes in the epochs after `lo` up to `number`.
-    pub lo: u64,
-    /// Where it stands.
-    pub phase: Phase,
-    /// The pool state of the uberblock that marked it.
-    pub state: State,
-    /// Whether it opens as itself (`cuts.rs`).
-    pub itself: bool,
-}
+} // verus!
 
 /// What a held cut reads for a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +537,7 @@ pub enum Read {
 /// of blocks from the home image, and write their copies into a run of
 /// slots, each in one call (M2.2d). A buffer holds whole blocks, at most
 /// [`RUN_BLOCKS`], and is aligned for direct I/O.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 pub trait Copier {
     /// Read the blocks of the home image from block `first`, as many as
     /// `buf` holds, into `buf`.
@@ -511,6 +581,7 @@ struct Plan {
     copies: Vec<Planned>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl Plan {
     /// The copies in runs, each consecutive in block and in slot, as the
     /// index of its first copy and its length.
@@ -593,9 +664,13 @@ pub enum Holes {
     Dropped,
 }
 
+verus! {
+
 impl Holes {
     /// The word the region holds for it, and the status's code.
-    pub fn code(self) -> u64 {
+    pub fn code(self) -> (code: u64)
+        ensures holes_of(code) == self, code <= 2,
+    {
         match self {
             Holes::None => 0,
             Holes::Held => 1,
@@ -603,7 +678,9 @@ impl Holes {
         }
     }
 
-    fn of(code: u64) -> Holes {
+    fn of(code: u64) -> (holes: Holes)
+        ensures holes == holes_of(code),
+    {
         match code {
             1 => Holes::Held,
             2 => Holes::Dropped,
@@ -611,6 +688,8 @@ impl Holes {
         }
     }
 }
+
+} // verus!
 
 /// What a slice of a held cut reads ([`CutState::slice_from`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -652,37 +731,47 @@ struct Record {
 
 /// A map: its part, and a second part it is taking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Parts {
+pub(crate) struct Parts {
     first: usize,
     also: Option<usize>,
 }
 
+verus! {
+
 impl Parts {
-    fn of(word: u64) -> Parts {
+    fn of(word: u64) -> (parts: Parts)
+        ensures parts == parts_of(word),
+    {
         let also = (word >> 8) & 0xff;
         Parts {
             first: (word & 0xff) as usize,
-            also: (also != NO_MAP).then_some(also as usize),
+            also: if also != NO_MAP { Some(also as usize) } else { None },
         }
     }
 
-    fn word(self) -> u64 {
-        self.first as u64 | (self.also.map_or(NO_MAP, |also| also as u64) << 8)
+    fn word(self) -> (word: u64)
+        requires self.are_maps(),
+        ensures word < 0x1_0000, word == self.first as u64 | (self.second() << 8), parts_of(word) == self,
+    {
+        let also = match self.also {
+            Some(also) => also as u64,
+            None => NO_MAP,
+        };
+        proof { pack_parts(self.first as u64, also, 0); }
+        self.first as u64 | (also << 8)
     }
 
     /// A held cut's map word: these parts and `lo`.
-    fn with_lo(self, lo: u64) -> u64 {
+    fn with_lo(self, lo: u64) -> (word: u64)
+        requires self.are_maps(), lo < 0x1_0000_0000_0000,
+        ensures parts_of(word) == self, parts_of((word & 0xffff) as u64) == self, lo_of(word) == lo,
+    {
+        proof { pack_parts(self.first as u64, self.second(), lo); }
         self.word() | (lo << LO_SHIFT)
     }
 }
 
-/// A held cut with where it lies and its map.
-#[derive(Debug, Clone, Copy)]
-struct Held {
-    cut: HeldCut,
-    entry: usize,
-    parts: Parts,
-}
+} // verus!
 
 /// Who takes a map that a cut lets go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -738,6 +827,7 @@ pub struct CutState<R: Region> {
     more: MoreMutants,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<R: Region> std::fmt::Debug for CutState<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CutState")
@@ -746,42 +836,6 @@ impl<R: Region> std::fmt::Debug for CutState<R> {
             .field("held", &self.held())
             .finish_non_exhaustive()
     }
-}
-
-/// Why a region holds no state that can be taken up.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum RegionError {
-    #[error("the region holds no cut state (no magic)")]
-    Empty,
-    #[error(
-        "the cut state is of version {0}, and this daemon reads versions {OLDEST_READ} to {VERSION}"
-    )]
-    Version(u64),
-    #[error("the cut state is of another volume: {0}")]
-    Shape(String),
-    /// The state was begun in another boot of the machine: a region
-    /// kept on a file system that outlives a boot (the daemon's is on
-    /// tmpfs, which does not), whose copies a crash may have lost.
-    #[error("the cut state was begun in another boot")]
-    Boot,
-    /// The state is of a volume with another identity: one made again
-    /// in the same directory, whose run directory is the same.
-    #[error("the cut state is of another volume (its identity differs)")]
-    Identity,
-    /// The volume was opened again after the instance that kept the
-    /// state: by a start that held no cuts, by one with another run
-    /// directory, or by one lost before it took the state up or began
-    /// a new one. What that open served, or what it heard of the
-    /// copies, the state does not know.
-    #[error("the volume was opened after the instance that kept the cut state")]
-    Start,
-    /// The state has made more cuts than a start takes up
-    /// ([`MOST_CUTS_AT_START`]): so many.
-    #[error(
-        "the cut state has made {0} cuts, and a start takes up one of at most \
-         {MOST_CUTS_AT_START}"
-    )]
-    Count(u64),
 }
 
 /// Whose a state is: the volume's identity, the machine's boot, and
@@ -799,25 +853,204 @@ pub struct Owner {
     pub start: [u8; 16],
 }
 
+/// What a check of a region finds that keeps a start from taking it up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// No magic, or no room for a header.
+    Empty,
+    Version(u64),
+    /// The state is of a volume of so many blocks, another size.
+    Blocks(u64),
+    /// The region has fewer words than a state with room for so many
+    /// records takes.
+    Short(u64),
+    Identity,
+    Boot,
+    Start,
+    /// It has made so many cuts.
+    Count(u64),
+}
+
+verus! {
+
 /// Sixteen bytes as the two words of the region's header.
-fn id_words(id: [u8; 16]) -> [u64; 2] {
-    let mut words = [0; 2];
-    let (eights, _) = id.as_chunks::<8>();
-    for (word, eight) in words.iter_mut().zip(eights) {
-        *word = u64::from_le_bytes(*eight);
-    }
-    words
+fn id_words(id: [u8; 16]) -> (words: [u64; 2])
+    ensures words[0] == id_word(id@, 0), words[1] == id_word(id@, 1),
+{
+    [word_of_bytes(&id, 0), word_of_bytes(&id, 8)]
+}
+
+/// The eight bytes from `at` on, the first the lowest.
+fn word_of_bytes(id: &[u8; 16], at: usize) -> (word: u64)
+    requires at <= 8,
+    ensures word == le_word(id@, at as int),
+{
+    id[at] as u64 | (id[at + 1] as u64) << 8 | (id[at + 2] as u64) << 16 | (id[at + 3] as u64) << 24
+        | (id[at + 4] as u64) << 32 | (id[at + 5] as u64) << 40 | (id[at + 6] as u64) << 48 | (id[at + 7] as u64) << 56
 }
 
 /// The count of cuts of the state in `region`, without the open map's
 /// number above it.
-fn count_in(region: &impl Region) -> u64 {
-    region.load(at::COUNT) & ((1 << OPEN_SHIFT) - 1)
+fn count_in(region: &impl Region) -> (count: u64)
+    requires at::HEADER <= region.view().len(),
+    ensures count == count_of(region.view()[at::COUNT as int]),
+{
+    region.load(at::COUNT) & COUNT_MASK
 }
 
 /// Where held cut `entry`'s words begin.
-fn cut_base(entry: usize) -> usize {
+fn cut_base(entry: usize) -> (base: usize)
+    requires entry < HELD,
+    ensures base == cut_at(entry as int),
+{
     at::CUTS + entry * CUT_WORDS
+}
+
+} // verus!
+
+verus! {
+
+/// Store zero in every word that is not. The first is the magic's.
+fn clear<R: Region>(region: &mut R)
+    requires
+        old(region).view().len() > at::MAGIC,
+        forall|v: Seq<u64>| #[trigger] no_state(old(region).view().len(), v) ==> (old(region).rule())(v),
+    ensures
+        final(region).view() == Seq::new(old(region).view().len(), |k: int| 0u64),
+        no_state(old(region).view().len(), final(region).view()),
+        final(region).rule() == old(region).rule(),
+        final(region).rest() == old(region).rest(),
+{
+    let words = region.words();
+    let mut i: usize = 0;
+    while i < words
+        invariant
+            words == old(region).view().len(), region.view().len() == words, i <= words,
+            region.rule() == old(region).rule(), region.rest() == old(region).rest(),
+            forall|v: Seq<u64>| #[trigger] no_state(words as nat, v) ==> (region.rule())(v),
+            forall|k: int| 0 <= k < i ==> #[trigger] region.view()[k] == 0,
+        decreases words - i,
+    {
+        if region.load(i) != 0 {
+            proof { assert(no_state(words as nat, region.view().update(i as int, 0))); }
+            region.store(i, 0);
+        }
+        i += 1;
+    }
+    proof { assert(region.view() =~= Seq::new(old(region).view().len(), |k: int| 0u64)); }
+}
+
+/// Store sixteen bytes in the two words from `at` on, in a region that
+/// holds no state.
+fn put_id<R: Region>(region: &mut R, at: usize, id: [u8; 16])
+    requires
+        at::MAGIC < at < at::HEADER - 1, at::HEADER <= old(region).view().len(),
+        no_state(old(region).view().len(), old(region).view()),
+        forall|v: Seq<u64>| #[trigger] no_state(old(region).view().len(), v) ==> (old(region).rule())(v),
+    ensures
+        final(region).view() == old(region).view().update(at as int, id_word(id@, 0)).update(at + 1, id_word(id@, 1)),
+        final(region).rule() == old(region).rule(),
+        final(region).rest() == old(region).rest(),
+{
+    let words = id_words(id);
+    let ghost (len, v) = (region.view().len(), region.view().update(at as int, words[0]));
+    proof { assert(no_state(len, v) && no_state(len, v.update(at + 1, words[1]))); }
+    region.store(at, words[0]);
+    region.store(at + 1, words[1]);
+}
+
+/// Put the blocks of `ranges` in map 0, the open one of a state being
+/// begun.
+fn put_changed<R: Region>(region: &mut R, maps: &Maps, Ghost(blocks): Ghost<int>, ranges: &[(u64, u64)])
+    requires
+        usize::BITS == 64, 0 <= blocks < MOST, maps.inner().made(at::HEADER as int, blocks), record_at(blocks, 0) <= old(region).view().len(),
+        no_state(old(region).view().len(), old(region).view()),
+        forall|v: Seq<u64>| #[trigger] no_state(old(region).view().len(), v) ==> (old(region).rule())(v),
+        opens_with(old(region).view(), blocks, Seq::empty()),
+    ensures
+        no_state(old(region).view().len(), final(region).view()),
+        forall|k: int| 0 <= k < final(region).view().len()
+            && !(at::HEADER <= k < at::HEADER + maps_of(blocks).stride()) ==> #[trigger] final(region).view()[k] == old(region).view()[k],
+        opens_with(final(region).view(), blocks, ranges@),
+        final(region).rule() == old(region).rule(),
+        final(region).rest() == old(region).rest(),
+{
+    let ghost (len, v0, m) = (region.view().len(), region.view(), maps_of(blocks));
+    let mut j: usize = 0;
+    proof { use_type_invariant(&maps.0); is_maps_of(maps.inner(), blocks); assert(ranges@.take(0) =~= Seq::empty()); }
+    while j < ranges.len()
+        invariant
+            usize::BITS == 64, 0 <= blocks < MOST, maps.inner() == m, m == maps_of(blocks), m.wf(), m.fits(len), j <= ranges.len(),
+            region.view().len() == len, region.view()[0] == 0, m.only(v0, region.view(), 0, 0),
+            region.rule() == old(region).rule(), region.rest() == old(region).rest(),
+            forall|v: Seq<u64>| #[trigger] no_state(len, v) ==> (region.rule())(v),
+            opens_with(region.view(), blocks, ranges@.take(j as int)),
+        decreases ranges.len() - j,
+    {
+        let (first, count) = ranges[j];
+        let ghost v = region.view();
+        proof {
+            assert forall|n: Seq<u64>| #[trigger] m.inserting_range(v, n, 0, first as int, m.up_to(first + count))
+                implies (region.rule())(n) by { assert(no_state(len, n)); }
+        }
+        maps.0.insert_range(region, 0, first, count);
+        proof { range_opened(v, region.view(), blocks, ranges@, j as int); }
+        j += 1;
+    }
+    proof { assert(ranges@.take(j as int) =~= ranges@); }
+}
+
+/// Store the hole set `bits` from word `base` on, its first word last.
+fn put_holes<R: Region>(region: &mut R, base: usize, bits: &[u64], Ghost(blocks): Ghost<int>,
+    Ghost(holes): Ghost<Seq<(u64, u64)>>)
+    requires
+        0 <= blocks <= MOST, at::HEADER <= base, base + 2 + bits@.len() <= old(region).view().len(), base + 2 + bits@.len() <= usize::MAX,
+        bits@.len() == set_words_of(blocks), names_holes(bits@, blocks, holes),
+        no_state(old(region).view().len(), old(region).view()),
+        forall|v: Seq<u64>| #[trigger] no_state(old(region).view().len(), v) ==> (old(region).rule())(v),
+        forall|k: int| base <= k < base + 2 + bits@.len() ==> #[trigger] old(region).view()[k] == 0,
+    ensures
+        final(region).view().len() == old(region).view().len(),
+        forall|k: int| 0 <= k < final(region).view().len() && !(base <= k < base + 2 + bits@.len())
+            ==> #[trigger] final(region).view()[k] == old(region).view()[k],
+        sets_holes(final(region).view(), base as int, blocks, holes),
+        final(region).rule() == old(region).rule(),
+        final(region).rest() == old(region).rest(),
+{
+    let ghost (v0, len) = (region.view(), region.view().len());
+    let ghost named = ISet::new(|c: int| is_hole(blocks, holes, c));
+    let mut chunks: u64 = 0;
+    let mut i: usize = 0;
+    while i < bits.len()
+        invariant
+            0 <= blocks <= MOST, at::HEADER <= base, base + 2 + bits@.len() <= len, base + 2 + bits@.len() <= usize::MAX, i <= bits@.len(),
+            bits@.len() == set_words_of(blocks), names_holes(bits@, blocks, holes),
+            named == ISet::new(|c: int| is_hole(blocks, holes, c)),
+            v0 == old(region).view(), no_state(len, region.view()), region.rule() == old(region).rule(), region.rest() == old(region).rest(),
+            forall|v: Seq<u64>| #[trigger] no_state(len, v) ==> (region.rule())(v),
+            forall|k: int| base <= k < base + 2 + bits@.len() ==> #[trigger] v0[k] == 0,
+            forall|k: int| 0 <= k < len ==> #[trigger] region.view()[k]
+                == if base + 2 <= k < base + 2 + i { bits@[k - base - 2] } else { v0[k] },
+            chunks == tally(named, 0, 64 * i), chunks <= 64 * i,
+        decreases bits.len() - i,
+    {
+        let word = bits[i];
+        proof { count_word(bits@, blocks, holes, i as int); }
+        if word != 0 {
+            proof { assert(no_state(len, region.view().update(base + 2 + i, word))); }
+            region.store(base + HOLE_HEADER + i, word);
+            chunks += word.count_ones() as u64;
+        }
+        i += 1;
+    }
+    proof {
+        let v = region.view().update(base + 1, chunks);
+        assert(no_state(len, v) && no_state(len, v.update(base as int, 1)));
+        tally_past(named, 0, chunks_of(blocks), 64 * i);
+    }
+    region.store(base + 1, chunks);
+    region.store(base, Holes::Held.code());
+    proof { assert(region.view().subrange(base + 2, base + 2 + bits@.len()) =~= bits@); }
 }
 
 impl<R: Region> CutState<R> {
@@ -851,7 +1084,15 @@ impl<R: Region> CutState<R> {
         mutants: Mutants,
         changed: Option<&[(u64, u64)]>,
         holes: Option<&[(u64, u64)]>,
-    ) -> Self {
+    ) -> (state: Self)
+        requires
+            usize::BITS == 64, words_needed(2, size as int / 4096, room_for(bound as int)) <= region.view().len(),
+            forall|v: Seq<u64>| #[trigger] beginning(region.view().len(), v,
+                given(region.view().len(), size, bound, owner, changed, holes, false)) ==> (region.rule())(v),
+        ensures
+            state.begins(region, given(region.view().len(), size, bound, owner, changed, holes, false), bound),
+            !state.is_cache(),
+    {
         Self::begin_marked(region, size, bound, owner, mutants, changed, holes, false)
     }
 
@@ -870,17 +1111,16 @@ impl<R: Region> CutState<R> {
         owner: Owner,
         mutants: Mutants,
         present: &[(u64, u64)],
-    ) -> Self {
-        let mut state = Self::begin_marked(
-            region,
-            size,
-            bound,
-            owner,
-            mutants,
-            Some(present),
-            None,
-            true,
-        );
+    ) -> (state: Self)
+        requires
+            usize::BITS == 64, words_needed(2, size as int / 4096, room_for(bound as int)) <= region.view().len(),
+            forall|v: Seq<u64>| #[trigger] beginning(region.view().len(), v,
+                given(region.view().len(), size, bound, owner, Some(present), None, true)) ==> (region.rule())(v),
+        ensures
+            state.begins(region, given(region.view().len(), size, bound, owner, Some(present), None, true), bound),
+            state.is_cache(),
+    {
+        let mut state = Self::begin_marked(region, size, bound, owner, mutants, Some(present), None, true);
         state.hold_present_only(true);
         state
     }
@@ -895,58 +1135,325 @@ impl<R: Region> CutState<R> {
         changed: Option<&[(u64, u64)]>,
         holes: Option<&[(u64, u64)]>,
         whole: bool,
-    ) -> Self {
+    ) -> (state: Self)
+        requires
+            usize::BITS == 64, words_needed(2, size as int / 4096, room_for(bound as int)) <= region.view().len(),
+            forall|v: Seq<u64>| #[trigger] beginning(region.view().len(), v,
+                given(region.view().len(), size, bound, owner, changed, holes, whole)) ==> (region.rule())(v),
+        ensures
+            state.begins(region, given(region.view().len(), size, bound, owner, changed, holes, whole), bound),
+            !state.is_cache(),
+    {
+        let ghost len = region.view().len();
+        let ghost g = given(len, size, bound, owner, changed, holes, whole);
         let blocks = size / BLOCK_SIZE;
         let capacity = records_for(bound);
-        let version = if region.words() >= words_of(VERSION, blocks, capacity) {
-            VERSION
-        } else {
-            OLDEST_READ
-        };
-        for i in 0..region.words() {
-            if region.load(i) != 0 {
-                region.store(i, 0);
-            }
+        let version = if region.words() >= words_of(VERSION, blocks, capacity) { VERSION } else { OLDEST_READ };
+        proof {
+            assert forall|v: Seq<u64>| #[trigger] no_state(len, v) implies (region.rule())(v) by { assert(beginning(len, v, g)); }
         }
+        clear(&mut region);
+        proof { no_state_updated(len); }
         region.store(at::VERSION, version);
         region.store(at::BLOCKS, blocks);
         region.store(at::RECORDS, capacity as u64);
-        for (i, word) in id_words(owner.boot).into_iter().enumerate() {
-            region.store(at::BOOT + i, word);
-        }
-        for (i, word) in id_words(owner.volume).into_iter().enumerate() {
-            region.store(at::IDENTITY + i, word);
-        }
-        for (i, word) in id_words(owner.start).into_iter().enumerate() {
-            region.store(at::START + i, word);
-            region.store(at::STATE_ID + i, word);
-        }
+        put_id(&mut region, at::BOOT, owner.boot);
+        put_id(&mut region, at::IDENTITY, owner.volume);
+        put_id(&mut region, at::START, owner.start);
+        put_id(&mut region, at::STATE_ID, owner.start);
         region.store(at::OPEN_ALSO, NO_MAP);
+        proof { nothing_open(region.view(), blocks as int); }
         if let Some(changed) = changed {
             // The open map is map 0: the count's word is 0.
             let maps = Maps::new(at::HEADER as u32, blocks);
-            for &(first, count) in changed {
-                maps.insert_range(&mut region, 0, first, count);
-            }
+            put_changed(&mut region, &maps, Ghost(blocks as int), changed);
         }
+        let ghost v = region.view();
         if changed.is_none() || whole {
             region.store(at::WHOLE, 1);
         }
         if let (None, Some(holes), true) = (changed, holes, version >= 3) {
-            let base = holes_base(blocks, capacity);
             let bits = hole_bits(blocks, holes);
-            let mut chunks = 0;
-            for (i, word) in bits.into_iter().enumerate() {
-                if word != 0 {
-                    region.store(base + HOLE_HEADER + i, word);
-                    chunks += u64::from(word.count_ones());
-                }
-            }
-            region.store(base + 1, chunks);
-            region.store(base, Holes::Held.code());
+            put_holes(&mut region, holes_base(blocks, capacity), &bits, Ghost(blocks as int), Ghost(holes@));
+        }
+        proof {
+            let (last, n) = (region.view(), region.view().update(at::MAGIC as int, MAGIC));
+            let set = record_at(blocks as int, capacity as int) + 2;
+            open_kept(v, n, blocks as int, g.ranges());
+            assert(g.has_set() ==>
+                n.subrange(set, set + set_words_of(blocks as int)) =~= last.subrange(set, set + set_words_of(blocks as int)));
+            assert(forall|k: int| 0 <= k < at::HEADER ==> #[trigger] n[k] == g.header(k));
+            assert(g.has_set() ==> sets_holes(n, set - 2, blocks as int, g.holes->0));
+            assert(beginning(len, n, g));
         }
         region.store(at::MAGIC, MAGIC);
         Self::over(region, blocks, capacity, bound, mutants, version)
+    }
+
+    /// Whether `region` holds a state this daemon reads, for a volume of
+    /// `size` bytes, owned by `owner`: its blocks, its records and its
+    /// version. It takes any words at all.
+    fn check(region: &R, size: u64, owner: Owner) -> (found: Result<(u64, usize, u64), Refused>)
+        requires usize::BITS == 64,
+        ensures match found {
+            Ok((blocks, capacity, version)) => {
+                let v = region.view();
+                &&& refusal(v, size, owner) is None
+                &&& blocks == v[at::BLOCKS as int] && capacity == v[at::RECORDS as int] && version == v[at::VERSION as int]
+            },
+            Err(refused) => refusal(region.view(), size, owner) == Some(refused),
+        },
+    {
+        if region.words() < at::HEADER || region.load(at::MAGIC) != MAGIC {
+            return Err(Refused::Empty);
+        }
+        let version = region.load(at::VERSION);
+        #[allow(clippy::manual_range_contains, reason = "the verifier reads no `contains`")]
+        if !(OLDEST_READ <= version && version <= VERSION) {
+            return Err(Refused::Version(version));
+        }
+        let blocks = region.load(at::BLOCKS);
+        if blocks != size / BLOCK_SIZE {
+            return Err(Refused::Blocks(blocks));
+        }
+        // Any number may stand there: the words of so many records may be
+        // more than a `usize` counts.
+        let records = region.load(at::RECORDS);
+        let least = words_of(version, blocks, 0);
+        if region.words() < least || records > ((region.words() - least) / RECORD_WORDS) as u64 {
+            return Err(Refused::Short(records));
+        }
+        if !holds(region, at::IDENTITY, owner.volume) {
+            return Err(Refused::Identity);
+        }
+        if !holds(region, at::BOOT, owner.boot) {
+            return Err(Refused::Boot);
+        }
+        if !holds(region, at::START, owner.start) {
+            return Err(Refused::Start);
+        }
+        let made = count_in(region);
+        if made > MOST_CUTS_AT_START {
+            return Err(Refused::Count(made));
+        }
+        Ok((blocks, records as usize, version))
+    }
+
+    /// The region, given back.
+    pub fn into_region(self) -> (region: R)
+        ensures region == self.over_region(),
+    {
+        self.region
+    }
+
+    /// Store `start` as the token under which the state is kept: the first
+    /// stores of [`CutState::take_up`].
+    fn keep_under(&mut self, start: [u8; 16])
+        requires
+            old(self).laid_out(),
+            forall|v: Seq<u64>| #[trigger] renamed(old(self).words(), v, start@) ==> (old(self).region.rule())(v),
+        ensures
+            final(self).laid_out(),
+            renamed(old(self).words(), final(self).words(), start@),
+            holds_id(final(self).words(), at::START as int, start@),
+            final(self).over_region().rule() == old(self).over_region().rule(),
+            final(self).over_region().rest() == old(self).over_region().rest(),
+    {
+        let words = id_words(start);
+        let ghost v = self.words().update(at::START as int, words[0]);
+        proof { assert(renamed(self.words(), v, start@) && renamed(self.words(), v.update(at::START + 1, words[1]), start@)); }
+        self.region.store(at::START, words[0]);
+        self.region.store(at::START + 1, words[1]);
+    }
+
+    /// The state in `region`, which was just begun or checked, with the
+    /// index in memory still empty.
+    fn over(region: R, blocks: u64, capacity: usize, bound: u64, mutants: Mutants, version: u64) -> (state: Self)
+        requires
+            usize::BITS == 64, blocks < MOST, words_needed(version as int, blocks as int, capacity as int) <= region.view().len(),
+            words_needed(version as int, blocks as int, capacity as int) <= usize::MAX,
+        ensures
+            state.over_region() == region, !state.is_cache(),
+            state.as_new(version as int, blocks as int, capacity as int, bound),
+    {
+        let mut free_records: Vec<usize> = Vec::with_capacity(capacity);
+        let mut i = capacity;
+        while i > 0
+            invariant i <= capacity, free_records@ == Seq::new((capacity - i) as nat, |k: int| (capacity - 1 - k) as usize),
+            decreases i,
+        {
+            i -= 1;
+            free_records.push(i);
+            proof { assert(free_records@ =~= Seq::new((capacity - i) as nat, |k: int| (capacity - 1 - k) as usize)); }
+        }
+        Self {
+            region,
+            blocks,
+            maps: Maps::new(at::HEADER as u32, blocks),
+            records_base: holes_base(blocks, 0),
+            capacity,
+            holes_base: if version >= 3 { Some(holes_base(blocks, capacity)) } else { None },
+            bound,
+            mutants,
+            by_block: BTreeMap::new(),
+            free_records,
+            replaced: 0,
+            present_only: false,
+            discards: None,
+            dmaps: Maps::new(0, blocks),
+            more: MoreMutants(0),
+        }
+    }
+
+    /// Mark this state as a `cache` volume's, or not
+    /// (`CutState::present_only` field): the store calls it on a state
+    /// it takes up.
+    pub fn hold_present_only(&mut self, present_only: bool)
+        ensures
+            final(self).is_cache() == present_only, final(self).over_region() == old(self).over_region(),
+            old(self).laid_out() ==> final(self).laid_out(),
+            forall|version: int, blocks: int, records: int, bound: u64| old(self).as_new(version, blocks, records, bound)
+                ==> #[trigger] final(self).as_new(version, blocks, records, bound),
+    {
+        self.present_only = present_only;
+    }
+
+    // ---- words ----
+
+    fn load(&self, at: usize) -> (word: u64)
+        requires at < self.words().len(),
+        ensures word == self.words()[at as int],
+    {
+        self.region.load(at)
+    }
+
+    // ---- the count, the open map and the epochs ----
+
+    /// The state's name: the start token of the open that began it. A
+    /// later start that takes the state up keeps it. The numbers of
+    /// cuts begin again with each state, so a cut is named across
+    /// states by this and its number: what an upload records, and
+    /// what the intent map's base holds (M2.4).
+    pub fn id(&self) -> (id: [u8; 16])
+        requires self.laid_out(),
+        ensures holds_id(self.words(), at::STATE_ID as int, id@),
+    {
+        let (low, high) = (self.load(at::STATE_ID), self.load(at::STATE_ID + 1));
+        let mut id = [0u8; 16];
+        let mut i: usize = 0;
+        while i < 8
+            invariant
+                i <= 8,
+                forall|k: int| 0 <= k < i ==> #[trigger] id@[k] == byte_of(low, k),
+                forall|k: int| 8 <= k < 8 + i ==> #[trigger] id@[k] == byte_of(high, k - 8),
+            decreases 8 - i,
+        {
+            id[i] = (low >> (8 * i as u64)) as u8;
+            id[i + 8] = (high >> (8 * i as u64)) as u8;
+            i += 1;
+        }
+        proof { bytes_joined(low, id@, 0); bytes_joined(high, id@, 8); }
+        id
+    }
+
+    /// The count of cuts.
+    pub fn count(&self) -> (count: u64)
+        requires self.laid_out(),
+        ensures count == count_of(self.words()[at::COUNT as int]),
+    {
+        count_in(&self.region)
+    }
+
+    /// The open epoch.
+    fn epoch(&self) -> (epoch: u64)
+        requires self.laid_out(),
+        ensures epoch == count_of(self.words()[at::COUNT as int]) + 1,
+    {
+        proof { count_fits(self.words()[at::COUNT as int]); }
+        self.count() + 1
+    }
+
+    fn whole(&self) -> (epoch: u64)
+        requires self.laid_out(),
+        ensures epoch == self.words()[at::WHOLE as int],
+    {
+        self.load(at::WHOLE)
+    }
+
+    fn open(&self) -> (parts: Parts)
+        requires self.laid_out(),
+        ensures
+            parts.first == open_of(self.words()[at::COUNT as int]),
+            parts.also == if self.words()[at::OPEN_ALSO as int] == NO_MAP { None } else {
+                Some(self.words()[at::OPEN_ALSO as int] as usize)
+            },
+    {
+        let also = self.load(at::OPEN_ALSO);
+        Parts {
+            first: (self.load(at::COUNT) >> OPEN_SHIFT) as usize,
+            also: if also != NO_MAP { Some(also as usize) } else { None },
+        }
+    }
+
+    fn record_base(&self, index: usize) -> (base: usize)
+        requires self.laid_out(), index < self.capacity,
+        ensures base == record_at(self.blocks as int, index as int), base + 2 <= self.words().len(),
+    {
+        self.records_base + index * RECORD_WORDS
+    }
+}
+
+/// Whether the two words from `at` on are these sixteen bytes.
+fn holds<R: Region>(region: &R, at: usize, id: [u8; 16]) -> (same: bool)
+    requires at + 2 <= region.view().len(), at + 2 <= usize::MAX,
+    ensures same == holds_id(region.view(), at as int, id@),
+{
+    let words = id_words(id);
+    region.load(at) == words[0] && region.load(at + 1) == words[1]
+}
+
+} // verus!
+
+// What follows is not proved yet, and the verifier does not look at it:
+// `TRUSTED.md` has the row.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<R: Region> CutState<R> {
+    /// The state that `region` holds, read as it is, with nothing
+    /// finished: what a reader beside the daemon sees at any store. The
+    /// tests read it so at the instant of a death. A state that is not
+    /// `owner`'s is not read. Where none is read, the region comes back
+    /// with the reason.
+    pub fn view(
+        region: R,
+        size: u64,
+        bound: u64,
+        owner: Owner,
+        mutants: Mutants,
+    ) -> Result<Self, (RegionError, R)> {
+        match Self::check(&region, size, owner) {
+            Ok((blocks, capacity, version)) => {
+                let mut state = Self::over(region, blocks, capacity, bound, mutants, version);
+                state.index();
+                Ok(state)
+            }
+            Err(refused) => {
+                let error = RegionError::of(refused, region.words(), size / BLOCK_SIZE);
+                Err((error, region))
+            }
+        }
+    }
+
+    /// Take up this state, read with [`CutState::view`] and trusted, as
+    /// a start does once it has written `start` as the volume's start
+    /// token: the state is kept under that token from its first store,
+    /// and then what a death interrupted is finished. A start lost
+    /// while it finishes leaves a state the next start takes up and
+    /// finishes; one lost before leaves the token it found, which the
+    /// next start no longer finds.
+    pub fn take_up(mut self, start: [u8; 16]) -> Self {
+        self.keep_under(start);
+        self.settle();
+        self
     }
 
     /// The words of the maps that hold changes after held cut
@@ -979,172 +1486,8 @@ impl<R: Region> CutState<R> {
         Some(self.maps.set_words(&self.region, &maps))
     }
 
-    /// The state that `region` holds, read as it is, with nothing
-    /// finished: what a reader beside the daemon sees at any store. The
-    /// tests read it so at the instant of a death. A state that is not
-    /// `owner`'s is not read. Where none is read, the region comes back
-    /// with the reason.
-    pub fn view(
-        region: R,
-        size: u64,
-        bound: u64,
-        owner: Owner,
-        mutants: Mutants,
-    ) -> Result<Self, (RegionError, R)> {
-        match Self::check(&region, size, owner, mutants) {
-            Ok((blocks, capacity, version)) => {
-                let mut state = Self::over(region, blocks, capacity, bound, mutants, version);
-                state.index();
-                Ok(state)
-            }
-            Err(e) => Err((e, region)),
-        }
-    }
-
-    /// Whether `region` holds a state this daemon reads, for a volume of
-    /// `size` bytes, owned by `owner`: its blocks, its records and its
-    /// version.
-    fn check(
-        region: &R,
-        size: u64,
-        owner: Owner,
-        mutants: Mutants,
-    ) -> Result<(u64, usize, u64), RegionError> {
-        if region.load(at::MAGIC) != MAGIC {
-            return Err(RegionError::Empty);
-        }
-        let version = region.load(at::VERSION);
-        if !(OLDEST_READ..=VERSION).contains(&version) {
-            return Err(RegionError::Version(version));
-        }
-        let blocks = size / BLOCK_SIZE;
-        if region.load(at::BLOCKS) != blocks {
-            return Err(RegionError::Shape(format!(
-                "{} blocks, and the volume has {blocks}",
-                region.load(at::BLOCKS)
-            )));
-        }
-        // Any number may stand there: the words of so many records may be
-        // more than a `usize` counts.
-        let records = region.load(at::RECORDS);
-        let least = words_of(version, blocks, 0);
-        if region.words() < least || records > ((region.words() - least) / RECORD_WORDS) as u64 {
-            return Err(RegionError::Shape(format!(
-                "{} words, too few for {blocks} blocks and {records} records",
-                region.words()
-            )));
-        }
-        let words = |at: usize| [region.load(at), region.load(at + 1)];
-        if words(at::IDENTITY) != id_words(owner.volume) {
-            return Err(RegionError::Identity);
-        }
-        if words(at::BOOT) != id_words(owner.boot) {
-            return Err(RegionError::Boot);
-        }
-        if words(at::START) != id_words(owner.start) {
-            return Err(RegionError::Start);
-        }
-        let made = count_in(region);
-        if made > MOST_CUTS_AT_START && !mutants.has(Mutants::COUNT_UNCHECKED) {
-            return Err(RegionError::Count(made));
-        }
-        Ok((blocks, records as usize, version))
-    }
-
-    /// The region, given back.
-    pub fn into_region(self) -> R {
-        self.region
-    }
-
-    /// Take up this state, read with [`CutState::view`] and trusted, as
-    /// a start does once it has written `start` as the volume's start
-    /// token: the state is kept under that token from its first store,
-    /// and then what a death interrupted is finished. A start lost
-    /// while it finishes leaves a state the next start takes up and
-    /// finishes; one lost before leaves the token it found, which the
-    /// next start no longer finds.
-    pub fn take_up(mut self, start: [u8; 16]) -> Self {
-        for (i, word) in id_words(start).into_iter().enumerate() {
-            self.store(at::START + i, word);
-        }
-        self.settle();
-        self
-    }
-
-    /// The state in `region`, which was just begun or checked, with the
-    /// index in memory still empty.
-    fn over(
-        region: R,
-        blocks: u64,
-        capacity: usize,
-        bound: u64,
-        mutants: Mutants,
-        version: u64,
-    ) -> Self {
-        Self {
-            region,
-            blocks,
-            maps: Maps::new(at::HEADER as u32, blocks),
-            records_base: at::HEADER + Maps::words(blocks),
-            capacity,
-            holes_base: (version >= 3).then(|| holes_base(blocks, capacity)),
-            bound,
-            mutants,
-            by_block: BTreeMap::new(),
-            free_records: (0..capacity).rev().collect(),
-            replaced: 0,
-            present_only: false,
-            discards: None,
-            dmaps: Maps::new(0, blocks),
-            more: MoreMutants::default(),
-        }
-    }
-
-    /// Mark this state as a `cache` volume's, or not
-    /// (`CutState::present_only` field): the store calls it on a state
-    /// it takes up.
-    pub fn hold_present_only(&mut self, present_only: bool) {
-        self.present_only = present_only;
-    }
-
-    // ---- words ----
-
-    fn load(&self, at: usize) -> u64 {
-        self.region.load(at)
-    }
-
     fn store(&mut self, at: usize, value: u64) {
         self.region.store(at, value);
-    }
-
-    // ---- the count, the open map and the epochs ----
-
-    /// The state's name: the start token of the open that began it. A
-    /// later start that takes the state up keeps it. The numbers of
-    /// cuts begin again with each state, so a cut is named across
-    /// states by this and its number: what an upload records, and
-    /// what the intent map's base holds (M2.4).
-    pub fn id(&self) -> [u8; 16] {
-        let mut id = [0; 16];
-        let (eights, _) = id.as_chunks_mut::<8>();
-        for (i, eight) in eights.iter_mut().enumerate() {
-            *eight = self.load(at::STATE_ID + i).to_le_bytes();
-        }
-        id
-    }
-
-    /// The count of cuts.
-    pub fn count(&self) -> u64 {
-        count_in(&self.region)
-    }
-
-    /// The open epoch.
-    fn epoch(&self) -> u64 {
-        self.count() + 1
-    }
-
-    fn whole(&self) -> u64 {
-        self.load(at::WHOLE)
     }
 
     /// Whether the whole volume counts as changed in `cut`'s epochs.
@@ -1159,14 +1502,6 @@ impl<R: Region> CutState<R> {
     /// was given (M3.1c).
     fn counts_every_block(&self, cut: &HeldCut) -> bool {
         !self.present_only && self.is_whole(cut)
-    }
-
-    fn open(&self) -> Parts {
-        let also = self.load(at::OPEN_ALSO);
-        Parts {
-            first: (self.load(at::COUNT) >> OPEN_SHIFT) as usize,
-            also: (also != NO_MAP).then_some(also as usize),
-        }
     }
 
     // ---- states: the mark and the newest cut ----
@@ -2025,10 +2360,6 @@ impl<R: Region> CutState<R> {
     }
 
     // ---- records ----
-
-    fn record_base(&self, index: usize) -> usize {
-        self.records_base + index * RECORD_WORDS
-    }
 
     fn record(&self, index: usize) -> Option<Record> {
         let base = self.record_base(index);
