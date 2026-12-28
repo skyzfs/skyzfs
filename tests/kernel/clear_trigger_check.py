@@ -75,8 +75,9 @@ def word(f):
     if f.get("device_back") != "ok":
         return "ERROR", "the device did not come back"
     rc = f.get("clear_rc", "")
-    if not rc.isdigit():
-        return "ERROR", "the clear's status is missing"
+    if rc not in ("0", "1", "2", "124"):
+        # 125 is lim's own: the clear was never given.
+        return "ERROR", "the clear did not run: status '%s'" % rc
     if rc == "124":
         line = f.get("spin_after_clear", "")
         spin = spins(line)
@@ -85,6 +86,8 @@ def word(f):
         if spin and null_int_waits(line):
             return "HANG", "txg_sync spins and z_null_int waits in zio_suspend"
         return "OTHER", "the clear ran out without the signs of #19512: " + line
+    if "state_after_clear" not in f or "write_after_clear" not in f:
+        return "ERROR", "the pool was not looked at after the clear"
     if rc == "0" and f.get("state_after_clear") == "ONLINE" and f.get("write_after_clear") == "ok":
         return "RESUMED", ""
     return "OTHER", "clear rc %s, pool %s, write %s" % (
@@ -166,6 +169,10 @@ def job(path):
         faults.append(fault)
     elif machine.get("module_srcversion_at_trials") != mod.get("loaded_module_srcversion"):
         faults.append("the module at the trials is not the one that was loaded")
+    elif "error" in machine:
+        faults.append(machine["error"])
+    elif machine.get("zed") not in ("inactive", "failed"):
+        faults.append("zed, which acts on a failed device by itself, was '%s'" % machine.get("zed"))
     n = 1
     while os.path.exists(os.path.join(path, "trial-%d.tsv" % n)):
         f = facts(os.path.join(path, "trial-%d.tsv" % n))

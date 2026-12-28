@@ -2,6 +2,7 @@
 """Tests of clear_trigger_check.py: no kernel and no ZFS.
 Run: python3 tests/kernel/test_clear_trigger_check.py"""
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -45,8 +46,12 @@ class Word(unittest.TestCase):
 
     def test_a_clear_that_returned_and_did_not_help(self):
         for change in ({"state_after_clear": "SUSPENDED"}, {"write_after_clear": "failed"},
-                       {"write_after_clear": None}, {"clear_rc": "1"}):
+                       {"clear_rc": "1"}):
             self.is_("OTHER", but(GOOD, **change))
+
+    def test_a_clear_not_run_or_not_looked_at_is_no_trial(self):
+        for change in ({"clear_rc": "125"}, {"clear_rc": "127"}, {"state_after_clear": None}, {"write_after_clear": None}):
+            self.is_("ERROR", but(GOOD, **change))
 
     def test_the_line_of_zfs_spin_say(self):
         """The line as zfs-stuck.sh writes it, over a made-up /proc."""
@@ -130,11 +135,11 @@ class Jobs(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.root = d.name
 
-    def put(self, build, n, trials, module=None, at=None):
+    def put(self, build, n, trials, module=None, at=None, zed="inactive"):
         mod = module or (UBUNTU if build == "ubuntu" else BUILT)
         d = os.path.join(self.root, "%s-%d" % (build, n))
         os.mkdir(d)
-        files = {"module": mod, "machine": {"kernel": "7.0", "module_srcversion_at_trials": at or mod["loaded_module_srcversion"]}}
+        files = {"module": mod, "machine": {"kernel": "7.0", "zed": zed, "module_srcversion_at_trials": at or mod["loaded_module_srcversion"]}}
         files.update(("trial-%d" % (i + 1), f) for i, f in enumerate(trials))
         for name, f in files.items():
             with open(os.path.join(d, name + ".tsv"), "w", encoding="utf-8") as out:
@@ -196,6 +201,23 @@ class Jobs(unittest.TestCase):
         status, text = self.judge()
         self.assertEqual(status, 2, text)
         self.assertIn("| 0 of 1 | 0 of 2 |", text)
+
+    def test_zed_was_running(self):
+        self.hung()
+        self.put("2.4.5", 1, [GOOD, GOOD])
+        self.put("2.4.5", 2, [GOOD, GOOD], zed="active")
+        self.assertEqual(self.judge()[0], 2)
+
+    def test_a_control_with_no_evidence_is_no_verdict(self):
+        """Four hangs in five are enough, but not beside a trial that shows nothing."""
+        for n in range(1, 5):
+            self.put("ubuntu", n, [HUNG])
+        for n in range(1, 6):
+            self.put("2.4.5", n, [GOOD, GOOD])
+        for i, change in enumerate(({"clear_rc": "125"}, {"state_after_clear": None, "write_after_clear": None}, {"write_after_clear": "failed"})):
+            self.put("ubuntu", 5, [but(GOOD, **change)])
+            self.assertEqual(self.judge(jobs=5)[0], (2, 2, 0)[i], change)
+            shutil.rmtree(os.path.join(self.root, "ubuntu-5"))
 
     def test_the_lower_limit(self):
         self.assertAlmostEqual(c.binom_lower(10, 10), 0.05 ** 0.1, places=4)

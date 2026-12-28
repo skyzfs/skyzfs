@@ -146,7 +146,9 @@ rec cpus "$(nproc)"
 rec module_version_at_trials "$(cat /sys/module/zfs/version 2>/dev/null)"
 rec module_srcversion_at_trials "$(cat /sys/module/zfs/srcversion 2>/dev/null)"
 rec userland "$(lim 30 zfs version 2>&1 | head -n 1)"
-rec zed "$(systemctl is-active zfs-zed 2>/dev/null)"
+zed=$(systemctl is-active zfs-zed 2>/dev/null)
+rec zed "$zed"
+case $zed in inactive|failed) ;; *) rec error "zed is '$zed', and would act on the failed device by itself"; exit 2 ;; esac
 modprobe dm-mod 2>/dev/null
 if ! truncate -s 1G "$WORK/disk.img" || ! LOOP=$(losetup --find --show "$WORK/disk.img"); then rec error "no loop device"; exit 2; fi
 SECTORS=$(blockdev --getsz "$LOOP")
@@ -162,4 +164,4 @@ for n in $(seq 1 "$TRIALS"); do
     [ "$word" = RESUMED ] || break
     [ "$(awk -F'\t' '$1 == "destroyed" { print $2 }' "$FACTS")" = ok ] || { echo "the pool could not be destroyed: no further trial"; break; }
 done
-[ "$word" != ERROR ]
+[ "$word" != ERROR ] || exit 2
