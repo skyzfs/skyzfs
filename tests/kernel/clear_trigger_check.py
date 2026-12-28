@@ -86,8 +86,8 @@ def word(f):
         if spin and null_int_waits(line):
             return "HANG", "txg_sync spins and z_null_int waits in zio_suspend"
         return "OTHER", "the clear ran out without the signs of #19512: " + line
-    if "state_after_clear" not in f or "write_after_clear" not in f:
-        return "ERROR", "the pool was not looked at after the clear"
+    if f.get("state_after_clear", "") in ("", "unknown") or not f.get("write_after_clear"):
+        return "ERROR", "the pool was not looked at after the clear, or could not be"
     if rc == "0" and f.get("state_after_clear") == "ONLINE" and f.get("write_after_clear") == "ok":
         return "RESUMED", ""
     return "OTHER", "clear rc %s, pool %s, write %s" % (

@@ -50,8 +50,22 @@ class Word(unittest.TestCase):
             self.is_("OTHER", but(GOOD, **change))
 
     def test_a_clear_not_run_or_not_looked_at_is_no_trial(self):
-        for change in ({"clear_rc": "125"}, {"clear_rc": "127"}, {"state_after_clear": None}, {"write_after_clear": None}):
+        for change in ({"clear_rc": "125"}, {"clear_rc": "127"}, {"state_after_clear": None}, {"write_after_clear": None},
+                       {"state_after_clear": ""}, {"state_after_clear": "unknown"}, {"write_after_clear": ""}):
             self.is_("ERROR", but(GOOD, **change))
+
+    def test_the_write_after_the_clear(self):
+        """write_after of clear-trigger.sh with a lim that returns each status."""
+        script = """
+eval "$(sed -n '/^write_after()/,/^}/p' '%s/clear-trigger.sh')"
+DD=dd; lim() { return "$RC"; }; rec() { printf '%%s\\t%%s\\n' "$1" "$2"; }
+write_after /nowhere /dev/null
+""" % HERE
+        for rc, want in ((0, "RESUMED"), (1, "OTHER"), (124, "OTHER"), (125, "ERROR"), (126, "ERROR"), (127, "ERROR")):
+            line = subprocess.run(["bash", "-c", script], env={**os.environ, "RC": str(rc)}, capture_output=True, text=True, check=True).stdout
+            key, tab, value = line.rstrip("\n").partition("\t")
+            self.assertTrue(tab, line)
+            self.is_(want, {**but(GOOD, write_after_clear=None), key: value})
 
     def test_the_line_of_zfs_spin_say(self):
         """The line as zfs-stuck.sh writes it, over a made-up /proc."""
@@ -214,9 +228,9 @@ class Jobs(unittest.TestCase):
             self.put("ubuntu", n, [HUNG])
         for n in range(1, 6):
             self.put("2.4.5", n, [GOOD, GOOD])
-        for i, change in enumerate(({"clear_rc": "125"}, {"state_after_clear": None, "write_after_clear": None}, {"write_after_clear": "failed"})):
+        for i, change in enumerate(({"clear_rc": "125"}, {"state_after_clear": None, "write_after_clear": None}, {"write_after_clear": ""}, {"state_after_clear": "unknown"}, {"write_after_clear": "failed"})):
             self.put("ubuntu", 5, [but(GOOD, **change)])
-            self.assertEqual(self.judge(jobs=5)[0], (2, 2, 0)[i], change)
+            self.assertEqual(self.judge(jobs=5)[0], (2, 2, 2, 2, 0)[i], change)
             shutil.rmtree(os.path.join(self.root, "ubuntu-5"))
 
     def test_the_lower_limit(self):

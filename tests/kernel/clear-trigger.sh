@@ -64,6 +64,16 @@ dm_to() { # linear or error: what the device does from now on
     printf '%s\n' "$table" | lim 30 dmsetup load "$DM" || { lim 60 dmsetup resume "$DM"; return 1; }
     lim 60 dmsetup resume "$DM"
 }
+write_after() { # directory log: a write with fsync after the clear, or the rig's error when none was made
+    local rc=0
+    lim 60 "$DD" if=/dev/zero of="$1/after" bs=1M count=4 conv=fsync status=none 2> "$2" || rc=$?
+    case $rc in
+        0) rec write_after_clear ok ;;
+        124) rec write_after_clear "not done in 60 s" ;;
+        125|126|127) rec error "the write after the clear was never started: status $rc" ;;
+        *) rec write_after_clear "failed with $rc: $(tail -n 1 "$2")" ;;
+    esac
+}
 helpers_stop() { # they may be blocked on the pool: told, killed, not waited for
     touch "$STOP"
     [ "${#HELPERS[@]}" = 0 ] || kill -9 "${HELPERS[@]}" 2>/dev/null
@@ -127,7 +137,7 @@ trial() { # number: writes the facts; "error" is the rig's own failure
     fi
     for i in $(seq 1 300); do st=$(pool_state "$pool"); [ "$st" != ONLINE ] || break; sleep 0.1; done
     rec state_after_clear "$st"
-    if lim 60 "$DD" if=/dev/zero of="$mnt/after" bs=1M count=4 conv=fsync status=none 2>/dev/null; then rec write_after_clear ok; else rec write_after_clear "failed or not done in 60 s"; fi
+    write_after "$mnt" "$OUT/write-$1.log"
     klog_since "$mark" > "$OUT/kernel-$1.log" || rec kernel_log lost
     helpers_stop
     # Not `wait`: lim's children are this shell's too.
