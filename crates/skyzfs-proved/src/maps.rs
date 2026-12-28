@@ -41,7 +41,7 @@ use vstd::prelude::*;
 
 use crate::region::{Region, Words};
 
-mod proof;
+pub(crate) mod proof;
 pub mod spec;
 
 #[cfg(verus_keep_ghost)]

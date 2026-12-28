@@ -1,0 +1,30 @@
+The defect: a begin puts the blocks that an intent map names in the open
+map after the magic, so a death in between leaves a state whose first cut
+lacks some of them (rule P3 of docs/fip-0001-stage2-model.md, CS023 of
+docs/fip-0001-stage2-defects.md). The patch moves the store of the magic;
+where it was, the code is proved.
+
+Proof: skyzfs_proved::state::CutState::begin_marked
+Package: skyzfs-local
+Test: inplace::state::tests::a_daemon_lost_inside_a_begin_from_an_intent_map_leaves_every_region_or_no_state
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..b4b7ea05 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1163,6 +1163,7 @@ impl<R: Region> CutState<R> {
+         put_id(&mut region, at::STATE_ID, owner.start);
+         region.store(at::OPEN_ALSO, NO_MAP);
+         proof { nothing_open(region.view(), blocks as int); }
++        region.store(at::MAGIC, MAGIC);
+         if let Some(changed) = changed {
+             // The open map is map 0: the count's word is 0.
+             let maps = Maps::new(at::HEADER as u32, blocks);
+@@ -1186,7 +1187,6 @@ impl<R: Region> CutState<R> {
+             assert(g.has_set() ==> sets_holes(n, set - 2, blocks as int, g.holes->0));
+             assert(beginning(len, n, g));
+         }
+-        region.store(at::MAGIC, MAGIC);
+         Self::over(region, blocks, capacity, bound, mutants, version)
+     }
+ 

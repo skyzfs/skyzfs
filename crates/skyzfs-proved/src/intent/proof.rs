@@ -162,7 +162,7 @@ pub(super) proof fn tally_none(regions: ISet<int>, from: int, to: int)
 }
 
 /// Nothing is counted from `to` on.
-pub(super) proof fn tally_past(regions: ISet<int>, from: int, to: int, end: int)
+pub(crate) proof fn tally_past(regions: ISet<int>, from: int, to: int, end: int)
     requires from <= to <= end, forall|r: int| to <= r < end ==> !regions.contains(r),
     ensures tally(regions, from, end) == tally(regions, from, to),
     decreases end - to,
@@ -233,7 +233,7 @@ pub(super) proof fn tally_same(a: ISet<int>, b: ISet<int>, from: int, to: int)
     }
 }
 
-proof fn tally_join(regions: ISet<int>, from: int, mid: int, to: int)
+pub(crate) proof fn tally_join(regions: ISet<int>, from: int, mid: int, to: int)
     requires from <= mid <= to,
     ensures tally(regions, from, to) == tally(regions, from, mid) + tally(regions, mid, to),
     decreases to - mid,
@@ -244,7 +244,7 @@ proof fn tally_join(regions: ISet<int>, from: int, mid: int, to: int)
 }
 
 /// The set bits of `w` from bit `k` on are those of `w >> k`.
-proof fn ones_from(w: u64, regions: ISet<int>, first: int, k: int)
+pub(crate) proof fn ones_from(w: u64, regions: ISet<int>, first: int, k: int)
     requires 0 <= k <= 64, forall|i: int| 0 <= i < 64 ==> #[trigger] regions.contains(first + i) == bit(w, i),
     ensures tally(regions, first + k, first + 64) == if k < 64 { nat_count_ones((w >> (k as u64)) as nat) } else { 0 },
     decreases 64 - k,
@@ -295,7 +295,7 @@ pub(super) proof fn tally_word(bits: Seq<u64>, r: int)
     tally_most(regions_in(bits), r, r + 64);
 }
 
-pub(super) proof fn tally_most(regions: ISet<int>, from: int, to: int)
+pub(crate) proof fn tally_most(regions: ISet<int>, from: int, to: int)
     requires from <= to,
     ensures tally(regions, from, to) <= to - from,
     decreases to - from,

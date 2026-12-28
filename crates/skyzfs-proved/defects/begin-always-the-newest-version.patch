@@ -1,0 +1,22 @@
+The defect: a begin writes a state of the newest version into a region that
+has no room for its hole set, one of a version 2 state's length (rule P44 of
+docs/fip-0001-stage2-model.md, CS014 of docs/fip-0001-stage2-defects.md).
+With the length that the newest version needs the code is proved.
+
+Proof: skyzfs_proved::state::CutState::begin_marked
+Package: skyzfs-local
+Test: inplace::state::tests::a_state_begun_in_a_region_of_version_2s_length_is_of_version_2
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 6e16211..8aa7b35 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1185,7 +1185,7 @@ impl<R: Region> CutState<R> {
+         let ghost g = given(len, size, bound, owner, changed, holes, whole);
+         let blocks = size / BLOCK_SIZE;
+         let capacity = records_for(bound);
+-        let version = if region.words() >= words_of(VERSION, blocks, capacity) {
++        let version = if region.words() >= words_of(OLDEST_READ, blocks, capacity) {
+             VERSION
+         } else if region.words() >= words_of(HOLES_SINCE, blocks, capacity) {
+             HOLES_SINCE

@@ -1,0 +1,21 @@
+The defect: the mark's selector lies over the count of the cuts abandoned,
+so that recording a mark changes that count (rule P1 of
+docs/fip-0001-stage2-model.md).
+
+Proof: skyzfs_proved::state::proof::parts_lie_apart
+Package: skyzfs-local
+Test: inplace::tests::cuts::a_death_while_a_refused_copy_lets_a_cut_go_counts_it_once
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 2a15f7d9..af0644f5 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -364,7 +364,7 @@ pub mod at {
+     /// The second part of the open map while it takes a cut's map.
+     pub const OPEN_ALSO: usize = 14;
+     /// Which of the two mark slots holds the mark: 0 none, 1 or 2.
+-    pub const MARK_SEL: usize = 15;
++    pub const MARK_SEL: usize = 13;
+     pub const MARK: usize = 16;
+     /// Which of the two slots holds the newest cut's state: 0 none;
+     /// and, at `NEWEST_ITSELF`, whether that cut opens as itself, so

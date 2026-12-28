@@ -1,0 +1,327 @@
+//! The proofs of what [`spec`](super::spec) states of the cut state.
+//! Nothing here but the first section needs a review as a statement; the
+//! verifier checks all of it.
+
+use super::*;
+#[cfg(verus_keep_ghost)]
+use crate::{
+    cuts::spec as theorem,
+    intent::{proof::*, spec::tally},
+    maps::proof::*,
+    maps::spec::{bit, range_mask, words_of as map_words},
+};
+
+verus! {
+
+// ---- what follows from the specification ----
+
+/// **P1: the parts of the region lie one after the other**, and end inside
+/// it: the header, the four maps, the records, the hole set, and the
+/// imports' note.
+proof fn parts_lie_apart(version: int, blocks: int, records: int)
+    requires usize::BITS == 64, 0 <= blocks <= MOST, 0 <= records <= MOST,
+    ensures
+        // The header's words, one after the other: the names have two each.
+        at::MAGIC < at::VERSION < at::BLOCKS < at::RECORDS < at::BOOT,
+        at::BOOT + 2 <= at::IDENTITY, at::IDENTITY + 2 <= at::START, at::START + 2 <= at::COUNT,
+        at::COUNT < at::OPEN_LO < at::WHOLE < at::ABANDONED < at::OPEN_ALSO < at::MARK_SEL < at::MARK,
+        at::MARK + 2 * STATE_WORDS <= at::NEWEST_SEL < at::NEWEST,
+        at::NEWEST + 2 * STATE_WORDS <= at::CUTS,
+        forall|i: int, j: int| 0 <= i < j < HELD ==> #[trigger] cut_at(i) + CUT_WORDS <= #[trigger] cut_at(j),
+        cut_at(HELD as int) <= at::STATE_ID, at::STATE_ID + 2 <= at::HEADER,
+        forall|m: int, n: int| 0 <= m < n < MAPS ==>
+            #[trigger] maps_of(blocks).at(m, maps_of(blocks).stride()) <= #[trigger] maps_of(blocks).at(n, 0),
+        maps_of(blocks).wf(), maps_of(blocks).at(0, 0) == at::HEADER, maps_of(blocks).at(MAPS as int, 0) == record_at(blocks, 0),
+        forall|i: int, j: int| 0 <= i < j <= records ==> #[trigger] record_at(blocks, i) + 2 <= #[trigger] record_at(blocks, j),
+        record_at(blocks, records) <= words_needed(version, blocks, records) <= usize::MAX,
+        // The hole set's two words and its bits, and the note after them.
+        version >= 3 ==> record_at(blocks, records) + HOLE_HEADER + set_words_of(blocks) <= note_at(blocks, records) <= words_needed(version, blocks, records),
+        version >= 4 ==> note_at(blocks, records) + NOTE_WORDS <= words_needed(version, blocks, records),
+{
+    let m = maps_of(blocks);
+    assert forall|a: int, b: int| 0 <= a < b < MAPS implies #[trigger] m.at(a, m.stride()) <= #[trigger] m.at(b, 0) by {
+        assert(a * m.stride() + m.stride() <= b * m.stride()) by (nonlinear_arith) requires a < b, m.stride() >= 0;
+    }
+}
+
+/// A state that was just begun has no note: its words are zeros, so the
+/// bit that says a daemon keeps one is not set.
+proof fn begun_has_no_note(v: Seq<u64>, g: Given)
+    requires usize::BITS == 64, begun(v, g), 0 <= g.blocks < MOST, 0 <= g.records <= MOST, g.version >= 4,
+    ensures forall|k: int| note_at(g.blocks, g.records) <= k < note_at(g.blocks, g.records) + NOTE_WORDS ==> #[trigger] v[k] == 0,
+{
+    parts_lie_apart(g.version, g.blocks, g.records);
+}
+
+/// **P47: a start takes up what was just begun**, for the owner that it
+/// was begun for, by all the bytes that say whose it is.
+proof fn begun_is_taken_up(v: Seq<u64>, size: u64, g: Given, owner: Owner)
+    requires
+        usize::BITS == 64, begun(v, g), g.blocks == size as int / 4096, 0 <= g.records <= MOST, 2 <= g.version <= 4,
+    ensures refusal(v, size, owner) is None <==> owner == g.owner,
+{
+    assert(count_of(0) == 0) by (bit_vector);
+    if refusal(v, size, owner) is None {
+        same_id(owner.volume@, g.owner.volume@);
+        same_id(owner.boot@, g.owner.boot@);
+        same_id(owner.start@, g.owner.start@);
+        assert(owner.volume@ =~= g.owner.volume@ && owner.boot@ =~= g.owner.boot@ && owner.start@ =~= g.owner.start@);
+        assert(owner.volume == g.owner.volume && owner.boot == g.owner.boot && owner.start == g.owner.start);
+    }
+}
+
+/// **What a begin leaves is what the theorem of the held cuts begins
+/// with** ([`theorem::begun`]), where what the begin was given is true
+/// (A10), as the store sees to: `s` is everything at that moment, and its
+/// region is the one that lies in the words.
+proof fn begun_as_the_theorem_asks(v: Seq<u64>, g: Given, s: theorem::State)
+    requires
+        usize::BITS == 64, begun(v, g), 0 <= g.blocks < MOST, 0 <= g.records <= MOST, 2 <= g.version <= 4,
+        s.region == region_of(v, g.version, g.blocks, g.records),
+        // In memory: no discard. A start knows of no cut.
+        s.discards == Seq::new(4, |m: int| ISet::<int>::empty()), s.past.released == 0,
+        s.cache ==> s.past.free == ISet::<int>::empty(),
+        // Nothing is being written, and a `complete` volume has every block.
+        s.files.image.dom() == ISet::<int>::full(), !s.cache ==> s.files.present == ISet::<int>::full(),
+        // A `cache` volume is begun by `begin_present`, or from an intent map.
+        g.present ==> s.cache && g.changed is Some, s.cache ==> g.changed is Some,
+        if g.whole() {
+            &&& s.past.at.dom() == ISet::<nat>::empty()
+            &&& s.cache ==> forall|b: int| #[trigger] s.files.present.contains(b) == in_ranges(g.blocks, g.ranges(), b)
+            &&& g.has_set() ==> forall|b: int| 0 <= b < g.blocks && #[trigger] is_hole(g.blocks, g.holes->0, b / 16)
+                ==> s.files.now(b) == Some(theorem::zeros())
+        } else {
+            &&& s.past.at.dom() == ISet::new(|m: nat| m == 0)
+            &&& s.cache ==> s.past.at[0].free == ISet::<int>::empty()
+            &&& forall|b: int| !#[trigger] in_ranges(g.blocks, g.ranges(), b) ==> {
+                &&& s.files.now(b) == Some((s.past.at[0].content)(b))
+                &&& s.past.at[0].free.contains(b) ==> s.past.free.contains(b)
+            }
+            &&& forall|b: int| #[trigger] in_ranges(g.blocks, g.ranges(), b) ==> s.files.present.contains(b)
+        },
+    ensures theorem::begun(s),
+{
+    let (r, m, set) = (s.region, maps_of(g.blocks), record_at(g.blocks, g.records));
+    assert(count_of(0) == 0 && open_of(0) == 0) by (bit_vector);
+    parts_lie_apart(g.version, g.blocks, g.records);
+    no_bits();
+    assert forall|n: int, b: int| 0 < n < 4 implies !#[trigger] r.has(n, b) by {
+        if 0 <= b < g.blocks {
+            assert(m.at(0, m.stride()) <= m.at(n, 0));
+            assert(m.at(n, m.stride()) <= m.at(4, 0)) by (nonlinear_arith) requires n < 4, m.stride() >= 0, m.at(n, m.stride()) == m.base + n * m.stride() + m.stride(), m.at(4, 0) == m.base + 4 * m.stride();
+        }
+    }
+    assert forall|b: int| #[trigger] r.in_open(b) == in_ranges(g.blocks, g.ranges(), b) by {
+        if 0 <= b < g.blocks { assert(m.has(v, 0, b) == in_ranges(g.blocks, g.ranges(), b)); }
+    }
+    assert forall|k: int| 0 <= k < r.records.len() implies (#[trigger] r.records[k]).block == None::<int> by {
+        assert(record_at(g.blocks, k) + 2 <= set);
+    }
+    assert forall|b: int| !#[trigger] in_ranges(g.blocks, g.ranges(), b) implies !r.in_open(b) by {}
+    if g.has_set() {
+        let bits = v.subrange(set + 2, set + 2 + set_words_of(g.blocks));
+        assert forall|b: int| #[trigger] r.in_hole(b) implies s.files.now(b) == Some(theorem::zeros()) by {
+            assert(has_bit(bits, b / 16) == is_hole(g.blocks, g.holes->0, b / 16));
+        }
+    }
+}
+
+// ---- the steps of the functions ----
+
+/// A word of a region that holds no state, other than the magic's, can be
+/// stored.
+pub(super) proof fn no_state_updated(len: nat)
+    ensures forall|v: Seq<u64>, k: int, x: u64| #![trigger no_state(len, v), v.update(k, x)]
+        no_state(len, v) && k != at::MAGIC ==> no_state(len, v.update(k, x)),
+{
+}
+
+/// The maps from the header on are those that the layout names.
+pub(super) proof fn is_maps_of(maps: crate::maps::Maps, blocks: int)
+    requires usize::BITS == 64, maps.wf(), maps.made(at::HEADER as int, blocks), 0 <= blocks < MOST,
+    ensures maps == maps_of(blocks), maps_of(blocks).wf(), maps_of(blocks).at(MAPS as int, 0) == record_at(blocks, 0),
+{
+}
+
+/// Where every word of map 0 is zero, it has no block.
+pub(super) proof fn nothing_open(v: Seq<u64>, blocks: int)
+    requires usize::BITS == 64, 0 <= blocks < MOST, record_at(blocks, 0) <= v.len(), forall|k: int| at::HEADER <= k < record_at(blocks, 0) ==> #[trigger] v[k] == 0,
+    ensures opens_with(v, blocks, Seq::empty()),
+{
+    no_bits();
+    parts_lie_apart(2, blocks, 0);
+}
+
+/// Range `j` was put in map 0, after those before it.
+pub(super) proof fn range_opened(v: Seq<u64>, n: Seq<u64>, blocks: int, ranges: Seq<(u64, u64)>, j: int)
+    requires
+        usize::BITS == 64, 0 <= blocks < MOST, 0 <= j < ranges.len(), maps_of(blocks).wf(), opens_with(v, blocks, ranges.take(j)),
+        maps_of(blocks).inserted_range(v, n, 0, ranges[j].0 as int, maps_of(blocks).up_to(ranges[j].0 + ranges[j].1)),
+    ensures opens_with(n, blocks, ranges.take(j + 1)),
+{
+    let (m, first, end) = (maps_of(blocks), ranges[j].0 as int, maps_of(blocks).up_to(ranges[j].0 + ranges[j].1));
+    assert forall|b: int| 0 <= b < 64 * m.bits implies #[trigger] m.has(n, 0, b) == in_ranges(blocks, ranges.take(j + 1), b) by {
+        assert(m.has(n, 0, b) == (m.has(v, 0, b) || first <= b < end));
+        assert(m.has(v, 0, b) == in_ranges(blocks, ranges.take(j), b));
+        if in_ranges(blocks, ranges.take(j), b) {
+            let k = choose|k: int| 0 <= k < j && (#[trigger] ranges.take(j)[k]).0 <= b < ranges.take(j)[k].0 + ranges.take(j)[k].1;
+            assert(ranges.take(j + 1)[k] == ranges.take(j)[k]);
+        }
+        if in_ranges(blocks, ranges.take(j + 1), b) && !(first <= b < end) {
+            let k = choose|k: int| 0 <= k < j + 1 && (#[trigger] ranges.take(j + 1)[k]).0 <= b < ranges.take(j + 1)[k].0 + ranges.take(j + 1)[k].1;
+            assert(ranges.take(j + 1)[k] == ranges.take(j)[k]);
+        }
+        if first <= b < end { assert(ranges.take(j + 1)[j] == ranges[j]); }
+    }
+    assert(forall|x: u64, y: u64| #[trigger] (x | y) != 0 <==> x != 0 || y != 0) by (bit_vector);
+    assert forall|i: int| 0 <= i < 64 * m.summary implies
+        #[trigger] m.names(n, 0, i) == (i < m.bits && m.word_of(n, 0, i) != 0) by {
+        assert(m.names(v, 0, i) == (i < m.bits && m.word_of(v, 0, i) != 0));
+        assert(m.names(n, 0, i) == (m.names(v, 0, i) || range_mask(i, first, end) != 0));
+        if i < m.bits { assert(m.word_of(n, 0, i) == m.word_of(v, 0, i) | range_mask(i, first, end)); }
+    }
+}
+
+/// Map 0 is as it was where no word of it changed.
+pub(super) proof fn open_kept(v: Seq<u64>, n: Seq<u64>, blocks: int, ranges: Seq<(u64, u64)>)
+    requires
+        usize::BITS == 64, 0 <= blocks < MOST, opens_with(v, blocks, ranges),
+        forall|k: int| at::HEADER <= k < at::HEADER + maps_of(blocks).stride() ==> #[trigger] n[k] == v[k],
+    ensures opens_with(n, blocks, ranges),
+{
+    let m = maps_of(blocks);
+    parts_lie_apart(2, blocks, 0);
+    assert forall|b: int| 0 <= b < 64 * m.bits implies #[trigger] m.has(n, 0, b) == in_ranges(blocks, ranges, b) by {
+        assert(m.has(v, 0, b) == in_ranges(blocks, ranges, b));
+    }
+    assert forall|i: int| 0 <= i < 64 * m.summary implies
+        #[trigger] m.names(n, 0, i) == (i < m.bits && m.word_of(n, 0, i) != 0) by {
+        assert(m.names(v, 0, i) == (i < m.bits && m.word_of(v, 0, i) != 0));
+    }
+}
+
+/// Bit `c` is set, and no other changes.
+pub(super) proof fn set_bit(bits: Seq<u64>, c: int)
+    requires 0 <= c < 64 * bits.len(),
+    ensures forall|d: int| 0 <= d < 64 * bits.len() ==>
+        #[trigger] has_bit(bits.update(c / 64, bits[c / 64] | (1u64 << ((c % 64) as u64))), d) == (has_bit(bits, d) || d == c),
+{
+    let (w, r) = (bits[c / 64], (c % 64) as u64);
+    assert forall|d: int| 0 <= d < 64 * bits.len() implies
+        #[trigger] has_bit(bits.update(c / 64, w | (1u64 << r)), d) == (has_bit(bits, d) || d == c) by {
+        let k = (d % 64) as u64;
+        assert((w | (1u64 << r)) & (1u64 << k) != 0 <==> w & (1u64 << k) != 0 || k == r) by (bit_vector) requires k < 64, r < 64;
+    }
+}
+
+/// The chunks `from..to` are those that range `j` holds, all of them.
+pub(super) proof fn hole_added(before: Seq<u64>, bits: Seq<u64>, blocks: int, holes: Seq<(u64, u64)>, j: int, from: int, to: int)
+    requires
+        0 <= blocks <= MOST, 0 <= j < holes.len(), names_holes(before, blocks, holes.take(j)), bits.len() == before.len(),
+        from == (holes[j].0 + 15) / 16, from <= to,
+        forall|c: int| from <= c < to ==> #[trigger] hole_chunk(blocks, holes[j], c),
+        !hole_chunk(blocks, holes[j], to),
+        forall|c: int| 0 <= c < 64 * bits.len() ==> #[trigger] has_bit(bits, c) == (has_bit(before, c) || from <= c < to),
+    ensures names_holes(bits, blocks, holes.take(j + 1)),
+{
+    assert forall|c: int| 0 <= c < 64 * bits.len() implies #[trigger] has_bit(bits, c) == is_hole(blocks, holes.take(j + 1), c) by {
+        assert(has_bit(before, c) == is_hole(blocks, holes.take(j), c));
+        assert(hole_chunk(blocks, holes[j], c) == (from <= c < to));
+        if is_hole(blocks, holes.take(j), c) {
+            let k = choose|k: int| 0 <= k < j && hole_chunk(blocks, #[trigger] holes.take(j)[k], c);
+            assert(holes.take(j + 1)[k] == holes.take(j)[k]);
+        }
+        if from <= c < to { assert(holes.take(j + 1)[j] == holes[j]); }
+        if is_hole(blocks, holes.take(j + 1), c) && !(from <= c < to) {
+            let k = choose|k: int| 0 <= k < j + 1 && hole_chunk(blocks, #[trigger] holes.take(j + 1)[k], c);
+            assert(holes.take(j + 1)[k] == holes.take(j)[k]);
+        }
+    }
+}
+
+/// The chunks that word `i` names are as many as its set bits.
+pub(super) proof fn count_word(bits: Seq<u64>, blocks: int, holes: Seq<(u64, u64)>, i: int)
+    requires 0 <= i < bits.len(), names_holes(bits, blocks, holes),
+    ensures ({
+        let named = ISet::new(|c: int| is_hole(blocks, holes, c));
+        &&& tally(named, 0, 64 * (i + 1)) == tally(named, 0, 64 * i) + bits[i].count_ones()
+        &&& bits[i].count_ones() <= 64
+    }),
+{
+    let (named, w) = (ISet::new(|c: int| is_hole(blocks, holes, c)), bits[i]);
+    assert forall|k: int| 0 <= k < 64 implies #[trigger] named.contains(64 * i + k) == bit(w, k) by {
+        assert(has_bit(bits, 64 * i + k) == is_hole(blocks, holes, 64 * i + k));
+    }
+    ones_from(w, named, 64 * i, 0);
+    assert(w >> 0u64 == w) by (bit_vector);
+    tally_join(named, 0, 64 * i, 64 * i + 64);
+    tally_most(named, 64 * i, 64 * i + 64);
+}
+
+// ---- packed words ----
+
+pub(super) proof fn pack_parts(first: u64, also: u64, lo: u64)
+    requires first <= 0xff, also <= 0xff, lo < 0x1_0000_0000_0000,
+    ensures ({
+        let word = first | (also << 8);
+        let whole = word | (lo << 16);
+        &&& word < 0x1_0000 && word & 0xff == first && (word >> 8) & 0xff == also
+        &&& whole & 0xff == first && (whole >> 8) & 0xff == also && whole >> 16 == lo && whole & 0xffff == word
+    }),
+{
+    assert(({
+        let word = first | (also << 8);
+        let whole = word | (lo << 16);
+        &&& word < 0x1_0000 && word & 0xff == first && (word >> 8) & 0xff == also
+        &&& whole & 0xff == first && (whole >> 8) & 0xff == also && whole >> 16 == lo && whole & 0xffff == word
+    })) by (bit_vector) requires first <= 0xff, also <= 0xff, lo < 0x1_0000_0000_0000;
+}
+
+pub(super) proof fn count_fits(word: u64)
+    ensures count_of(word) <= 0xff_ffff_ffff_ffff,
+{
+    assert(word & 0xff_ffff_ffff_ffff <= 0xff_ffff_ffff_ffff) by (bit_vector);
+}
+
+/// Byte `k` of a word, the lowest first.
+pub(super) open spec fn byte_of(word: u64, k: int) -> u8 {
+    (word >> ((8 * k) as u64)) as u8
+}
+
+/// The eight bytes of a word make it up again.
+pub(super) proof fn bytes_joined(word: u64, id: Seq<u8>, at: int)
+    requires 0 <= at, at + 8 <= id.len(), forall|k: int| at <= k < at + 8 ==> #[trigger] id[k] == byte_of(word, k - at),
+    ensures le_word(id, at) == word,
+{
+    assert(id[at] == byte_of(word, 0) && id[at + 1] == byte_of(word, 1) && id[at + 2] == byte_of(word, 2)
+        && id[at + 3] == byte_of(word, 3) && id[at + 4] == byte_of(word, 4) && id[at + 5] == byte_of(word, 5)
+        && id[at + 6] == byte_of(word, 6) && id[at + 7] == byte_of(word, 7));
+    assert((word >> 0) as u8 as u64 | ((word >> 8) as u8 as u64) << 8 | ((word >> 16) as u8 as u64) << 16
+        | ((word >> 24) as u8 as u64) << 24 | ((word >> 32) as u8 as u64) << 32 | ((word >> 40) as u8 as u64) << 40
+        | ((word >> 48) as u8 as u64) << 48 | ((word >> 56) as u8 as u64) << 56 == word) by (bit_vector);
+}
+
+/// Words that are the same come from the same bytes.
+proof fn same_bytes(a: Seq<u8>, b: Seq<u8>, at: int)
+    requires 0 <= at, at + 8 <= a.len(), at + 8 <= b.len(), le_word(a, at) == le_word(b, at),
+    ensures forall|k: int| at <= k < at + 8 ==> a[k] == b[k],
+{
+    let (a0, a1, a2, a3, a4, a5, a6, a7) = (a[at], a[at + 1], a[at + 2], a[at + 3], a[at + 4], a[at + 5], a[at + 6], a[at + 7]);
+    let (b0, b1, b2, b3, b4, b5, b6, b7) = (b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]);
+    assert(a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4 && a5 == b5 && a6 == b6 && a7 == b7) by (bit_vector)
+        requires
+            a0 as u64 | (a1 as u64) << 8 | (a2 as u64) << 16 | (a3 as u64) << 24
+                | (a4 as u64) << 32 | (a5 as u64) << 40 | (a6 as u64) << 48 | (a7 as u64) << 56
+            == b0 as u64 | (b1 as u64) << 8 | (b2 as u64) << 16 | (b3 as u64) << 24
+                | (b4 as u64) << 32 | (b5 as u64) << 40 | (b6 as u64) << 48 | (b7 as u64) << 56;
+}
+
+proof fn same_id(a: Seq<u8>, b: Seq<u8>)
+    requires a.len() == 16, b.len() == 16, id_word(a, 0) == id_word(b, 0), id_word(a, 1) == id_word(b, 1),
+    ensures a =~= b,
+{
+    same_bytes(a, b, 0);
+    same_bytes(a, b, 8);
+}
+
+} // verus!

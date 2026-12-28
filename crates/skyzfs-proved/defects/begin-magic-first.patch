@@ -1,0 +1,30 @@
+The defect: a begin stores the magic first, so a death before its last
+store leaves a state that is not whole, and the next start of the same
+owner takes it up (rule P3 of docs/fip-0001-stage2-model.md, CS013 of
+docs/fip-0001-stage2-defects.md; found once in the review of pull request
+100). The patch moves one line; where the line was, the code is proved.
+
+Proof: skyzfs_proved::state::CutState::begin_marked
+Package: skyzfs-local
+Test: inplace::state::tests::a_daemon_lost_inside_begin_leaves_no_state_half_begun
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..f44eaf15 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1154,6 +1154,7 @@ impl<R: Region> CutState<R> {
+         }
+         clear(&mut region);
+         proof { no_state_updated(len); }
++        region.store(at::MAGIC, MAGIC);
+         region.store(at::VERSION, version);
+         region.store(at::BLOCKS, blocks);
+         region.store(at::RECORDS, capacity as u64);
+@@ -1186,7 +1187,6 @@ impl<R: Region> CutState<R> {
+             assert(g.has_set() ==> sets_holes(n, set - 2, blocks as int, g.holes->0));
+             assert(beginning(len, n, g));
+         }
+-        region.store(at::MAGIC, MAGIC);
+         Self::over(region, blocks, capacity, bound, mutants, version)
+     }
+ 

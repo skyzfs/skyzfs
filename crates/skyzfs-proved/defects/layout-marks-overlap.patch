@@ -1,0 +1,24 @@
+The defect: the header has room for one of the mark's two slots, so the
+other lies over the words of the newest cut (rule P1 of
+docs/fip-0001-stage2-model.md, CS003 of docs/fip-0001-stage2-defects.md).
+With room for two the layout is proved. Of the tests only those that read a
+recorded region notice it: two marks in a row with no cut between, and then
+the newest cut read, is a run that no other test makes.
+
+Proof: skyzfs_proved::state::proof::parts_lie_apart
+Package: skyzfs-local
+Test: inplace::state::tests::a_region_of_version_3_is_read_as_it_was_written
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..c4afeee3 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -369,7 +369,7 @@ pub mod at {
+     /// Which of the two slots holds the newest cut's state: 0 none;
+     /// and, at `NEWEST_ITSELF`, whether that cut opens as itself, so
+     /// that one store chooses both.
+-    pub const NEWEST_SEL: usize = MARK + 2 * STATE_WORDS;
++    pub const NEWEST_SEL: usize = MARK + STATE_WORDS;
+     pub const NEWEST: usize = NEWEST_SEL + 1;
+     pub const CUTS: usize = NEWEST + 2 * STATE_WORDS;
+     /// The state's name ([`super::CutState::id`]): the start token of

@@ -1,0 +1,23 @@
+The defect: a start does not ask whether the region has room for the
+records that the state in it claims. Past the end a region reads as 0, so
+copies and holes would be missing unseen (rule P4 of
+docs/fip-0001-stage2-model.md, CS037 of docs/fip-0001-stage2-defects.md).
+With the other half of the condition the code is proved.
+
+Proof: skyzfs_proved::state::CutState::check
+Package: skyzfs-local
+Test: inplace::state::tests::a_region_shorter_than_its_state_claims_is_refused
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..a526ddf0 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1220,7 +1220,7 @@ impl<R: Region> CutState<R> {
+         // more than a `usize` counts.
+         let records = region.load(at::RECORDS);
+         let least = words_of(version, blocks, 0);
+-        if region.words() < least || records > ((region.words() - least) / RECORD_WORDS) as u64 {
++        if region.words() < least {
+             return Err(Refused::Short(records));
+         }
+         if !holds(region, at::IDENTITY, owner.volume) {

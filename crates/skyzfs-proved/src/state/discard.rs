@@ -49,30 +49,58 @@
 //! Every pass over the plane walks the plane's own summary: most `D`
 //! blocks lie in words where `C` has no bit.
 
+use vstd::prelude::*;
+
 use super::planted::MoreMutants;
 use super::{CutState, Held, Parts, Region, Slice, MAPS};
+use crate::region::Words;
+
+verus! {
 
 /// A plane of words in memory, laid out as the region's maps: the
-/// discard bits ([module docs](self)).
+/// discard bits ([module docs](self)). What a death leaves of it is
+/// nothing, so it may be left as anything between two stores.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Plane(Vec<u64>);
+
+impl Words for Plane {
+    closed spec fn view(&self) -> Seq<u64> {
+        self.0@
+    }
+
+    fn load(&self, at: usize) -> u64 {
+        if at < self.0.len() { self.0[at] } else { 0 }
+    }
+}
+
+impl crate::region::Region for Plane {
+    type Rest = ();
+
+    closed spec fn rule(&self) -> spec_fn(Seq<u64>) -> bool {
+        |v: Seq<u64>| true
+    }
+
+    closed spec fn rest(&self) -> () {
+        ()
+    }
+
+    fn store(&mut self, at: usize, value: u64) {
+        if at < self.0.len() {
+            self.0.set(at, value);
+        }
+    }
+}
 
 impl Region for Plane {
     fn words(&self) -> usize {
         self.0.len()
     }
-
-    fn load(&self, at: usize) -> u64 {
-        self.0.get(at).copied().unwrap_or(0)
-    }
-
-    fn store(&mut self, at: usize, value: u64) {
-        if let Some(word) = self.0.get_mut(at) {
-            *word = value;
-        }
-    }
 }
 
+} // verus!
+
+// What follows is not proved yet: `TRUSTED.md` has the row.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<R: Region> CutState<R> {
     /// Plant the defects of discard tracking (the tests', and the test
     /// build's `serve --plant`): nothing in a build that has none
