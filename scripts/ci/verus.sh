@@ -260,6 +260,14 @@ defects)
         echo "part $2 of the patches: ${#names[@]} of them"
         set -- "${names[@]/#/$crate/defects/}"
     fi
+    # Every named patch is there before the verifier is fetched, so a
+    # mistyped argument, `PATCH --shard K/N` among them, costs nothing.
+    for patch; do
+        [ "$patch" != --shard ] || error "say --shard K/N, and name no patch beside it"
+    done
+    for patch; do
+        [ -f "$patch" ] || error "no patch $patch"
+    done
     get
     defects "$@"
     ;;

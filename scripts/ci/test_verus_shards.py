@@ -74,10 +74,21 @@ class Shards(unittest.TestCase):
                     self.assertEqual(done.stdout, "")
 
     def test_a_part_must_be_said_and_no_patch_beside_it(self):
-        for arguments in (["--shard"], ["--shard", "1/4", PATCHES[0]], ["--shard", "1/4", "--shard", "2/4"]):
+        for arguments in (
+            ["--shard"],
+            ["--shard", "1/4", PATCHES[0]],
+            ["--shard", "1/4", "--shard", "2/4"],
+            [PATCHES[0], "--shard", "1/4"],
+        ):
             for command in ("patches", "defects"):
                 with self.subTest(arguments=arguments, command=command):
-                    self.assertEqual(verus(command, *arguments).returncode, 2)
+                    done = verus(command, *arguments)
+                    self.assertEqual(done.returncode, 2)
+                    # One line, from the check of the arguments: nothing
+                    # was fetched or run before it.
+                    self.assertEqual(done.stdout, "")
+                    self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
+                    self.assertRegex(done.stderr, "--shard|not a part")
 
 
 if __name__ == "__main__":
