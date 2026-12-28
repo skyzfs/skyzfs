@@ -8,18 +8,18 @@ Package: skyzfs-local
 Test: inplace::state::tests::a_refused_copy_lets_go_the_cut_that_reads_it_and_every_newer_one
 
 diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
-index ad5494c3..9694cb3c 100644
+index 771557ff..1497c617 100644
 --- a/crates/skyzfs-proved/src/state/records.rs
 +++ b/crates/skyzfs-proved/src/state/records.rs
-@@ -826,10 +826,10 @@ impl<R: Region> CutState<R> {
-             proof { run_taken(first.free_records@, copies.len() as int, f0.copies, before.files().copies, at as int, n as int, slot as int); }
-             let ok = self.region.write_copies(io, slot as u32, &buf);
-             proof { run_made(copies@, first.free_records@, at as int, n as int, before.files(), self.files(), R::holds(&buf), ok); }
+@@ -860,10 +860,10 @@ impl<R: Region> CutState<R> {
+                 calls = calls.push(read).push(write);
+                 assert(more(earlier, R::calls(io)) =~= calls);
+             }
 +            at += n;
              if !ok {
                  return at;
              }
 -            at += n;
          }
+         proof { assert(more(earlier, R::calls(io)) =~= calls); }
          at
-     }

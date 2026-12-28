@@ -9,15 +9,15 @@ Package: skyzfs-local
 Test: inplace::state::tests::a_failed_run_in_the_middle_of_a_change_keeps_what_an_older_cut_reads
 
 diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
-index ad5494c3..6f18ef2f 100644
+index 771557ff..685138d8 100644
 --- a/crates/skyzfs-proved/src/state/records.rs
 +++ b/crates/skyzfs-proved/src/state/records.rs
-@@ -904,7 +904,7 @@ impl<R: Region> CutState<R> {
+@@ -943,7 +943,7 @@ impl<R: Region> CutState<R> {
              assert(before.changing(before.words(), f0, a, z, recorded.words(), f, fail as int, slot, done()));
              before.while_setting(&first, &recorded, copies@, f0, f, a, z, fail as int);
          }
 -        self.set_bits(from, fail);
 +        self.set_bits(from, to);
-         proof { assert(before.changed(before.words(), f0, a, z, self.words(), self.files(), fail as int, slot)); }
-         if made < copies.len() { Step::Failed(fail) } else { Step::Done }
-     }
+         proof {
+             assert(before.changed(before.words(), f0, a, z, self.words(), self.files(), fail as int, slot));
+             slots_rise(copies@, first.free_records@);

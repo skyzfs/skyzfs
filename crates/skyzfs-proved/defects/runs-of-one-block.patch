@@ -1,0 +1,21 @@
+The defect: a run ends after its first block, so each block is a read and a
+write of its own (rules P38 and P58 of docs/fip-0001-stage2-model.md).
+Without `n < 1` the code is proved.
+
+Proof: skyzfs_proved::state::CutState::run
+Package: skyzfs-local
+Test: inplace::state::tests::a_change_copies_each_run_in_one_read_and_one_write
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index 771557ff..2d9544f6 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -782,7 +782,7 @@ impl<R: Region> CutState<R> {
+         let free = self.free_records.len();
+         let (block, slot) = (copies[at].block, self.free_records[free - 1 - at]);
+         let mut n: usize = 1;
+-        while at + n < copies.len() && copies[at + n].block - block == n as u64 && self.free_records[free - 1 - at - n] >= slot
++        while n < 1 && at + n < copies.len() && copies[at + n].block - block == n as u64 && self.free_records[free - 1 - at - n] >= slot
+             && self.free_records[free - 1 - at - n] - slot == n
+             invariant
+                 is_run(copies@, self.free_records@, at as int, n as int), rises(copies@), free == self.free_records.len(),

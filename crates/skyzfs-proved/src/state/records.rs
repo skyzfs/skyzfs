@@ -606,14 +606,17 @@ impl<R: Region> CutState<R> {
     }
 
     /// Put the free slots that are taken next, `count` of them, in order,
-    /// the lowest last: then consecutive blocks go to consecutive slots
-    /// where the free slots allow it, and are copied in one run. They are
-    /// nearly in order most of the time.
+    /// the lowest last: the copies get their slots in the order of their
+    /// blocks. So consecutive blocks go to consecutive slots where the free
+    /// slots allow it, and are copied in one run. They are nearly in order
+    /// most of the time.
     fn order_free(&mut self, count: usize)
         requires old(self).ready(), count <= old(self).free_records.len(),
         ensures
             final(self).ready(), final(self).as_it_was(old(self)), final(self).over_region() == old(self).over_region(),
             final(self).by_block == old(self).by_block, final(self).free_records.len() == old(self).free_records.len(),
+            falls(final(self).free_records@, final(self).free_records.len() - count, final(self).free_records.len() as int,
+                final(self).free_records.len() as int),
     {
         let end = self.free_records.len();
         let mut i = end - count;
@@ -622,6 +625,7 @@ impl<R: Region> CutState<R> {
             invariant
                 self.ready(), self.as_it_was(old(self)), self.over_region() == old(self).over_region(), self.by_block == old(self).by_block,
                 self.free_records.len() == old(self).free_records.len() == end, start <= i <= end,
+                start == end - count, falls(self.free_records@, start as int, i as int, i as int),
             decreases end - i,
         {
             let mut j = i;
@@ -629,14 +633,20 @@ impl<R: Region> CutState<R> {
                 invariant
                     self.ready(), self.as_it_was(old(self)), self.over_region() == old(self).over_region(), self.by_block == old(self).by_block,
                     self.free_records.len() == old(self).free_records.len() == end, start <= j <= i < end,
+                    falls(self.free_records@, start as int, i + 1, j as int),
+                ensures start <= j <= i, j == start || self.free_records[j - 1] >= self.free_records[j as int],
                 decreases j,
             {
                 let (a, b) = (self.free_records[j - 1], self.free_records[j]);
-                proof { swapped(self.by_block@, self.free_records@, j - 1); }
+                proof {
+                    swapped(self.by_block@, self.free_records@, j - 1);
+                    falls_on(self.free_records@, start as int, i + 1, j as int);
+                }
                 self.free_records.set(j - 1, b);
                 self.free_records.set(j, a);
                 j -= 1;
             }
+            proof { falls_all(self.free_records@, start as int, i + 1, j as int); }
             i += 1;
         }
     }
@@ -762,10 +772,12 @@ impl<R: Region> CutState<R> {
 
 impl<R: Region> CutState<R> {
     /// The length of the run that begins with copy `at`: how many copies
-    /// from there on are consecutive in block and in slot.
+    /// from there on are consecutive in block and in slot, all of them.
     fn run(&self, copies: &[Planned], at: usize) -> (n: usize)
         requires at < copies.len() <= self.free_records.len(), rises(copies@),
-        ensures is_run(copies@, self.free_records@, at as int, n as int),
+        ensures
+            is_run(copies@, self.free_records@, at as int, n as int),
+            at + n < copies.len() ==> !joined(copies@, self.free_records@, at + n - 1),
     {
         let free = self.free_records.len();
         let (block, slot) = (copies[at].block, self.free_records[free - 1 - at]);
@@ -797,8 +809,16 @@ impl<R: Region> CutState<R> {
             final(self).same_but_files(old(self)),
             only_taken(old(self).free_records@, copies.len() as int, old(self).files().copies, final(self).files().copies),
             made_whole(copies@, old(self).free_records@, made as int, final(self).files()),
+            R::calls(old(io)).is_prefix_of(R::calls(final(io))),
+            one_call_a_run(blocks_of(copies@), slots_of(copies@, old(self).free_records@), more(R::calls(old(io)), R::calls(final(io)))),
+            if made < copies.len() {
+                could_not_copy(slots_of(copies@, old(self).free_records@), copies[made as int].block as int, more(R::calls(old(io)), R::calls(final(io))))
+            } else {
+                all_went_well(more(R::calls(old(io)), R::calls(final(io))))
+            },
     {
-        let ghost (first, f0) = (*self, self.files());
+        let ghost (first, f0, earlier) = (*self, self.files(), R::calls(io));
+        let ghost mut calls: Seq<Call> = Seq::empty();
         let free = self.free_records.len();
         let mut at: usize = 0;
         while at < copies.len()
@@ -810,27 +830,42 @@ impl<R: Region> CutState<R> {
                 self.ready(), self.words() == first.words(), self.same_but_files(&first),
                 only_taken(first.free_records@, copies.len() as int, f0.copies, self.files().copies),
                 made_whole(copies@, first.free_records@, at as int, self.files()),
+                earlier == R::calls(old(io)), R::calls(io) =~= earlier + calls, called_for(copies@, first.free_records@, at as int, calls),
             decreases copies.len() - at,
         {
             let (block, slot) = (copies[at].block, self.free_records[free - 1 - at]);
             let n = self.run(copies, at);
+            proof { assert(more(earlier, R::calls(io)) =~= calls); slot_is(copies@, first.free_records@, at as int); }
             // A slot past the copies file's reach: no copy.
             if slot > u32::MAX as usize {
                 return at;
             }
             let mut buf = self.region.buf(n);
-            if !self.region.read_image(io, block, &mut buf) {
+            let ok = self.region.read_image(io, block, &mut buf);
+            let ghost read = Call { write: false, first: block as int, count: n as int, ok };
+            proof {
+                run_called(copies@, first.free_records@, at as int, n as int, calls, read, Call { write: true, first: slot as int, ..read });
+                assert(more(earlier, R::calls(io)) =~= calls.push(read));
+            }
+            if !ok {
                 return at;
             }
             let ghost before = *self;
             proof { run_taken(first.free_records@, copies.len() as int, f0.copies, before.files().copies, at as int, n as int, slot as int); }
             let ok = self.region.write_copies(io, slot as u32, &buf);
             proof { run_made(copies@, first.free_records@, at as int, n as int, before.files(), self.files(), R::holds(&buf), ok); }
+            proof {
+                let write = Call { write: true, first: slot as int, count: n as int, ok };
+                run_called(copies@, first.free_records@, at as int, n as int, calls, read, write);
+                calls = calls.push(read).push(write);
+                assert(more(earlier, R::calls(io)) =~= calls);
+            }
             if !ok {
                 return at;
             }
             at += n;
         }
+        proof { assert(more(earlier, R::calls(io)) =~= calls); }
         at
     }
 
@@ -843,12 +878,13 @@ impl<R: Region> CutState<R> {
                 #[trigger] old(self).changing(old(self).words(), old(self).files(), from as int, to as int, v, f, fail, slot, reached)
                     ==> (old(self).over_region().rest().allows)(f, v),
         ensures
-            final(self).ready(),
+            final(self).ready(), R::calls(old(io)).is_prefix_of(R::calls(final(io))),
             match step {
                 Step::AtBound => *final(self) == *old(self)
+                    && R::calls(final(io)) == R::calls(old(io))
                     && exists|blocks: Seq<int>| old(self).crowded(from as int, to as int, blocks),
-                Step::Done => final(self).went_on(old(self), from as int, to as int, to as int),
-                Step::Failed(block) => final(self).went_on(old(self), from as int, to as int, block as int)
+                Step::Done => final(self).went_on(old(self), from as int, to as int, to as int, more(R::calls(old(io)), R::calls(final(io)))),
+                Step::Failed(block) => final(self).went_on(old(self), from as int, to as int, block as int, more(R::calls(old(io)), R::calls(final(io))))
                     && old(self).seen(old(self).words()).planned(from as int, to as int, block as int),
             },
     {
@@ -871,15 +907,17 @@ impl<R: Region> CutState<R> {
             old(self).over_region().rest() == before.over_region().rest(), old(self).free_records.len() == before.free_records.len(),
             from <= to <= before.blocks, copies.len() <= old(self).free_records.len(), copies.len() > 0 ==> copies.len() <= before.room(),
             plans(old(self).seen(old(self).words()), copies@, from as int, to as int, to as int),
+            falls(old(self).free_records@, old(self).free_records.len() - copies.len(), old(self).free_records.len() as int,
+                old(self).free_records.len() as int),
             forall|v: Seq<u64>, f: Files, fail: int, slot: spec_fn(int) -> int, reached: spec_fn(int) -> nat|
                 #[trigger] before.changing(before.words(), before.files(), from as int, to as int, v, f, fail, slot, reached)
                     ==> (before.over_region().rest().allows)(f, v),
         ensures
-            final(self).ready(),
+            final(self).ready(), R::calls(old(io)).is_prefix_of(R::calls(final(io))),
             match step {
                 Step::AtBound => false,
-                Step::Done => final(self).went_on(&before, from as int, to as int, to as int),
-                Step::Failed(block) => final(self).went_on(&before, from as int, to as int, block as int)
+                Step::Done => final(self).went_on(&before, from as int, to as int, to as int, more(R::calls(old(io)), R::calls(final(io)))),
+                Step::Failed(block) => final(self).went_on(&before, from as int, to as int, block as int, more(R::calls(old(io)), R::calls(final(io))))
                     && before.seen(before.words()).planned(from as int, to as int, block as int),
             },
     {
@@ -889,6 +927,7 @@ impl<R: Region> CutState<R> {
             before.while_copying(&first, copies@, f0, a, z);
             assert(first.files() == f0);
         }
+        let ghost calls = R::calls(io);
         let made = self.make_copies(copies, io);
         let fail = if made < copies.len() { copies[made].block } else { to };
         let ghost (copied, f) = (*self, self.files());
@@ -905,7 +944,12 @@ impl<R: Region> CutState<R> {
             before.while_setting(&first, &recorded, copies@, f0, f, a, z, fail as int);
         }
         self.set_bits(from, fail);
-        proof { assert(before.changed(before.words(), f0, a, z, self.words(), self.files(), fail as int, slot)); }
+        proof {
+            assert(before.changed(before.words(), f0, a, z, self.words(), self.files(), fail as int, slot));
+            slots_rise(copies@, first.free_records@);
+            assert(blocks_of(copies@) =~= ISet::new(|b: int| before.seen(before.words()).planned(a, z, b)));
+            assert(before.called(a, z, fail as int, slot, more(calls, R::calls(io))));
+        }
         if made < copies.len() { Step::Failed(fail) } else { Step::Done }
     }
 }

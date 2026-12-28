@@ -566,6 +566,68 @@ pub open spec fn elsewhere_same(copies: spec_fn(int) -> Content, now: spec_fn(in
     forall|k: int| !(first <= k < first + count) ==> #[trigger] now(k) == copies(k)
 }
 
+/// A call that a change made of the two files: a read of the image from
+/// block `first` on, or a write of the copies file from slot `first` on.
+pub ghost struct Call {
+    pub write: bool,
+    pub first: int,
+    pub count: int,
+    pub ok: bool,
+}
+
+/// The calls of `now` that came after those of `before`.
+pub open spec fn more(before: Seq<Call>, now: Seq<Call>) -> Seq<Call> {
+    now.skip(before.len() as int)
+}
+
+/// `blocks` get their slots in the order of the blocks (P58).
+pub open spec fn in_order(blocks: ISet<int>, slot: spec_fn(int) -> int) -> bool {
+    forall|b: int, c: int| #[trigger] blocks.contains(b) && #[trigger] blocks.contains(c) && b < c ==> slot(b) < slot(c)
+}
+
+/// The `count` blocks from `first` on are **a run, and all of it** (P58):
+/// they are of `blocks`, next to each other in block and in slot, and
+/// neither the block before them nor the one after them could be added.
+pub open spec fn is_whole_run(blocks: ISet<int>, slot: spec_fn(int) -> int, first: int, count: int) -> bool {
+    &&& count >= 1
+    &&& forall|b: int| first <= b < first + count ==> #[trigger] blocks.contains(b) && slot(b) == slot(first) + (b - first)
+    &&& !(blocks.contains(first - 1) && slot(first - 1) + 1 == slot(first))
+    &&& !(blocks.contains(first + count) && slot(first + count) == slot(first) + count)
+}
+
+/// Call `i` is the read of a run, of a later one than the read before it,
+/// or the write of the run that was just read. After one that failed there
+/// is no other.
+pub open spec fn is_right_call(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>, i: int) -> bool {
+    let call = calls[i];
+    &&& call.ok || i == calls.len() - 1
+    &&& call.write == (i % 2 == 1)
+    &&& if call.write {
+        call.first == slot(calls[i - 1].first) && call.count == calls[i - 1].count
+    } else {
+        is_whole_run(blocks, slot, call.first, call.count) && (i >= 2 ==> calls[i - 2].first < call.first)
+    }
+}
+
+/// **Each run is one read and one write** (P38, P58), and no call but
+/// these is made.
+pub open spec fn one_call_a_run(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>) -> bool {
+    forall|i: int| 0 <= i < calls.len() ==> #[trigger] is_right_call(blocks, slot, calls, i)
+}
+
+/// **The copy of `block` could not be made** (P13, P45): the last call was
+/// for the run that begins with it, and failed. Or its slot is past the
+/// reach of the copies file, whose slots have 32 bits.
+pub open spec fn could_not_copy(slot: spec_fn(int) -> int, block: int, calls: Seq<Call>) -> bool {
+    ||| calls.len() > 0 && !calls.last().ok && calls.last().first == if calls.last().write { slot(block) } else { block }
+    ||| slot(block) > u32::MAX
+}
+
+/// None of them failed: only the last could have.
+pub open spec fn all_went_well(calls: Seq<Call>) -> bool {
+    calls.len() > 0 ==> calls.last().ok
+}
+
 impl<R: Region> CutState<R> {
     /// **Between two stores of the bits of `from..to`** (P57), and after
     /// them: some of those blocks that the open map does not have are in its
@@ -622,16 +684,28 @@ impl<R: Region> CutState<R> {
         &&& self.region_in(v) == s.recording(from, to, fail, slot, |b: int| 0nat, done()).setting(unset(s.region, from, fail), done())
     }
 
-    /// The slots that the bound leaves for copies (P48).
+    /// The calls of a part that went on up to `fail`: the blocks that get
+    /// a copy have their slots in order, each run is one read and one write,
+    /// and it stopped before `to` only at a copy that could not be made.
+    pub open(super) spec fn called(&self, from: int, to: int, fail: int, slot: spec_fn(int) -> int, calls: Seq<Call>) -> bool {
+        let blocks = ISet::new(|b: int| self.seen(self.words()).planned(from, to, b));
+        &&& in_order(blocks, slot) && one_call_a_run(blocks, slot, calls)
+        &&& if fail < to { could_not_copy(slot, fail, calls) } else { all_went_well(calls) }
+    }
+
+    /// The slots that the bound leaves for copies (P48). Less than none
+    /// where a start gave a smaller bound than the copies take.
     pub open(super) spec fn room(&self) -> int {
         let slots = vstd::math::min(self.bound as int / 4096, self.capacity as int);
         slots - (self.capacity - self.free_records@.len())
     }
 
     /// **More blocks of `from..to` need a copy than there are slots left
-    /// under the bound**: `blocks` are so many of them (P11, P45).
+    /// under the bound**: `blocks` are so many of them, and one at least
+    /// (P11, P45). Where more slots are in use than the bound has, there is
+    /// room for less than none.
     pub open(super) spec fn crowded(&self, from: int, to: int, blocks: Seq<int>) -> bool {
-        &&& blocks.no_duplicates() && blocks.len() > self.room()
+        &&& blocks.no_duplicates() && blocks.len() > 0 && blocks.len() > self.room()
         &&& forall|j: int| 0 <= j < blocks.len() ==> self.seen(self.words()).planned(from, to, #[trigger] blocks[j])
     }
 }
@@ -643,12 +717,14 @@ impl<R: Region<Rest = Beside>> CutState<R> {
     }
 
     /// **What a part of a change leaves**, where it did not stop at the
-    /// bound: it went on up to `fail` ([`Self::changed`]), and it has not
-    /// passed the bound if that was kept before (P11).
-    pub open(super) spec fn went_on(&self, before: &Self, from: int, to: int, fail: int) -> bool {
+    /// bound: it went on up to `fail` ([`Self::changed`]) with these calls
+    /// ([`Self::called`]), and it has not passed the bound if that was kept
+    /// before (P11).
+    pub open(super) spec fn went_on(&self, before: &Self, from: int, to: int, fail: int, calls: Seq<Call>) -> bool {
         &&& self.as_it_was(before) && self.over_region().rest().allows == before.over_region().rest().allows
         &&& exists|slot: spec_fn(int) -> int|
             #[trigger] before.changed(before.words(), before.files(), from, to, self.words(), self.files(), fail, slot)
+                && before.called(from, to, fail, slot, calls)
         &&& before.room() >= 0 ==> self.room() >= 0
     }
 }

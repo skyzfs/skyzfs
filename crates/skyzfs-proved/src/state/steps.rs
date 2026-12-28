@@ -372,7 +372,7 @@ pub(super) proof fn plan_grows(s: theorem::State, copies: Seq<Planned>, from: in
 /// One more copy than there are slots left.
 pub(super) proof fn too_many<R: Region>(state: &CutState<R>, copies: Seq<Planned>, from: int, to: int)
     requires
-        rises(copies), copies.len() > state.room(),
+        rises(copies), copies.len() > 0, copies.len() > state.room(),
         forall|i: int| 0 <= i < copies.len() ==> state.seen(state.words()).planned(from, to, (#[trigger] copies[i]).block as int),
     ensures exists|blocks: Seq<int>| state.crowded(from, to, blocks),
 {
@@ -433,6 +433,71 @@ pub(super) open(super) spec fn copy_slot(free: int, i: int) -> int {
 /// The slot of each block that is copied.
 pub(super) open(super) spec fn slots_of(copies: Seq<Planned>, free: Seq<usize>) -> spec_fn(int) -> int {
     |b: int| free[copy_slot(free.len() as int, choose|i: int| 0 <= i < copies.len() && (#[trigger] copies[i]).block == b)] as int
+}
+
+/// The slots from place `start` to `end` of `free` fall, the one at `but`
+/// not compared with those before it.
+pub(super) open(super) spec fn falls(free: Seq<usize>, start: int, end: int, but: int) -> bool {
+    forall|a: int, b: int| start <= a < b < end && b != but ==> #[trigger] free[a] > #[trigger] free[b]
+}
+
+/// The slot at `j` goes one place down, past a lower one.
+pub(super) proof fn falls_on(free: Seq<usize>, start: int, end: int, j: int)
+    requires falls(free, start, end, j), 0 <= start < j < end <= free.len(), free[j - 1] < free[j],
+    ensures falls(free.update(j - 1, free[j]).update(j, free[j - 1]), start, end, j - 1),
+{
+    let free2 = free.update(j - 1, free[j]).update(j, free[j - 1]);
+    let was = |k: int| if k == j { j - 1 } else if k == j - 1 { j } else { k };
+    assert forall|k: int| 0 <= k < free.len() implies #[trigger] free2[k] == free[was(k)] by {}
+    assert forall|a: int, b: int| start <= a < b < end && b != j - 1 implies #[trigger] free2[a] > #[trigger] free2[b] by {
+        assert(free2[a] == free[was(a)] && free2[b] == free[was(b)]);
+        if !(a == j - 1 && b == j) { assert(free[was(a)] > free[was(b)]); }
+    }
+}
+
+/// It is at its place.
+pub(super) proof fn falls_all(free: Seq<usize>, start: int, end: int, j: int)
+    requires falls(free, start, end, j), free.no_duplicates(), 0 <= start <= j < end <= free.len(), j == start || free[j - 1] >= free[j],
+    ensures falls(free, start, end, end),
+{
+    assert forall|a: int, b: int| start <= a < b < end implies #[trigger] free[a] > #[trigger] free[b] by {
+        if b == j {
+            assert(free[j - 1] != free[j]);
+            if a < j - 1 { assert(free[a] > free[j - 1]); }
+        }
+    }
+}
+
+/// The blocks of the copies.
+pub(super) open(super) spec fn blocks_of(copies: Seq<Planned>) -> ISet<int> {
+    ISet::new(|b: int| exists|i: int| 0 <= i < copies.len() && (#[trigger] copies[i]).block == b)
+}
+
+/// The slot of the block of copy `i`.
+pub(super) proof fn slot_is(copies: Seq<Planned>, free: Seq<usize>, i: int)
+    requires rises(copies), 0 <= i < copies.len(),
+    ensures blocks_of(copies).contains(copies[i].block as int), slots_of(copies, free)(copies[i].block as int) == free[copy_slot(free.len() as int, i)],
+{
+    let k = choose|k: int| 0 <= k < copies.len() && (#[trigger] copies[k]).block == copies[i].block as int;
+    assert(copies[k].block == copies[i].block);
+    assert(k == i);
+}
+
+/// The slots of the copies are in the order of their blocks.
+pub(super) proof fn slots_rise(copies: Seq<Planned>, free: Seq<usize>)
+    requires rises(copies), copies.len() <= free.len(), falls(free, free.len() - copies.len(), free.len() as int, free.len() as int),
+    ensures in_order(blocks_of(copies), slots_of(copies, free)),
+{
+    let (blocks, slot) = (blocks_of(copies), slots_of(copies, free));
+    assert forall|b: int, c: int| #[trigger] blocks.contains(b) && #[trigger] blocks.contains(c) && b < c implies slot(b) < slot(c) by {
+        let i = choose|i: int| 0 <= i < copies.len() && (#[trigger] copies[i]).block == b;
+        let j = choose|j: int| 0 <= j < copies.len() && (#[trigger] copies[j]).block == c;
+        assert(copies[i].block < copies[j].block);
+        assert(i < j);
+        slot_is(copies, free, i);
+        slot_is(copies, free, j);
+        assert(free[copy_slot(free.len() as int, j)] > free[copy_slot(free.len() as int, i)]);
+    }
 }
 
 /// The slots of the copies are free, and no two of them the same.
@@ -527,6 +592,102 @@ pub(super) open(super) spec fn is_run(copies: Seq<Planned>, free: Seq<usize>, at
     &&& 1 <= n && 0 <= at && at + n <= copies.len() <= free.len()
     &&& forall|i: int| at <= i < at + n ==> (#[trigger] copies[i]).block == copies[at].block + (i - at)
     &&& forall|i: int| at <= i < at + n ==> free[#[trigger] copy_slot(free.len() as int, i)] == free[copy_slot(free.len() as int, at)] + (i - at)
+}
+
+/// Copy `i` and the next are next to each other in block and in slot.
+pub(super) open(super) spec fn joined(copies: Seq<Planned>, free: Seq<usize>, i: int) -> bool {
+    &&& copies[i + 1].block == copies[i].block + 1
+    &&& free[copy_slot(free.len() as int, i + 1)] == free[copy_slot(free.len() as int, i)] + 1
+}
+
+/// The calls for the copies before `at`, a place where a run begins: all of
+/// them went well.
+pub(super) open(super) spec fn called_for(copies: Seq<Planned>, free: Seq<usize>, at: int, calls: Seq<Call>) -> bool {
+    &&& one_call_a_run(blocks_of(copies), slots_of(copies, free), calls)
+    &&& calls.len() % 2 == 0
+    &&& calls.len() > 0 ==> calls.last().ok && at > 0 && calls[calls.len() - 2].first <= copies[at - 1].block
+    &&& 0 < at < copies.len() ==> !joined(copies, free, at - 1)
+}
+
+/// A run that begins and ends where it has to is all of it.
+proof fn run_is_whole(copies: Seq<Planned>, free: Seq<usize>, at: int, n: int)
+    requires
+        rises(copies), is_run(copies, free, at, n), at + n < copies.len() ==> !joined(copies, free, at + n - 1),
+        at > 0 ==> !joined(copies, free, at - 1),
+    ensures is_whole_run(blocks_of(copies), slots_of(copies, free), copies[at].block as int, n),
+{
+    let (blocks, slot, len) = (blocks_of(copies), slots_of(copies, free), free.len() as int);
+    let b = copies[at].block as int;
+    slot_is(copies, free, at);
+    assert forall|c: int| b <= c < b + n implies #[trigger] blocks.contains(c) && slot(c) == slot(b) + (c - b) by {
+        assert(copies[at + (c - b)].block == c);
+        slot_is(copies, free, at + (c - b));
+        assert(free[copy_slot(len, at + (c - b))] == free[copy_slot(len, at)] + (c - b));
+    }
+    assert(!(blocks.contains(b - 1) && slot(b - 1) + 1 == slot(b))) by {
+        if blocks.contains(b - 1) {
+            next_to(copies, at, b - 1);
+            slot_is(copies, free, at - 1);
+        }
+    }
+    assert(!(blocks.contains(b + n) && slot(b + n) == slot(b) + n)) by {
+        if blocks.contains(b + n) {
+            assert(copies[at + n - 1].block == b + n - 1);
+            next_to(copies, at + n - 1, b + n);
+            slot_is(copies, free, at + n);
+            assert(free[copy_slot(len, at + n - 1)] == free[copy_slot(len, at)] + (n - 1));
+        }
+    }
+}
+
+/// A block of the copies next to that of copy `at` is the block of the copy
+/// next to it.
+proof fn next_to(copies: Seq<Planned>, at: int, b: int)
+    requires rises(copies), 0 <= at < copies.len(), blocks_of(copies).contains(b), b == copies[at].block - 1 || b == copies[at].block + 1,
+    ensures ({
+        let i = at + (b - copies[at].block);
+        0 <= i < copies.len() && copies[i].block == b
+    }),
+{
+    let i = choose|i: int| 0 <= i < copies.len() && (#[trigger] copies[i]).block == b;
+    if b < copies[at].block {
+        assert(i < at) by { if i > at { assert(copies[at].block < copies[i].block); } }
+        if i < at - 1 { assert(copies[i].block < copies[at - 1].block < copies[at].block); }
+    } else {
+        assert(i > at) by { if i < at { assert(copies[i].block < copies[at].block); } }
+        if i > at + 1 { assert(copies[at].block < copies[at + 1].block < copies[i].block); }
+    }
+}
+
+/// The two calls for the run of `n` copies from `at` on.
+pub(super) proof fn run_called(copies: Seq<Planned>, free: Seq<usize>, at: int, n: int, calls: Seq<Call>, read: Call, write: Call)
+    requires
+        rises(copies), is_run(copies, free, at, n), at + n < copies.len() ==> !joined(copies, free, at + n - 1),
+        called_for(copies, free, at, calls),
+        read == (Call { write: false, first: copies[at].block as int, count: n, ok: read.ok }),
+        write == (Call { write: true, first: free[copy_slot(free.len() as int, at)] as int, count: n, ok: write.ok }),
+    ensures
+        one_call_a_run(blocks_of(copies), slots_of(copies, free), calls.push(read)),
+        !read.ok ==> could_not_copy(slots_of(copies, free), copies[at].block as int, calls.push(read)),
+        read.ok ==> one_call_a_run(blocks_of(copies), slots_of(copies, free), calls.push(read).push(write)),
+        read.ok && !write.ok ==> could_not_copy(slots_of(copies, free), copies[at].block as int, calls.push(read).push(write)),
+        read.ok && write.ok ==> called_for(copies, free, at + n, calls.push(read).push(write)),
+{
+    let (blocks, slot) = (blocks_of(copies), slots_of(copies, free));
+    slot_is(copies, free, at);
+    run_is_whole(copies, free, at, n);
+    let (one, two) = (calls.push(read), calls.push(read).push(write));
+    if calls.len() > 0 { assert(copies[at - 1].block < copies[at].block); }
+    assert forall|i: int| 0 <= i < calls.len() implies (#[trigger] calls[i]).ok by { assert(is_right_call(blocks, slot, calls, i)); }
+    assert forall|i: int| 0 <= i < one.len() implies #[trigger] is_right_call(blocks, slot, one, i) by {
+        if i < calls.len() { assert(is_right_call(blocks, slot, calls, i)); }
+    }
+    if read.ok {
+        assert forall|i: int| 0 <= i < two.len() implies #[trigger] is_right_call(blocks, slot, two, i) by {
+            if i < calls.len() { assert(is_right_call(blocks, slot, calls, i)); }
+        }
+        assert(copies[at].block <= copies[at + n - 1].block);
+    }
 }
 
 /// A run leaves the copies before it whole; one that went well is whole.

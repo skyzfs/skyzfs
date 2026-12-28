@@ -5028,6 +5028,40 @@ fn a_bound_below_a_block_has_room_for_one_record() {
     }
 }
 
+/// A start may give a smaller bound than the copies take that the held
+/// cuts need. Then more slots are in use than the bound has, and still a
+/// write that needs no copy lets no cut go: P45, a part of a change stops at
+/// the bound only for a block that needs a copy. One that needs a copy does.
+#[test]
+fn a_write_that_needs_no_copy_lets_no_cut_go_under_a_smaller_bound() {
+    let region = MemRegion::new(words_for(BLOCKS, records_for(BLOCK_SIZE)));
+    let mut state = CutState::begin(region.clone(), SIZE, BLOCK_SIZE, OWNER, Mutants(0));
+    let mut io = Counting::new(BLOCKS);
+    assert_eq!(state.freeze(&marked(1), true), 1);
+    state.flushed(1);
+    state.change(0, 1, &mut io).expect("the change");
+    assert_eq!(io.taken(), (vec![(0, 1)], vec![(0, 1)]));
+
+    let Ok(state) = CutState::view(region, SIZE, BLOCK_SIZE - 1, OWNER, Mutants(0)) else {
+        panic!("the region is refused");
+    };
+    let mut state = state.take_up(*b"a later start...");
+    let held = |state: &CutState<MemRegion>| {
+        let numbers: Vec<u64> = state.held().iter().map(|cut| cut.number).collect();
+        (numbers, state.figures().abandoned)
+    };
+    assert_eq!(held(&state), (vec![1], 0));
+    assert_eq!(state.figures().copied, BLOCK_SIZE, "over the bound");
+
+    state.change(0, 1, &mut io).expect("the change");
+    assert_eq!(held(&state), (vec![1], 0), "the block has its copy");
+    assert_eq!(state.read(1, 0), Some(Read::Copy(0)));
+    assert_eq!(io.taken(), (vec![], vec![]), "nothing is copied");
+
+    state.change(1, 1, &mut io).expect("the change");
+    assert_eq!(held(&state), (vec![], 1), "block 1 needs a copy");
+}
+
 /// Only the cut being uploaded is let go as uploaded. For the one that
 /// waits, the one whose flush is under way, one already let go and one
 /// never made, the answer is no, and nothing is stored. P23: any held

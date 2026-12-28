@@ -598,6 +598,10 @@ pub trait Medium<Io: ?Sized>: Region<Rest = Beside> {
     /// What they hold, block by block.
     spec fn holds(buf: &Self::Buf) -> Seq<Content>;
 
+    /// The calls that `io` was given so far, for the proofs alone: each of
+    /// the two below adds itself, with how it went.
+    spec fn calls(io: &Io) -> Seq<Call>;
+
     /// The rule of the region is that of the words and the files together.
     proof fn rule_is(&self)
         ensures forall|v: Seq<u64>| #[trigger] (self.rule())(v) == (self.rest().allows)(self.rest().files, v);
@@ -612,6 +616,8 @@ pub trait Medium<Io: ?Sized>: Region<Rest = Beside> {
     fn read_image(&self, io: &mut Io, first: u64, buf: &mut Self::Buf) -> (ok: bool)
         ensures
             Self::holds(final(buf)).len() == Self::holds(old(buf)).len(),
+            Self::calls(final(io)) == Self::calls(old(io)).push(
+                Call { write: false, first: first as int, count: Self::holds(old(buf)).len() as int, ok }),
             ok ==> forall|i: int| 0 <= i < Self::holds(final(buf)).len() ==>
                 is_of_image(self.rest().files, first + i, #[trigger] Self::holds(final(buf))[i]);
 
@@ -627,6 +633,8 @@ pub trait Medium<Io: ?Sized>: Region<Rest = Beside> {
                     ==> (old(self).rest().allows)(Files { copies, ..old(self).rest().files }, old(self).view()),
         ensures
             final(self).view() == old(self).view(),
+            Self::calls(final(io)) == Self::calls(old(io)).push(
+                Call { write: true, first: first as int, count: Self::holds(buf).len() as int, ok }),
             final(self).rest().allows == old(self).rest().allows,
             final(self).rest().files == (Files { copies: final(self).rest().files.copies, ..old(self).rest().files }),
             elsewhere_same(old(self).rest().files.copies, final(self).rest().files.copies, first as int, Self::holds(buf).len() as int),
