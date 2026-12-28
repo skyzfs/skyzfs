@@ -5,7 +5,10 @@
 use super::*;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    cuts::spec as theorem,
+    cuts::{
+        proof::{change_steps_keep, free_steps_keep},
+        spec as theorem,
+    },
     intent::{proof::*, spec::tally},
     maps::proof::*,
     maps::spec::{bit, range_mask, words_of as map_words},
@@ -124,6 +127,53 @@ proof fn begun_as_the_theorem_asks(v: Seq<u64>, g: Given, s: theorem::State)
             assert(has_bit(bits, b / 16) == is_hole(g.blocks, g.holes->0, b / 16));
         }
     }
+}
+
+/// **After a begin the index and the free slots are as the region has the
+/// records** (P10): there are none.
+proof fn begun_is_indexed<R: Region>(state: &CutState<R>, g: Given, bound: u64)
+    requires
+        usize::BITS == 64, begun(state.words(), g), 0 <= g.blocks < MOST, 0 <= g.records <= MOST, 2 <= g.version <= 4,
+        state.as_new(g.version, g.blocks, g.records, bound),
+    ensures state.indexed(),
+{
+    parts_lie_apart(g.version, g.blocks, g.records);
+    let free = state.free_records@;
+    assert forall|i: int| 0 <= i < g.records implies #[trigger] free.contains(i as usize) by { assert(free[g.records - 1 - i] == i as usize); }
+}
+
+// ---- a change, for the theorem ----
+
+/// **What a part of a change needs of the region is what the theorem's rule
+/// gives** (P1 to P12): where the state and the files at its beginning are
+/// `s`, a state at rest that keeps the rule, then so is every step of the
+/// part, a death between any two of its stores or in the middle of a write
+/// of copies included. The region may therefore be held to the rule of the
+/// theorem.
+proof fn a_change_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: theorem::State, from: int, to: int,
+    v: Seq<u64>, f: theorem::Files, fail: int, slot: spec_fn(int) -> int, reached: spec_fn(int) -> nat)
+    requires
+        s.rule(), s.rest() && s.noted_right(), s.region == state.region_in(v0), s.cache == state.is_cache(),
+        state.changing(v0, s.files, from, to, v, f, fail, slot, reached),
+    ensures (theorem::State { region: state.region_in(v), files: f, ..s }).rule(),
+{
+    let t = state.seen(v0);
+    if v != v0 {
+        assert forall|b: int| #[trigger] t.planned(from, to, b) && b < fail implies f.present.contains(b)
+            && (f.image.dom().contains(b) ==> (f.copies)(slot(b)) == f.image[b]) by {
+            assert(is_of_image(f, b, (f.copies)(slot(b))));
+        }
+    }
+    change_steps_keep(s, t, f, state.region_in(v), from, to, fail, slot, |b: int| 0nat, reached);
+}
+
+/// The same of a pass that frees the records that no cut needs (P56).
+proof fn a_pass_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: theorem::State, v: Seq<u64>, reached: spec_fn(int) -> nat)
+    requires
+        s.rule(), s.region == state.region_in(v0), s.cache == state.is_cache(), state.freeing(v0, v, reached),
+    ensures (theorem::State { region: state.region_in(v), ..s }).rule(),
+{
+    free_steps_keep(s, state.seen(v0), reached);
 }
 
 // ---- the steps of the functions ----

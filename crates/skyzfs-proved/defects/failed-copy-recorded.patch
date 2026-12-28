@@ -1,0 +1,25 @@
+The defect: the copies of a run whose write failed count as made, so they
+are recorded, and the cuts that need them stay and read what the failed write
+left (rules P7 and P12 of docs/fip-0001-stage2-model.md). With the two steps
+the other way round the code is proved.
+
+Proof: skyzfs_proved::state::CutState::make_copies
+Package: skyzfs-local
+Test: inplace::state::tests::a_refused_copy_lets_go_the_cut_that_reads_it_and_every_newer_one
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..9694cb3c 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -826,10 +826,10 @@ impl<R: Region> CutState<R> {
+             proof { run_taken(first.free_records@, copies.len() as int, f0.copies, before.files().copies, at as int, n as int, slot as int); }
+             let ok = self.region.write_copies(io, slot as u32, &buf);
+             proof { run_made(copies@, first.free_records@, at as int, n as int, before.files(), self.files(), R::holds(&buf), ok); }
++            at += n;
+             if !ok {
+                 return at;
+             }
+-            at += n;
+         }
+         at
+     }

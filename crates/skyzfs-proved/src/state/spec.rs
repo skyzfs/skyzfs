@@ -1,8 +1,9 @@
 //! What the cut state does: the specification, apart from its proofs
 //! (`proof.rs`) and from the code (`state.rs`).
 //!
-//! **So far it is of three things**: where everything lies in the region,
-//! what a begin leaves there, and which region a start takes up. The rest
+//! **So far it is of five things**: where everything lies in the region,
+//! what a begin leaves there, which region a start takes up, which records
+//! are freed, and what a part of a change does. The rest
 //! follows (`docs/fip-0001-stage2-model.md`, "the note"; `TRUSTED.md` has
 //! what the verifier does not look at yet). The rules P1 to P70 are those
 //! of the note's §3.1.
@@ -19,6 +20,16 @@
 //! - **A start** (P4, P5, P47): `refusal` is the answer of the check for any
 //!   words at all, and `renamed` what may lie there while the token of the
 //!   start is stored.
+//! - **The records that no cut needs** (P9, P10, P56): `indexed` is what the
+//!   state has in memory of the records, and `freeing` what may lie in the
+//!   region while they are freed.
+//! - **A part of a change** (P6 to P12, P45, P48, P57): `changing` is what may
+//!   lie in the region and in the two files between any two of its steps,
+//!   and `went_on` what it leaves; `crowded` is when it does nothing,
+//!   since a cut has to go first. The blocks that get a copy, and what a
+//!   record says, are the model's own words (`planned`, `wanted`,
+//!   `recording` in [`crate::cuts::model`]). `a_change_keeps_the_rule` in
+//!   `proof.rs`: each step keeps the rule of the theorem.
 //! - **`region_of`** reads the words as the region of the theorem of the
 //!   held cuts ([`crate::cuts::spec`]). A begin leaves one that the theorem
 //!   may begin with: `begun_as_the_theorem_asks` in `proof.rs`.
@@ -26,7 +37,10 @@
 use super::*;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    cuts::spec as theorem,
+    cuts::{
+        model::done,
+        spec::{self as theorem, Content, Files},
+    },
     intent::spec::tally,
     maps::spec::{bit, words_of as map_words},
 };
@@ -364,7 +378,7 @@ impl<R: Region> CutState<R> {
         &&& self.blocks == blocks && self.capacity == records && self.bound == bound
         &&& self.holes_base is Some == (version >= 3) && self.note_base is Some == (version >= 4)
         &&& self.free_records@ == Seq::new(records as nat, |i: int| (records - 1 - i) as usize)
-        &&& self.by_block@ == Map::<u64, Vec<usize>>::empty()
+        &&& self.by_block.wf() && self.by_block@ == Seq::new(records as nat, |i: int| None::<u64>)
         &&& self.discards is None && self.replaced == 0
     }
 }
@@ -418,6 +432,224 @@ pub open(super) spec fn region_of(v: Seq<u64>, version: int, blocks: int, record
                 Holes::Dropped => theorem::Holes::Dropped,
             }
         },
+    }
+}
+
+// ---- the state in memory, once it was made from the region ----
+
+impl<R: Region> CutState<R> {
+    /// The theorem's region in words `v`, for the shape that this state has.
+    pub open(super) spec fn region_in(&self, v: Seq<u64>) -> theorem::Region {
+        let version: int = if self.note_base is Some { 4 } else if self.holes_base is Some { 3 } else { 2 };
+        region_of(v, version, self.blocks as int, self.capacity as int)
+    }
+
+    /// The theorem's state with that region, for what looks at the region
+    /// alone and at whether the volume is a `cache` one: `needed`, `wanted`,
+    /// `planned`, `freeing`, `recording`. The rest of it is not looked at.
+    pub open(super) spec fn seen(&self, v: Seq<u64>) -> theorem::State {
+        theorem::State {
+            cache: self.is_cache(),
+            region: self.region_in(v),
+            files: arbitrary(),
+            discards: Seq::empty(),
+            past: arbitrary(),
+        }
+    }
+
+    /// **The index and the free slots are as the region has the records**
+    /// (P10): the index has the block of each record and no other, and the
+    /// free slots are those without one, each once.
+    pub open(super) spec fn indexed(&self) -> bool {
+        &&& self.by_block.wf() && self.by_block@.len() == self.capacity
+        &&& forall|i: int| 0 <= i < self.capacity ==> (#[trigger] self.by_block@[i] is None
+            <==> self.words()[record_at(self.blocks as int, i)] == 0)
+        &&& forall|i: int| 0 <= i < self.capacity ==> (#[trigger] self.by_block@[i] matches Some(block)
+            ==> self.words()[record_at(self.blocks as int, i)] == block + 1)
+        &&& are_free(self.by_block@, self.free_records@)
+    }
+
+    /// The cut state can go by what it has: the layout, the index, and in
+    /// the region the shape of the theorem's rule. The count leaves the
+    /// next epoch in the 32 bits that a record has for it (P9).
+    pub open(super) spec fn ready(&self) -> bool {
+        &&& self.laid_out() && self.maps.inner().wf() && self.indexed()
+        &&& self.region_in(self.words()).shape()
+        &&& self.region_in(self.words()).count < 0xffff_ffff
+    }
+
+    /// Nothing changed in memory but the index and the free slots.
+    pub open(super) spec fn as_it_was(&self, before: &Self) -> bool {
+        &&& self.blocks == before.blocks && self.maps == before.maps && self.dmaps == before.dmaps
+        &&& self.records_base == before.records_base && self.capacity == before.capacity
+        &&& self.holes_base == before.holes_base && self.note_base == before.note_base && self.bound == before.bound
+        &&& self.present_only == before.present_only && self.replaced == before.replaced
+        &&& self.discards == before.discards && self.mutants == before.mutants && self.more == before.more
+    }
+
+    /// The region is held to what it was, and the files are as they were.
+    pub open(super) spec fn beside_same(&self, before: &Self) -> bool {
+        self.over_region().rule() == before.over_region().rule() && self.over_region().rest() == before.over_region().rest()
+    }
+
+    /// Between `v0` and `v` only words of the maps and of the records may
+    /// differ, and no map's summary has lost a word that has blocks.
+    pub open(super) spec fn framed(&self, v0: Seq<u64>, v: Seq<u64>) -> bool {
+        &&& v.len() == v0.len()
+        &&& forall|k: int| 0 <= k < v.len() && !(at::HEADER <= k < record_at(self.blocks as int, self.capacity as int))
+            ==> #[trigger] v[k] == v0[k]
+        &&& forall|m: int| 0 <= m < MAPS ==> #[trigger] self.maps.inner().keeps_noted(v0, v, m)
+    }
+}
+
+/// `free` has every slot without a record, once.
+pub open spec fn are_free(records: Seq<Option<u64>>, free: Seq<usize>) -> bool {
+    &&& free.no_duplicates()
+    &&& forall|j: int| 0 <= j < free.len() ==> #[trigger] free[j] < records.len() && records[free[j] as int] is None
+    &&& forall|i: int| 0 <= i < records.len() && #[trigger] records[i] is None ==> free.contains(i as usize)
+}
+
+// ---- the held cuts, as a list ----
+
+impl Held {
+    /// It is the held cut in its entry of `r`.
+    pub open(super) spec fn is_cut(self, r: theorem::Region) -> bool {
+        let cut = r.cuts[self.entry as int];
+        &&& r.held(self.entry as int) && self.number == cut.number && self.lo == cut.lo
+        &&& self.parts.first == cut.first
+        &&& cut.also == match self.parts.also { Some(also) => Some(also as int), None => None }
+        &&& match self.phase {
+            Phase::Flushing => cut.phase is Flushing,
+            Phase::Waiting => cut.phase is Waiting,
+            Phase::Uploading => cut.phase is Uploading,
+        }
+    }
+}
+
+/// `held` is every held cut of `r`, once, the oldest first.
+pub(super) open(super) spec fn lists_cuts(held: Seq<Held>, r: theorem::Region) -> bool {
+    &&& forall|j: int| 0 <= j < held.len() ==> (#[trigger] held[j]).is_cut(r)
+    &&& forall|i: int, j: int| 0 <= i < j < held.len() ==>
+        (#[trigger] held[i]).number <= (#[trigger] held[j]).number && held[i].entry != held[j].entry
+    &&& forall|e: int| #[trigger] r.held(e) ==> exists|j: int| 0 <= j < held.len() && (#[trigger] held[j]).entry == e
+}
+
+// ---- the records that no cut needs ----
+
+impl<R: Region> CutState<R> {
+    /// **Between two stores of a pass that frees records** (P56), and after
+    /// it: some of those that no held cut needs are gone, `reached` says
+    /// which, and nothing else changed ([`theorem::State::needed`],
+    /// `freeing`).
+    pub open(super) spec fn freeing(&self, v0: Seq<u64>, v: Seq<u64>, reached: spec_fn(int) -> nat) -> bool {
+        self.framed(v0, v) && self.region_in(v) == self.seen(v0).freeing(self.is_cache(), reached)
+    }
+}
+
+// ---- a part of a change ----
+
+/// The blocks of `from..to` that are not in the open map.
+pub open spec fn unset(r: theorem::Region, from: int, to: int) -> ISet<int> {
+    ISet::new(|b: int| from <= b < to && !r.in_open(b))
+}
+
+/// Block `b` was present, and `content` is what the image held of it (a
+/// block that the image's map does not name was written since: nothing is
+/// claimed of it).
+pub open spec fn is_of_image(files: Files, b: int, content: Content) -> bool {
+    files.present.contains(b) && (files.image.dom().contains(b) ==> content == files.image[b])
+}
+
+/// No slot but those from `first` on, `count` of them, may hold something
+/// else than it did.
+pub open spec fn elsewhere_same(copies: spec_fn(int) -> Content, now: spec_fn(int) -> Content, first: int, count: int) -> bool {
+    forall|k: int| !(first <= k < first + count) ==> #[trigger] now(k) == copies(k)
+}
+
+impl<R: Region> CutState<R> {
+    /// **Between two stores of the bits of `from..to`** (P57), and after
+    /// them: some of those blocks that the open map does not have are in its
+    /// first part, `reached` says which, and nothing else changed.
+    pub open(super) spec fn setting(&self, v0: Seq<u64>, v: Seq<u64>, from: int, to: int, reached: spec_fn(int) -> nat) -> bool {
+        let r = self.region_in(v0);
+        self.framed(v0, v) && self.region_in(v) == r.setting(unset(r, from, to), reached)
+    }
+
+    /// The copies of the blocks below `fail` are made: each block was
+    /// present, and its slot holds, whole, what the image held (P7).
+    pub open(super) spec fn copies_made(&self, v0: Seq<u64>, from: int, to: int, fail: int, slot: spec_fn(int) -> int, f: Files) -> bool {
+        forall|b: int| #[trigger] self.seen(v0).planned(from, to, b) && b < fail ==> is_of_image(f, b, (f.copies)(slot(b)))
+    }
+
+    /// **Between two steps of a part of a change, of blocks `from..to`**,
+    /// where it began with words `v0` and files `f0`; and after the last of
+    /// them. The model has the same steps (`World::part`), and the blocks
+    /// that get a copy and what a record says are the model's:
+    /// [`theorem::State::planned`], `wanted`, `recording`. Each such block
+    /// has a slot of its own that no record names. In this order,
+    ///
+    /// 1. while the copies are made no word changes, and only those slots
+    ///    may hold something else, whole or torn (P6, P10);
+    /// 2. once the copies below `fail` are whole they are recorded, the
+    ///    epochs of each before its block, and no other is (P7, P8, P9,
+    ///    P12);
+    /// 3. once all of those are recorded, the bits of the blocks below
+    ///    `fail` are set (P7, P57).
+    ///
+    /// The files change only in those slots. `fail` is `to`, or the block
+    /// whose copy could not be made.
+    pub open(super) spec fn changing(&self, v0: Seq<u64>, f0: Files, from: int, to: int, v: Seq<u64>, f: Files,
+        fail: int, slot: spec_fn(int) -> int, reached: spec_fn(int) -> nat) -> bool
+    {
+        let s = self.seen(v0);
+        let recording = |reached: spec_fn(int) -> nat| s.recording(from, to, fail, slot, |b: int| 0nat, reached);
+        &&& from <= fail <= to && s.slots_free(from, to, slot)
+        &&& f == (Files { copies: f.copies, ..f0 })
+        &&& forall|k: int| s.copied_to(from, to, slot, k) is None ==> #[trigger] (f.copies)(k) == (f0.copies)(k)
+        &&& self.framed(v0, v)
+        &&& v == v0 || (self.copies_made(v0, from, to, fail, slot, f) && (self.region_in(v) == recording(reached)
+            || self.region_in(v) == recording(done()).setting(unset(s.region, from, fail), reached)))
+    }
+
+    /// What a part leaves that went on up to `fail`: every copy below it is
+    /// made and recorded, and every bit is set.
+    pub open(super) spec fn changed(&self, v0: Seq<u64>, f0: Files, from: int, to: int, v: Seq<u64>, f: Files,
+        fail: int, slot: spec_fn(int) -> int) -> bool
+    {
+        let s = self.seen(v0);
+        &&& self.changing(v0, f0, from, to, v, f, fail, slot, done())
+        &&& self.copies_made(v0, from, to, fail, slot, f)
+        &&& self.region_in(v) == s.recording(from, to, fail, slot, |b: int| 0nat, done()).setting(unset(s.region, from, fail), done())
+    }
+
+    /// The slots that the bound leaves for copies (P48).
+    pub open(super) spec fn room(&self) -> int {
+        let slots = vstd::math::min(self.bound as int / 4096, self.capacity as int);
+        slots - (self.capacity - self.free_records@.len())
+    }
+
+    /// **More blocks of `from..to` need a copy than there are slots left
+    /// under the bound**: `blocks` are so many of them (P11, P45).
+    pub open(super) spec fn crowded(&self, from: int, to: int, blocks: Seq<int>) -> bool {
+        &&& blocks.no_duplicates() && blocks.len() > self.room()
+        &&& forall|j: int| 0 <= j < blocks.len() ==> self.seen(self.words()).planned(from, to, #[trigger] blocks[j])
+    }
+}
+
+impl<R: Region<Rest = Beside>> CutState<R> {
+    /// What the files hold.
+    pub open(super) spec fn files(&self) -> Files {
+        self.over_region().rest().files
+    }
+
+    /// **What a part of a change leaves**, where it did not stop at the
+    /// bound: it went on up to `fail` ([`Self::changed`]), and it has not
+    /// passed the bound if that was kept before (P11).
+    pub open(super) spec fn went_on(&self, before: &Self, from: int, to: int, fail: int) -> bool {
+        &&& self.as_it_was(before) && self.over_region().rest().allows == before.over_region().rest().allows
+        &&& exists|slot: spec_fn(int) -> int|
+            #[trigger] before.changed(before.words(), before.files(), from, to, self.words(), self.files(), fail, slot)
+        &&& before.room() >= 0 ==> self.room() >= 0
     }
 }
 

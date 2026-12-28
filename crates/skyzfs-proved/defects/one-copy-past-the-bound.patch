@@ -1,0 +1,21 @@
+The defect: a part of a change may make one copy more than the bound has
+room for (rule P11 of docs/fip-0001-stage2-model.md). Without the 1 the code
+is proved.
+
+Proof: skyzfs_proved::state::CutState::plan
+Package: skyzfs-local
+Test: inplace::state::tests::the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..9ba55700 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -594,7 +594,7 @@ impl<R: Region> CutState<R> {
+                     let copy = Planned { block, lo };
+                     proof { plan_grows(s, copies@, from as int, to as int, block, Some(copy)); }
+                     copies.push(copy);
+-                    if used >= slots || copies.len() > slots - used {
++                    if used >= slots || copies.len() - 1 > slots - used {
+                         proof { too_many(self, copies@, from as int, to as int); }
+                         return None;
+                     }

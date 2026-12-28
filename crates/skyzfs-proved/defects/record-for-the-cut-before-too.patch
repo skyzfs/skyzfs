@@ -1,0 +1,22 @@
+The defect: a record holds from the `lo` of the cut whose map has the
+block, and not from the epoch after it. The cut with that number is held
+too, reads an older content of the block, and finds this copy (rule P9 of
+docs/fip-0001-stage2-model.md). With the 1 added the code is proved.
+
+Proof: skyzfs_proved::state::CutState::wanted
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..e6596483 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -530,7 +530,7 @@ impl<R: Region> CutState<R> {
+             proof { assert(r.entry_right(holds[j as int].entry as int)); }
+             if self.in_parts(holds[j].parts, block) {
+                 proof { newest_wants(s, holds@, j as int, block as int); }
+-                return Some(holds[j].lo + 1);
++                return Some(holds[j].lo);
+             }
+         }
+         while j < holds.len()

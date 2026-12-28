@@ -313,7 +313,7 @@ impl<R: Region> CutState<R> {
         if !self.discarded_in(cut.parts, block) {
             return false;
         }
-        if self.in_parts(cut.parts, block) || self.counts_every_block(&cut.cut) {
+        if self.in_parts(cut.parts, block) || self.counts_every_block(cut) {
             slice.discard_saved += 1;
         }
         match slice.discards.last_mut() {

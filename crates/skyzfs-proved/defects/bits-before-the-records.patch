@@ -1,0 +1,30 @@
+The defect: a part of a change sets the blocks' bits before it records
+their copies. After a death between the two the next instance takes the
+blocks for changed and copied, and the write that follows takes from a held
+cut what it reads (rule P7 of docs/fip-0001-stage2-model.md). With the line
+in its place the code is proved.
+
+Proof: skyzfs_proved::state::CutState::carry_out
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..06be00cc 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -897,6 +897,7 @@ impl<R: Region> CutState<R> {
+             before.while_recording(&first, copies@, f0, f, a, z, made as int, fail as int);
+             copied.same_recording(&first, copies@, a, z, fail as int);
+         }
++        self.set_bits(from, fail);
+         self.record_copies(copies, made, Ghost(a), Ghost(z), Ghost(fail as int));
+         let ghost recorded = *self;
+         proof {
+@@ -904,7 +905,6 @@ impl<R: Region> CutState<R> {
+             assert(before.changing(before.words(), f0, a, z, recorded.words(), f, fail as int, slot, done()));
+             before.while_setting(&first, &recorded, copies@, f0, f, a, z, fail as int);
+         }
+-        self.set_bits(from, fail);
+         proof { assert(before.changed(before.words(), f0, a, z, self.words(), self.files(), fail as int, slot)); }
+         if made < copies.len() { Step::Failed(fail) } else { Step::Done }
+     }

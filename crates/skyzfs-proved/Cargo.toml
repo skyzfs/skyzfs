@@ -13,8 +13,8 @@ repository.workspace = true
 planted-defects = []
 
 [dependencies]
-# What the cut state copies blocks with (BLOCK_SIZE, and a buffer for
-# direct I/O), and the state of a pool that it records. Neither does I/O.
+# The size of a block (BLOCK_SIZE), and the state of a pool that the cut
+# state records. Neither does I/O.
 skyzfs-blk = { workspace = true }
 skyzfs-uberblock = { workspace = true }
 # The intent map's page format and its reasons for distrust, which are not

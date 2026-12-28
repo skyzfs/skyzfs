@@ -1,0 +1,23 @@
+The defect: a change does not ask whether the block has a record of this
+epoch already, from a process that died before it could set the bit. The
+block gets a second copy, and two records of one block for the same cuts
+(rule P6 of docs/fip-0001-stage2-model.md). With the question the code is
+proved.
+
+Proof: skyzfs_proved::state::CutState::plan
+Package: skyzfs-local
+Test: inplace::state::tests::a_change_made_again_after_a_death_copies_each_block_once
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..2ba566b1 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -587,7 +587,7 @@ impl<R: Region> CutState<R> {
+                 plans(s, copies@, from as int, to as int, block as int), copies.len() > 0 ==> copies.len() <= slots - used,
+             decreases to - block,
+         {
+-            let lo = if self.in_parts(open, block) || self.recorded(block, epoch) { None } else { self.wanted(&holds, block) };
++            let lo = if self.in_parts(open, block) { None } else { self.wanted(&holds, block) };
+             match lo {
+                 None => proof { plan_grows(s, copies@, from as int, to as int, block, None); },
+                 Some(lo) => {

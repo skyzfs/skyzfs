@@ -53,7 +53,8 @@
 //! - **A begin and the checks of a start** (P3 to P5, P42 to P50, A9): the
 //!   model starts when a begin has made its last store, and a start takes
 //!   up what the last process left.
-//! - **The index in memory** of the records (P15).
+//! - **The index in memory** of the records (P15). It is proved with the code
+//!   (`indexed` in `state/spec.rs`).
 //! - **Slices** and what is made of them (P31 to P33, P60 to P62), and the
 //!   reader (A16): the statement is of one block.
 //! - **The rest of a promotion** (A17). The state is a `complete` volume's
@@ -119,5 +120,5 @@ pub mod model;
 pub mod proof;
 pub mod rule;
 pub mod spec;
-mod stores;
+pub(crate) mod stores;
 mod takings;

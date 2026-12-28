@@ -965,7 +965,7 @@ pub(super) proof fn taken_facts(r: Region, heir: Heir, a: int)
 }
 
 /// `r2` has the same entries and names, and other blocks in its maps.
-pub(super) proof fn shape_of_maps(r: Region, r2: Region)
+pub(crate) proof fn shape_of_maps(r: Region, r2: Region)
     requires r.shape(), r2 == (Region { maps: r2.maps, ..r }), r2.maps.len() == map_count(),
     ensures r2.shape(),
 {
@@ -1469,7 +1469,7 @@ pub(super) proof fn records_keep(s: State, records: Seq<Record>)
     }
 }
 
-pub(super) proof fn shape_of_records(r: Region, r2: Region)
+pub(crate) proof fn shape_of_records(r: Region, r2: Region)
     requires r.shape(), r2 == (Region { records: r2.records, holes: r2.holes, ..r }),
     ensures r2.shape(),
 {

@@ -1686,6 +1686,142 @@ proof fn recording_keeps(s: State, from: int, to: int, fail: int, slot: spec_fn(
     records_keep(s, records);
 }
 
+// ---- what the code's own steps rest on (`crate::state`) ----
+
+/// `t` has the region of `s` and knows as well as it whether the volume is
+/// a `cache` one: then the plan of a part and what it records are the same.
+/// The code looks at nothing else.
+proof fn same_recording(s: State, t: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
+    lo: spec_fn(int) -> nat, reached: spec_fn(int) -> nat)
+    requires t.region == s.region, t.cache == s.cache, s.slots_free(from, to, slot),
+    ensures t.recording(from, to, fail, slot, lo, reached) == s.recording(from, to, fail, slot, lo, reached),
+        forall|k: int| #[trigger] t.copied_to(from, to, slot, k) == s.copied_to(from, to, slot, k),
+{
+    let r = s.region;
+    same_plan(s, t, from, to, slot);
+    assert forall|k: int| #[trigger] t.copied_to(from, to, slot, k) == s.copied_to(from, to, slot, k) by {
+        if exists|b: int| #[trigger] t.planned(from, to, b) && slot(b) == k {
+            let b = choose|b: int| #[trigger] t.planned(from, to, b) && slot(b) == k;
+            assert(s.planned(from, to, b) && slot(b) == k);
+        }
+        if exists|b: int| #[trigger] s.planned(from, to, b) && slot(b) == k {
+            let b = choose|b: int| #[trigger] s.planned(from, to, b) && slot(b) == k;
+            assert(t.planned(from, to, b) && slot(b) == k);
+        }
+        // One slot is of one block, so both choose the same.
+        if s.copied_to(from, to, slot, k) is Some {
+            let (b, c) = (t.copied_to(from, to, slot, k)->0, s.copied_to(from, to, slot, k)->0);
+            assert(s.planned(from, to, b) && slot(b) == k && s.planned(from, to, c) && slot(c) == k);
+        }
+    }
+    assert forall|b: int, guess: nat| #[trigger] t.wanted(b, guess) == s.wanted(b, guess) by {
+        assert forall|i: int| #[trigger] t.reads(i, b) == s.reads(i, b) by {}
+        if exists|i: int| #[trigger] r.held(i) && s.reads(i, b) {
+            let i = choose|i: int| #[trigger] r.held(i) && s.reads(i, b);
+            assert(t.region.held(i) && t.reads(i, b));
+        }
+        if exists|i: int| #[trigger] t.region.held(i) && t.reads(i, b) {
+            let i = choose|i: int| #[trigger] t.region.held(i) && t.reads(i, b);
+            assert(r.held(i) && s.reads(i, b));
+        }
+    }
+    assert(t.recording(from, to, fail, slot, lo, reached).records =~= s.recording(from, to, fail, slot, lo, reached).records);
+}
+
+/// **A part of a change keeps the rule at each of its steps**: with files
+/// `f`, and with region `r` as it is between two stores of the records, or
+/// of the bits. `t` is what the code sees of `s`, the state it began with.
+pub(crate) proof fn change_steps_keep(s: State, t: State, f: Files, r: Region, from: int, to: int, fail: int,
+    slot: spec_fn(int) -> int, lo: spec_fn(int) -> nat, reached: spec_fn(int) -> nat)
+    requires
+        s.rule(), s.rest() && s.noted_right(), t.region == s.region, t.cache == s.cache,
+        from <= fail <= to, t.slots_free(from, to, slot), f == (Files { copies: f.copies, ..s.files }),
+        forall|k: int| t.copied_to(from, to, slot, k) is None ==> #[trigger] (f.copies)(k) == (s.files.copies)(k),
+        r == s.region || {
+            &&& forall|b: int| #[trigger] t.planned(from, to, b) && b < fail ==> f.present.contains(b)
+                && (f.image.dom().contains(b) ==> (f.copies)(slot(b)) == f.image[b])
+            &&& r == t.recording(from, to, fail, slot, lo, reached)
+                || r == t.recording(from, to, fail, slot, lo, done()).setting(
+                    ISet::new(|b: int| from <= b < fail && !s.region.in_open(b)), reached)
+        },
+    ensures (State { files: f, region: r, ..s }).rule(),
+{
+    rest_is_calm(s);
+    let r0 = s.region;
+    let s1 = State { files: f, ..s };
+    same_plan(s, t, from, to, slot);
+    same_plan(s, s1, from, to, slot);
+    assert forall|k: int| 0 <= k < r0.records.len() && (#[trigger] r0.records[k]).block is Some
+        implies (f.copies)(k) == (s.files.copies)(k) by {
+        if t.copied_to(from, to, slot, k) is Some {
+            let b = choose|b: int| #[trigger] t.planned(from, to, b) && slot(b) == k;
+            assert(t.planned(from, to, b) && r0.records[slot(b)].block is None);
+        }
+    }
+    copies_keep(s, f.copies);
+    assert(calm(s1)) by {
+        assert forall|b: int| #[trigger] s1.free_in(r0.open, r0.also, s1.past.free, b) by { assert(s.free_in(r0.open, r0.also, s.past.free, b)); }
+        assert forall|i: int, b: int| r0.held(i) implies #[trigger] s1.free_in(r0.cuts[i].first, r0.cuts[i].also, s1.instant(i).free, b) by {
+            assert(s.free_in(r0.cuts[i].first, r0.cuts[i].also, s.instant(i).free, b));
+        }
+    }
+    if r != r0 {
+        assert(copied(s1, from, to, fail, slot)) by {
+            assert forall|b: int| #[trigger] s1.planned(from, to, b) && b < fail implies
+                s1.files.present.contains(b) && (s1.files.copies)(slot(b)) == s1.files.image[b] by {
+                assert(t.planned(from, to, b));
+                assert(s1.open_right(b));
+            }
+        }
+        same_recording(s1, t, from, to, fail, slot, lo, reached);
+        same_recording(s1, t, from, to, fail, slot, lo, done());
+        if r == t.recording(from, to, fail, slot, lo, reached) {
+            recording_keeps(s1, from, to, fail, slot, lo, reached);
+        } else {
+            let blocks = ISet::new(|b: int| from <= b < fail && !r0.in_open(b));
+            recording_keeps(s1, from, to, fail, slot, lo, done());
+            let s2 = with_region(s1, s1.recording(from, to, fail, slot, lo, done()));
+            assert forall|b: int| #[trigger] blocks.contains(b) implies may_set(s2, b) by {
+                recorded(s1, from, to, fail, slot, lo, b);
+            }
+            bits_keep(s2, blocks, reached);
+        }
+    }
+}
+
+/// Which held cut reads a record rests on no other record.
+pub(crate) proof fn needed_alike(s: State, s2: State, r: int)
+    requires
+        s2.cache == s.cache, s2.region == (Region { records: s2.region.records, ..s.region }),
+        s2.region.records.len() == s.region.records.len(), s2.region.records[r] == s.region.records[r],
+    ensures s2.needed(r, s2.cache) == s.needed(r, s.cache),
+{
+    let there = |s: State, i: int| s.region.held(i) && s.region.records[r].block is Some
+        && s.region.records_for(r, s.region.records[r].block->0, s.region.cuts[i].number)
+        && s.reads(i, s.region.records[r].block->0);
+    assert forall|i: int| #[trigger] there(s, i) == there(s2, i) by {}
+    if s.needed(r, s.cache) {
+        let i = choose|i: int| #[trigger] s.region.held(i) && there(s, i);
+        assert(s2.region.held(i) && there(s2, i));
+    }
+    if s2.needed(r, s2.cache) {
+        let i = choose|i: int| #[trigger] s2.region.held(i) && there(s2, i);
+        assert(s.region.held(i) && there(s, i));
+    }
+}
+
+/// And a pass that frees records, however far it got.
+pub(crate) proof fn free_steps_keep(s: State, t: State, reached: spec_fn(int) -> nat)
+    requires s.rule(), t.region == s.region, t.cache == s.cache,
+    ensures (State { region: t.freeing(t.cache, reached), ..s }).rule(),
+{
+    free_keeps(s, s.cache, reached);
+    assert forall|k: int| #[trigger] t.needed(k, t.cache) == s.needed(k, s.cache) by {
+        needed_alike(s, t, k);
+    }
+    assert(t.freeing(t.cache, reached).records =~= s.freeing(s.cache, reached).records);
+}
+
 pub open(super) spec fn all_may_set(s: State, from: int, to: int) -> bool {
     forall|b: int| from <= b < to ==> #[trigger] may_set(s, b)
 }
