@@ -1,0 +1,22 @@
+The defect: the free slots that a part of a change takes are put in order
+the wrong way round, so consecutive blocks go to slots that fall, and each
+is a read and a write of its own (rule P58 of docs/fip-0001-stage2-model.md).
+With `<` the code is proved.
+
+Proof: skyzfs_proved::state::CutState::order_free
+Package: skyzfs-local
+Test: inplace::state::tests::a_change_copies_each_run_in_one_read_and_one_write
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index 771557ff..4e9bfd53 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -629,7 +629,7 @@ impl<R: Region> CutState<R> {
+             decreases end - i,
+         {
+             let mut j = i;
+-            while j > start && self.free_records[j - 1] < self.free_records[j]
++            while j > start && self.free_records[j - 1] > self.free_records[j]
+                 invariant
+                     self.ready(), self.as_it_was(old(self)), self.over_region() == old(self).over_region(), self.by_block == old(self).by_block,
+                     self.free_records.len() == old(self).free_records.len() == end, start <= j <= i < end,

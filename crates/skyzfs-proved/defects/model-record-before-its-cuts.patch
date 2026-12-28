@@ -6,7 +6,11 @@ This is of the model of the cut state, which no test runs. The patch
 exchanges the two stores of a record in what a death can leave; with the
 same conditions and the cuts first, it is proved.
 
+The code is proved to do what the model does. So the proofs that tie
+the one to the other fail with it.
+
 Proof: skyzfs_proved::cuts::proof::recording_keeps
+Proof: skyzfs_proved::state::CutState::record_store
 Package: skyzfs-proved
 Test: none
 

@@ -5,7 +5,10 @@
 use super::*;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    cuts::spec as theorem,
+    cuts::{
+        proof::{change_steps_keep, free_steps_keep},
+        spec as theorem,
+    },
     intent::{proof::*, spec::tally},
     maps::proof::*,
     maps::spec::{bit, range_mask, words_of as map_words},
@@ -124,6 +127,130 @@ proof fn begun_as_the_theorem_asks(v: Seq<u64>, g: Given, s: theorem::State)
             assert(has_bit(bits, b / 16) == is_hole(g.blocks, g.holes->0, b / 16));
         }
     }
+}
+
+/// **After a begin the index and the free slots are as the region has the
+/// records** (P10): there are none.
+proof fn begun_is_indexed<R: Region>(state: &CutState<R>, g: Given, bound: u64)
+    requires
+        usize::BITS == 64, begun(state.words(), g), 0 <= g.blocks < MOST, 0 <= g.records <= MOST, 2 <= g.version <= 4,
+        state.as_new(g.version, g.blocks, g.records, bound),
+    ensures state.indexed(),
+{
+    parts_lie_apart(g.version, g.blocks, g.records);
+    let free = state.free_records@;
+    assert forall|i: int| 0 <= i < g.records implies #[trigger] free.contains(i as usize) by { assert(free[g.records - 1 - i] == i as usize); }
+}
+
+// ---- a change, for the theorem ----
+
+/// **What a part of a change needs of the region is what the theorem's rule
+/// gives** (P1 to P12): where the state and the files at its beginning are
+/// `s`, a state at rest that keeps the rule, then so is every step of the
+/// part, a death between any two of its stores or in the middle of a write
+/// of copies included. The region may therefore be held to the rule of the
+/// theorem.
+proof fn a_change_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: theorem::State, from: int, to: int,
+    v: Seq<u64>, f: theorem::Files, fail: int, slot: spec_fn(int) -> int, reached: spec_fn(int) -> nat)
+    requires
+        s.rule(), s.rest() && s.noted_right(), s.region == state.region_in(v0), s.cache == state.is_cache(),
+        state.changing(v0, s.files, from, to, v, f, fail, slot, reached),
+    ensures (theorem::State { region: state.region_in(v), files: f, ..s }).rule(),
+{
+    let t = state.seen(v0);
+    if v != v0 {
+        assert forall|b: int| #[trigger] t.planned(from, to, b) && b < fail implies f.present.contains(b)
+            && (f.image.dom().contains(b) ==> (f.copies)(slot(b)) == f.image[b]) by {
+            assert(is_of_image(f, b, (f.copies)(slot(b))));
+        }
+    }
+    change_steps_keep(s, t, f, state.region_in(v), from, to, fail, slot, |b: int| 0nat, reached);
+}
+
+/// The calls of a part whose blocks 5 and 8 get copies in the slots 0 and 1:
+/// `reads` and `writes` say for each of the four how it went, or that it was
+/// not made.
+spec fn calls_of(read5: Option<bool>, write5: Option<bool>, read8: Option<bool>, write8: Option<bool>) -> Seq<Call> {
+    let call = |write: bool, first: int, went: Option<bool>| match went {
+        Some(ok) => seq![Call { write, first, count: 1, ok }],
+        None => Seq::empty(),
+    };
+    call(false, 5, read5) + call(true, 0, write5) + call(false, 8, read8) + call(true, 1, write8)
+}
+
+spec fn five_and_eight() -> ISet<int> {
+    ISet::new(|b: int| b == 5 || b == 8)
+}
+
+spec fn slot_of_five_and_eight() -> spec_fn(int) -> int {
+    |b: int| if b == 5 { 0 } else { 1 }
+}
+
+/// **A part that left out a run did not do what is asked** (P38, P58), be it
+/// that it says that it is done, or that a later copy could not be made; and
+/// whatever the slot held before.
+proof fn a_run_left_out_is_refused()
+    ensures
+        !copied_up_to(five_and_eight(), slot_of_five_and_eight(), calls_of(None, None, None, None), 9),
+        !copied_up_to(five_and_eight(), slot_of_five_and_eight(), calls_of(None, None, Some(true), Some(true)), 9),
+        !copied_up_to(five_and_eight(), slot_of_five_and_eight(), calls_of(Some(true), Some(true), None, None), 9),
+        !stopped_at(five_and_eight(), slot_of_five_and_eight(), calls_of(None, None, Some(false), None), 8),
+        !stopped_at(five_and_eight(), slot_of_five_and_eight(), calls_of(None, None, Some(true), Some(false)), 8),
+{
+    let (blocks, slot, yes) = (five_and_eight(), slot_of_five_and_eight(), Some(true));
+    assert(blocks.contains(5) && blocks.contains(8));
+    let nothing = calls_of(None, None, None, None);
+    assert(nothing =~= Seq::empty());
+    assert(!is_copied(nothing, 5));
+    let later = calls_of(None, None, yes, yes);
+    assert(later =~= seq![Call { write: false, first: 8, count: 1, ok: true }, Call { write: true, first: 1, count: 1, ok: true }]);
+    assert(!is_copied(later, 5));
+    let earlier = calls_of(yes, yes, None, None);
+    assert(earlier =~= seq![Call { write: false, first: 5, count: 1, ok: true }, Call { write: true, first: 0, count: 1, ok: true }]);
+    assert(!is_copied(earlier, 8));
+    let no_read = calls_of(None, None, Some(false), None);
+    assert(no_read =~= seq![Call { write: false, first: 8, count: 1, ok: false }]);
+    assert(no_read.take(0) =~= nothing);
+    let no_write = calls_of(None, None, yes, Some(false));
+    assert(no_write =~= seq![Call { write: false, first: 8, count: 1, ok: true }, Call { write: true, first: 1, count: 1, ok: false }]);
+    assert(no_write.take(0) =~= nothing);
+}
+
+/// **Nor did one that read a run and did not write it**, with nothing that
+/// failed.
+proof fn a_read_with_no_write_is_refused()
+    ensures
+        !copied_up_to(five_and_eight(), slot_of_five_and_eight(), calls_of(Some(true), Some(true), Some(true), None), 9),
+        !stopped_at(five_and_eight(), slot_of_five_and_eight(), calls_of(Some(true), Some(true), Some(true), None), 8),
+{
+    let calls = calls_of(Some(true), Some(true), Some(true), None);
+    assert(calls.len() == 3 && calls.last().ok);
+}
+
+/// All of it is, and so is all of it up to a write that failed.
+proof fn every_run_copied_is_right()
+    ensures
+        copied_up_to(five_and_eight(), slot_of_five_and_eight(), calls_of(Some(true), Some(true), Some(true), Some(true)), 9),
+        stopped_at(five_and_eight(), slot_of_five_and_eight(), calls_of(Some(true), Some(true), Some(true), Some(false)), 8),
+{
+    let (blocks, slot, yes) = (five_and_eight(), slot_of_five_and_eight(), Some(true));
+    let (all, but_one, first) = (calls_of(yes, yes, yes, yes), calls_of(yes, yes, yes, Some(false)), calls_of(yes, yes, None, None));
+    let read = |block: int| Call { write: false, first: block, count: 1, ok: true };
+    let write = |slot: int, ok: bool| Call { write: true, first: slot, count: 1, ok };
+    assert(first =~= seq![read(5), write(0, true)]);
+    assert(all =~= seq![read(5), write(0, true), read(8), write(1, true)]);
+    assert(but_one =~= seq![read(5), write(0, true), read(8), write(1, false)]);
+    assert(but_one.take(2) =~= first);
+    assert(is_in_copy(first, 0, 5) && is_in_copy(all, 0, 5) && is_in_copy(all, 1, 8));
+}
+
+/// The same of a pass that frees the records that no cut needs (P56).
+proof fn a_pass_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: theorem::State, v: Seq<u64>, reached: spec_fn(int) -> nat)
+    requires
+        s.rule(), s.region == state.region_in(v0), s.cache == state.is_cache(), state.freeing(v0, v, reached),
+    ensures (theorem::State { region: state.region_in(v), ..s }).rule(),
+{
+    free_steps_keep(s, state.seen(v0), reached);
 }
 
 // ---- the steps of the functions ----

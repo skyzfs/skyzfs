@@ -14,6 +14,7 @@
 //!   ([`skyzfs_proved::state::planted`]);
 //! - the tests of the cut state.
 
+use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -28,13 +29,12 @@ use {
     },
     skyzfs_proved::region::Region as _,
     skyzfs_uberblock::{State, ROOT_WORDS},
-    std::io,
 };
 
 pub(crate) use proved::{at, words_of, MAGIC};
 pub use proved::{
-    records_for, words_for, Copier, Figures, HeldCut, Holes, Owner, Phase, Read, Region,
-    RegionError, Slice, HOLE_BLOCKS, OLDEST_READ, SLICE_ZERO_RUNS, VERSION,
+    records_for, words_for, Figures, HeldCut, Holes, Owner, Phase, Read, Region, RegionError,
+    Slice, HOLE_BLOCKS, OLDEST_READ, SLICE_ZERO_RUNS, VERSION,
 };
 
 use super::{MoreMutants, Mutants};
@@ -331,6 +331,21 @@ pub fn default_bound(size: u64) -> u64 {
     (size / 256).max(256 << 20)
 }
 
+/// The I/O the state asks for when it keeps blocks' content: read a run
+/// of blocks from the home image, and write their copies into a run of
+/// slots, each in one call (M2.2d). A buffer holds whole blocks, at most
+/// [`proved::RUN_BLOCKS`], and is aligned for direct I/O.
+pub trait Copier {
+    /// Read the blocks of the home image from block `first`, as many as
+    /// `buf` holds, into `buf`.
+    fn read_image(&mut self, first: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// Write `buf` into the slots of the copies file from slot `first`,
+    /// a block a slot. Whole before it returns: a later instance reads
+    /// it. The store writes it by direct I/O, so that a failure of the
+    /// write is its error and not a later writeback's (M2.2c).
+    fn write_copies(&mut self, first: u32, buf: &[u8]) -> io::Result<()>;
+}
+
 /// A region as [`CutState`] has it: the store's own, and before it, in a
 /// build for the tests or the rigs, what a planted defect keeps from it.
 pub struct Medium<R> {
@@ -371,7 +386,7 @@ impl<R: Region> Words for Medium<R> {
 }
 
 impl<R: Region> region::Region for Medium<R> {
-    type Rest = ();
+    type Rest = proved::Beside;
 
     fn store(&mut self, at: usize, value: u64) {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -385,6 +400,26 @@ impl<R: Region> region::Region for Medium<R> {
 impl<R: Region> Region for Medium<R> {
     fn words(&self) -> usize {
         self.region.words()
+    }
+}
+
+/// What the proof of a change assumes of the two files: a [`Copier`]
+/// reaches them, and what each of the calls promises is what
+/// [`proved::Medium`] says.
+impl<R: Region, C: Copier + ?Sized> proved::Medium<C> for Medium<R> {
+    type Buf = skyzfs_blk::Buf;
+
+    fn buf(&self, blocks: usize) -> Self::Buf {
+        // Aligned, for a read by direct I/O.
+        skyzfs_blk::Buf::zeroed(blocks)
+    }
+
+    fn read_image(&self, io: &mut C, first: u64, buf: &mut Self::Buf) -> bool {
+        io.read_image(first, buf).is_ok()
+    }
+
+    fn write_copies(&mut self, io: &mut C, first: u32, buf: &Self::Buf) -> bool {
+        io.write_copies(first, buf).is_ok()
     }
 }
 

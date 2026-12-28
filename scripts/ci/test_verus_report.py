@@ -64,15 +64,24 @@ class Judge(unittest.TestCase):
         self.assertTrue(verus_report.judge(report([("a", 1, True)], **{"encountered-vir-error": True}), 10))
 
     def test_a_defect_fails_its_own_proof_and_no_other(self):
-        self.assertEqual(verus_report.judge(report([("a", 1, False), ("b", 1, True)]), must_fail="a"), [])
+        self.assertEqual(verus_report.judge(report([("a", 1, False), ("b", 1, True)]), must_fail=["a"]), [])
         for functions in [
             [("a", 1, True), ("b", 1, True)],
             [("a", 1, True), ("b", 1, False)],
             [("a", 1, False), ("b", 1, False), ("c", 1, True)],
         ]:
-            self.assertTrue(verus_report.judge(report(functions), must_fail="a"))
+            self.assertTrue(verus_report.judge(report(functions), must_fail=["a"]))
         code_refused = report([("a", 1, False), ("b", 1, True)], **{"encountered-vir-error": True})
-        self.assertTrue(verus_report.judge(code_refused, must_fail="a"))
+        self.assertTrue(verus_report.judge(code_refused, must_fail=["a"]))
+
+    def test_a_defect_that_names_two_proofs_fails_both_and_no_other(self):
+        both = report([("b", 1, False), ("a", 1, False), ("c", 1, True)])
+        self.assertEqual(verus_report.judge(both, must_fail=["a", "b"]), [])
+        for functions in [
+            [("a", 1, False), ("b", 1, True), ("c", 1, True)],
+            [("a", 1, False), ("b", 1, False), ("c", 1, False), ("d", 1, True)],
+        ]:
+            self.assertTrue(verus_report.judge(report(functions), must_fail=["a", "b"]))
 
 
 class Parse(unittest.TestCase):

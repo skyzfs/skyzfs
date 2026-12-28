@@ -136,7 +136,9 @@ published cut. The rewound pool goes up to the abandoned top a group at
 a time (premise_T_no_group_passed_over), since a cut that passes over an
 abandoned group is whole again and would mend what the rewind's own whole
 cut left out. In phase a a cut counted while rows.tsv shows nothing of the
-rewound history committed is not one of them (passed_over). For each name T published after a rewind: node B's
+rewound history committed is not one of them (passed_over); where there is one,
+as in pback, the premise's line names it, and T's content does not show
+that the rewind's first cut was whole. For each name T published after a rewind: node B's
 stages with zdb first (pin_T_nodeb), the case's blocks as written in
 node B's image (pin_T_trimmed_as_written), a whole cut uploaded after
 the rewind (pin_T_whole_after_rewind, `uploaded_whole` in PHASE-status.txt
@@ -1373,7 +1375,9 @@ def passed_over(dcuts, t, rewind, since, number, uncommitted=frozenset()):
     that mark in run 52088449817. In pback it passes over T+5, which the
     import at N-1 wrote. So phase a also leaves out the cuts UNCOMMITTED
     (before_a_commit): node B's row still named a cut from before the
-    rewind once they had been counted."""
+    rewind once they had been counted. Such a cut hands on a planted
+    defect's discards as said, but it is whole by itself: it does mend a
+    first cut that was not. The premise's line names it and says so."""
     abandoned = sorted({c['txg'] for c in dcuts if c['prefix'] < rewind and c['txg'] > t})
     bad, newest = [], None
     for c in dcuts:
@@ -1542,9 +1546,16 @@ def trim_lines(name, trim, seen_of, records, dcuts, text_of, put, holds, premise
                     uncommitted = before_a_commit(text_of('rows.tsv', need=False), dcuts, was[0], int(first))
             bad = passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], since, cut['number'],
                               uncommitted)
+            # Those left out: whole again all the same, so say what the pins
+            # of the content do not show then.
+            early = [w for w in passed_over(dcuts, int(text_of(f'{phase}-txg')), at[f'{phase}-rewind'], since,
+                                            cut['number']) if w not in bad]
             premise(f'premise_{t}_no_group_passed_over', not bad, '; '.join(bad) or
                     f"no cut from {'the import' if phase == 'a' else 'the store'}'s return to cut {cut['number']} passed "
-                    "over an abandoned group: no later whole cut mended the rewind's")
+                    "over an abandoned group" + (
+                        f" once one could be committed. Before that, {'; '.join(early)}. So {t}'s content and the count of "
+                        "whole cuts do not show that the rewind's first cut was whole" if early else
+                        ": no later whole cut mended the rewind's"))
         premise(f'premise_{t}_trimmed_blocks', bool(blocks),
                 f"{len(blocks)} blocks written while {phase}'s files were, discarded after and before the rewind, "
                 f'and not written or discarded again up to {upto}')

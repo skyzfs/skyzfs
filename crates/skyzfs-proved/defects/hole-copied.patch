@@ -1,0 +1,23 @@
+The defect: a cut that holds the whole volume counts as a reader of a
+block in a hole of the state's beginning, which it reads as zeros. So a
+write into a hole is copied for it, and a sparse volume's seed fills the
+bound (rule P6 of docs/fip-0001-stage2-model.md). With the holes left out
+the code is proved.
+
+Proof: skyzfs_proved::state::CutState::reads_content
+Package: skyzfs-local
+Test: inplace::state::tests::a_write_into_a_hole_under_a_held_whole_cut_makes_no_copy
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..3eca6950 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -199,7 +199,7 @@ impl<R: Region> CutState<R> {
+         ensures reads == self.seen(self.words()).reads(held.entry as int, block as int),
+     {
+         proof { assert(self.region_in(self.words()).entry_right(held.entry as int)); }
+-        self.in_parts(held.parts, block) || (self.counts_every_block(held) && !self.hole_of(held, block))
++        self.in_parts(held.parts, block) || self.counts_every_block(held)
+     }
+ 
+     // ---- the records ----

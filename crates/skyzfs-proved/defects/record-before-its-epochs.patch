@@ -1,0 +1,24 @@
+The defect: a copy's record gets its block before its epochs. A death
+between the two leaves a record of the block with the epochs of a record
+that was in the slot before, by which a held cut reads another content (rule
+P8 of docs/fip-0001-stage2-model.md). With the two stores the other way
+round the code is proved.
+
+Proof: skyzfs_proved::state::CutState::make_record
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_between_a_records_two_words
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..1b9d5c29 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -663,8 +663,8 @@ impl<R: Region> CutState<R> {
+             final(self).free_records@ == old(self).free_records@.drop_last(),
+     {
+         let base = self.record_base(slot);
+-        self.region.store(base + 1, epochs);
+         self.region.store(base, block + 1);
++        self.region.store(base + 1, epochs);
+         let _ = self.free_records.pop();
+         self.by_block.add(slot, block);
+         proof {

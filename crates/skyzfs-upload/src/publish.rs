@@ -90,11 +90,13 @@
 //! again with a count read anew (M2.6).
 //!
 //! From the read that shows an import going back until the next pool
-//! state's first uberblock, a cut that the store counts does not open as
-//! itself, so none is given to a publish: what waits goes on waiting. The
-//! uberblock's own cut moves the mark and ends it `rewound`. Where none follows, as
-//! after `zdb -e -t` on an exported pool, it ends expired at its own
-//! deadline (above), as it would with no cut coming.
+//! state's first uberblock, the store makes no cut: a flush leaves the mark
+//! of the last state where it is (`CutRule::received` in
+//! `skyzfs_local::inplace`). So none is given to a publish, and what waits
+//! goes on waiting. The uberblock's own cut moves the mark and ends it
+//! `rewound`. Where none follows, as after `zdb -e -t` on an exported pool,
+//! it ends expired at its own deadline (above), as it would with no cut
+//! coming.
 //!
 //! The mark comes here at two moments (B3 of the review of #140). The
 //! daemon's channel reads the store's mark at the desk with each

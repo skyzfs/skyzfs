@@ -1,0 +1,25 @@
+The defect: what the calls of a part have to be asks nothing of a block that
+no call copied. A part could leave out a run whose slot happens to hold the
+right content, and say that it is done (rules P38 and P58 of
+docs/fip-0001-stage2-model.md).
+
+This is of the statement, which no test runs. The code is still proved with
+it. The proof of a trace that must be refused is what fails; with the line
+as it is, that is proved.
+
+Proof: skyzfs_proved::state::proof::a_run_left_out_is_refused
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 922809c0..67e80377 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -623,7 +623,6 @@ pub open spec fn is_copied(calls: Seq<Call>, b: int) -> bool {
+ pub open spec fn copied_up_to(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>, upto: int) -> bool {
+     &&& calls.len() % 2 == 0
+     &&& forall|i: int| 0 <= 2 * i < calls.len() ==> #[trigger] is_copy(blocks, slot, calls, i, upto)
+-    &&& forall|b: int| #[trigger] blocks.contains(b) && b < upto ==> is_copied(calls, b)
+ }
+ 
+ /// **The copy of `block` could not be made** (P13, P45). The calls copied

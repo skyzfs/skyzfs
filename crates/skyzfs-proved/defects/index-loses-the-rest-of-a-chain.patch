@@ -1,0 +1,26 @@
+The defect: a slot that is taken out of the index takes the ones before it
+in its bucket with it. Their records are in the region still, and a held cut
+no longer finds its copy (rule P15 of docs/fip-0001-stage2-model.md). With
+the two cases the code is proved.
+
+Proof: skyzfs_proved::state::index::Index::remove
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/index.rs b/crates/skyzfs-proved/src/state/index.rs
+index 5b1107be..a5865516 100644
+--- a/crates/skyzfs-proved/src/state/index.rs
++++ b/crates/skyzfs-proved/src/state/index.rs
+@@ -226,11 +226,7 @@ impl Index {
+             if i > 0 { assert(self.linked(h as int, i - 1)); }
+         }
+         let after = self.next[slot];
+-        if before == 0 {
+-            self.heads.set(h, after);
+-        } else {
+-            self.next.set(before - 1, after);
+-        }
++        self.heads.set(h, after);
+         let at = slot / 64;
+         let word = self.used[at];
+         proof { clear_bit(self.used@, slot as int); }

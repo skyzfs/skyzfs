@@ -1,0 +1,22 @@
+The defect: a record is freed while the first cut that it is for is held,
+if no other needs it. That cut then reads the image, which has changed
+(rules P9 and P10 of docs/fip-0001-stage2-model.md). With `<=` the code is
+proved.
+
+Proof: skyzfs_proved::state::CutState::needed
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..664d99c0 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -300,7 +300,7 @@ impl<R: Region> CutState<R> {
+             decreases holds.len() - j,
+         {
+             let held = &holds[j];
+-            if record.lo <= held.number && held.number < record.hi && self.reads_content(held, record.block) {
++            if record.lo < held.number && held.number < record.hi && self.reads_content(held, record.block) {
+                 proof {
+                     let i = held.entry as int;
+                     assert(r.held(i) && r.records_for(index, record.block as int, r.cuts[i].number) && s.reads(i, record.block as int));

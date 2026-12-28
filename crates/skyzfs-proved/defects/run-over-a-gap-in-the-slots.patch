@@ -1,0 +1,23 @@
+The defect: a run of copies asks only for consecutive blocks, and not for
+consecutive slots. It is written into slots that other records name (rule
+P10 of docs/fip-0001-stage2-model.md). With the slots compared the code is
+proved.
+
+Proof: skyzfs_proved::state::CutState::run
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index ad5494c3..379508b5 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -770,8 +770,7 @@ impl<R: Region> CutState<R> {
+         let free = self.free_records.len();
+         let (block, slot) = (copies[at].block, self.free_records[free - 1 - at]);
+         let mut n: usize = 1;
+-        while at + n < copies.len() && copies[at + n].block - block == n as u64 && self.free_records[free - 1 - at - n] >= slot
+-            && self.free_records[free - 1 - at - n] - slot == n
++        while at + n < copies.len() && copies[at + n].block - block == n as u64
+             invariant
+                 is_run(copies@, self.free_records@, at as int, n as int), rises(copies@), free == self.free_records.len(),
+                 block == copies[at as int].block, slot == self.free_records[free - 1 - at],

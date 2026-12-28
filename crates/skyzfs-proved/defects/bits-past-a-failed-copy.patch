@@ -1,0 +1,23 @@
+The defect: where a copy could not be made, a part of a change sets the
+bits of the blocks after it too, which have no copy. The rest of the change
+then takes them for copied, and an older cut that was to stay loses what it
+reads of them (rules P7 and P12 of docs/fip-0001-stage2-model.md). With the
+bits up to the failed block alone the code is proved.
+
+Proof: skyzfs_proved::state::CutState::carry_out
+Package: skyzfs-local
+Test: inplace::state::tests::a_failed_run_in_the_middle_of_a_change_keeps_what_an_older_cut_reads
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index 771557ff..685138d8 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -943,7 +943,7 @@ impl<R: Region> CutState<R> {
+             assert(before.changing(before.words(), f0, a, z, recorded.words(), f, fail as int, slot, done()));
+             before.while_setting(&first, &recorded, copies@, f0, f, a, z, fail as int);
+         }
+-        self.set_bits(from, fail);
++        self.set_bits(from, to);
+         proof {
+             assert(before.changed(before.words(), f0, a, z, self.words(), self.files(), fail as int, slot));
+             slots_rise(copies@, first.free_records@);

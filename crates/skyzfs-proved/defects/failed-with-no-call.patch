@@ -1,0 +1,23 @@
+The defect: a part of a change says that a copy could not be made, of a block
+whose slot is the first, and never tried it. Then the cuts that need the
+block go for nothing (rules P13 and P45 of docs/fip-0001-stage2-model.md).
+Without the three lines the code is proved.
+
+Proof: skyzfs_proved::state::CutState::make_copies
+Package: skyzfs-local
+Test: inplace::state::tests::a_change_copies_each_run_in_one_read_and_one_write
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index 771557ff..8dc04306 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -841,6 +841,9 @@ impl<R: Region> CutState<R> {
+                 return at;
+             }
+             let mut buf = self.region.buf(n);
++            if slot == 0 {
++                return at;
++            }
+             let ok = self.region.read_image(io, block, &mut buf);
+             let ghost read = Call { write: false, first: block as int, count: n as int, ok };
+             proof {

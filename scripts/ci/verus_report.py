@@ -5,8 +5,9 @@ scripts/ci/verus.sh.
     verus_report.py --max-seconds S REPORT
         Every function of the crate is proved, and none took longer than
         S seconds. Prints the slowest, in the job's summary too.
-    verus_report.py --must-fail FUNCTION REPORT
-        The proof of FUNCTION fails, and no other: for a planted defect.
+    verus_report.py --must-fail FUNCTION [--must-fail FUNCTION...] REPORT
+        The proof of each FUNCTION fails, and no other: for a planted
+        defect.
         Code that does not compile gives no such report, so it does not
         count as a failed proof.
 
@@ -60,8 +61,8 @@ def judge(report, max_seconds=None, must_fail=None):
     if not results.get("verified"):
         wrong.append("no function was proved")
     if must_fail is not None:
-        if failed != [must_fail] or not results.get("errors"):
-            wrong.append(f"the proof of {must_fail} alone must fail; failed: {failed}")
+        if failed != sorted(must_fail) or not results.get("errors"):
+            wrong.append(f"the proof of {' and '.join(must_fail)} alone must fail; failed: {failed}")
         return wrong
     if failed or results.get("errors") or not results.get("success"):
         wrong.append(f"not proved: {failed or 'see the errors above'}")
@@ -77,7 +78,7 @@ def main():
     parser = argparse.ArgumentParser()
     what = parser.add_mutually_exclusive_group(required=True)
     what.add_argument("--max-seconds", type=float)
-    what.add_argument("--must-fail")
+    what.add_argument("--must-fail", action="append")
     parser.add_argument("report")
     args = parser.parse_args()
     with open(args.report, encoding="utf-8") as file:
@@ -89,7 +90,7 @@ def main():
     lines = []
     if args.must_fail is not None:
         if not wrong:
-            lines.append(f"the proof of {args.must_fail} fails on it")
+            lines += [f"the proof of {function} fails on it" for function in args.must_fail]
     else:
         results = report["verification-results"]
         total = report["times-ms"]["total"] / 1000

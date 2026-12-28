@@ -1,0 +1,24 @@
+The defect: where more slots are in use than the bound has, as after a start
+with a smaller bound, a part of a change stops at the bound though no block
+of it needs a copy. Then a cut goes that no write asked for (rules P11 and
+P45 of docs/fip-0001-stage2-model.md). Compared after a
+block that needs a copy, as it is, the code is proved.
+
+Proof: skyzfs_proved::state::CutState::plan
+Package: skyzfs-local
+Test: inplace::state::tests::a_write_that_needs_no_copy_lets_no_cut_go_under_a_smaller_bound
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index 771557ff..789c3f01 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -577,6 +577,9 @@ impl<R: Region> CutState<R> {
+         let slots = if slots < self.capacity { slots } else { self.capacity };
+         proof { free_fit(self.by_block@, self.free_records@); }
+         let used = self.capacity - self.free_records.len();
++        if used > slots {
++            return None;
++        }
+         let mut block = from;
+         while block < to
+             invariant

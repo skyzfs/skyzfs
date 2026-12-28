@@ -13,9 +13,9 @@
 #   verus.sh defects [PATCH...]
 #                      get, then for each patch in
 #                      crates/skyzfs-proved/defects (or for those named)
-#                      apply it, require that the proof of the function it
-#                      names fails and that each test it names fails, and
-#                      take it back
+#                      apply it, require that the proof of each function it
+#                      names fails, and of no other, and that each test it
+#                      names fails, and take it back
 #   verus.sh heads PATCH...
 #                      check the patches' heads alone, with no verifier
 #   verus.sh defects --shard K/N
@@ -28,14 +28,17 @@
 #                      print the names of the patches that `defects` takes,
 #                      with no verifier
 #
-# The head of a patch has one line `Proof: ` with the function, one line
-# `Package: `, and a line `Test: ` for each test. `Proof: none` is for a
-# defect in code that has no theorem, and for nothing else: the patch may
-# touch only the files in $unproved, and its tests alone must fail.
-# `Test: none` is for a defect in the model of the cut state or in what
-# its theorem takes for granted. Neither has code that runs, so no test can
-# notice it: the patch may touch only one of $models, and the proof alone
-# must fail.
+# The head of a patch has a line `Proof: ` for each function whose proof
+# fails, one line `Package: `, and a line `Test: ` for each test. Most name
+# one function. A defect in the model, or in a constant, names each that
+# rests on it: the code is proved to do what the model does. `Proof: none`
+# is for a defect in code that has no theorem, and for nothing else: the
+# patch may touch only the files in $unproved, and its tests alone must
+# fail.
+# `Test: none` is for a defect in the model of the cut state, in what its
+# theorem takes for granted, or in what is stated of the cut state's code.
+# None has code that runs, so no test can notice it: the patch may touch
+# only one of $models, and the proof alone must fail.
 #
 # A patch is a control only if the same edit in the right order, or with
 # the right value, is still proved. Otherwise the proof fails because the
@@ -63,7 +66,8 @@ applied=""
 unproved="crates/skyzfs-proved/src/intent/format.rs"
 # The files that are a model, or what is stated of it, and no code.
 models="crates/skyzfs-proved/src/cuts/model.rs
-crates/skyzfs-proved/src/cuts/spec.rs"
+crates/skyzfs-proved/src/cuts/spec.rs
+crates/skyzfs-proved/src/state/spec.rs"
 
 clean_up() {
     if [ -n "$applied" ]; then
@@ -141,14 +145,19 @@ header() {
     echo "$value"
 }
 
-# Whether the proof of $1 fails, or none is asked for.
+# Whether the proofs of $1, a function a line, fail and no other, or none is
+# asked for.
 proof_fails() {
     if [ "$1" = none ]; then
         echo "no proof is asked: $unproved has no theorem"
         return 0
     fi
+    local function names=()
+    while IFS= read -r function; do
+        names+=(--must-fail "$function")
+    done <<<"$1"
     prove "$tmp/report" 2>"$tmp/errors" || true
-    python3 "$root/scripts/ci/verus_report.py" --must-fail "$1" "$tmp/report" && return 0
+    python3 "$root/scripts/ci/verus_report.py" "${names[@]}" "$tmp/report" && return 0
     cat "$tmp/errors"
     return 1
 }
@@ -162,6 +171,9 @@ heads() {
     tests=$(header Test "$patch") || exit 2
     echo "== $(basename "$patch")"
     touched=$(git -C "$root" apply --numstat "$patch" | cut -f3 | sort -u)
+    if [ "$proof" != none ] && grep -qx none <<<"$proof"; then
+        error "$patch asks for no proof and for one"
+    fi
     if [ "$proof" = none ] && [ "$touched" != "$unproved" ]; then
         error "$patch asks for no proof, and touches more than $unproved"
     fi
