@@ -1542,9 +1542,11 @@ class Back(unittest.TestCase):
     def test_a_group_the_import_itself_passes_over_before_a_commit(self):
         """The import back writes three groups, two apart, and the last can
         come after its mark session-K-ready, over a group that the first
-        import wrote (run 52088449817). That mends nothing while node B
-        still reads a cut from before the rewind; once a cut of the rewound
-        history can have been committed, the premise does not hold."""
+        import wrote (run 52088449817). While node B still reads a cut from
+        before the rewind the premise holds, and its line says that this cut
+        is whole again, so the content does not show that the first one
+        was; once a cut of the rewound history can have been committed, the
+        premise does not hold."""
         ev = PBACK[:PBACK.index(('c', 8, 13, False)) - 1] + synced(8, 14, False) + [('m', 'session-3-ready')] \
             + synced(9, 16, False) + synced(10, 17) + synced(11, 18)
         requests, text = trim_log(ev, PID)
@@ -1558,7 +1560,12 @@ class Back(unittest.TestCase):
             return lines.get(key, ('none', ''))
         old, new = f'{S} 7 16', f'{S} 8 14'
         after = cut['9'] + 1
-        self.assertEqual(ends([(1, old), (after, old), (after + 1, old), (after + 2, new)])[0], 'ok')
+        got = ends([(1, old), (after, old), (after + 1, old), (after + 2, new)])
+        self.assertEqual(got[0], 'ok')
+        self.assertIn('Before that, cut 9 of group 16, after group 14, passed over 15 of the abandoned history: it is '
+                      'whole again. So q1\'s content', got[1])
+        # The course as it is has no such cut.
+        self.assertIn("no later whole cut mended the rewind's", run_course('pback')[1][key][1])
         # The look after the cut began before it; a cut of the rewound
         # history was there; another state's row; no looks.
         for looks in ([(1, old), (after, old), (after + 1, new)], [(1, old), (after, new), (after + 1, new)],
