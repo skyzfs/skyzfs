@@ -1,0 +1,22 @@
+The defect: a start compares eight of the sixteen bytes of the volume's
+identity, the boot id and the start token (rule P47 of
+docs/fip-0001-stage2-model.md, CS041 to CS043 of
+docs/fip-0001-stage2-defects.md). With all sixteen the code is proved.
+
+Proof: skyzfs_proved::state::holds
+Package: skyzfs-local
+Test: inplace::state::tests::an_owner_that_differs_in_any_byte_is_refused
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..ffc86a77 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1409,7 +1409,7 @@ fn holds<R: Region>(region: &R, at: usize, id: [u8; 16]) -> (same: bool)
+     ensures same == holds_id(region.view(), at as int, id@),
+ {
+     let words = id_words(id);
+-    region.load(at) == words[0] && region.load(at + 1) == words[1]
++    region.load(at) == words[0]
+ }
+ 
+ } // verus!

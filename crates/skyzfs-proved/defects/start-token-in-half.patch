@@ -1,0 +1,23 @@
+The defect: a start that takes a state up stores half of its token there.
+The next start then finds the state under a token that no start wrote, and
+the volume counts as changed whole (rule P5 of
+docs/fip-0001-stage2-model.md; CS045 of docs/fip-0001-stage2-defects.md
+stores none of it). With the line that the patch takes out the code is
+proved.
+
+Proof: skyzfs_proved::state::CutState::keep_under
+Package: skyzfs-local
+Test: inplace::state::tests::a_state_keeps_the_name_of_the_start_that_began_it
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..8f753fc0 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1263,7 +1263,6 @@ impl<R: Region> CutState<R> {
+         let ghost v = self.words().update(at::START as int, words[0]);
+         proof { assert(renamed(self.words(), v, start@) && renamed(self.words(), v.update(at::START + 1, words[1]), start@)); }
+         self.region.store(at::START, words[0]);
+-        self.region.store(at::START + 1, words[1]);
+     }
+ 
+     /// The state in `region`, which was just begun or checked, with the

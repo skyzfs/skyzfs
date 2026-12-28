@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use skyzfs_proved::region::{Region, Words};
 use skyzfs_uberblock::{ByteOrder, Labels, RING_SIZE};
 
 use super::cuts::{seal_slot, stamped, ON_CALLER, SLOT, TEST_BOUND, TEST_INTENT_REGION};
@@ -209,9 +210,9 @@ impl Rig {
     fn without_the_note(&mut self) {
         let end = state::Region::words(&self.region);
         for word in end - 3..end {
-            state::Region::store(&mut self.region, word, 0);
+            Region::store(&mut self.region, word, 0);
         }
-        state::Region::store(&mut self.region, state::at::VERSION, 3);
+        Region::store(&mut self.region, state::at::VERSION, 3);
     }
 
     fn run(&mut self, op: Op) {
@@ -909,7 +910,7 @@ fn a_state_from_before_the_note_is_taken_up() {
     rig.start(true);
     assert_eq!(rig.store().cuts_at_start(), Some(&CutsTakenUp::TakenUp));
     assert_eq!(rig.store().held_cuts(), held, "the cuts held stay");
-    assert_eq!(state::Region::load(&rig.region, state::at::VERSION), 4);
+    assert_eq!(Words::load(&rig.region, state::at::VERSION), 4);
     // Killed again before any uberblock: still with no import seen.
     rig.step(Died);
     rig.step(Labels(At(NEWEST + 2, 0)));

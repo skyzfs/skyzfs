@@ -467,8 +467,8 @@ impl Mutants {
     pub(crate) const BOOT_UNCHECKED: u128 = 1 << 56;
     /// A cut state that has made more cuts than a start takes up
     /// ([`state::MOST_CUTS_AT_START`]) is taken up.
-    #[cfg(test)]
-    pub(crate) const COUNT_UNCHECKED: u128 = proved::Mutants::COUNT_UNCHECKED;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const COUNT_UNCHECKED: u128 = 1 << 53;
     /// A cut state kept under another start token is taken up: the
     /// volume was opened after the instance that kept it. A token has
     /// no order, so this is also the state trusted on the token of a

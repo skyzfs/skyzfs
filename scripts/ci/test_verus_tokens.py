@@ -22,6 +22,9 @@ STATE, DISCARD = "src/state.rs", "src/state/discard.rs"
 HERE = "impl IntentMap {\n    /// A new map"
 # And before those of a cut state.
 HERE_TOO = "impl<R: Region> CutState<R> {\n"
+# In state.rs that `impl` stands twice, in a part that is proved and in one
+# that is not. This stands once, between two items.
+IN_STATE = "/// Whose a state is:"
 TOKEN = "SyncToken { map: [0; 16], id: 1 }"
 
 
@@ -293,7 +296,7 @@ CHANGES = {
         "`pub(crate) region: R` in",
     ),
     "a cut state is made without a check": (
-        STATE, "    fn over(\n", "    pub fn over(\n", "`pub fn over(",
+        STATE, "    fn over(region: R,", "    pub fn over(region: R,", "`pub fn over(",
     ),
     "a word is stored from outside": (
         STATE,
@@ -387,7 +390,7 @@ class Crate(unittest.TestCase):
         return self.changed(INTENT, HERE, f"{text}\n\n{HERE}")
 
     def planted_in_state(self, text):
-        return self.changed(STATE, HERE_TOO, f"{text}\n\n{HERE_TOO}")
+        return self.changed(STATE, IN_STATE, f"{text}\n\n{IN_STATE}")
 
     def test_the_crate_as_it_is_agrees(self):
         self.assertEqual(self.check()[0], 0)
@@ -426,6 +429,11 @@ class Crate(unittest.TestCase):
             ("type Storage = Plane;\nimpl CutState<Storage>", "&Plane"),
             ("use self::Plane as Storage;\nimpl CutState<Storage>", "&Plane"),
             ("type Storage = Plane;\nimpl<> CutState<Plane>", "&Storage"),
+            # The same under a name for that one type, with the region under
+            # another name and with nothing named that tells of a region.
+            ("type Storage = Plane;\ntype Cuts = CutState<Plane>;\nimpl Cuts", "&Storage"),
+            ("type Cuts = CutState<Plane>;\ntype Storage = Plane;\ntype Held = Cuts;\nimpl Held", "&Storage"),
+            ("type Cuts = CutState<Plane>;\nimpl Cuts", "Vec<u64>"),
         ):
             with self.subTest(head):
                 method = f"pub(super) fn forge(&self) -> {result} {{ &self.region }}"

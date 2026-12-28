@@ -1,0 +1,33 @@
+The defect: a begin makes the region zero from its second word on, and
+takes the magic of the state that lay there away last. A death in between
+leaves the old magic over a state that is half zeroed (rule P46 of
+docs/fip-0001-stage2-model.md, CS012 of docs/fip-0001-stage2-defects.md).
+
+With the two added lines before the loop the same patch is proved.
+
+Proof: skyzfs_proved::state::clear
+Package: skyzfs-local
+Test: inplace::state::tests::a_daemon_lost_inside_a_begin_leaves_nothing_of_a_state_before_it
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..3a6b3d69 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -922,7 +922,7 @@ fn clear<R: Region>(region: &mut R)
+         final(region).rest() == old(region).rest(),
+ {
+     let words = region.words();
+-    let mut i: usize = 0;
++    let mut i: usize = 1;
+     while i < words
+         invariant
+             words == old(region).view().len(), region.view().len() == words, i <= words,
+@@ -937,6 +937,8 @@ fn clear<R: Region>(region: &mut R)
+         }
+         i += 1;
+     }
++    proof { assert(no_state(words as nat, region.view().update(0, 0))); }
++    region.store(at::MAGIC, 0);
+     proof { assert(region.view() =~= Seq::new(old(region).view().len(), |k: int| 0u64)); }
+ }
+ 

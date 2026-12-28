@@ -1,0 +1,22 @@
+The defect: the imports' note begins where the hole set's bits end if its two
+words before them are not counted, so it lies over the last of them (rule P1
+of docs/fip-0001-stage2-model.md). A note that is kept makes holes of blocks
+that have data. With `HOLE_HEADER` the code is proved.
+
+Proof: skyzfs_proved::state::note_base
+Package: skyzfs-local
+Test: inplace::state::tests::a_region_of_version_4_is_read_as_it_was_written
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 6e16211..f3a663b 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -459,7 +459,7 @@ fn note_base(blocks: u64, capacity: usize) -> (base: usize)
+     requires usize::BITS == 64, blocks <= MOST, note_at(blocks as int, capacity as int) <= usize::MAX,
+     ensures base == note_at(blocks as int, capacity as int),
+ {
+-    holes_base(blocks, capacity) + HOLE_HEADER + hole_words(blocks)
++    holes_base(blocks, capacity) + hole_words(blocks)
+ }
+ 
+ /// The hole set's bits for `holes`, ranges of blocks as `(first,

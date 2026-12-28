@@ -2,8 +2,9 @@
 //! it (`docs/fip-0001-stage2-model.md`, "the note").
 //!
 //! **Nothing here runs, and nothing here is about words.** The cut state
-//! itself is [`crate::state`], of which nothing is proved yet. This module
-//! was written before it moved here, to find out whether the theorem can be proved:
+//! itself is [`crate::state`], of which only the layout, the begin and the
+//! check of a start are proved yet. This module was written before it moved
+//! here, to find out whether the theorem can be proved:
 //!
 //! > after a death at any store, and in the middle of any write, every
 //! > held cut reads as the volume was at its instant.
@@ -46,6 +47,9 @@
 //! - **The mark, the newest cut's state, the figures, the count of
 //!   abandoned cuts** (P27, P29, P40, P52, P53) and the word that vouches
 //!   for the whole cuts (P69, A18).
+//! - **The imports' note**, and the step of a state of version 3 to
+//!   version 4 at a start, which makes room for it: no cut, map or record
+//!   is read from its words.
 //! - **A begin and the checks of a start** (P3 to P5, P42 to P50, A9): the
 //!   model starts when a begin has made its last store, and a start takes
 //!   up what the last process left.

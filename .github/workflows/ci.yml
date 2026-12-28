@@ -321,7 +321,9 @@ jobs:
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.defects == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Each patch proves the crate and builds the tests of skyzfs-local
+    # anew: 32 patches took 35 minutes on four cores (2026-12-27).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v6
       # While the names of the image's package mirrors do not resolve,

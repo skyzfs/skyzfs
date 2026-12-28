@@ -1,0 +1,22 @@
+The defect: a begin makes only the header zero, so the maps and the records
+of a state that lay there stay, and are the new one's (rules P46 and P50 of
+docs/fip-0001-stage2-model.md, CS011 of docs/fip-0001-stage2-defects.md).
+With `words` in place of `at::HEADER` the same patch is proved.
+
+Proof: skyzfs_proved::state::clear
+Package: skyzfs-local
+Test: inplace::state::tests::a_state_begun_over_another_keeps_nothing_of_it
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..0282c9cb 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -923,7 +923,7 @@ fn clear<R: Region>(region: &mut R)
+ {
+     let words = region.words();
+     let mut i: usize = 0;
+-    while i < words
++    while i < words && i < at::HEADER
+         invariant
+             words == old(region).view().len(), region.view().len() == words, i <= words,
+             region.rule() == old(region).rule(), region.rest() == old(region).rest(),

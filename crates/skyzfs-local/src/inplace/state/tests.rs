@@ -4209,7 +4209,9 @@ fn a_named_region_of_version_3_is_lengthened() {
 
 /// A state begun in a region of a version 2 state's length is of
 /// version 2, with no hole set whatever the image's holes; one begun
-/// in a region of version 3's length has the set.
+/// in a region of version 3's length is of version 3 and has the set, with
+/// no place for the imports' note; and in one of this version's length it
+/// has both.
 #[test]
 fn a_state_begun_in_a_region_of_version_2s_length_is_of_version_2() {
     let bound = 2 * BLOCK_SIZE;
@@ -4231,18 +4233,23 @@ fn a_state_begun_in_a_region_of_version_2s_length_is_of_version_2() {
     let number = state.freeze(&marked(1), true);
     assert!((0..BLOCKS).all(|b| state.read(number, b) == Some(Read::Image)));
 
-    let region = MemRegion::new(words_for(BLOCKS, records_for(bound)));
-    let state = CutState::begin_with(
-        region.clone(),
-        SIZE,
-        bound,
-        OWNER,
-        Mutants(0),
-        None,
-        Some(&hole_ranges()),
-    );
-    assert_eq!(region.load(at::VERSION), VERSION);
-    assert_eq!(state.figures().holes, Holes::Held);
+    for version in [3, VERSION] {
+        let region = MemRegion::new(words_of(version, BLOCKS, records_for(bound)));
+        let mut state = CutState::begin_with(
+            region.clone(),
+            SIZE,
+            bound,
+            OWNER,
+            Mutants(0),
+            None,
+            Some(&hole_ranges()),
+        );
+        assert_eq!(region.load(at::VERSION), version);
+        assert_eq!(state.figures().holes, Holes::Held);
+        assert_eq!(state.note(), None);
+        state.set_note([1, 2, 3]);
+        assert_eq!(state.note(), (version == 4).then_some([1, 2, 3]));
+    }
 }
 
 /// A state begun from an intent map, with only what it names counted as
@@ -4892,7 +4899,7 @@ fn a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right() {
     }
 }
 
-// The next four are for defects of the design note's own list
+// The next eight are for defects of the design note's own list
 // (`docs/fip-0001-stage2-model.md`, §3.4), named by the rule that each
 // breaks (P...).
 
@@ -4928,6 +4935,96 @@ fn a_region_shorter_than_its_state_claims_is_refused() {
             matches!(restored(&whole), Err(RegionError::Shape(_))),
             "version {version}, a record more than there is room for"
         );
+    }
+}
+
+/// A region that claims room for more records than any region has is
+/// refused, whatever number stands there: also one whose double is no more
+/// than a small number of 64 bits, so that the words that it takes come out
+/// as few. P4: the words multiplied with nothing said of an overflow.
+#[test]
+fn a_region_that_claims_any_number_of_records_is_refused() {
+    for version in OLDEST_READ..=VERSION {
+        let words = words_of(version, BLOCKS, records_for(REFUSING_BOUND));
+        let mut region = MemRegion::new(words);
+        drop(begun_in(&region));
+        for claimed in [1 << 62, 1 << 63, (1 << 63) + 1, u64::MAX / 2, u64::MAX] {
+            region.store(at::RECORDS, claimed);
+            let taken = CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0));
+            assert!(
+                matches!(taken, Err((RegionError::Shape(_), _))),
+                "version {version}, {claimed} records"
+            );
+        }
+    }
+}
+
+/// Each byte of the owner's three names counts: a state is refused by a
+/// start that differs in one of them, and for that name. P47, CS041: half
+/// of a name compared.
+#[test]
+fn an_owner_that_differs_in_any_byte_is_refused() {
+    let region = refusing_region();
+    drop(begun_in(&region));
+    let asked = |owner: Owner| {
+        CutState::restore(region.clone(), SIZE, REFUSING_BOUND, owner, Mutants(0))
+            .map(drop)
+            .map_err(|(e, _)| e)
+    };
+    assert_eq!(asked(OWNER), Ok(()));
+    for byte in 0..16 {
+        let (mut volume, mut boot, mut start) = (OWNER, OWNER, OWNER);
+        volume.volume[byte] ^= 1;
+        boot.boot[byte] ^= 0x10;
+        start.start[byte] ^= 0x80;
+        assert_eq!(asked(volume), Err(RegionError::Identity), "byte {byte}");
+        assert_eq!(asked(boot), Err(RegionError::Boot), "byte {byte}");
+        assert_eq!(asked(start), Err(RegionError::Start), "byte {byte}");
+    }
+}
+
+/// A daemon lost at any store of a begin over a state of the same owner
+/// leaves none to take up, but for the death before the first store. A
+/// start's token is new each time, so no start of the daemon's would take
+/// the old one up; the magic goes first all the same. P46, CS012: the old
+/// magic stays while the rest is made zero.
+#[test]
+fn a_daemon_lost_inside_a_begin_leaves_nothing_of_a_state_before_it() {
+    let mut deaths = 0;
+    loop {
+        let region = refusing_region();
+        drop(three_held(&region));
+        let lost = lost_at(&region, deaths, || drop(begun_in(&region)));
+        let found = CutState::restore(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0));
+        let taken = found.map(|state| state.count()).map_err(|(e, _)| e);
+        match (lost, deaths) {
+            (true, 0) => assert_eq!(taken, Ok(4), "the state before, as it was"),
+            (true, _) => assert_eq!(taken, Err(RegionError::Empty), "store {deaths}"),
+            (false, _) => assert_eq!(taken, Ok(0)),
+        }
+        if !lost {
+            break;
+        }
+        deaths += 1;
+    }
+    assert!(deaths > 1);
+}
+
+/// There is room for one record for each whole block of the bound, and for
+/// one where the bound has none: a held cut can always have a copy made.
+/// P48, CS007: a bound below a block leaves room for none.
+#[test]
+fn a_bound_below_a_block_has_room_for_one_record() {
+    for (bound, records) in [
+        (0, 1),
+        (1, 1),
+        (BLOCK_SIZE - 1, 1),
+        (BLOCK_SIZE, 1),
+        (2 * BLOCK_SIZE - 1, 1),
+        (2 * BLOCK_SIZE, 2),
+        (3 * BLOCK_SIZE + 1, 3),
+    ] {
+        assert_eq!(records_for(bound), records, "a bound of {bound} bytes");
     }
 }
 

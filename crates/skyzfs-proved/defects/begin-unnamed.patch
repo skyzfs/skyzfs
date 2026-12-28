@@ -1,0 +1,23 @@
+The defect: a begin stores the boot in the place of the state's name. All
+the states of one boot then have one name, so a cut of one is taken for the
+cut of another with its number (rule P42 of docs/fip-0001-stage2-model.md,
+CS015 of docs/fip-0001-stage2-defects.md). With the start token there the
+code is proved.
+
+Proof: skyzfs_proved::state::CutState::begin_marked
+Package: skyzfs-local
+Test: inplace::state::tests::a_state_keeps_the_name_of_the_start_that_began_it
+
+diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
+index 8a63040f..519c471d 100644
+--- a/crates/skyzfs-proved/src/state.rs
++++ b/crates/skyzfs-proved/src/state.rs
+@@ -1160,7 +1160,7 @@ impl<R: Region> CutState<R> {
+         put_id(&mut region, at::BOOT, owner.boot);
+         put_id(&mut region, at::IDENTITY, owner.volume);
+         put_id(&mut region, at::START, owner.start);
+-        put_id(&mut region, at::STATE_ID, owner.start);
++        put_id(&mut region, at::STATE_ID, owner.boot);
+         region.store(at::OPEN_ALSO, NO_MAP);
+         proof { nothing_open(region.view(), blocks as int); }
+         if let Some(changed) = changed {
