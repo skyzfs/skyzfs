@@ -11,7 +11,8 @@ name: skyzfs-clear-trigger
 # and takes the machine's ZFS with it, so a job ends at its first; the
 # number of hangs is the number of jobs that ended so. Exit 1 is a
 # verdict (the trigger does not hang an unfixed build, or a fixed one
-# hangs), exit 2 the rig's own error.
+# hangs), exit 2 the rig's own error. In run 52188323669 the three
+# unfixed builds hung in 28 of 30 first trials and 2.4.5 in none of 100.
 on:
   workflow_dispatch:
     inputs:
@@ -24,8 +25,6 @@ on:
       trials:
         description: "trials in each job, which ends at its first hang, 1 to 50"
         default: "10"
-  push:
-    branches: [skyzfs-testing-clear-trigger]
 
 permissions:
   contents: read
