@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The proofs of crates/skyzfs-proved (FIP-0001, docs/fip-0001-verus.md):
 # get the pinned Verus release, and run it. The jobs `verify` and
-# `proved-defects` of ci.yml run this, and so can you, on an amd64 Linux.
+# `proved-defects-shard` of ci.yml run this, and so can you, on an amd64
+# Linux.
 #
 #   verus.sh get       download the release named in verus-pin.env, check
 #                      its SHA-256 and that Z3, Rust and vstd are those
@@ -17,6 +18,15 @@
 #                      names fails, and take it back
 #   verus.sh heads PATCH...
 #                      check the patches' heads alone, with no verifier
+#   verus.sh defects --shard K/N
+#                      the same as `defects` for part K of N of the patches
+#                      in the directory: of their names in byte order, the
+#                      K-th and each N-th after it. Parts 1 to N hold each
+#                      patch once. A part that does not exist, or that
+#                      would hold no patch, is an error
+#   verus.sh patches [--shard K/N]
+#                      print the names of the patches that `defects` takes,
+#                      with no verifier
 #
 # The head of a patch has a line `Proof: ` for each function whose proof
 # fails, one line `Package: `, and a line `Test: ` for each test. Most name
@@ -207,6 +217,37 @@ defect() {
     return "$ok"
 }
 
+# The names of the patches in the directory, a line each: all, or the part
+# of them that $1 (K/N) says. Whoever calls this in $(...) must stop when it
+# fails.
+patches() {
+    local all names part=1 of=1 i
+    all=$(cd "$crate/defects" && printf '%s\n' *.patch | LC_ALL=C sort) \
+        || error "no directory $crate/defects"
+    [ "$all" != "*.patch" ] || error "no patch in $crate/defects"
+    mapfile -t names <<<"$all"
+    if [ $# -gt 0 ]; then
+        [[ $1 =~ ^([1-9][0-9]{0,2})/([1-9][0-9]{0,2})$ ]] \
+            || error "'$1' is not a part: say K/N, for example 1/4"
+        part=${BASH_REMATCH[1]} of=${BASH_REMATCH[2]}
+        [ "$part" -le "$of" ] || error "there is no part $part of $of"
+        [ "$part" -le "${#names[@]}" ] \
+            || error "part $1 would hold no patch: there are ${#names[@]}"
+    fi
+    for ((i = part - 1; i < ${#names[@]}; i += of)); do
+        echo "${names[i]}"
+    done
+}
+
+# Read the arguments `--shard K/N`, or none, and print the patches.
+patches_asked() {
+    case $#:${1:-} in
+    0:) patches ;;
+    2:--shard) patches "$2" ;;
+    *) error "say --shard K/N, and name no patch beside it" ;;
+    esac
+}
+
 defects() {
     local status=0 patch
     [ $# -gt 0 ] || set -- "$crate"/defects/*.patch
@@ -225,8 +266,26 @@ verify)
     ;;
 defects)
     shift
+    if [ "${1:-}" = --shard ]; then
+        asked=$(patches_asked "$@") || exit 2
+        mapfile -t names <<<"$asked"
+        echo "part $2 of the patches: ${#names[@]} of them"
+        set -- "${names[@]/#/$crate/defects/}"
+    fi
+    # Every named patch is there before the verifier is fetched, so a
+    # mistyped argument, `PATCH --shard K/N` among them, costs nothing.
+    for patch; do
+        [ "$patch" != --shard ] || error "say --shard K/N, and name no patch beside it"
+    done
+    for patch; do
+        [ -f "$patch" ] || error "no patch $patch"
+    done
     get
     defects "$@"
+    ;;
+patches)
+    shift
+    patches_asked "$@"
     ;;
 heads)
     # The checks of the patches' heads alone: no verifier is needed.
@@ -235,5 +294,5 @@ heads)
         heads "$(realpath "$patch")"
     done
     ;;
-*) error "say get, verify or defects (see the head of this file)" ;;
+*) error "say get, verify, defects, heads or patches (see the head of this file)" ;;
 esac
