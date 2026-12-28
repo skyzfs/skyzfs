@@ -122,15 +122,15 @@ in `TRUSTED.md`, "Words in the source".
 | Pull request | Rules of the note, §3.1 | Spec and proof lines | Product lines | Ratio |
 |---|---|---|---|---|
 | 5: layout, begin, check | P1, P3, P4, P37, P42, P44, P46, P47, P49 to P51 for a begin, P63, P65 and P69 for a begin; P2 for the functions that are proved; P5 but for the order in `take_up`; P48 but for the bound in force | 774 | 383 | 2.02 |
-| 6: records and change, with what 5 has | P7 to P10, P12, P15 and P38; P6, P11, P45, P56, P57 and P58 for a part of a change or a pass over the records; P48 in force there | 2668 | 801 | 3.33 |
+| 6: records and change, with what 5 has | P7 to P10, P12, P15 and P38; P6, P11, P45, P56, P57 and P58 for a part of a change or a pass over the records; P48 in force there | 2780 | 801 | 3.47 |
 
 Counted as `fip-0001-phase1-gate-lines.py` counts, on the files of the state
 between `verus! {` and its end (`state.rs`, `state/maps.rs`,
 `state/discard.rs`, and from 6 on `state/records.rs` and `state/index.rs`),
 and on `state/spec.rs`, `state/proof.rs` and, from 6 on, `state/steps.rs`
 whole. With the constants and types counted as product it is 774 to 468, or
-1.65, for 5, and 2668 to 953, or 2.80, for 6. The limit is 5.00. What 6 alone
-adds is 1894 lines to 418, or 4.53. The 121 lines that it adds to the proof of
+1.65, for 5, and 2780 to 953, or 2.92, for 6. The limit is 5.00. What 6 alone
+adds is 2006 lines to 418, or 4.80. The 121 lines that it adds to the proof of
 the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
 
 ## Pull request 5: layout, begin, check
@@ -235,9 +235,10 @@ shows that call: the read or the write of the run that begins there, or a slot
 past the 32 bits that the copies file has for one. A part that ends at the
 bound names a block at least that needs a copy. So no cut goes for less (P13,
 P45), as far as a part decides it. The copies get their slots in the order of
-their blocks, each run is as long as it can be, and it is one read and one
-write; no other call is made (P38, P58). That a part has 256 blocks at most is
-in `change`, which is not proved.
+their blocks, and each run is as long as it can be. The calls are the read and
+the write of each run up to where the part stopped, in order, none left out and
+no other (P38, P58); after them comes at most the attempt that failed. That a
+part has 256 blocks at most is in `change`, which is not proved.
 
 The first version of the statement allowed all three: a failure with no call
 that failed, the bound with nothing to copy (where a start gave a smaller bound
@@ -245,6 +246,17 @@ than the copies take), and slots in any order. The review of
 skyzfs/skyzfs#425 found them, by defects that were still proved. The code had
 none of them. P38 alone would allow runs of one block, since it does not say
 what a run is; P58 does.
+
+The second version still said of each call only that it is right, and not that
+none is missing. A second review found that: an empty list of calls would do,
+or a read with no write. While that was put right, two more came up: a read
+made before the part stops at a slot past the reach of the file, and a part
+that takes slots where more are in use already than the bound has. All are
+refused now. `state/proof.rs` has the traces that must be refused
+(`a_run_left_out_is_refused`, `a_read_with_no_write_is_refused`) and those that
+must not (`every_run_copied_is_right`), and two patches weaken the statement
+itself. They ask for no test, since `state/spec.rs` has no code that runs, and
+`verus.sh` takes that for this file too.
 
 **Names.** The model note's "by" column has the code's names before this:
 `Plan::copy` is `make_copies`, `record_plan` is `record_copies`, `Plan::runs`
@@ -260,8 +272,9 @@ is `run`, and `new` for the index is `index`. `unplan` is gone (below).
 - `unset`, `setting`: the bits.
 - `is_of_image`, `elsewhere_same`, `copies_made`: the copies.
 - `changing`, `changed`, `went_on`, `files`: a part of a change.
-- `Call`, `more`, `called`, `in_order`, `is_whole_run`, `is_right_call`,
-  `one_call_a_run`, `could_not_copy`, `all_went_well`: its calls of the files.
+- `Call`, `more`, `called`, `in_order`, `is_whole_run`, `is_copy`,
+  `is_in_copy`, `is_copied`, `copied_up_to`, `stopped_at`: its calls of the
+  files.
 - `room`, `crowded`: the bound.
 
 **One line of an approved statement changed**: `as_new` said that the index
@@ -326,18 +339,17 @@ proved now. They are around it, in `state.rs`: the change returns an error, a
 block's bit is set before the change plans it, and the records of the cut are
 freed one by one. Their tests are as they were.
 
-**The solver.** `verus.sh verify` proves 737 functions in 27 s on four cores
-(596 in 27 s before), and the slowest takes 2.0 s of its 10. Of the solver
+**The solver.** `verus.sh verify` proves 741 functions in 27 s on four cores
+(596 in 27 s before), and the slowest takes 2.2 s of its 10. Of the solver
 seeds 1 to 8, seed 4 fails, on one function that this did not change:
 `IntentMap::write_begin` of stage 1, which the sections above name too. It is
 left as it is, since a change to it belongs in a commit of its own. CI runs
 the default seed, which passes.
 
-**The time of the defects.** There are 50 patches, fifteen of them new. They took
-59 minutes on the four cores that this was made on (one run). In
-CI 46 of them took 61 minutes (2026-12-28), so 50 take about 67. `ci.yml` stops
-the job after 75 minutes: the next pull request that adds patches has to split
-the job or raise the limit first.
+**The time of the defects.** There are 52 patches, seventeen of them new.
+They took 64 minutes on the four cores that this was made on (one run). In CI
+46 of them took 61 minutes in one job (2026-12-28). Since skyzfs/skyzfs#426 the
+job runs in four parts.
 
 **A patch may name more than one proof now.** Four of the older patches made a
 second proof fail once the code was proved against the model: three of the
