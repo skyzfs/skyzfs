@@ -600,13 +600,39 @@ pub(super) open(super) spec fn joined(copies: Seq<Planned>, free: Seq<usize>, i:
     &&& free[copy_slot(free.len() as int, i + 1)] == free[copy_slot(free.len() as int, i)] + 1
 }
 
-/// The calls for the copies before `at`, a place where a run begins: all of
-/// them went well.
+/// The block after those of the copies before `at`.
+pub(super) open(super) spec fn end_of(copies: Seq<Planned>, at: int) -> int {
+    if at > 0 { copies[at - 1].block + 1 } else { 0 }
+}
+
+/// The calls for the copies before `at`, a place where a run begins.
 pub(super) open(super) spec fn called_for(copies: Seq<Planned>, free: Seq<usize>, at: int, calls: Seq<Call>) -> bool {
-    &&& one_call_a_run(blocks_of(copies), slots_of(copies, free), calls)
     &&& calls.len() % 2 == 0
-    &&& calls.len() > 0 ==> calls.last().ok && at > 0 && calls[calls.len() - 2].first <= copies[at - 1].block
+    &&& forall|i: int| 0 <= 2 * i < calls.len() ==> #[trigger] is_copy(blocks_of(copies), slots_of(copies, free), calls, i, end_of(copies, at))
+    &&& forall|j: int| 0 <= j < at ==> is_copied(calls, (#[trigger] copies[j]).block as int)
     &&& 0 < at < copies.len() ==> !joined(copies, free, at - 1)
+}
+
+/// They are for the blocks below `upto`, the block of copy `at` or, after
+/// the last, any above them all.
+pub(super) proof fn called_up_to(copies: Seq<Planned>, free: Seq<usize>, at: int, calls: Seq<Call>, upto: int)
+    requires
+        rises(copies), called_for(copies, free, at, calls), 0 <= at <= copies.len(), 0 <= upto,
+        if at < copies.len() { upto == copies[at].block } else { at > 0 ==> copies[at - 1].block < upto },
+    ensures copied_up_to(blocks_of(copies), slots_of(copies, free), calls, upto),
+{
+    if 0 < at < copies.len() { assert(copies[at - 1].block < copies[at].block); }
+    assert forall|i: int| 0 <= 2 * i < calls.len() implies #[trigger] is_copy(blocks_of(copies), slots_of(copies, free), calls, i, upto) by {
+        assert(is_copy(blocks_of(copies), slots_of(copies, free), calls, i, end_of(copies, at)));
+    }
+    assert forall|b: int| #[trigger] blocks_of(copies).contains(b) && b < upto implies is_copied(calls, b) by {
+        let j = choose|j: int| 0 <= j < copies.len() && (#[trigger] copies[j]).block == b;
+        if at < copies.len() {
+            if j > at { assert(copies[at].block < copies[j].block); }
+        }
+        assert(j < at);
+        assert(is_copied(calls, copies[j].block as int));
+    }
 }
 
 /// A run that begins and ends where it has to is all of it.
@@ -667,26 +693,36 @@ pub(super) proof fn run_called(copies: Seq<Planned>, free: Seq<usize>, at: int, 
         read == (Call { write: false, first: copies[at].block as int, count: n, ok: read.ok }),
         write == (Call { write: true, first: free[copy_slot(free.len() as int, at)] as int, count: n, ok: write.ok }),
     ensures
-        one_call_a_run(blocks_of(copies), slots_of(copies, free), calls.push(read)),
-        !read.ok ==> could_not_copy(slots_of(copies, free), copies[at].block as int, calls.push(read)),
-        read.ok ==> one_call_a_run(blocks_of(copies), slots_of(copies, free), calls.push(read).push(write)),
-        read.ok && !write.ok ==> could_not_copy(slots_of(copies, free), copies[at].block as int, calls.push(read).push(write)),
+        !read.ok ==> stopped_at(blocks_of(copies), slots_of(copies, free), calls.push(read), copies[at].block as int),
+        read.ok && !write.ok ==> stopped_at(blocks_of(copies), slots_of(copies, free), calls.push(read).push(write), copies[at].block as int),
         read.ok && write.ok ==> called_for(copies, free, at + n, calls.push(read).push(write)),
 {
     let (blocks, slot) = (blocks_of(copies), slots_of(copies, free));
+    let two = calls.push(read).push(write);
     slot_is(copies, free, at);
     run_is_whole(copies, free, at, n);
-    let (one, two) = (calls.push(read), calls.push(read).push(write));
-    if calls.len() > 0 { assert(copies[at - 1].block < copies[at].block); }
-    assert forall|i: int| 0 <= i < calls.len() implies (#[trigger] calls[i]).ok by { assert(is_right_call(blocks, slot, calls, i)); }
-    assert forall|i: int| 0 <= i < one.len() implies #[trigger] is_right_call(blocks, slot, one, i) by {
-        if i < calls.len() { assert(is_right_call(blocks, slot, calls, i)); }
-    }
-    if read.ok {
-        assert forall|i: int| 0 <= i < two.len() implies #[trigger] is_right_call(blocks, slot, two, i) by {
-            if i < calls.len() { assert(is_right_call(blocks, slot, calls, i)); }
+    called_up_to(copies, free, at, calls, copies[at].block as int);
+    assert(calls.push(read).take(calls.len() as int) =~= calls);
+    assert(two.take(calls.len() as int) =~= calls);
+    if read.ok && write.ok {
+        let k = calls.len() as int / 2;
+        assert(copies[at + n - 1].block == copies[at].block + (n - 1));
+        if at > 0 { assert(copies[at - 1].block < copies[at].block); }
+        assert forall|i: int| 0 <= 2 * i < two.len() implies #[trigger] is_copy(blocks, slot, two, i, end_of(copies, at + n)) by {
+            if i < k {
+                assert(is_copy(blocks, slot, calls, i, end_of(copies, at)));
+            } else if k > 0 {
+                assert(is_copy(blocks, slot, calls, k - 1, end_of(copies, at)));
+            }
         }
-        assert(copies[at].block <= copies[at + n - 1].block);
+        assert forall|j: int| 0 <= j < at + n implies is_copied(two, (#[trigger] copies[j]).block as int) by {
+            if j < at {
+                let i = choose|i: int| is_in_copy(calls, i, copies[j].block as int);
+                assert(is_in_copy(two, i, copies[j].block as int));
+            } else {
+                assert(is_in_copy(two, k, copies[j].block as int));
+            }
+        }
     }
 }
 

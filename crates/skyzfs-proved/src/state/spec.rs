@@ -595,37 +595,54 @@ pub open spec fn is_whole_run(blocks: ISet<int>, slot: spec_fn(int) -> int, firs
     &&& !(blocks.contains(first + count) && slot(first + count) == slot(first) + count)
 }
 
-/// Call `i` is the read of a run, of a later one than the read before it,
-/// or the write of the run that was just read. After one that failed there
-/// is no other.
-pub open spec fn is_right_call(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>, i: int) -> bool {
-    let call = calls[i];
-    &&& call.ok || i == calls.len() - 1
-    &&& call.write == (i % 2 == 1)
-    &&& if call.write {
-        call.first == slot(calls[i - 1].first) && call.count == calls[i - 1].count
-    } else {
-        is_whole_run(blocks, slot, call.first, call.count) && (i >= 2 ==> calls[i - 2].first < call.first)
+/// The calls `2 * i` and `2 * i + 1` are **the copy of a run**: the read of
+/// all of it and then the write of it, and both went well. It is a later run
+/// than the one before, and lies below `upto`.
+pub open spec fn is_copy(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>, i: int, upto: int) -> bool {
+    let (first, count) = (calls[2 * i].first, calls[2 * i].count);
+    &&& is_whole_run(blocks, slot, first, count) && first + count <= upto
+    &&& calls[2 * i] == (Call { write: false, first, count, ok: true })
+    &&& calls[2 * i + 1] == (Call { write: true, first: slot(first), count, ok: true })
+    &&& i > 0 ==> calls[2 * i - 2].first < first
+}
+
+/// Block `b` is in the run that call `2 * i` read.
+pub open spec fn is_in_copy(calls: Seq<Call>, i: int, b: int) -> bool {
+    0 <= 2 * i < calls.len() && calls[2 * i].first <= b < calls[2 * i].first + calls[2 * i].count
+}
+
+/// Block `b` is in one of the runs that the calls copied.
+pub open spec fn is_copied(calls: Seq<Call>, b: int) -> bool {
+    exists|i: int| #[trigger] is_in_copy(calls, i, b)
+}
+
+/// **The calls copied the blocks below `upto`, and did nothing else** (P38,
+/// P58): they are the copies of runs, each run lies below `upto`, and each
+/// of those blocks is in one. It is in no other, since a run is all of it
+/// and each is a later one.
+pub open spec fn copied_up_to(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>, upto: int) -> bool {
+    &&& calls.len() % 2 == 0
+    &&& forall|i: int| 0 <= 2 * i < calls.len() ==> #[trigger] is_copy(blocks, slot, calls, i, upto)
+    &&& forall|b: int| #[trigger] blocks.contains(b) && b < upto ==> is_copied(calls, b)
+}
+
+/// **The copy of `block` could not be made** (P13, P45). The calls copied
+/// the blocks below it, and then one of three: its slot is past the reach
+/// of the copies file, whose slots have 32 bits, and there was no other
+/// call; or the read of the run that begins with it failed; or that read
+/// went well, and the write failed. That is the last call.
+pub open spec fn stopped_at(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>, block: int) -> bool {
+    let (n, last) = (calls.len() as int, calls.last());
+    ||| slot(block) > u32::MAX && copied_up_to(blocks, slot, calls, block)
+    ||| {
+        &&& n >= 1 && last == (Call { write: false, first: block, count: last.count, ok: false })
+        &&& is_whole_run(blocks, slot, block, last.count) && copied_up_to(blocks, slot, calls.take(n - 1), block)
     }
-}
-
-/// **Each run is one read and one write** (P38, P58), and no call but
-/// these is made.
-pub open spec fn one_call_a_run(blocks: ISet<int>, slot: spec_fn(int) -> int, calls: Seq<Call>) -> bool {
-    forall|i: int| 0 <= i < calls.len() ==> #[trigger] is_right_call(blocks, slot, calls, i)
-}
-
-/// **The copy of `block` could not be made** (P13, P45): the last call was
-/// for the run that begins with it, and failed. Or its slot is past the
-/// reach of the copies file, whose slots have 32 bits.
-pub open spec fn could_not_copy(slot: spec_fn(int) -> int, block: int, calls: Seq<Call>) -> bool {
-    ||| calls.len() > 0 && !calls.last().ok && calls.last().first == if calls.last().write { slot(block) } else { block }
-    ||| slot(block) > u32::MAX
-}
-
-/// None of them failed: only the last could have.
-pub open spec fn all_went_well(calls: Seq<Call>) -> bool {
-    calls.len() > 0 ==> calls.last().ok
+    ||| {
+        &&& n >= 2 && last == (Call { write: true, first: slot(block), count: last.count, ok: false })
+        &&& calls[n - 2] == (Call { write: false, first: block, count: last.count, ok: true })
+        &&& is_whole_run(blocks, slot, block, last.count) && copied_up_to(blocks, slot, calls.take(n - 2), block)
+    }
 }
 
 impl<R: Region> CutState<R> {
@@ -685,12 +702,12 @@ impl<R: Region> CutState<R> {
     }
 
     /// The calls of a part that went on up to `fail`: the blocks that get
-    /// a copy have their slots in order, each run is one read and one write,
-    /// and it stopped before `to` only at a copy that could not be made.
+    /// a copy have their slots in order, and the calls copied each of them
+    /// up to `to`, or up to one whose copy could not be made.
     pub open(super) spec fn called(&self, from: int, to: int, fail: int, slot: spec_fn(int) -> int, calls: Seq<Call>) -> bool {
         let blocks = ISet::new(|b: int| self.seen(self.words()).planned(from, to, b));
-        &&& in_order(blocks, slot) && one_call_a_run(blocks, slot, calls)
-        &&& if fail < to { could_not_copy(slot, fail, calls) } else { all_went_well(calls) }
+        &&& in_order(blocks, slot)
+        &&& if fail < to { stopped_at(blocks, slot, calls, fail) } else { copied_up_to(blocks, slot, calls, to) }
     }
 
     /// The slots that the bound leaves for copies (P48). Less than none
@@ -718,14 +735,14 @@ impl<R: Region<Rest = Beside>> CutState<R> {
 
     /// **What a part of a change leaves**, where it did not stop at the
     /// bound: it went on up to `fail` ([`Self::changed`]) with these calls
-    /// ([`Self::called`]), and it has not passed the bound if that was kept
-    /// before (P11).
+    /// ([`Self::called`]). It has not passed the bound, and where more was
+    /// in use before than the bound has, it took no slot (P11).
     pub open(super) spec fn went_on(&self, before: &Self, from: int, to: int, fail: int, calls: Seq<Call>) -> bool {
         &&& self.as_it_was(before) && self.over_region().rest().allows == before.over_region().rest().allows
         &&& exists|slot: spec_fn(int) -> int|
             #[trigger] before.changed(before.words(), before.files(), from, to, self.words(), self.files(), fail, slot)
                 && before.called(from, to, fail, slot, calls)
-        &&& before.room() >= 0 ==> self.room() >= 0
+        &&& self.room() >= 0 || self.room() == before.room()
     }
 }
 

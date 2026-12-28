@@ -25,10 +25,10 @@
 # is for a defect in code that has no theorem, and for nothing else: the
 # patch may touch only the files in $unproved, and its tests alone must
 # fail.
-# `Test: none` is for a defect in the model of the cut state or in what
-# its theorem takes for granted. Neither has code that runs, so no test can
-# notice it: the patch may touch only one of $models, and the proof alone
-# must fail.
+# `Test: none` is for a defect in the model of the cut state, in what its
+# theorem takes for granted, or in what is stated of the cut state's code.
+# None has code that runs, so no test can notice it: the patch may touch
+# only one of $models, and the proof alone must fail.
 #
 # A patch is a control only if the same edit in the right order, or with
 # the right value, is still proved. Otherwise the proof fails because the
@@ -56,7 +56,8 @@ applied=""
 unproved="crates/skyzfs-proved/src/intent/format.rs"
 # The files that are a model, or what is stated of it, and no code.
 models="crates/skyzfs-proved/src/cuts/model.rs
-crates/skyzfs-proved/src/cuts/spec.rs"
+crates/skyzfs-proved/src/cuts/spec.rs
+crates/skyzfs-proved/src/state/spec.rs"
 
 clean_up() {
     if [ -n "$applied" ]; then

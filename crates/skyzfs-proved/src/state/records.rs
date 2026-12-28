@@ -810,11 +810,11 @@ impl<R: Region> CutState<R> {
             only_taken(old(self).free_records@, copies.len() as int, old(self).files().copies, final(self).files().copies),
             made_whole(copies@, old(self).free_records@, made as int, final(self).files()),
             R::calls(old(io)).is_prefix_of(R::calls(final(io))),
-            one_call_a_run(blocks_of(copies@), slots_of(copies@, old(self).free_records@), more(R::calls(old(io)), R::calls(final(io)))),
             if made < copies.len() {
-                could_not_copy(slots_of(copies@, old(self).free_records@), copies[made as int].block as int, more(R::calls(old(io)), R::calls(final(io))))
+                stopped_at(blocks_of(copies@), slots_of(copies@, old(self).free_records@), more(R::calls(old(io)), R::calls(final(io))),
+                    copies[made as int].block as int)
             } else {
-                all_went_well(more(R::calls(old(io)), R::calls(final(io))))
+                called_for(copies@, old(self).free_records@, made as int, more(R::calls(old(io)), R::calls(final(io))))
             },
     {
         let ghost (first, f0, earlier) = (*self, self.files(), R::calls(io));
@@ -835,7 +835,11 @@ impl<R: Region> CutState<R> {
         {
             let (block, slot) = (copies[at].block, self.free_records[free - 1 - at]);
             let n = self.run(copies, at);
-            proof { assert(more(earlier, R::calls(io)) =~= calls); slot_is(copies@, first.free_records@, at as int); }
+            proof {
+                assert(more(earlier, R::calls(io)) =~= calls);
+                slot_is(copies@, first.free_records@, at as int);
+                called_up_to(copies@, first.free_records@, at as int, calls, block as int);
+            }
             // A slot past the copies file's reach: no copy.
             if slot > u32::MAX as usize {
                 return at;
@@ -948,6 +952,9 @@ impl<R: Region> CutState<R> {
             assert(before.changed(before.words(), f0, a, z, self.words(), self.files(), fail as int, slot));
             slots_rise(copies@, first.free_records@);
             assert(blocks_of(copies@) =~= ISet::new(|b: int| before.seen(before.words()).planned(a, z, b)));
+            if made == copies.len() {
+                called_up_to(copies@, first.free_records@, made as int, more(calls, R::calls(io)), z);
+            }
             assert(before.called(a, z, fail as int, slot, more(calls, R::calls(io))));
         }
         if made < copies.len() { Step::Failed(fail) } else { Step::Done }
