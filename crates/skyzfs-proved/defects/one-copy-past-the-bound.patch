@@ -4,7 +4,7 @@ is proved.
 
 Proof: skyzfs_proved::state::CutState::plan
 Package: skyzfs-local
-Test: inplace::state::tests::the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs
+Test: inplace::state::tests::a_cut_abandoned_while_a_change_is_planned_takes_its_planned_copies
 
 diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
 index ad5494c3..9ba55700 100644

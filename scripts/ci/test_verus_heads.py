@@ -49,6 +49,11 @@ class Heads(unittest.TestCase):
         self.assertEqual(heads("none", "a::test", FORMAT), 0)
         self.assertEqual(heads("none", "none", FORMAT), 2)
 
+    def test_a_patch_may_name_more_than_one_proof_but_not_none_among_them(self):
+        self.assertEqual(heads("f\nProof: g", "none", MODEL), 0)
+        self.assertEqual(heads("f\nProof: none", "a::test", FORMAT), 2)
+        self.assertEqual(heads("none\nProof: f", "a::test", FORMAT), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

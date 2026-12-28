@@ -6,7 +6,12 @@ This is of the model of the cut state, which no test runs. The patch
 changes one condition; with `reads`, and the cut held said once more, it
 is proved.
 
+The code is proved to do what the model does. So the proofs that tie
+the one to the other fail with it.
+
 Proof: skyzfs_proved::cuts::stores::needed_by_newest
+Proof: skyzfs_proved::cuts::proof::needed_alike
+Proof: skyzfs_proved::state::CutState::needed
 Package: skyzfs-proved
 Test: none
 
