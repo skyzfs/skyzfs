@@ -12,21 +12,21 @@ verus! {
 
 /// Nothing is half done, but for maps that a start has yet to clear
 /// (`tidy`).
-pub open(super) spec fn calm(s: State) -> bool {
+pub open(crate) spec fn calm(s: State) -> bool {
     no_taking(s.region) && counted(s.region) && s.noted_right()
 }
 
-pub open(super) spec fn good(w: World) -> bool {
+pub open(crate) spec fn good(w: World) -> bool {
     w.state.rule() && (!w.dead ==> calm(w.state))
 }
 
-proof fn calm_rests(s: State)
+pub(crate) proof fn calm_rests(s: State)
     requires calm(s), tidy(s),
     ensures s.rest() && s.noted_right(),
 {
 }
 
-proof fn rest_is_calm(s: State)
+pub(crate) proof fn rest_is_calm(s: State)
     requires s.rest() && s.noted_right(),
     ensures calm(s), tidy(s),
 {
@@ -34,7 +34,7 @@ proof fn rest_is_calm(s: State)
 
 /// `s2` is `s` with cuts gone, if with any change: the open map has what
 /// it had, and a discard that is new in it is of a block that it had not.
-pub open(super) spec fn fewer(s: State, s2: State) -> bool {
+pub open(crate) spec fn fewer(s: State, s2: State) -> bool {
     &&& kept(s, s2) && s2.region.holes == s.region.holes
     &&& forall|i: int| #[trigger] s2.region.held(i) ==> s.region.held(i)
         && s2.region.cuts[i].number == s.region.cuts[i].number
@@ -44,7 +44,7 @@ pub open(super) spec fn fewer(s: State, s2: State) -> bool {
     &&& tidy(s) ==> tidy(s2)
 }
 
-proof fn fewer_after(s: State, s2: State, s3: State)
+pub(crate) proof fn fewer_after(s: State, s2: State, s3: State)
     requires fewer(s, s2), fewer(s2, s3),
     ensures fewer(s, s3),
 {
@@ -61,7 +61,7 @@ proof fn fewer_after(s: State, s2: State, s3: State)
     }
 }
 
-proof fn phase_found(r: Region, phase: Phase)
+pub(crate) proof fn phase_found(r: Region, phase: Phase)
     ensures match r.in_phase(phase) {
         Some(i) => r.held(i) && r.cuts[i].phase == phase,
         None => forall|i: int| #[trigger] r.held(i) ==> r.cuts[i].phase != phase,
@@ -70,7 +70,7 @@ proof fn phase_found(r: Region, phase: Phase)
     lemma_newest(r, |i: int| r.cuts[i].phase == phase);
 }
 
-proof fn oldest_found(r: Region)
+pub(crate) proof fn oldest_found(r: Region)
     ensures match r.oldest() { Some(i) => r.is_oldest(i), None => r.none_held() },
 {
     if r.oldest() is None {
@@ -86,7 +86,7 @@ proof fn oldest_found(r: Region)
 
 // ---- the steps ----
 
-proof fn step_give(w: World, d: int, heir: Heir)
+pub(crate) proof fn step_give(w: World, d: int, heir: Heir)
     requires good(w), !w.dead ==> may_give(w.region(), d, heir),
     ensures
         good(w.give(d, heir)),
@@ -111,7 +111,7 @@ proof fn step_give(w: World, d: int, heir: Heir)
     }
 }
 
-proof fn step_free(w: World, told: bool)
+pub(crate) proof fn step_free(w: World, told: bool)
     requires good(w), told ==> w.state.cache,
     ensures
         good(w.free_unneeded(told)),
@@ -129,7 +129,7 @@ proof fn step_free(w: World, told: bool)
 }
 
 /// Only records, the holes, or a phase changed.
-proof fn plain(s: State, s2: State)
+pub(crate) proof fn plain(s: State, s2: State)
     requires
         calm(s), s2.cache == s.cache, s2.files == s.files, s2.past == s.past, s2.discards == s.discards,
         s2.region.count == s.region.count, s2.region.whole == s.region.whole, s2.region.maps == s.region.maps,
@@ -175,14 +175,14 @@ proof fn plain(s: State, s2: State)
 }
 
 /// The phase may be the new one: it is in the order.
-pub open(super) spec fn phase_fits(r: Region, i: int, phase: Phase) -> bool {
+pub open(crate) spec fn phase_fits(r: Region, i: int, phase: Phase) -> bool {
     &&& r.held(i)
     &&& forall|j: int| #[trigger] r.held(j)
         ==> (r.cuts[j].number < r.cuts[i].number ==> older(r.cuts[j].phase, phase))
         && (r.cuts[i].number < r.cuts[j].number ==> older(phase, r.cuts[j].phase))
 }
 
-proof fn step_phase(w: World, i: int, phase: Phase)
+pub(crate) proof fn step_phase(w: World, i: int, phase: Phase)
     requires good(w), !w.dead ==> phase_fits(w.region(), i, phase),
     ensures ({
         let w2 = w.store(w.region().with_phase(i, phase));
@@ -201,12 +201,12 @@ proof fn step_phase(w: World, i: int, phase: Phase)
 // ---- cuts go ----
 
 /// How many cuts are held.
-pub open(super) spec fn how_many(r: Region) -> nat {
+pub open(crate) spec fn how_many(r: Region) -> nat {
     ((if r.held(0) { 1int } else { 0 }) + (if r.held(1) { 1int } else { 0 }) + (if r.held(2) { 1int } else { 0 })) as nat
 }
 
 /// `d` alone went.
-proof fn one_less(r: Region, r2: Region, d: int)
+pub(crate) proof fn one_less(r: Region, r2: Region, d: int)
     requires r.held(d), forall|i: int| #[trigger] r2.held(i) == (r.held(i) && i != d),
     ensures how_many(r2) + 1 == how_many(r),
 {
@@ -215,7 +215,7 @@ proof fn one_less(r: Region, r2: Region, d: int)
     assert(r2.held(2) == (r.held(2) && 2 != d));
 }
 
-proof fn given_less(w: World, w2: World, d: int, heir: Heir)
+pub(crate) proof fn given_less(w: World, w2: World, d: int, heir: Heir)
     requires given(w, w2, d, heir), w.region().held(d),
     ensures how_many(w2.region()) + 1 == how_many(w.region()),
         forall|i: int| #[trigger] w2.region().held(i) == (w.region().held(i) && i != d),
@@ -229,7 +229,7 @@ proof fn given_less(w: World, w2: World, d: int, heir: Heir)
 }
 
 /// The heir that `abandon` finds for the oldest cut may have its map.
-proof fn abandon_heir(r: Region, i: int) -> (heir: Heir)
+pub(crate) proof fn abandon_heir(r: Region, i: int) -> (heir: Heir)
     requires r.shape(), no_taking(r), r.oldest() == Some(i),
     ensures
         r.held(i), may_give(r, i, heir),
@@ -308,7 +308,7 @@ proof fn abandon_heir(r: Region, i: int) -> (heir: Heir)
     }
 }
 
-proof fn abandon_keeps(w: World)
+pub(crate) proof fn abandon_keeps(w: World)
     requires good(w),
     ensures
         good(w.abandon()),
@@ -327,7 +327,7 @@ proof fn abandon_keeps(w: World)
     }
 }
 
-proof fn abandon_one(w: World, i: int)
+pub(crate) proof fn abandon_one(w: World, i: int)
     requires good(w), !w.dead, w.region().oldest() == Some(i),
     ensures
         good(w.abandon()),
@@ -367,20 +367,20 @@ proof fn abandon_one(w: World, i: int)
     }
 }
 
-proof fn shape_of(s: State)
+pub(crate) proof fn shape_of(s: State)
     requires s.rule(),
     ensures s.region.shape(),
 {
 }
 
-proof fn cache_kept(s: State, s2: State)
+pub(crate) proof fn cache_kept(s: State, s2: State)
     requires fewer(s, s2),
     ensures s2.cache == s.cache,
 {
 }
 
 /// The cut that waits is the next to be uploaded.
-proof fn next_uploads(w: World, w1: World, i: int, j: int, heir: Heir)
+pub(crate) proof fn next_uploads(w: World, w1: World, i: int, j: int, heir: Heir)
     requires
         w.region().shape(), w.region().held(i), w.region().held(j), w.region().cuts[i].phase is Uploading,
         w.region().cuts[j].phase is Waiting,
@@ -402,7 +402,7 @@ proof fn next_uploads(w: World, w1: World, i: int, j: int, heir: Heir)
     }
 }
 
-proof fn same_many(r: Region, r2: Region)
+pub(crate) proof fn same_many(r: Region, r2: Region)
     requires r2.count == r.count, forall|i: int| 0 <= i < most_held()
         ==> (#[trigger] r2.cuts[i]).number == r.cuts[i].number,
     ensures how_many(r2) == how_many(r), forall|i: int| #[trigger] r2.held(i) == r.held(i),
@@ -414,7 +414,7 @@ proof fn same_many(r: Region, r2: Region)
 }
 
 /// A dead process does nothing.
-proof fn abandon_dead(w: World)
+pub(crate) proof fn abandon_dead(w: World)
     requires w.dead,
     ensures w.abandon() == w,
 {
@@ -426,7 +426,7 @@ proof fn abandon_dead(w: World)
     }
 }
 
-proof fn abandon_oldest_keeps(w: World, n: nat)
+pub(crate) proof fn abandon_oldest_keeps(w: World, n: nat)
     requires good(w),
     ensures
         good(w.abandon_oldest(n)),
@@ -446,7 +446,7 @@ proof fn abandon_oldest_keeps(w: World, n: nat)
 // ---- the operations ----
 
 /// `whole` and the bits before it, with no cut held.
-proof fn abandon_all_keeps(w: World)
+pub(crate) proof fn abandon_all_keeps(w: World)
     requires good(w),
     ensures good(w.abandon_all()), !w.abandon_all().dead ==> !w.dead
         && (tidy(w.state) ==> tidy(w.abandon_all().state)),
@@ -463,7 +463,7 @@ proof fn abandon_all_keeps(w: World)
     }
 }
 
-proof fn none_left(r: Region)
+pub(crate) proof fn none_left(r: Region)
     requires how_many(r) == 0,
     ensures r.none_held(),
 {
@@ -473,7 +473,7 @@ proof fn none_left(r: Region)
     }
 }
 
-proof fn all_whole(w1: World)
+pub(crate) proof fn all_whole(w1: World)
     requires good(w1), !w1.dead, w1.region().none_held(),
     ensures ({
         let w2 = w1.note(Seq::new(map_count() as nat, |m: int| ISet::empty()));
@@ -498,7 +498,7 @@ proof fn all_whole(w1: World)
     }
 }
 
-proof fn emptied(s: State, s2: State)
+pub(crate) proof fn emptied(s: State, s2: State)
     requires
         calm(s), s.region.maps.len() == map_count(), s2.region.cuts == s.region.cuts,
         s2.region.count == s.region.count, s2.region.open == s.region.open,
@@ -522,7 +522,7 @@ proof fn emptied(s: State, s2: State)
 
 // ---- no write is under way ----
 
-proof fn settled_keeps(w: World)
+pub(crate) proof fn settled_keeps(w: World)
     requires w.state.rule(),
     ensures w.settled().state.rule(), w.settled().state.files.image.dom() == ISet::<int>::full(), !w.dead
         && calm(w.state) ==> calm(w.settled().state),
@@ -537,7 +537,7 @@ proof fn settled_keeps(w: World)
     only_files(w.state, w.settled().state);
 }
 
-proof fn only_files(s: State, s2: State)
+pub(crate) proof fn only_files(s: State, s2: State)
     requires s2 == (State { files: s2.files, ..s }),
     ensures calm(s) ==> calm(s2), tidy(s) ==> tidy(s2),
 {
@@ -561,7 +561,7 @@ proof fn only_files(s: State, s2: State)
 // ---- the flush ----
 
 /// A cut in its flush is the newest, and its map can go to the open one.
-proof fn flushing_is_last(r: Region, i: int)
+pub(crate) proof fn flushing_is_last(r: Region, i: int)
     requires r.shape(), r.held(i), r.cuts[i].phase is Flushing,
     ensures r.is_last(i), forall|j: int| #[trigger] r.held(j) && j != i
         ==> r.cuts[j].number < r.cuts[i].number && !(r.cuts[j].phase is Flushing),
@@ -573,7 +573,7 @@ proof fn flushing_is_last(r: Region, i: int)
 }
 
 /// `flush_failed`, and the first part of `freeze`.
-proof fn give_way(w: World, i: int)
+pub(crate) proof fn give_way(w: World, i: int)
     requires good(w), !w.dead ==> w.region().held(i) && w.region().cuts[i].phase is Flushing,
     ensures ({
         let w2 = w.give(i, Heir::Open).free_unneeded(w.state.cache);
@@ -601,7 +601,7 @@ proof fn give_way(w: World, i: int)
     }
 }
 
-proof fn flush_failed_keeps(w: World, i: int)
+pub(crate) proof fn flush_failed_keeps(w: World, i: int)
     requires good(w),
     ensures good(w.flush_failed(i)), !w.flush_failed(i).dead ==> !w.dead
         && fewer(w.state, w.flush_failed(i).state),
@@ -609,7 +609,7 @@ proof fn flush_failed_keeps(w: World, i: int)
     if w.region().held(i) && w.region().cuts[i].phase is Flushing { give_way(w, i); }
 }
 
-proof fn flushed_keeps(w: World, i: int, told: bool)
+pub(crate) proof fn flushed_keeps(w: World, i: int, told: bool)
     requires good(w), told ==> w.state.cache,
     ensures good(w.flushed(i, told)), !w.flushed(i, told).dead ==> !w.dead
         && fewer(w.state, w.flushed(i, told).state),
@@ -636,7 +636,7 @@ proof fn flushed_keeps(w: World, i: int, told: bool)
 }
 
 /// The cut that waits gives its map to the one whose flush is done.
-proof fn flushed_over(w: World, i: int, d: int, told: bool)
+pub(crate) proof fn flushed_over(w: World, i: int, d: int, told: bool)
     requires
         good(w), told ==> w.state.cache, w.region().held(i), w.region().cuts[i].phase is Flushing,
         w.region().held(d), w.region().cuts[d].phase is Waiting, w.region().is_last(i),
@@ -669,7 +669,7 @@ proof fn flushed_over(w: World, i: int, d: int, told: bool)
     }
 }
 
-proof fn waiting_before(r: Region, d: int, i: int)
+pub(crate) proof fn waiting_before(r: Region, d: int, i: int)
     requires r.shape(), r.held(i), r.held(d), r.cuts[i].phase is Flushing, r.cuts[d].phase is Waiting,
         r.is_last(i),
     ensures r.next_to(d, i),
@@ -681,7 +681,7 @@ proof fn waiting_before(r: Region, d: int, i: int)
     }
 }
 
-proof fn now_waits(w: World, w1: World, i: int, d: int)
+pub(crate) proof fn now_waits(w: World, w1: World, i: int, d: int)
     requires
         w.region().shape(), w.region().held(i), w.region().held(d), i != d,
         w.region().cuts[d].phase is Waiting, w.region().is_last(i),
@@ -703,7 +703,7 @@ proof fn now_waits(w: World, w1: World, i: int, d: int)
     }
 }
 
-proof fn fewer_same(s: State)
+pub(crate) proof fn fewer_same(s: State)
     ensures fewer(s, s),
 {
 }
@@ -711,7 +711,7 @@ proof fn fewer_same(s: State)
 // ---- a release ----
 
 /// A map that nothing names is cleared.
-proof fn let_go_keeps(w: World, m: int)
+pub(crate) proof fn let_go_keeps(w: World, m: int)
     requires good(w), 0 <= m < map_count(),
     ensures
         good(w.let_go(m)),
@@ -753,7 +753,7 @@ proof fn let_go_keeps(w: World, m: int)
 }
 
 /// `let_go` of the last map that was not clean, if any was.
-proof fn now_tidy(w: World, w2: World, m: int)
+pub(crate) proof fn now_tidy(w: World, w2: World, m: int)
     requires
         !w2.dead, w2.region() == (Region { maps: w2.region().maps, ..w.region() }), !w.region().named(m)
             ==> w2.state.clean(m),
@@ -771,7 +771,7 @@ proof fn now_tidy(w: World, w2: World, m: int)
     }
 }
 
-proof fn named_same(r: Region, r2: Region, m: int)
+pub(crate) proof fn named_same(r: Region, r2: Region, m: int)
     requires r2.open == r.open, r2.also == r.also, r2.cuts == r.cuts, r2.count == r.count,
     ensures r2.named(m) == r.named(m),
 {
@@ -785,7 +785,7 @@ proof fn named_same(r: Region, r2: Region, m: int)
     }
 }
 
-proof fn step_holes(w: World)
+pub(crate) proof fn step_holes(w: World)
     requires good(w),
     ensures good(w.drop_unneeded_holes()), !w.drop_unneeded_holes().dead ==> !w.dead
         && (tidy(w.state) ==> tidy(w.drop_unneeded_holes().state)),
@@ -799,7 +799,7 @@ proof fn step_holes(w: World)
     }
 }
 
-proof fn release_keeps(w: World)
+pub(crate) proof fn release_keeps(w: World)
     requires good(w), !w.dead ==> tidy(w.state),
     ensures good(w.release()), !w.release().dead ==> !w.dead && tidy(w.release().state),
 {
@@ -839,7 +839,7 @@ proof fn release_keeps(w: World)
 }
 
 /// The oldest cut is gone, and only its map is left to be cleared.
-proof fn released(s: State, s2: State, i: int)
+pub(crate) proof fn released(s: State, s2: State, i: int)
     requires
         s.rule(), calm(s), tidy(s), s.region.held(i),
         s2.region == (Region { open_lo: s2.region.open_lo, ..s.region.without_cut(i) }),
@@ -871,7 +871,7 @@ proof fn released(s: State, s2: State, i: int)
     }
 }
 
-proof fn release_rest(w: World, w2: World, i: int)
+pub(crate) proof fn release_rest(w: World, w2: World, i: int)
     requires
         good(w), !w.dead, good(w2), !w2.dead, w.region().held(i), w.region().cuts[i].phase is Uploading,
         w2.state.cache == w.state.cache,
@@ -887,7 +887,7 @@ proof fn release_rest(w: World, w2: World, i: int)
             None => w3,
         };
         let w5 = w4.free_unneeded(w.state.cache).drop_unneeded_holes();
-        good(w5) && (!w5.dead ==> tidy(w5.state))
+        good(w3) && good(w4) && good(w5) && (!w5.dead ==> tidy(w5.state))
     }),
 {
     let r = w.region();
@@ -925,7 +925,7 @@ proof fn release_rest(w: World, w2: World, i: int)
 
 // ---- a freeze ----
 
-proof fn freeze_keeps(w: World)
+pub(crate) proof fn freeze_keeps(w: World)
     requires good(w), !w.dead ==> tidy(w.state),
     ensures good(w.freeze()), !w.freeze().dead ==> !w.dead && tidy(w.freeze().state),
 {
@@ -955,7 +955,7 @@ proof fn freeze_keeps(w: World)
     new_cut_keeps(w1);
 }
 
-proof fn new_cut_keeps(w1: World)
+pub(crate) proof fn new_cut_keeps(w1: World)
     requires
         good(w1),
         !w1.dead ==> tidy(w1.state) && w1.state.files.image.dom() == ISet::<int>::full()
@@ -994,7 +994,7 @@ proof fn new_cut_keeps(w1: World)
     }
 }
 
-proof fn calm_room(s: State)
+pub(crate) proof fn calm_room(s: State)
     requires s.rule(), calm(s), forall|i: int| #[trigger] s.region.held(i)
         ==> !(s.region.cuts[i].phase is Flushing),
     ensures
@@ -1006,7 +1006,7 @@ proof fn calm_room(s: State)
 }
 
 /// With no cut in its flush there is an entry and a map to spare.
-proof fn room(r: Region)
+pub(crate) proof fn room(r: Region)
     requires r.shape(), no_taking(r), forall|i: int| #[trigger] r.held(i) ==> !(r.cuts[i].phase is Flushing),
     ensures 0 <= r.free_entry() < most_held(), !r.held(r.free_entry()), 0 <= r.free_map() < map_count(),
         !r.named(r.free_map()),
@@ -1032,7 +1032,7 @@ proof fn room(r: Region)
 }
 
 /// `freeze` writes an entry that is no cut yet, word by word.
-proof fn step_entry(w: World, e: int, cut: Cut)
+pub(crate) proof fn step_entry(w: World, e: int, cut: Cut)
     requires
         w.state.rule(), !w.dead, 0 <= e < most_held(), !w.region().held(e), cut.number > w.region().count,
     ensures ({
@@ -1044,7 +1044,7 @@ proof fn step_entry(w: World, e: int, cut: Cut)
     entry_keeps(w.state, e, cut);
 }
 
-proof fn ready_to_count(s: State, s2: State, e: int, clean: int)
+pub(crate) proof fn ready_to_count(s: State, s2: State, e: int, clean: int)
     requires
         s.rule(), calm(s), tidy(s), 0 <= e < most_held(), !s.region.held(e), 0 <= clean < map_count(),
         !s.region.named(clean),
@@ -1083,7 +1083,7 @@ proof fn ready_to_count(s: State, s2: State, e: int, clean: int)
     assert(n2 is Some ==> r.held(n2->0));
 }
 
-proof fn counted_right(s: State, w: World, e: int, clean: int)
+pub(crate) proof fn counted_right(s: State, w: World, e: int, clean: int)
     requires
         !w.dead, w.steps > 0, s.rule(), calm(s), tidy(s), 0 <= clean < map_count(), !s.region.named(clean),
         w.state == with_region(s, Region { cuts: w.region().cuts, ..s.region }), written(w.region(), e),
@@ -1135,11 +1135,11 @@ proof fn counted_right(s: State, w: World, e: int, clean: int)
 // ---- a change ----
 
 /// Blocks of a part, done: in the open map, and not noted as discarded.
-pub open(super) spec fn taken_out(s: State, b: int) -> bool {
+pub open(crate) spec fn taken_out(s: State, b: int) -> bool {
     s.region.in_open(b) && !s.discards[s.region.open].contains(b)
 }
 
-proof fn first_found(p: spec_fn(int) -> bool, from: int, to: int)
+pub(crate) proof fn first_found(p: spec_fn(int) -> bool, from: int, to: int)
     requires from <= to,
     ensures
         from <= first_with(p, from, to) <= to, first_with(p, from, to) < to ==> p(first_with(p, from, to)),
@@ -1149,7 +1149,7 @@ proof fn first_found(p: spec_fn(int) -> bool, from: int, to: int)
     if from < to && !p(from) { first_found(p, from + 1, to); }
 }
 
-proof fn step_bits(w: World, blocks: ISet<int>)
+pub(crate) proof fn step_bits(w: World, blocks: ISet<int>)
     requires good(w), !w.dead ==> forall|b: int| #[trigger] blocks.contains(b) ==> may_set(w.state, b),
     ensures
         good(w.set_bits(blocks)),
@@ -1185,7 +1185,7 @@ proof fn step_bits(w: World, blocks: ISet<int>)
     }
 }
 
-proof fn step_clear(w: World, from: int, to: int)
+pub(crate) proof fn step_clear(w: World, from: int, to: int)
     requires good(w),
     ensures
         good(w.clear_written(from, to)),
@@ -1220,7 +1220,7 @@ proof fn step_clear(w: World, from: int, to: int)
 
 /// What `abandon_down_to` leaves: the older cuts as they were, and what the
 /// others held in the open map.
-pub open(super) spec fn older_left(s: State, s2: State) -> bool {
+pub open(crate) spec fn older_left(s: State, s2: State) -> bool {
     &&& fewer(s, s2)
     &&& forall|i: int| #[trigger] s2.region.held(i) ==> s2.region.cuts[i].lo == s.region.cuts[i].lo
     &&& forall|i: int, b: int| s2.region.held(i)
@@ -1229,7 +1229,7 @@ pub open(super) spec fn older_left(s: State, s2: State) -> bool {
         ==> s2.region.in_open(b)
 }
 
-proof fn older_left_after(s: State, s2: State, s3: State)
+pub(crate) proof fn older_left_after(s: State, s2: State, s3: State)
     requires older_left(s, s2), older_left(s2, s3),
     ensures older_left(s, s3),
 {
@@ -1253,7 +1253,7 @@ proof fn older_left_after(s: State, s2: State, s3: State)
     }
 }
 
-proof fn abandon_down_keeps(w: World, number: nat, n: nat)
+pub(crate) proof fn abandon_down_keeps(w: World, number: nat, n: nat)
     requires good(w), !w.dead ==> how_many(w.region()) <= n,
     ensures
         good(w.abandon_down_to(number, n)),
@@ -1300,7 +1300,7 @@ proof fn abandon_down_keeps(w: World, number: nat, n: nat)
 }
 
 /// After it no cut needs a copy of `b`.
-proof fn abandon_needing_keeps(w: World, b: int)
+pub(crate) proof fn abandon_needing_keeps(w: World, b: int)
     requires good(w),
     ensures
         good(w.abandon_needing(b)),
@@ -1351,7 +1351,7 @@ proof fn abandon_needing_keeps(w: World, b: int)
 
 
 /// A block that gets no copy needs none.
-proof fn unplanned(s: State, from: int, to: int, b: int)
+pub(crate) proof fn unplanned(s: State, from: int, to: int, b: int)
     requires s.rule(), calm(s), from <= b < to, !s.planned(from, to, b),
     ensures may_set(s, b),
 {
@@ -1373,7 +1373,7 @@ proof fn unplanned(s: State, from: int, to: int, b: int)
 
 /// Cut `i` needs what `b` holds now, if it needs `b` and no newer cut and
 /// not the open map holds it.
-proof fn needs_now(s: State, i: int, b: int)
+pub(crate) proof fn needs_now(s: State, i: int, b: int)
     requires
         s.rule(), calm(s), s.region.held(i), s.carries(i, b), !s.region.in_open(b),
         s.files.present.contains(b),
@@ -1392,13 +1392,13 @@ proof fn needs_now(s: State, i: int, b: int)
 
 /// The record of a copy: for which cuts it is, and that they need what
 /// the image holds.
-pub open(super) spec fn right_copy(s: State, b: int, k: int, guess: nat) -> bool {
+pub open(crate) spec fn right_copy(s: State, b: int, k: int, guess: nat) -> bool {
     &&& record_fits(s, k, Record { block: Some(b), lo: s.wanted(b, guess)->0, hi: s.region.count + 1 })
     &&& forall|i: int| #[trigger] s.region.held(i) && s.carries(i, b)
         && s.region.cuts[i].number < s.wanted(b, guess)->0 ==> s.region.covered(i, b)
 }
 
-proof fn planned_fits(s: State, from: int, to: int, b: int, k: int, guess: nat)
+pub(crate) proof fn planned_fits(s: State, from: int, to: int, b: int, k: int, guess: nat)
     requires s.rule(), calm(s), s.planned(from, to, b), s.files.present.contains(b),
         (s.files.copies)(k) == s.files.image[b],
     ensures right_copy(s, b, k, guess),
@@ -1412,7 +1412,7 @@ proof fn planned_fits(s: State, from: int, to: int, b: int, k: int, guess: nat)
 }
 
 /// An older cut than `n` ends where `n`'s epochs begin, or before.
-proof fn before_its_lo(s: State, i: int, n: int)
+pub(crate) proof fn before_its_lo(s: State, i: int, n: int)
     requires s.rule(), calm(s), s.region.held(i), s.region.held(n),
     ensures
         s.region.cuts[i].number < s.region.cuts[n].number ==> s.region.cuts[i].number <= s.region.cuts[n].lo,
@@ -1421,14 +1421,14 @@ proof fn before_its_lo(s: State, i: int, n: int)
     assert(s.region.entry_right(n) && s.region.entries_right(i, n));
 }
 
-proof fn older_is_covered(s: State, i: int, b: int)
+pub(crate) proof fn older_is_covered(s: State, i: int, b: int)
     requires s.rule(), s.region.held(i), s.carries(i, b), s.region.after_by_another(i, b),
     ensures s.region.covered(i, b),
 {
     assert(s.cut_right(i, b));
 }
 
-proof fn copy_of_changed(s: State, b: int, k: int, guess: nat, n: int)
+pub(crate) proof fn copy_of_changed(s: State, b: int, k: int, guess: nat, n: int)
     requires
         s.rule(), calm(s), !s.region.in_open(b), s.files.present.contains(b),
         (s.files.copies)(k) == s.files.image[b],
@@ -1469,7 +1469,7 @@ proof fn copy_of_changed(s: State, b: int, k: int, guess: nat, n: int)
     }
 }
 
-proof fn copy_of_whole(s: State, b: int, k: int, guess: nat)
+pub(crate) proof fn copy_of_whole(s: State, b: int, k: int, guess: nat)
     requires
         s.rule(), calm(s), !s.region.in_open(b), s.files.present.contains(b),
         (s.files.copies)(k) == s.files.image[b],
@@ -1487,7 +1487,7 @@ proof fn copy_of_whole(s: State, b: int, k: int, guess: nat)
     }
 }
 
-proof fn same_plan(s: State, s2: State, from: int, to: int, slot: spec_fn(int) -> int)
+pub(crate) proof fn same_plan(s: State, s2: State, from: int, to: int, slot: spec_fn(int) -> int)
     requires s2.region == s.region, s2.cache == s.cache,
     ensures
         forall|b: int| #[trigger] s2.planned(from, to, b) == s.planned(from, to, b),
@@ -1528,12 +1528,12 @@ proof fn same_plan(s: State, s2: State, from: int, to: int, slot: spec_fn(int) -
 }
 
 /// The copies are in their slots, those below `fail`.
-pub open(super) spec fn copied(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int) -> bool {
+pub open(crate) spec fn copied(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int) -> bool {
     forall|b: int| #[trigger] s.planned(from, to, b) && b < fail ==> s.files.present.contains(b)
         && (s.files.copies)(slot(b)) == s.files.image[b]
 }
 
-proof fn copies_right(w: World, from: int, to: int, fail: int, slot: spec_fn(int) -> int)
+pub(crate) proof fn copies_right(w: World, from: int, to: int, fail: int, slot: spec_fn(int) -> int)
     requires
         good(w), w.state.slots_free(from, to, slot),
         forall|b: int| #[trigger] w.state.planned(from, to, b) && b < fail
@@ -1571,7 +1571,7 @@ proof fn copies_right(w: World, from: int, to: int, fail: int, slot: spec_fn(int
     }
 }
 
-proof fn records_right(w: World, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
+pub(crate) proof fn records_right(w: World, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
     lo: spec_fn(int) -> nat)
     requires good(w), !w.dead ==> w.state.slots_free(from, to, slot) && copied(w.state, from, to, fail, slot),
     ensures ({
@@ -1598,7 +1598,7 @@ proof fn records_right(w: World, from: int, to: int, fail: int, slot: spec_fn(in
 }
 
 /// With its record a block's bit may be set.
-proof fn recorded(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
+pub(crate) proof fn recorded(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
     lo: spec_fn(int) -> nat, b: int)
     requires s.rule(), calm(s), s.slots_free(from, to, slot), copied(s, from, to, fail, slot),
         from <= b < fail, b < to,
@@ -1613,7 +1613,7 @@ proof fn recorded(s: State, from: int, to: int, fail: int, slot: spec_fn(int) ->
     covered_now(s, from, to, fail, slot, lo, b);
 }
 
-proof fn covered_now(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
+pub(crate) proof fn covered_now(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
     lo: spec_fn(int) -> nat, b: int)
     requires
         s.slots_free(from, to, slot), from <= b < fail, b < to,
@@ -1650,7 +1650,7 @@ proof fn covered_now(s: State, from: int, to: int, fail: int, slot: spec_fn(int)
     }
 }
 
-proof fn slot_unused(s: State, from: int, to: int, slot: spec_fn(int) -> int, k: int)
+pub(crate) proof fn slot_unused(s: State, from: int, to: int, slot: spec_fn(int) -> int, k: int)
     requires s.slots_free(from, to, slot), 0 <= k < s.region.records.len(), s.region.records[k].block is Some,
     ensures s.copied_to(from, to, slot, k) is None,
 {
@@ -1660,7 +1660,7 @@ proof fn slot_unused(s: State, from: int, to: int, slot: spec_fn(int) -> int, k:
     }
 }
 
-proof fn slot_of(s: State, from: int, to: int, slot: spec_fn(int) -> int, b: int)
+pub(crate) proof fn slot_of(s: State, from: int, to: int, slot: spec_fn(int) -> int, b: int)
     requires s.slots_free(from, to, slot), s.planned(from, to, b),
     ensures s.copied_to(from, to, slot, slot(b)) == Some(b),
 {
@@ -1668,7 +1668,7 @@ proof fn slot_of(s: State, from: int, to: int, slot: spec_fn(int) -> int, b: int
     assert(s.planned(from, to, c) && slot(c) == slot(b));
 }
 
-proof fn recording_keeps(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
+pub(crate) proof fn recording_keeps(s: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
     lo: spec_fn(int) -> nat, reached: spec_fn(int) -> nat)
     requires s.rule(), calm(s), s.slots_free(from, to, slot), copied(s, from, to, fail, slot),
     ensures with_region(s, s.recording(from, to, fail, slot, lo, reached)).rule(),
@@ -1691,7 +1691,7 @@ proof fn recording_keeps(s: State, from: int, to: int, fail: int, slot: spec_fn(
 /// `t` has the region of `s` and knows as well as it whether the volume is
 /// a `cache` one: then the plan of a part and what it records are the same.
 /// The code looks at nothing else.
-proof fn same_recording(s: State, t: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
+pub(crate) proof fn same_recording(s: State, t: State, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
     lo: spec_fn(int) -> nat, reached: spec_fn(int) -> nat)
     requires t.region == s.region, t.cache == s.cache, s.slots_free(from, to, slot),
     ensures t.recording(from, to, fail, slot, lo, reached) == s.recording(from, to, fail, slot, lo, reached),
@@ -1813,7 +1813,7 @@ pub(crate) proof fn needed_alike(s: State, s2: State, r: int)
 /// And a pass that frees records, however far it got.
 pub(crate) proof fn free_steps_keep(s: State, t: State, reached: spec_fn(int) -> nat)
     requires s.rule(), t.region == s.region, t.cache == s.cache,
-    ensures (State { region: t.freeing(t.cache, reached), ..s }).rule(),
+    ensures (State { region: t.freeing(t.cache, reached), ..s }).rule(), t.freeing(t.cache, reached) == s.freeing(s.cache, reached),
 {
     free_keeps(s, s.cache, reached);
     assert forall|k: int| #[trigger] t.needed(k, t.cache) == s.needed(k, s.cache) by {
@@ -1822,12 +1822,12 @@ pub(crate) proof fn free_steps_keep(s: State, t: State, reached: spec_fn(int) ->
     assert(t.freeing(t.cache, reached).records =~= s.freeing(s.cache, reached).records);
 }
 
-pub open(super) spec fn all_may_set(s: State, from: int, to: int) -> bool {
+pub open(crate) spec fn all_may_set(s: State, from: int, to: int) -> bool {
     forall|b: int| from <= b < to ==> #[trigger] may_set(s, b)
 }
 
 /// The copies and the records of a part.
-proof fn part_copies(w1: World, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
+pub(crate) proof fn part_copies(w1: World, from: int, to: int, fail: int, slot: spec_fn(int) -> int,
     lo: spec_fn(int) -> nat)
     requires
         good(w1), from <= fail <= to,
@@ -1868,7 +1868,7 @@ proof fn part_copies(w1: World, from: int, to: int, fail: int, slot: spec_fn(int
 }
 
 /// One part: every block of it is taken out up to where it goes on.
-proof fn part_keeps(w: World, from: int, to: int)
+pub(crate) proof fn part_keeps(w: World, from: int, to: int)
     requires good(w), from < to,
     ensures ({
         let (w2, next) = w.part(from, to);
@@ -1924,7 +1924,7 @@ proof fn part_keeps(w: World, from: int, to: int)
     }
 }
 
-proof fn out_after(s: State, s2: State, s3: State)
+pub(crate) proof fn out_after(s: State, s2: State, s3: State)
     requires still_out(s, s2), still_out(s2, s3),
     ensures still_out(s, s3),
 {
@@ -1932,14 +1932,14 @@ proof fn out_after(s: State, s2: State, s3: State)
 }
 
 /// What was taken out still is.
-pub open(super) spec fn still_out(s: State, s2: State) -> bool {
+pub open(crate) spec fn still_out(s: State, s2: State) -> bool {
     &&& s2.cache == s.cache && s2.past == s.past
     &&& s2.files == (Files { copies: s2.files.copies, ..s.files })
     &&& forall|b: int| #[trigger] taken_out(s, b) ==> taken_out(s2, b)
     &&& tidy(s) ==> tidy(s2)
 }
 
-proof fn fewer_out(s: State, s2: State)
+pub(crate) proof fn fewer_out(s: State, s2: State)
     requires fewer(s, s2),
     ensures still_out(s, s2),
 {
@@ -1949,12 +1949,12 @@ proof fn fewer_out(s: State, s2: State)
 }
 
 /// The steps of a process do not change its fate.
-proof fn fate_finish(w: World, heir: Heir)
+pub(crate) proof fn fate_finish(w: World, heir: Heir)
     ensures w.finish(heir).fate == w.fate,
 {
 }
 
-proof fn fate_give(w: World, d: int, heir: Heir)
+pub(crate) proof fn fate_give(w: World, d: int, heir: Heir)
     ensures w.give(d, heir).fate == w.fate,
 {
     hide(World::finish);
@@ -1965,7 +1965,7 @@ proof fn fate_give(w: World, d: int, heir: Heir)
     fate_finish(w2.store(w2.region().without_cut(d)), heir);
 }
 
-proof fn fate_abandon(w: World)
+pub(crate) proof fn fate_abandon(w: World)
     ensures w.abandon().fate == w.fate,
 {
     hide(World::give);
@@ -1978,7 +1978,7 @@ proof fn fate_abandon(w: World)
     }
 }
 
-proof fn fate_kept(w: World, n: nat)
+pub(crate) proof fn fate_kept(w: World, n: nat)
     ensures w.abandon_oldest(n).fate == w.fate,
     decreases n,
 {
@@ -1990,7 +1990,7 @@ proof fn fate_kept(w: World, n: nat)
 }
 
 /// Bits, and then the discards of `from..z`.
-proof fn bits_and_clear(w: World, from: int, a: int, z: int)
+pub(crate) proof fn bits_and_clear(w: World, from: int, a: int, z: int)
     requires
         good(w), from <= a <= z, !w.dead ==> forall|b: int| a <= b < z ==> #[trigger] may_set(w.state, b),
         !w.dead ==> forall|b: int| from <= b < a ==> #[trigger] w.region().in_open(b),
@@ -2014,7 +2014,7 @@ proof fn bits_and_clear(w: World, from: int, a: int, z: int)
     }
 }
 
-proof fn part_ends(w: World, from: int, to: int, fail: int)
+pub(crate) proof fn part_ends(w: World, from: int, to: int, fail: int)
     requires good(w), from <= fail <= to, !w.dead ==> all_may_set(w.state, from, fail),
     ensures ({
         let (w2, next) = w.part_end(from, to, fail);
@@ -2054,7 +2054,7 @@ proof fn part_ends(w: World, from: int, to: int, fail: int)
     }
 }
 
-proof fn parts_keep(w: World, from: int, end: int)
+pub(crate) proof fn parts_keep(w: World, from: int, end: int)
     requires good(w),
     ensures
         good(w.parts(from, end)),
@@ -2076,7 +2076,7 @@ proof fn parts_keep(w: World, from: int, end: int)
     }
 }
 
-proof fn change_keeps(w: World, from: int, end: int)
+pub(crate) proof fn change_keeps(w: World, from: int, end: int)
     requires good(w), !w.dead ==> tidy(w.state),
     ensures good(w.change(from, end)), !w.change(from, end).dead ==> !w.dead
         && tidy(w.change(from, end).state),
@@ -2112,7 +2112,7 @@ proof fn change_keeps(w: World, from: int, end: int)
 
 // ---- the steps beside the cut state ----
 
-proof fn files_step(w: World, w2: World)
+pub(crate) proof fn files_step(w: World, w2: World)
     requires good(w), !w.dead, tidy(w.state), !w2.dead,
         w2.state == (State { files: w2.state.files, ..w.state }), files_allowed(w.state, w2.state.files),
     ensures good(w2), tidy(w2.state),
@@ -2121,7 +2121,7 @@ proof fn files_step(w: World, w2: World)
     only_files(w.state, w2.state);
 }
 
-proof fn discard_rests(w: World, from: int, end: int)
+pub(crate) proof fn discard_rests(w: World, from: int, end: int)
     requires good(w), !w.dead, tidy(w.state),
     ensures good(w.discard(from, end)), tidy(w.discard(from, end).state),
 {
@@ -2146,7 +2146,7 @@ proof fn discard_rests(w: World, from: int, end: int)
     }
 }
 
-proof fn promote_keeps(w: World)
+pub(crate) proof fn promote_keeps(w: World)
     requires good(w), !w.dead, tidy(w.state), w.state.allowed(Op::Promoted),
     ensures good(w.promote()), !w.promote().dead ==> tidy(w.promote().state),
 {
@@ -2168,7 +2168,7 @@ proof fn promote_keeps(w: World)
 
 /// With every block present and no whole cut held, the rule is the same
 /// for a `complete` volume.
-proof fn told_complete(s: State)
+pub(crate) proof fn told_complete(s: State)
     requires
         s.rule(), calm(s), s.files.present == ISet::<int>::full(),
         forall|i: int| #[trigger] s.region.held(i) ==> !s.region.is_whole(i),
@@ -2192,7 +2192,7 @@ proof fn told_complete(s: State)
     }
 }
 
-proof fn only_told(s: State, s2: State)
+pub(crate) proof fn only_told(s: State, s2: State)
     requires calm(s), tidy(s), s2 == (State { cache: s2.cache, ..s }),
     ensures calm(s2), tidy(s2),
 {
@@ -2209,7 +2209,7 @@ proof fn only_told(s: State, s2: State)
     }
 }
 
-proof fn cleared_keeps(w: World)
+pub(crate) proof fn cleared_keeps(w: World)
     requires good(w), !w.dead, tidy(w.state),
     ensures ({
         let w2 = w.note(Seq::new(map_count() as nat, |m: int| ISet::empty()));
@@ -2225,7 +2225,7 @@ proof fn cleared_keeps(w: World)
     }
 }
 
-proof fn doing_keeps(w: World, op: Op)
+pub(crate) proof fn doing_keeps(w: World, op: Op)
     requires good(w), !w.dead, tidy(w.state),
     ensures good(w.doing(op)), !w.doing(op).dead ==> tidy(w.doing(op).state),
 {
@@ -2267,7 +2267,7 @@ proof fn doing_keeps(w: World, op: Op)
 // ---- a start ----
 
 /// What a start finds, and what it leaves until it has tidied.
-proof fn forget_keeps(w: World, i: int)
+pub(crate) proof fn forget_keeps(w: World, i: int)
     requires w.state.rule(), 0 <= i < most_held(), !w.dead ==> no_discards(w.state),
     ensures
         w.forget_uncounted(i).state.rule(),
@@ -2283,7 +2283,7 @@ proof fn forget_keeps(w: World, i: int)
 }
 
 /// With no discards they are noted right.
-proof fn nothing_noted(s: State)
+pub(crate) proof fn nothing_noted(s: State)
     requires s.region.shape(), no_discards(s),
     ensures s.noted_right(),
 {
@@ -2295,7 +2295,7 @@ proof fn nothing_noted(s: State)
     }
 }
 
-proof fn donor_found(r: Region, heir: Heir)
+pub(crate) proof fn donor_found(r: Region, heir: Heir)
     ensures match r.newest(|i: int| r.also_of(heir) == Some(r.cuts[i].first)) {
         Some(d) => r.held(d) && r.also_of(heir) == Some(r.cuts[d].first),
         None => forall|i: int| #[trigger] r.held(i) ==> r.also_of(heir) != Some(r.cuts[i].first),
@@ -2306,7 +2306,7 @@ proof fn donor_found(r: Region, heir: Heir)
 
 /// What a start finds of a taking: one to go on with, or none whose donor
 /// is held.
-proof fn left_found(w: World)
+pub(crate) proof fn left_found(w: World)
     requires w.region().shape(),
     ensures match w.left_taking() {
         Some((d, heir)) => names(w.region(), heir, d),
@@ -2329,7 +2329,7 @@ proof fn left_found(w: World)
 
 /// Half way through a start: at most one taking is left to be finished,
 /// and its donor is gone.
-pub open(super) spec fn resting(w: World) -> bool {
+pub open(crate) spec fn resting(w: World) -> bool {
     &&& w.state.rule()
     &&& !w.dead ==> {
         &&& counted(w.region()) && w.state.noted_right()
@@ -2339,12 +2339,12 @@ pub open(super) spec fn resting(w: World) -> bool {
 }
 
 /// A step of the start that finishes a taking, if `heir` is there.
-pub open(super) spec fn finish_of(w: World, heir: Heir) -> World {
+pub open(crate) spec fn finish_of(w: World, heir: Heir) -> World {
     match heir { Heir::Cut(i) => w.finish_held(i), Heir::Open => w.finish(Heir::Open) }
 }
 
 /// What it leaves.
-pub open(super) spec fn finished_of(w: World, w2: World, heir: Heir) -> bool {
+pub open(crate) spec fn finished_of(w: World, w2: World, heir: Heir) -> bool {
     let r = w.region();
     let r2 = w2.region();
     &&& !w.dead && r2.held_also_none(heir)
@@ -2352,7 +2352,7 @@ pub open(super) spec fn finished_of(w: World, w2: World, heir: Heir) -> bool {
     &&& forall|i: int| #[trigger] r.held(i) && r.cuts[i].also is None ==> r2.cuts[i].also is None
 }
 
-proof fn finish_rests(w: World, heir: Heir)
+pub(crate) proof fn finish_rests(w: World, heir: Heir)
     requires resting(w), heir matches Heir::Cut(i) ==> 0 <= i < most_held(),
     ensures resting(finish_of(w, heir)), !finish_of(w, heir).dead
         ==> finished_of(w, finish_of(w, heir), heir),
@@ -2386,7 +2386,7 @@ impl Region {
 }
 
 /// Entries that were not counted go, and nothing is noted.
-proof fn all_forgotten(w: World)
+pub(crate) proof fn all_forgotten(w: World)
     requires w.state.rule(), !w.dead ==> no_discards(w.state),
     ensures ({
         let w2 = w.forget_uncounted(0).forget_uncounted(1).forget_uncounted(2);
@@ -2411,7 +2411,7 @@ proof fn all_forgotten(w: World)
 }
 
 /// The taking whose donor is still held goes on.
-proof fn left_given(w: World)
+pub(crate) proof fn left_given(w: World)
     requires w.state.rule(), !w.dead ==> counted(w.region()) && w.state.noted_right(),
     ensures resting(match w.left_taking() { Some((donor, heir)) => w.give(donor, heir), None => w }),
 {
@@ -2433,7 +2433,7 @@ proof fn left_given(w: World)
 }
 
 /// Then no taking is left.
-proof fn all_finished(w: World)
+pub(crate) proof fn all_finished(w: World)
     requires resting(w),
     ensures good(w.finish_held(0).finish_held(1).finish_held(2).finish(Heir::Open)),
 {
@@ -2459,7 +2459,7 @@ proof fn all_finished(w: World)
 }
 
 /// `settle` up to where no taking is left.
-proof fn takings_settled(w: World)
+pub(crate) proof fn takings_settled(w: World)
     requires w.state.rule(), !w.dead ==> no_discards(w.state),
     ensures good(w.settle_takings()),
 {
@@ -2479,7 +2479,7 @@ proof fn takings_settled(w: World)
 }
 
 /// The rest of `settle`.
-proof fn settle_keeps(w: World)
+pub(crate) proof fn settle_keeps(w: World)
     requires w.state.rule(), !w.dead ==> no_discards(w.state),
     ensures good(w.settle()), !w.settle().dead ==> tidy(w.settle().state),
 {
@@ -2517,7 +2517,7 @@ proof fn settle_keeps(w: World)
 
 /// `let_go` of every map: a start does not know which ones a death left
 /// unclean.
-proof fn all_let_go(w: World)
+pub(crate) proof fn all_let_go(w: World)
     requires good(w),
     ensures ({
         let w2 = w.let_go(0).let_go(1).let_go(2).let_go(3);
@@ -2558,12 +2558,12 @@ proof fn all_let_go(w: World)
 // ---- the theorem ----
 
 /// What holds at every moment.
-pub open(super) spec fn kept_right(m: Moment) -> bool {
+pub open(crate) spec fn kept_right(m: Moment) -> bool {
     &&& m.state.rule()
     &&& if m.alive { calm(m.state) && tidy(m.state) } else { no_discards(m.state) }
 }
 
-proof fn next_keeps(m: Moment, event: Event)
+pub(crate) proof fn next_keeps(m: Moment, event: Event)
     requires kept_right(m),
     ensures kept_right(next(m, event)),
 {
@@ -2576,7 +2576,7 @@ proof fn next_keeps(m: Moment, event: Event)
     }
 }
 
-proof fn after_keeps(state: State, events: Seq<Event>)
+pub(crate) proof fn after_keeps(state: State, events: Seq<Event>)
     requires begun(state),
     ensures kept_right(after(state, events)),
     decreases events.len(),
