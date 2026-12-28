@@ -54,15 +54,35 @@ class Word(unittest.TestCase):
                        {"state_after_clear": ""}, {"state_after_clear": "unknown"}, {"write_after_clear": ""}):
             self.is_("ERROR", but(GOOD, **change))
 
+    def test_a_log_that_cannot_be_opened(self):
+        """The command does not run, and its status says so and not "failed"."""
+        script = """
+eval "$(sed -n '/^logged()/,/^}/p' '%s/clear-trigger.sh')"
+ran() { echo ran > "$1/mark"; return 3; }
+logged "$1/log" ran "$1"; echo "$RC $(cat "$1/mark" 2>/dev/null)"
+""" % HERE
+        for is_dir, want in ((False, "3 ran"), (True, "125 ")):
+            with tempfile.TemporaryDirectory() as t:
+                if is_dir:
+                    os.mkdir(os.path.join(t, "log"))
+                out = subprocess.run(["bash", "-c", script, "x", t], capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out.rstrip("\n"), want)
+        with open(os.path.join(HERE, "clear-trigger.sh"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text.count("logged \"$OUT/clear-$1.log\" lim $CLEAR_S zpool clear"), 1)
+        self.assertEqual(text.count("zpool clear \"$pool\""), 1)
+
     def test_the_write_after_the_clear(self):
         """write_after of clear-trigger.sh with a lim that returns each status."""
         script = """
-eval "$(sed -n '/^write_after()/,/^}/p' '%s/clear-trigger.sh')"
-DD=dd; lim() { return "$RC"; }; rec() { printf '%%s\\t%%s\\n' "$1" "$2"; }
-write_after /nowhere /dev/null
+eval "$(sed -n '/^logged()/,/^}/p; /^write_after()/,/^}/p' '%s/clear-trigger.sh')"
+DD=dd; lim() { return "$WANT"; }; rec() { printf '%%s\\t%%s\\n' "$1" "$2"; }
+write_after /nowhere "$LOG"
 """ % HERE
-        for rc, want in ((0, "RESUMED"), (1, "OTHER"), (124, "OTHER"), (125, "ERROR"), (126, "ERROR"), (127, "ERROR")):
-            line = subprocess.run(["bash", "-c", script], env={**os.environ, "RC": str(rc)}, capture_output=True, text=True, check=True).stdout
+        for rc, log, want in ((0, "/dev/null", "RESUMED"), (1, "/dev/null", "OTHER"), (124, "/dev/null", "OTHER"),
+                              (125, "/dev/null", "ERROR"), (126, "/dev/null", "ERROR"), (127, "/dev/null", "ERROR"),
+                              (0, HERE, "ERROR"), (1, HERE, "ERROR")):
+            line = subprocess.run(["bash", "-c", script], env={**os.environ, "WANT": str(rc), "LOG": log}, capture_output=True, text=True, check=True).stdout
             key, tab, value = line.rstrip("\n").partition("\t")
             self.assertTrue(tab, line)
             self.is_(want, {**but(GOOD, write_after_clear=None), key: value})

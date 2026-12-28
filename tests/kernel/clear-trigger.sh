@@ -64,14 +64,18 @@ dm_to() { # linear or error: what the device does from now on
     printf '%s\n' "$table" | lim 30 dmsetup load "$DM" || { lim 60 dmsetup resume "$DM"; return 1; }
     lim 60 dmsetup resume "$DM"
 }
+logged() { # log command...: its status in RC, or 125 (lim's own for "not started") when the log cannot be opened and nothing ran
+    local log=$1; shift
+    RC=125
+    { "$@"; RC=$?; } > "$log" 2>&1
+}
 write_after() { # directory log: a write with fsync after the clear, or the rig's error when none was made
-    local rc=0
-    lim 60 "$DD" if=/dev/zero of="$1/after" bs=1M count=4 conv=fsync status=none 2> "$2" || rc=$?
-    case $rc in
+    logged "$2" lim 60 "$DD" if=/dev/zero of="$1/after" bs=1M count=4 conv=fsync status=none
+    case $RC in
         0) rec write_after_clear ok ;;
         124) rec write_after_clear "not done in 60 s" ;;
-        125|126|127) rec error "the write after the clear was never started: status $rc" ;;
-        *) rec write_after_clear "failed with $rc: $(tail -n 1 "$2")" ;;
+        125|126|127) rec error "the write after the clear was never started: status $RC" ;;
+        *) rec write_after_clear "failed with $RC: $(tail -n 1 "$2")" ;;
     esac
 }
 helpers_stop() { # they may be blocked on the pool: told, killed, not waited for
@@ -125,7 +129,7 @@ trial() { # number: writes the facts; "error" is the rig's own failure
     dm_to linear || { rec error "the device could not be brought back"; return; }
     if lim 30 "$DD" if="$DEV" of=/dev/null bs=1M count=8 iflag=direct status=none 2> "$OUT/back-$1.log"; then rec device_back ok; else rec device_back "does not read: $(tail -n 1 "$OUT/back-$1.log")"; fi
     t0=$(now_ms)
-    lim $CLEAR_S zpool clear "$pool" > "$OUT/clear-$1.log" 2>&1; rc=$?
+    logged "$OUT/clear-$1.log" lim $CLEAR_S zpool clear "$pool"; rc=$RC
     rec clear_rc "$rc"
     rec clear_ms "$(($(now_ms) - t0))"
     if [ "$rc" = 124 ]; then
