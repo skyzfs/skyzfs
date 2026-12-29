@@ -6,8 +6,11 @@
 //! `docs/fip-0001-stage2-model.md`; [`spec`] has what): where everything
 //! lies in the region, what a begin leaves there whole or not at all,
 //! which region a start takes up, the records of the copies with their
-//! index in memory, and a part of a change (`state/records.rs`: which
-//! blocks need a copy, copy, record, bit). The rest is marked
+//! index in memory, a part of a change (`state/records.rs`: which
+//! blocks need a copy, copy, record, bit), and what happens to the held
+//! cuts (`state/cuts.rs`: a freeze, a flush that completes or fails, a
+//! release, and the maps that change hands), but for their discards and
+//! for a start and the bound. The rest is marked
 //! `verifier::external`, and its tests alone speak for it until it is
 //! proved too: `TRUSTED.md` has the rows. The tests are `skyzfs-local`'s
 //! (`inplace/state/tests.rs`), and so are the regions that a state lives in
@@ -231,18 +234,20 @@ use skyzfs_uberblock::{State, ROOT_WORDS};
 use vstd::prelude::*;
 
 use crate::cuts::spec::Files;
+use cuts::{unproved, Heir};
 use maps::Maps;
 use planted::{MoreMutants, Mutants};
 
+mod cuts;
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 mod error;
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 mod held;
 mod index;
 mod proof;
 mod records;
 pub mod spec;
 mod steps;
+mod stores;
 
 pub use error::RegionError;
 pub use held::HeldCut;
@@ -270,6 +275,12 @@ const _: () = {
 };
 
 verus! {
+
+/// The type of a pool's state, from `skyzfs-uberblock`: a group and a root
+/// block pointer, both open to all.
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+pub struct PoolState(State);
 
 /// Where the state lives: words that a death leaves as the last store
 /// left them ([`crate::region`]), and how many there are.
@@ -353,7 +364,7 @@ const LO_SHIFT: u32 = 16;
 /// The bit of the newest state's selector that says the newest cut
 /// opens as itself. The status reads it after that cut is let go, when
 /// no held cut has the flag any more.
-const NEWEST_ITSELF: u64 = 1 << 8;
+const NEWEST_ITSELF: u64 = 0x100;
 /// The bits of a selector that choose a slot.
 const SEL_SLOT: u64 = 0xff;
 /// Where the entry of a cut being abandoned lies in the word of the
@@ -536,7 +547,7 @@ pub enum Phase {
 
 impl Phase {
     fn code(self) -> (code: u64)
-        ensures phase_of(code) == self,
+        ensures phase_of(code) == self, code <= 2,
     {
         match self {
             Phase::Flushing => 0,
@@ -796,15 +807,6 @@ impl Parts {
 }
 
 } // verus!
-
-/// Who takes a map that a cut lets go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Heir {
-    /// The held cut with this number.
-    Cut(u64),
-    /// The open map: the next cut.
-    Open,
-}
 
 /// The cut state: see the [module documentation](self).
 pub struct CutState<R: Region> {
@@ -1152,6 +1154,7 @@ impl<R: Region> CutState<R> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[verifier::spinoff_prover]
     fn begin_marked(
         mut region: R,
         size: u64,
@@ -1585,120 +1588,6 @@ impl<R: Region> CutState<R> {
         }
     }
 
-    // ---- states: the mark and the newest cut ----
-
-    fn state_at(&self, base: usize) -> State {
-        let mut root = [0u64; ROOT_WORDS];
-        for (i, word) in root.iter_mut().enumerate() {
-            *word = self.load(base + 1 + i);
-        }
-        State {
-            txg: self.load(base),
-            root,
-        }
-    }
-
-    fn put_state(&mut self, base: usize, state: &State) {
-        self.store(base, state.txg);
-        for (i, word) in state.root.iter().enumerate() {
-            self.store(base + 1 + i, *word);
-        }
-    }
-
-    /// A state held in one of two slots, chosen by `sel`: written into
-    /// the other slot, then chosen by one store.
-    /// `flags` go into the selector beside the slot's number.
-    fn put_double(&mut self, sel: usize, slots: usize, state: Option<&State>, flags: u64) {
-        let Some(state) = state else {
-            self.store(sel, 0);
-            return;
-        };
-        let next = if self.load(sel) & SEL_SLOT == 1 { 2 } else { 1 };
-        let base = slots + (next as usize - 1) * STATE_WORDS;
-        self.put_state(base, state);
-        self.store(sel, next | flags);
-    }
-
-    fn double(&self, sel: usize, slots: usize) -> Option<State> {
-        match self.load(sel) & SEL_SLOT {
-            n @ (1 | 2) => Some(self.state_at(slots + (n as usize - 1) * STATE_WORDS)),
-            _ => None,
-        }
-    }
-
-    /// The mark: the state of an applied uberblock write that no cut has
-    /// taken yet.
-    pub fn mark(&self) -> Option<State> {
-        self.double(at::MARK_SEL, at::MARK)
-    }
-
-    /// Record the mark, before the write's completion goes to the
-    /// transport; `None` clears it.
-    pub fn set_mark(&mut self, state: Option<&State>) {
-        self.put_double(at::MARK_SEL, at::MARK, state, 0);
-    }
-
-    /// The newest cut's state, which a repeat may equal.
-    pub fn newest(&self) -> Option<State> {
-        self.double(at::NEWEST_SEL, at::NEWEST)
-    }
-
-    /// The newest cut's state and whether that cut opens as itself,
-    /// which stays known after the cut is let go or abandoned.
-    pub fn newest_cut(&self) -> Option<(State, bool)> {
-        let itself = self.load(at::NEWEST_SEL) & NEWEST_ITSELF != 0;
-        self.newest().map(|state| (state, itself))
-    }
-
-    fn put_newest(&mut self, state: &State, itself: bool) {
-        let flags = if itself { NEWEST_ITSELF } else { 0 };
-        self.put_double(at::NEWEST_SEL, at::NEWEST, Some(state), flags);
-    }
-
-    // ---- held cuts ----
-
-    fn hold(&self, number: u64) -> Option<Held> {
-        self.holds().into_iter().find(|h| h.number == number)
-    }
-
-    /// The held cuts, oldest first.
-    pub fn held(&self) -> Vec<HeldCut> {
-        self.holds()
-            .into_iter()
-            .map(|h| {
-                let base = cut_base(h.entry);
-                HeldCut {
-                    number: h.number,
-                    lo: h.lo,
-                    phase: h.phase,
-                    itself: self.load(base + 3) == 1,
-                    state: self.state_at(base + 4),
-                }
-            })
-            .collect()
-    }
-
-    fn set_phase(&mut self, number: u64, phase: Phase) {
-        if let Some(held) = self.hold(number) {
-            self.store(cut_base(held.entry) + 2, phase.code());
-        }
-    }
-
-    fn drop_cut(&mut self, number: u64) {
-        if let Some(held) = self.hold(number) {
-            self.store(cut_base(held.entry), 0);
-        }
-    }
-
-    /// The `lo` of a cut frozen now: the newest held cut's number, or
-    /// the open map's own `lo` when none is held.
-    fn next_lo(&self) -> u64 {
-        match self.holds().last() {
-            Some(cut) => cut.number,
-            None => self.load(at::OPEN_LO),
-        }
-    }
-
     // ---- the hole set (M2.4e) ----
 
     /// The end of the run of hole chunks that holds `block`, in blocks,
@@ -1761,326 +1650,10 @@ impl<R: Region> CutState<R> {
         }
     }
 
-    /// Drop the hole set once no cut can read by it: no held cut has
-    /// `lo` 0, and the next cut's `lo` is not 0. Only a cut with `lo` 0
-    /// gives another cut, or the open map with no cut held, a `lo` of
-    /// 0, so no later cut reads by the set. One store; the bits stay,
-    /// unread.
-    fn drop_unneeded_holes(&mut self) {
-        let Some(base) = self.holes_base else {
-            return;
-        };
-        if self.holes() != Holes::Held {
-            return;
-        }
-        let holds = self.holds();
-        let needed =
-            holds.iter().any(|h| h.lo == 0) || (holds.is_empty() && self.load(at::OPEN_LO) == 0);
-        if !needed {
-            self.store(base, Holes::Dropped.code());
-        }
-    }
-
-    /// Which maps the open map and the held cuts name.
-    fn owned(&self) -> [bool; MAPS] {
-        let mut owned = [false; MAPS];
-        let parts = std::iter::once(self.open()).chain(self.holds().into_iter().map(|h| h.parts));
-        for parts in parts {
-            for map in std::iter::once(parts.first).chain(parts.also) {
-                if let Some(slot) = owned.get_mut(map) {
-                    *slot = true;
-                }
-            }
-        }
-        owned
-    }
-
-    /// A map that nothing names: clean, since a map is cleared when it
-    /// is let go.
-    fn free_map(&self) -> Option<usize> {
-        let owned = self.owned();
-        (0..MAPS).find(|&map| !owned[map])
-    }
-
-    /// Clear map `map` if nothing names it any more: its discard bits
-    /// too, so that a map the next freeze takes as the clean open map
-    /// carries none (M4.2, hazard H). They are cleared first, while the
-    /// changed blocks' summary still names its words (which only the
-    /// defect `D_BY_C_SUMMARY` walks).
-    fn let_go(&mut self, map: usize) {
-        if map < MAPS && !self.owned()[map] {
-            self.let_go_discards(map);
-            if !self.mutants.has(Mutants::MAP_NOT_CLEARED) {
-                self.maps.clear(&mut self.region, map);
-            }
-        }
-    }
-
-    fn parts_of(&self, heir: Heir) -> Option<Parts> {
-        match heir {
-            Heir::Open => Some(self.open()),
-            Heir::Cut(number) => self.hold(number).map(|h| h.parts),
-        }
-    }
-
-    /// Name the maps of `heir`: one store for a cut. The open map's
-    /// first part lies in the word of the count, so changing both of its
-    /// parts is two stores, which the callers order so that each leaves
-    /// the union whole.
-    fn set_parts(&mut self, heir: Heir, parts: Parts) {
-        match heir {
-            Heir::Cut(number) => {
-                if let Some(held) = self.hold(number) {
-                    self.store(cut_base(held.entry) + 1, parts.with_lo(held.lo));
-                }
-            }
-            Heir::Open => {
-                let open = self.open();
-                if open.first != parts.first {
-                    let count = self.count();
-                    self.store(at::COUNT, count | ((parts.first as u64) << OPEN_SHIFT));
-                }
-                if open.also != parts.also {
-                    let also = parts.also.map_or(NO_MAP, |also| also as u64);
-                    self.store(at::OPEN_ALSO, also);
-                }
-            }
-        }
-    }
-
-    /// Finish a taking: move the smaller part of `heir`'s map into the
-    /// larger, then name the larger alone.
-    fn finish(&mut self, heir: Heir) {
-        let Some(parts) = self.parts_of(heir) else {
-            return;
-        };
-        let Some(also) = parts.also else {
-            return;
-        };
-        let large = if also == parts.first {
-            also
-        } else {
-            let (small, large) = if self.maps.weight(&self.region, also)
-                <= self.maps.weight(&self.region, parts.first)
-            {
-                (also, parts.first)
-            } else {
-                (parts.first, also)
-            };
-            // The discard bits first, by role, while `first`'s changed
-            // blocks are as they were before the move (M4.2).
-            self.take_discards(parts.first, also, small, large);
-            self.maps.move_into(&mut self.region, small, large);
-            large
-        };
-        if heir == Heir::Open && large != parts.first {
-            // Both parts are the larger map first, then the second goes.
-            self.set_parts(
-                heir,
-                Parts {
-                    first: large,
-                    also: Some(large),
-                },
-            );
-        }
-        self.set_parts(
-            heir,
-            Parts {
-                first: large,
-                also: None,
-            },
-        );
-    }
-
-    /// `donor`, a held cut, gives its map to `heir` and is let go. The
-    /// taking is one store: a cut names the donor's map as a second part
-    /// of its own, with the lower `lo`, in its map word (the open map
-    /// takes its `lo` first, which counts only once no cut is held).
-    /// Then the donor goes, then the move.
-    fn give(&mut self, donor: Held, heir: Heir) {
-        self.finish(Heir::Cut(donor.number));
-        let Some(donor) = self.hold(donor.number) else {
-            return;
-        };
-        let taken = self
-            .parts_of(heir)
-            .is_some_and(|parts| parts.also == Some(donor.parts.first));
-        if !taken {
-            self.finish(heir);
-            match heir {
-                Heir::Cut(number) => {
-                    if let Some(held) = self.hold(number) {
-                        let parts = Parts {
-                            also: Some(donor.parts.first),
-                            ..held.parts
-                        };
-                        self.store(
-                            cut_base(held.entry) + 1,
-                            parts.with_lo(held.lo.min(donor.lo)),
-                        );
-                    }
-                }
-                Heir::Open => {
-                    if self.held().len() == 1 {
-                        self.store(at::OPEN_LO, donor.lo);
-                    }
-                    self.store(at::OPEN_ALSO, donor.parts.first as u64);
-                }
-            }
-        }
-        self.drop_cut(donor.number);
-        self.finish(heir);
-    }
-
     /// `donor`, a held cut, is let go and its map with it (a defect).
     fn drop_map(&mut self, donor: Held) {
-        self.drop_cut(donor.number);
-        self.let_go(donor.parts.first);
-    }
-
-    // ---- what happens to cuts ----
-
-    /// Freeze the open map as a new cut at its instant, marked by
-    /// `state`: its number. The cut is held, its flush under way.
-    pub fn freeze(&mut self, state: &State, itself: bool) -> u64 {
-        // A cut whose flush is under way gives its map to the open map
-        // first, and is no longer held (see the module documentation).
-        if let Some(flushing) = self
-            .holds()
-            .into_iter()
-            .find(|h| h.phase == Phase::Flushing)
-        {
-            self.give(flushing, Heir::Open);
-            self.free_unneeded();
-            self.replaced += 1;
-        }
-        let number = self.count() + 1;
-        let lo = self.next_lo();
-        let open = self.open().first;
-        let (Some(entry), Some(clean)) = (
-            (0..HELD).find(|&e| self.held_at(e).is_none()),
-            self.free_map(),
-        ) else {
-            // Not reached: at most two cuts are held here, which leaves
-            // a slot and a map.
-            return self.count();
-        };
-        let base = cut_base(entry);
-        let next = number | ((clean as u64) << OPEN_SHIFT);
-        if self.mutants.has(Mutants::FREEZE_SPLIT) {
-            // The defect: the count moves on before the cut is recorded.
-            self.store(at::COUNT, next);
-        }
-        self.store(base, number);
-        self.store(
-            base + 1,
-            Parts {
-                first: open,
-                also: None,
-            }
-            .with_lo(lo),
-        );
-        self.store(base + 2, Phase::Flushing.code());
-        self.store(base + 3, u64::from(itself));
-        self.put_state(base + 4, state);
-        if !self.mutants.has(Mutants::FREEZE_SPLIT) {
-            self.store(at::COUNT, next);
-        }
-        if self.more.has(MoreMutants::DISCARD_NOT_FROZEN) {
-            // The defect: the open map's discards go to the next cut.
-            self.move_discards(open, clean);
-        }
-        self.put_newest(state, itself);
-        if self.mark().as_ref() == Some(state) {
-            self.set_mark(None);
-        }
-        if self.mutants.has(Mutants::REPLACED_AT_INSTANT) {
-            // The defect: the cut that waits is replaced at the newer
-            // cut's instant, not when its flush completes.
-            if let Some(waiting) = self.holds().into_iter().find(|h| h.phase == Phase::Waiting) {
-                self.give(waiting, Heir::Cut(number));
-                self.free_all_of(waiting.number);
-                self.free_unneeded();
-                self.replaced += 1;
-            }
-        }
-        number
-    }
-
-    /// The flush of cut `number` has completed without error: it
-    /// replaces the cut that waits and takes its map, or is the one
-    /// being uploaded if none is.
-    pub fn flushed(&mut self, number: u64) {
-        let Some(cut) = self.hold(number) else {
-            return;
-        };
-        if cut.phase != Phase::Flushing {
-            return;
-        }
-        let holds = self.holds();
-        let waiting = holds
-            .iter()
-            .find(|h| h.phase == Phase::Waiting && h.number < number)
-            .copied();
-        let uploading = holds.iter().any(|h| h.phase == Phase::Uploading);
-        match waiting {
-            Some(waiting) => {
-                if self.mutants.has(Mutants::REPLACED_MAP_DROPPED) {
-                    self.drop_map(waiting);
-                } else {
-                    self.give(waiting, Heir::Cut(number));
-                }
-                self.set_phase(number, Phase::Waiting);
-                if self.mutants.has(Mutants::REPLACED_COPIES_FREED) {
-                    self.free_all_of(waiting.number);
-                }
-                self.free_unneeded();
-                self.replaced += 1;
-            }
-            None if !uploading => self.set_phase(number, Phase::Uploading),
-            None => self.set_phase(number, Phase::Waiting),
-        }
-    }
-
-    /// The flush of cut `number` failed: the volume has failed, and the
-    /// cut is never uploaded. Its map goes to the next cut held after
-    /// it, or to the open map: an older cut reads by it which blocks
-    /// changed after its instant.
-    pub fn flush_failed(&mut self, number: u64) {
-        let Some(cut) = self.hold(number) else {
-            return;
-        };
-        let heir = self
-            .held()
-            .into_iter()
-            .find(|c| c.number > number)
-            .map_or(Heir::Open, |c| Heir::Cut(c.number));
-        self.give(cut, heir);
-        self.free_unneeded();
-    }
-
-    /// Cut `number`, the one being uploaded, is uploaded: it is let go,
-    /// and the cut that waits is the next to be uploaded.
-    pub fn release(&mut self, number: u64) -> bool {
-        let holds = self.holds();
-        let Some(cut) = holds
-            .iter()
-            .find(|h| h.number == number && h.phase == Phase::Uploading)
-            .copied()
-        else {
-            return false;
-        };
-        if holds.len() == 1 {
-            self.store(at::OPEN_LO, number);
-        }
-        self.drop_cut(number);
-        self.let_go(cut.parts.first);
-        if let Some(waiting) = holds.iter().find(|h| h.phase == Phase::Waiting) {
-            self.set_phase(waiting.number, Phase::Uploading);
-        }
-        self.free_unneeded();
-        self.drop_unneeded_holes();
-        true
+        self.drop_cut(donor.entry, unproved(), unproved());
+        self.let_go(donor.parts.first, unproved());
     }
 
     /// Cut `number`, the one being uploaded, cannot be uploaded: a read
@@ -2148,13 +1721,6 @@ impl<R: Region> CutState<R> {
             self.store(at::WHOLE, self.epoch());
         }
         abandoned
-    }
-
-    /// Whether held cut `number` holds the whole volume: the first cut
-    /// of a state begun with nothing known, the first after a mismatch,
-    /// or a cut that took such a cut's map. Its upload needs no base.
-    pub fn is_whole_cut(&self, number: u64) -> bool {
-        self.hold(number).is_some_and(|h| self.is_whole(&h))
     }
 
     /// Whether the next cut, made now, would hold the whole volume. Not
@@ -2242,17 +1808,17 @@ impl<R: Region> CutState<R> {
         let heir = if oldest.phase == Phase::Uploading {
             match (waiting, flushing) {
                 (Some(_), Some(flushing)) if self.mutants.has(Mutants::ABANDONED_TO_FLUSHING) => {
-                    Heir::Cut(flushing.number)
+                    Heir::Cut(flushing.entry)
                 }
-                (Some(waiting), _) => Heir::Cut(waiting.number),
+                (Some(waiting), _) => Heir::Cut(waiting.entry),
                 (None, Some(_)) if self.mutants.has(Mutants::ABANDONED_TO_OPEN) => Heir::Open,
-                (None, Some(flushing)) => Heir::Cut(flushing.number),
+                (None, Some(flushing)) => Heir::Cut(flushing.entry),
                 (None, None) => Heir::Open,
             }
         } else {
             holds
                 .get(1)
-                .map_or(Heir::Open, |next| Heir::Cut(next.number))
+                .map_or(Heir::Open, |next| Heir::Cut(next.entry))
         };
         if self.mutants.has(Mutants::ABANDONED_MAP_DROPPED) {
             if heir == Heir::Open && holds.len() == 1 {
@@ -2260,11 +1826,11 @@ impl<R: Region> CutState<R> {
             }
             self.drop_map(oldest);
         } else {
-            self.give(oldest, heir);
+            self.give(oldest.entry, heir, unproved());
         }
         if oldest.phase == Phase::Uploading {
             if let Some(waiting) = waiting {
-                self.set_phase(waiting.number, Phase::Uploading);
+                self.set_phase(waiting.entry, Phase::Uploading, unproved());
             }
         }
         self.store(at::ABANDONED, abandoned + 1);
@@ -2309,10 +1875,10 @@ impl<R: Region> CutState<R> {
                 holds[i + 1..]
                     .iter()
                     .find(|heir| heir.parts.also == Some(donor.parts.first))
-                    .map(|heir| (*donor, Heir::Cut(heir.number)))
+                    .map(|heir| (*donor, Heir::Cut(heir.entry)))
             });
             let Some((donor, heir)) = taken else { break };
-            self.give(donor, heir);
+            self.give(donor.entry, heir, unproved());
         }
         // An abandoning under way, now that every taking is finished:
         // its cut is counted if it is gone; if it is still held, the
@@ -2324,9 +1890,9 @@ impl<R: Region> CutState<R> {
             self.store(at::ABANDONED, self.abandoned() + u64::from(gone));
         }
         for held in self.holds() {
-            self.finish(Heir::Cut(held.number));
+            self.finish(Heir::Cut(held.entry), unproved());
         }
-        self.finish(Heir::Open);
+        self.finish(Heir::Open, unproved());
         for cut in self.held() {
             if cut.phase == Phase::Flushing {
                 self.flushed(cut.number);
@@ -2340,23 +1906,23 @@ impl<R: Region> CutState<R> {
         if let Some((newest, older)) = waiting.split_last() {
             // A newer cut whose flush completed takes the older's map.
             for older in older {
-                self.give(*older, Heir::Cut(newest.number));
+                self.give(older.entry, Heir::Cut(newest.entry), unproved());
             }
         }
-        let held = self.held();
+        let held = self.holds();
         if !held.iter().any(|c| c.phase == Phase::Uploading) {
             if let Some(oldest) = held.iter().find(|c| c.phase == Phase::Waiting) {
-                self.set_phase(oldest.number, Phase::Uploading);
+                self.set_phase(oldest.entry, Phase::Uploading, unproved());
             }
         }
         if self.mark() == self.newest() {
             self.set_mark(None);
         }
         for map in 0..MAPS {
-            self.let_go(map);
+            self.let_go(map, unproved());
         }
         self.free_unneeded();
-        self.drop_unneeded_holes();
+        self.drop_unneeded_holes(unproved());
     }
 
     // ---- records ----
@@ -2523,7 +2089,7 @@ impl<R: Region> CutState<R> {
         };
         for held in holds[from..].iter().rev() {
             let abandoned = self.begin_abandoning(held);
-            self.give(*held, Heir::Open);
+            self.give(held.entry, Heir::Open, unproved());
             self.store(at::ABANDONED, abandoned + 1);
         }
         self.free_unneeded();

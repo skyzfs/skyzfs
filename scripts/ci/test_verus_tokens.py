@@ -16,14 +16,15 @@ import verus_tokens as tokens
 CRATE = pathlib.Path(__file__).resolve().parents[2] / "crates/skyzfs-proved"
 INTENT, FORMAT = "src/intent.rs", "src/intent/format.rs"
 MAPS = "src/maps.rs"
-STATE, DISCARD = "src/state.rs", "src/state/discard.rs"
+STATE, CUTS, DISCARD = "src/state.rs", "src/state/cuts.rs", "src/state/discard.rs"
 # Where a plant goes in: before the functions of a map, which is inside
 # the macro `verus!`.
 HERE = "impl IntentMap {\n    /// A new map"
-# And before those of a cut state.
-HERE_TOO = "impl<R: Region> CutState<R> {\n"
-# In state.rs that `impl` stands twice, in a part that is proved and in one
-# that is not. This stands once, between two items.
+# And before those of a cut state, in discard.rs: in the `impl` that is not
+# proved, since there is one that is.
+HERE_TOO = "#[cfg_attr(verus_keep_ghost, verifier::external)]\nimpl<R: Region> CutState<R> {\n"
+# In state.rs too that `impl` stands twice. This stands once, between two
+# items.
 IN_STATE = "/// Whose a state is:"
 TOKEN = "SyncToken { map: [0; 16], id: 1 }"
 
@@ -305,7 +306,7 @@ CHANGES = {
         "`pub fn store(&mut self,",
     ),
     "a listed function is generic now": (
-        STATE,
+        CUTS,
         "    pub fn flushed(&mut self, number: u64)",
         "    pub fn flushed<T: Takes>(&mut self, number: u64, t: &T)",
         "`pub fn flushed<T: Takes>(",
