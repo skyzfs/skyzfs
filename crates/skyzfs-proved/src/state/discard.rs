@@ -52,6 +52,8 @@
 use vstd::prelude::*;
 
 use super::planted::MoreMutants;
+#[cfg(verus_keep_ghost)]
+use super::{spec::*, steps::*};
 use super::{CutState, Held, Parts, Region, Slice, MAPS};
 use crate::region::Words;
 
@@ -94,6 +96,88 @@ impl crate::region::Region for Plane {
 impl Region for Plane {
     fn words(&self) -> usize {
         self.0.len()
+    }
+}
+
+// Of these it is proved so far that they change the plane alone and never
+// store outside it. What they leave in it is proved with the other
+// discards (pull request 10 of stage 2, `docs/fip-0001-phase2-notes.md`),
+// and until then they carry what is planted in them.
+impl<R: Region> CutState<R> {
+    /// Only the plane changed, and it has its room.
+    pub(super) open(super) spec fn plane_moved(&self, before: &Self) -> bool {
+        *self == (CutState { discards: self.discards, ..*before }) && self.plane_fits()
+    }
+
+    /// The words of `map` a pass over the plane walks: the plane's own
+    /// summary's, or under the defect `D_BY_C_SUMMARY` the changed
+    /// blocks'.
+    fn discard_words(&self, plane: &Plane, map: usize) -> (words: Vec<usize>)
+        requires self.laid_out(), self.maps.inner().wf(), self.dmaps.inner().fits(plane.view().len()),
+    {
+        if self.more.has(MoreMutants::D_BY_C_SUMMARY) {
+            proof { maps_fit(self); }
+            return self.maps.0.noted_words(&self.region, map);
+        }
+        self.dmaps.0.noted_words(plane, map)
+    }
+
+    /// A taking is finished (`finish`): `first` is the heir's part,
+    /// `also` the donor's, and the smaller part `small` is moved into
+    /// `large`. The donor's `D` is masked by the heir's `C` first, read
+    /// before the changed blocks move: `D_first | (D_also & !C_first)`.
+    pub(super) fn take_discards(&mut self, first: usize, also: usize, small: usize, large: usize)
+        requires old(self).laid_out(), old(self).maps.inner().wf(), old(self).plane_fits(),
+        ensures final(self).plane_moved(old(self)),
+    {
+        if let Some(mut plane) = self.discards.take() {
+            if !self.more.has(MoreMutants::GIVE_NO_MASK) {
+                let words = self.discard_words(&plane, also);
+                let mut j: usize = 0;
+                while j < words.len()
+                    invariant self.laid_out(), self.maps.inner().wf(), self.dmaps.inner().fits(plane.view().len()),
+                    decreases words.len() - j,
+                {
+                    proof { maps_fit(self); }
+                    let changed = self.maps.0.word(&self.region, first, words[j]);
+                    let bits = self.dmaps.0.word(&plane, also, words[j]);
+                    if bits & changed != 0 {
+                        self.dmaps.0.put_word(&mut plane, also, words[j], bits & !changed);
+                    }
+                    j += 1;
+                }
+            }
+            self.discards = Some(plane);
+        }
+        self.move_discards(small, large);
+    }
+
+    /// Move map `from`'s `D` into map `to`'s, whole.
+    pub(super) fn move_discards(&mut self, from: usize, to: usize)
+        requires old(self).laid_out(), old(self).maps.inner().wf(), old(self).plane_fits(),
+        ensures final(self).plane_moved(old(self)),
+    {
+        if let Some(mut plane) = self.discards.take() {
+            let words = self.discard_words(&plane, from);
+            self.dmaps.0.move_words(&mut plane, from, to, &words);
+            self.discards = Some(plane);
+        }
+    }
+
+    /// Map `map` is let go: its `D` goes (but under the defect
+    /// `D_NOT_CLEARED_AT_LET_GO`).
+    pub(super) fn let_go_discards(&mut self, map: usize)
+        requires old(self).laid_out(), old(self).maps.inner().wf(), old(self).plane_fits(),
+        ensures final(self).plane_moved(old(self)),
+    {
+        if self.more.has(MoreMutants::D_NOT_CLEARED_AT_LET_GO) {
+            return;
+        }
+        if let Some(mut plane) = self.discards.take() {
+            let words = self.discard_words(&plane, map);
+            self.dmaps.0.clear_words(&mut plane, map, &words);
+            self.discards = Some(plane);
+        }
     }
 }
 
@@ -171,74 +255,6 @@ impl<R: Region> CutState<R> {
         std::iter::once(parts.first)
             .chain(parts.also)
             .any(|map| map < MAPS && self.dmaps.contains(plane, map, block))
-    }
-
-    /// The words of `map` a pass over the plane walks: the plane's own
-    /// summary's, or under the defect `D_BY_C_SUMMARY` the changed
-    /// blocks'.
-    fn discard_words(&self, map: usize) -> Vec<usize> {
-        if self.more.has(MoreMutants::D_BY_C_SUMMARY) {
-            return self.maps.noted_words(&self.region, map);
-        }
-        self.discards
-            .as_ref()
-            .map(|plane| self.dmaps.noted_words(plane, map))
-            .unwrap_or_default()
-    }
-
-    /// A taking is finished (`finish`): `first` is the heir's part,
-    /// `also` the donor's, and the smaller part `small` is moved into
-    /// `large`. The donor's `D` is masked by the heir's `C` first, read
-    /// before the changed blocks move: `D_first | (D_also & !C_first)`.
-    pub(super) fn take_discards(&mut self, first: usize, also: usize, small: usize, large: usize) {
-        if self.discards.is_none() || first >= MAPS || also >= MAPS {
-            return;
-        }
-        if !self.more.has(MoreMutants::GIVE_NO_MASK) {
-            let words = self.discard_words(also);
-            let (maps, dmaps) = (self.maps, self.dmaps);
-            let changed: Vec<u64> = words
-                .iter()
-                .map(|&word| maps.word(&self.region, first, word))
-                .collect();
-            if let Some(plane) = &mut self.discards {
-                for (&word, changed) in words.iter().zip(changed) {
-                    let bits = dmaps.word(plane, also, word);
-                    if bits & changed != 0 {
-                        dmaps.put_word(plane, also, word, bits & !changed);
-                    }
-                }
-            }
-        }
-        self.move_discards(small, large);
-    }
-
-    /// Move map `from`'s `D` into map `to`'s, whole.
-    pub(super) fn move_discards(&mut self, from: usize, to: usize) {
-        if self.discards.is_none() || from >= MAPS || to >= MAPS || from == to {
-            return;
-        }
-        let words = self.discard_words(from);
-        let dmaps = self.dmaps;
-        if let Some(plane) = &mut self.discards {
-            dmaps.move_words(plane, from, to, &words);
-        }
-    }
-
-    /// Map `map` is let go: its `D` goes (but under the defect
-    /// `D_NOT_CLEARED_AT_LET_GO`).
-    pub(super) fn let_go_discards(&mut self, map: usize) {
-        if self.discards.is_none()
-            || map >= MAPS
-            || self.more.has(MoreMutants::D_NOT_CLEARED_AT_LET_GO)
-        {
-            return;
-        }
-        let words = self.discard_words(map);
-        let dmaps = self.dmaps;
-        if let Some(plane) = &mut self.discards {
-            dmaps.clear_words(plane, map, &words);
-        }
     }
 
     /// Every `D` goes: a rewind's, and every `abandon_all`'s.

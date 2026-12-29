@@ -7,7 +7,11 @@ This is of the model of the cut state, which no test runs. The patch
 changes the value of one store; the lower of the two, written with the
 comparison the other way round, is proved.
 
+The code that takes a map writes the lower `lo`, so its proof against the
+model fails too.
+
 Proof: skyzfs_proved::cuts::stores::take_cut
+Proof: skyzfs_proved::state::CutState::take
 Package: skyzfs-proved
 Test: none
 

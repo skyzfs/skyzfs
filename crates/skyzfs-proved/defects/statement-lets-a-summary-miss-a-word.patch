@@ -1,0 +1,22 @@
+The defect, in the statement: between two stores a map's summary may miss a
+word that is not zero (`keeps` in state/spec.rs; rule P2 of
+docs/fip-0001-stage2-model.md). A start after a death there would not find
+those blocks. As it was, what a death leaves is proved.
+
+Proof: skyzfs_proved::state::stores::a_death_among_the_cuts
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index a20e1b94..218d928f 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -824,7 +824,7 @@ impl<R: Region> CutState<R> {
+     /// every held cut whole. The words that do not tell of cuts are as they
+     /// were, but for those of an entry that is no cut.
+     pub open(super) spec fn keeps(&self, s: theorem::State, v: Seq<u64>) -> bool {
+-        &&& v.len() == self.words().len() && self.summed(v)
++        &&& v.len() == self.words().len()
+         &&& forall|k: int| 0 <= k < v.len() && !self.tells(k) && !(is_of_entry(k) && !self.region_in(v).held(entry_of(k)))
+             ==> #[trigger] v[k] == self.words()[k]
+         &&& (theorem::State { region: self.region_in(v), ..s }).rule()

@@ -1,0 +1,26 @@
+The defect: a freeze stores the count of cuts before the entry of the cut
+that it counts (rule P16 of docs/fip-0001-stage2-model.md). A death between
+the two leaves a cut with the words of another. In the right order the two
+are proved. `Mutants::FREEZE_SPLIT` plants the same in the region.
+
+Proof: skyzfs_proved::state::CutState::make_cut
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..384cc68c 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -488,11 +488,11 @@ impl<R: Region> CutState<R> {
+         let (number, open, lo) = (self.count() + 1, self.parts_of(Heir::Open).first, self.next_lo());
+         let (entry, clean) = (self.free_entry(), self.free_map());
+         proof { entry_written(w); lo_fits(w); }
+-        self.write_cut(entry, number, Parts { first: open, also: None }.with_lo(lo), state, itself, Ghost(w));
+         let word = number | ((clean as u64) << OPEN_SHIFT);
+         let ghost before = *self;
+         proof { pack_open(number, clean as u64); self.cut_made(&first, old(self).words(), w, word, now, itself); }
+         self.region.store(at::COUNT, word);
++        self.write_cut(entry, number, Parts { first: open, also: None }.with_lo(lo), state, itself, Ghost(w));
+         self.note_cut(state, itself, Ghost(w.new_cut().state), Ghost(first));
+         proof { before.cuts_beside(before.words().update(at::COUNT as int, word), self.words()); before.ready_still(self); }
+         number

@@ -5,7 +5,14 @@ With room for two the layout is proved. Of the tests only those that read a
 recorded region notice it: two marks in a row with no cut between, and then
 the newest cut read, is a run that no other test makes.
 
+The two lemmas on a store of a freeze in the mark and in the newest cut's
+state rest on the layout too, and so does what setting a mark leaves of the
+newest cut's state.
+
 Proof: skyzfs_proved::state::proof::parts_lie_apart
+Proof: skyzfs_proved::state::CutState::mark_moves
+Proof: skyzfs_proved::state::CutState::newest_moves
+Proof: skyzfs_proved::state::CutState::set_mark
 Package: skyzfs-local
 Test: inplace::state::tests::a_region_of_version_3_is_read_as_it_was_written
 

@@ -451,8 +451,8 @@ impl Mutants {
     pub(crate) const REPLACED_AT_INSTANT: u128 = proved::Mutants::REPLACED_AT_INSTANT;
     /// A freeze that a death can split: the count moves on before the
     /// cut is recorded.
-    #[cfg(test)]
-    pub(crate) const FREEZE_SPLIT: u128 = proved::Mutants::FREEZE_SPLIT;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const FREEZE_SPLIT: u128 = 1 << 50;
     /// The mark is recorded in the cut state when the uberblock write is
     /// received, before it is whole.
     pub(crate) const MARK_BEFORE_WHOLE: u128 = 1 << 51;
@@ -460,8 +460,8 @@ impl Mutants {
     /// completion went to the transport.
     pub(crate) const MARK_AFTER_COMPLETION: u128 = 1 << 52;
     /// A map let go is not cleared, at a release or at a start.
-    #[cfg(test)]
-    pub(crate) const MAP_NOT_CLEARED: u128 = proved::Mutants::MAP_NOT_CLEARED;
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) const MAP_NOT_CLEARED: u128 = 1 << 55;
     /// A cut state begun in another boot is taken up.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) const BOOT_UNCHECKED: u128 = 1 << 56;

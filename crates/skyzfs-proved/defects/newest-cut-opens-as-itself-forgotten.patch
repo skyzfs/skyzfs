@@ -1,0 +1,21 @@
+The defect: the newest cut's state is stored without the bit that says that
+the cut opens as itself (rule P53 of docs/fip-0001-stage2-model.md). With the
+flags in the word, in either order, it is proved.
+
+Proof: skyzfs_proved::state::CutState::put_double
+Package: skyzfs-local
+Test: inplace::tests::cuts::the_newest_cut_says_it_opens_as_itself_after_it_is_let_go
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..160becd4 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -1027,7 +1027,7 @@ impl<R: Region> CutState<R> {
+             assert(v.subrange(base as int, base + 17) =~= v1.subrange(base as int, base + 17));
+             assert(doubling(v0, v, sel as int, slots as int, words_in(Some(state)), flags));
+         }
+-        self.region.store(sel, next | flags);
++        self.region.store(sel, next);
+     }
+ 
+     fn double(&self, sel: usize, slots: usize) -> (state: Option<State>)

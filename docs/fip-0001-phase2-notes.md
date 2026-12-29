@@ -27,7 +27,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | done: `fip-0001-stage2-model.md`, #391 merged 2026-12-25 |
 | 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | done: `fip-0001-stage2-defects.md`, 311 defects, planted on `319ce00f`; 68 caught by no test, 16 of them harmful, each with a test in `fip-0001-stage2-defects-tests.rs` |
 | 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | done: approved by the owner 2026-12-25 |
-| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152. What pull request 6 adds to it is not yet approved ("Pull request 6", below) |
+| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152, and 2026-12-28 with what pull request 6 adds, as at f52c18b3. What pull request 7 adds to it is not yet approved ("Pull request 7", below) |
 | 8a | The rig check of A5 (note §7, question 5) | testing | before 11 |
 | 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | done: CS312 to CS372 in `fip-0001-stage2-defects.md`; 14 caught by no test, 7 of them harmful, with three tests there for coding to add |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
@@ -111,7 +111,12 @@ group of §5.3 needs a refactoring and a proposal of its own.
   was at 1acd3152, on the same day, as the lead reported it.
 - 2026-12-28: pull request 6 of the stage, "records and change" ("Pull
   request 6", below). It adds statements to `state/spec.rs` and changes one
-  line of an approved one. **Both wait for the owner.**
+  line of an approved one. **The owner approved both**, as they were at
+  f52c18b3, on the same day, as the lead reported it. It merged as aff4aa0e
+  (skyzfs/skyzfs#425).
+- 2026-12-28: pull request 7 of the stage, "cuts" ("Pull request 7", below).
+  It adds statements to `state/spec.rs` and changes no approved one. **They
+  wait for the owner.**
 
 ## The cut state, proved part by part
 
@@ -123,15 +128,20 @@ in `TRUSTED.md`, "Words in the source".
 |---|---|---|---|---|
 | 5: layout, begin, check | P1, P3, P4, P37, P42, P44, P46, P47, P49 to P51 for a begin, P63, P65 and P69 for a begin; P2 for the functions that are proved; P5 but for the order in `take_up`; P48 but for the bound in force | 774 | 383 | 2.02 |
 | 6: records and change, with what 5 has | P7 to P10, P12, P15 and P38; P6, P11, P45, P56, P57 and P58 for a part of a change or a pass over the records; P48 in force there | 2780 | 801 | 3.47 |
+| 7: cuts, with what 5 and 6 have | P16, P17 and P20 to P23; P18, P19, P29, P52 to P56, P59 and P63 for the operations of 7; P40 for the count of replaced cuts; P41 and P49 for `is_whole_cut` | 4646 | 1255 | 3.70 |
 
 Counted as `fip-0001-phase1-gate-lines.py` counts, on the files of the state
 between `verus! {` and its end (`state.rs`, `state/maps.rs`,
-`state/discard.rs`, and from 6 on `state/records.rs` and `state/index.rs`),
-and on `state/spec.rs`, `state/proof.rs` and, from 6 on, `state/steps.rs`
-whole. With the constants and types counted as product it is 774 to 468, or
+`state/discard.rs`, from 6 on `state/records.rs` and `state/index.rs`, and
+from 7 on `state/cuts.rs`, `state/held.rs` and `state/planted.rs`),
+and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
+7 on `state/stores.rs` whole. With the constants and types counted as product it is 774 to 468, or
 1.65, for 5, and 2780 to 953, or 2.92, for 6. The limit is 5.00. What 6 alone
 adds is 2006 lines to 418, or 4.80. The 121 lines that it adds to the proof of
 the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
+What 7
+alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
+counted; without it 6 is 2777 to 798.)
 
 ## Pull request 5: layout, begin, check
 
@@ -337,7 +347,8 @@ No rule of the note asks for it.
 `REPLACED_COPIES_FREED` and `ABANDONED_COPIES_FREED` were branches in what is
 proved now. They are around it, in `state.rs`: the change returns an error, a
 block's bit is set before the change plans it, and the records of the cut are
-freed one by one. Their tests are as they were.
+freed one by one. Their tests are as they were. ("Pull request 7" has what
+became of the third since.)
 
 **The solver.** `verus.sh verify` proves 741 functions in 27 s on four cores
 (596 in 27 s before), and the slowest takes 2.2 s of its 10. Of the solver
@@ -363,3 +374,170 @@ proof needs it, since the model says so, but with it left out every test of
 `skyzfs-local` passes. A second whole cut held while the hole set holds would
 show it. Whether there can be one is not settled here, so there is no patch
 for it.
+
+## Pull request 7: cuts
+
+**The boundary.** Proved, in `state/cuts.rs` with the proofs in
+`state/stores.rs`: a freeze (`freeze`), the end of a flush (`flushed`,
+`flush_failed`), a release (`release`), and what they are made of: a map that
+changes hands (`give`, `finish`), a cut that goes or changes its phase, a map
+that is cleared once nothing names it, the hole set that is dropped once no
+cut can read by it; the mark and the newest cut's state (`mark`, `set_mark`,
+`newest`, `newest_cut`); and the list of the held cuts for the store (`held`),
+with `is_whole_cut`. `Maps::weight` is proved too.
+
+Not proved: `settle` and `take_up` as a whole, `abandon` and what calls it, and
+`note` and `set_note` (8). They call the proved parts with a theorem's state
+that is made up (`unproved`), so nothing is proved of those calls yet;
+`TRUSTED.md` has the row. The discards are 10's: of the bits that move or go
+with a map it is proved only that nothing else changes. That a map given on or
+let go takes them with it is left to the tests, and leaving out either call
+is still proved here.
+
+**What is said.** Each operation leaves what the model's leaves: `after_freeze`,
+`after_flushed`, `after_failed` and `after_release` in `state/spec.rs` are the
+model's own functions, applied to what the region has. So the approved theorem
+is about the code's cuts and no longer about the model's alone, for these
+operations. Every store on the way leaves words that keep the rule of the
+theorem (`keeps`), which is what a start after a death needs. The model has
+neither the mark nor the newest cut's state, so what a freeze leaves of them,
+and may leave between two stores, is said beside it: `frozen` from the store
+of the count on (P52, P53), and before it they are as they were.
+`went_from` says that nothing else changed: no other word of the region, in
+memory only the index, the free slots, the discards and the count of replaced
+cuts, and not the rule that the region is held to.
+
+An operation that does nothing says so by the reason: the number is of no held
+cut, or of one in another phase (P55). `release` says no in exactly that case.
+
+**It is of every state at once.** An operation asks that there is a state of
+the theorem that has this region and is at rest, and proves its result for
+every such state. The region does not say what the image holds or what the past
+was, so there is more than one. That there is one to begin with:
+`a_begun_state_rests` in `state/stores.rs`.
+
+**At rest nothing is left over** (`rests` with `nothing_left` and
+`newest_known`). Each slot in use has a record that a held cut reads by (P56), a
+cut waits only while one is being uploaded (P54), the hole set is there exactly
+while a cut may read by it (P63), and the newest state is that of the last cut
+made, while it is held (P53). A begin leaves that and each operation of 7 leaves
+it again. In the first version it was missing: the operations were proved to do
+the right thing, but to a state that could hold a copy nobody needed, or a cut
+that waited for no one (review of skyzfs/skyzfs#427). Between two steps, and
+before a start's repair, there is only `stands`. **8 has to prove that a start's
+repair and a change leave the same.** `a_state_at_rest` in `state/stores.rs` has
+it in the words of the rules.
+
+**A failed flush.** `flush_failed` asks that the cut is in its flush, or held no
+more (`may_fail`). The code does not look at the phase. Told that the flush of a
+cut had failed after it had completed, it would let that cut go, and the next
+one would wait with none being uploaded; the model does nothing there. The store
+cannot do that (`TRUSTED.md` says why), so this is asked of it, and the code is as
+it was. With a check in the code, a cut would stay whose flush had both completed
+and failed, and which of the two is true nothing here can say. `flushed` and
+`release` look at the phase themselves, and are proved to change nothing for a
+cut in another one.
+
+**What a death leaves** is said once more, for a reader of the statement and to
+hold it: `a_death_among_the_cuts` and `a_death_in_a_freeze` in
+`state/stores.rs`. The second has P52 in so many words: a mark of another state
+stays, and the mark of the new cut's state is there or the newest cut has it.
+A first version of the statement could be weakened with every proof still
+passing, since a proof that asks less of the region is no harder. Two patches
+do that now, and these two fail on them.
+
+**Names.** `set_parts` of the model note's "by" column is `name` (a cut) and a
+part of `finish` (the open map), and `owned` is `is_named`.
+
+**New statements for the owner**, all in `state/spec.rs`, from "cuts come and
+go" on:
+
+- `alive`, `on`: the model's process at a moment.
+- `weight_to`, `weight_of`, `stays`, `heir_stays`: which part of a map is kept
+  (P59).
+- `summed`, `plane_fits`, `tells`, `beside`, `keeps`, `held_to`, `stands`,
+  `rests`, `like`, `went_from`: what lies in the region, at rest and between
+  two stores, and what stays.
+- `is_of_entry`, `entry_of`, `is_numbered`, `entry_has`: the entries of the
+  held cuts.
+- `state_words`, `words_in`, `words_of_state`, `double`, `mark_of`,
+  `newest_of`, `newest_is`, `beside_double`, `chosen`, `doubling`: the mark and
+  the newest cut's state.
+- `rests` has `newest_known`, `in_use`, `holes_needed` and `nothing_left`: what
+  there is between two operations.
+- `next_after`, `uploaded`, `after_freeze`, `after_flushed`, `after_failed`,
+  `after_release`, `is_in`, `frozen`: the operations.
+- `HeldCut::tells`, `tells_all`: the list for the store.
+- `can_count`, `may_go`, `may_fail`, `may_release`, `may_freeze`: what the operations ask.
+
+No approved line changed: `cuts/spec.rs`, `cuts/rule.rs`, `cuts/model.rs`, and
+what `state/spec.rs` had, but for its head text and its list of imports. In the
+proofs of the model (`cuts/proof.rs`,
+`cuts/stores.rs`, `cuts/takings.rs`) the lemmas are visible in the crate now,
+and two of them say two things more that they had proved.
+
+**New rows in `TRUSTED.md`.** What the callers in the store give (`may_go`,
+`may_fail`, `may_release`, `may_freeze`), A6 among it, and the type of a pool's state,
+which is of `skyzfs-uberblock` (`PoolState`).
+
+**What else changed in the code**, none of it on disk: the functions name a held
+cut by its entry and no longer look it up by its number at every step, and a
+few loops are spelled out where the pinned `vstd` has no contract for an
+iterator. The stores and their order are as they were: the
+unit tests of `inplace::state` make 9.5 million stores into regions in memory,
+deaths at every store among them, and word, value and order are the same before
+and after (2026-12-28, one run of each). They differ only in the test that
+plants the defects, where some of the defects go in another order now.
+
+**Planted defects.** Six were branches in what is proved now. `FREEZE_SPLIT` and
+`MAP_NOT_CLEARED` are planted in the region now, which gets the stores
+(`inplace/state/planted.rs` in `skyzfs-local`: the count first, or a map's
+zeros left out). `REPLACED_AT_INSTANT`, `DISCARD_NOT_FROZEN`,
+`REPLACED_MAP_DROPPED` and `REPLACED_COPIES_FREED` go before or after the proved
+function (`state/planted.rs`), under the feature alone. Their tests are as they
+were, and pass. `GIVE_NO_MASK`, `D_BY_C_SUMMARY` and `D_NOT_CLEARED_AT_LET_GO`
+are still branches in `state/discard.rs`, whose functions are proved only not to
+touch anything else; 10 moves them out.
+
+**Mutations.** Eighty-two edits of the code and of the statement were tried, one
+at a time, the patches' own among them. All but three make a proof
+fail. Two of the three leave out the call that moves the discards of a map or
+the one that clears them, which 10 is to prove. The third leaves out a `finish`
+of the heir before it takes a map: there is nothing to finish, by the shape of
+the region, and the code was so before.
+
+**Two that CI does not keep.** A failed flush with a newer cut held (P22): the
+contract rules it out now, so no proof looks at what the code does with it. And
+which part of a map is moved (P59, CS311): the proof fails on the wrong one, but
+no test does, and a patch has to name a test. A form of patch for a defect that
+only the proof notices would keep the second. That is for a pull request of its
+own.
+
+**For 8:** that no abandoning is half done in a state at rest (P40) is carried
+to pull request 8. `TRUSTED.md` names what else is not proved to leave `rests`:
+`abandon_uploading`, `abandon_all` and `abandon_all_present`, and
+`hold_present_only(true)` after `take_up` (model note §3.1).
+
+**For 10:** patches that leave out `take_discards` and `let_go_discards`. Both
+are proved today, as said above; once the discards are, both must fail.
+
+**The patches.** Sixteen are new, 68 in all: twelve defects of the code, each
+noticed by a proof and a test, and four of the statement. Five of the older
+patches make one to three more proofs fail now, since the code proved here rests
+on the same constants or the same step of the model. Their heads name these;
+the defects and their tests are as they were.
+
+**The solver.** `verus.sh verify` proves 881 functions in about 70 s of solver time
+(741 in 27 s before), and the slowest takes 5 to 6 s of its 10, on a runner
+too. The solver seeds 1 to 8 pass, seed 4 among them, which failed in stage 1's
+`write_begin` before this. Twelve functions of `state/cuts.rs`, `begin_marked`
+and `release_leaves` have a solver of their own (`spinoff_prover`). Without it
+an edit of one function made others run out of their limit, and
+`verus.sh defects` would have named them too.
+
+**The time of the defects.** Each patch proves the whole crate, so each takes
+longer now: 65 patches took 111 minutes on the four cores that this was made
+on (one run), the longest 2 min 13 s. Four jobs would come close to their limit
+of 30 minutes or pass it, so the list in `ci.yml` has eight now. With 65 patches
+the slowest of them took 18 minutes for its 9 on a runner (at add7f8c3,
+2026-12-29). Three patches came after that.

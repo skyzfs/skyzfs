@@ -2,8 +2,8 @@
 //! it (`docs/fip-0001-stage2-model.md`, "the note").
 //!
 //! **Nothing here runs, and nothing here is about words.** The cut state
-//! itself is [`crate::state`], of which only the layout, the begin and the
-//! check of a start are proved yet. This module was written before it moved
+//! itself is [`crate::state`], which is proved in part: its head says which.
+//! This module was written before it moved
 //! here, to find out whether the theorem can be proved:
 //!
 //! > after a death at any store, and in the middle of any write, every
@@ -12,7 +12,7 @@
 //! | File | What it has | To be read by |
 //! |---|---|---|
 //! | [`spec`] | What a held cut reads, and what is right: the statement. And what it takes for granted: what a state begins as, and what the store sees to | Whoever approves the theorem |
-//! | [`model`] | What the code does, store by store, and a death | Whoever knows `state.rs`: the two are compared by reading alone |
+//! | [`model`] | What the code does, store by store, and a death | Whoever knows `state.rs`: where that is not proved to do the same, the two are compared by reading alone |
 //! | [`rule`] | The rule of the region that every store keeps | Whoever proves `state.rs` |
 //! | [`proof`] | The theorem, `held_cuts_always_read_right`, and each operation | The verifier |
 //! | `stores`, `takings` | Each store, and a map that is taken over | The verifier |
@@ -28,7 +28,8 @@
 //! # What the model leaves out
 //!
 //! A defect of the code in one of these is seen by no proof here. **That
-//! the model does what `state.rs` does is itself such a place.**
+//! the model does what `state.rs` does is itself such a place**, where
+//! `state/spec.rs` does not say that they agree.
 //!
 //! - **Words.** A number of a cut has no upper limit (in a record it has 32
 //!   bits: P1, P2, and the check of 2^31), a map is a set of blocks, and the
@@ -43,10 +44,13 @@
 //!   part of a change. The code counts slots and lets them go in between,
 //!   so a `lo` may have been planned before a cut went; the model takes any
 //!   such `lo` (`planned_lo`). That a cut goes *only* when it must, and a
-//!   copy is made only when it is needed (P11, P45, P56), is not stated.
+//!   copy is made only when it is needed (P11, P45), is not stated. That a
+//!   slot stays in use only while it is needed (P56) is in `state/spec.rs`.
 //! - **The mark, the newest cut's state, the figures, the count of
 //!   abandoned cuts** (P27, P29, P40, P52, P53) and the word that vouches
-//!   for the whole cuts (P69, A18).
+//!   for the whole cuts (P69, A18). Of the first two, `state/spec.rs` says
+//!   what a freeze does (`frozen`), and of the count of replaced cuts what
+//!   each operation adds.
 //! - **The imports' note**, and the step of a state of version 3 to
 //!   version 4 at a start, which makes room for it: no cut, map or record
 //!   is read from its words.
@@ -121,4 +125,4 @@ pub mod proof;
 pub mod rule;
 pub mod spec;
 pub(crate) mod stores;
-mod takings;
+pub(crate) mod takings;

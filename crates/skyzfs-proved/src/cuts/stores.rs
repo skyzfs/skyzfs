@@ -7,13 +7,13 @@ use vstd::prelude::*;
 
 verus! {
 
-pub open(super) spec fn no_discards(s: State) -> bool {
+pub open(crate) spec fn no_discards(s: State) -> bool {
     s.discards.len() == map_count() && forall|m: int| 0 <= m < map_count()
         ==> #[trigger] s.discards[m] == ISet::<int>::empty()
 }
 
 /// The answers of one cut for one block.
-pub(super) proof fn answer_right(s: State, i: int, b: int, a: Answer)
+pub(crate) proof fn answer_right(s: State, i: int, b: int, a: Answer)
     requires s.rule(), s.rest() && s.noted_right() || no_discards(s), s.region.held(i), s.answers(i, b, a),
     ensures s.right(i, b, a),
 {
@@ -44,7 +44,7 @@ pub(super) proof fn answer_right(s: State, i: int, b: int, a: Answer)
 }
 
 /// The rule, with the discards that are noted right, gives the theorem.
-pub(super) proof fn rule_reads_right(s: State)
+pub(crate) proof fn rule_reads_right(s: State)
     requires s.rule(), s.rest() && s.noted_right() || no_discards(s),
     ensures s.held_cuts_read_right(),
 {
@@ -70,7 +70,7 @@ pub(super) proof fn rule_reads_right(s: State)
 }
 
 /// A held cut is the oldest, or there is one before it.
-pub(super) proof fn lemma_before(s: State, i: int)
+pub(crate) proof fn lemma_before(s: State, i: int)
     requires s.region.held(i), forall|j: int| !#[trigger] s.is_before(j, i),
     ensures s.region.is_oldest(i),
 {
@@ -85,7 +85,7 @@ pub(super) proof fn lemma_before(s: State, i: int)
 }
 
 /// `newest` finds one if there is one.
-pub(super) proof fn lemma_newest(r: Region, p: spec_fn(int) -> bool)
+pub(crate) proof fn lemma_newest(r: Region, p: spec_fn(int) -> bool)
     ensures
         match r.newest(p) {
             Some(i) => r.is_newest(p, i),
@@ -116,7 +116,7 @@ pub(super) proof fn lemma_newest(r: Region, p: spec_fn(int) -> bool)
 
 /// Two regions in which the same cuts are held, with the same maps, and the
 /// same maps say what changed after them.
-pub open(super) spec fn same_view(r: Region, r2: Region) -> bool {
+pub open(crate) spec fn same_view(r: Region, r2: Region) -> bool {
     &&& r2.count == r.count && r2.whole == r.whole && r2.records == r.records && r2.holes == r.holes
     &&& forall|i: int| #[trigger] r2.held(i) == r.held(i)
     &&& forall|i: int| #[trigger] r.held(i) ==> r2.cuts[i].number == r.cuts[i].number
@@ -127,11 +127,11 @@ pub open(super) spec fn same_view(r: Region, r2: Region) -> bool {
     &&& r.none_held() ==> r2.open_lo == r.open_lo
 }
 
-pub open(super) spec fn with_region(s: State, r: Region) -> State {
+pub open(crate) spec fn with_region(s: State, r: Region) -> State {
     State { region: r, ..s }
 }
 
-pub(super) proof fn same_view_keeps(s: State, s2: State)
+pub(crate) proof fn same_view_keeps(s: State, s2: State)
     requires
         s.rule(), same_view(s.region, s2.region), s2.region.shape(),
         s2.cache == s.cache, s2.files == s.files, s2.past == s.past,
@@ -215,12 +215,12 @@ pub(super) proof fn same_view_keeps(s: State, s2: State)
 // ---- a map is taken over ----
 
 /// No cut and no open map is taking one over.
-pub open(super) spec fn no_taking(r: Region) -> bool {
+pub open(crate) spec fn no_taking(r: Region) -> bool {
     r.also == None::<int> && forall|i: int| #[trigger] r.held(i) ==> r.cuts[i].also == None::<int>
 }
 
 /// The entry before `i`, or none if `i` is the oldest.
-pub(super) proof fn before_or_oldest(r: Region, i: int) -> (p: Option<int>)
+pub(crate) proof fn before_or_oldest(r: Region, i: int) -> (p: Option<int>)
     requires r.held(i), r.shape(),
     ensures match p {
         Some(p) => r.held(p) && r.next_to(p, i) && p != i,
@@ -242,7 +242,7 @@ pub(super) proof fn before_or_oldest(r: Region, i: int) -> (p: Option<int>)
 }
 
 /// The store that makes `h` the heir of the cut before it.
-pub(super) proof fn take_cut(s: State, d: int, h: int)
+pub(crate) proof fn take_cut(s: State, d: int, h: int)
     requires s.rule(), no_taking(s.region), s.region.held(d), s.region.held(h), s.region.next_to(d, h),
     ensures with_region(s, s.region.taking(Heir::Cut(h), s.region.cuts[d].first, s.region.cuts[d].lo)).rule(),
 {
@@ -325,7 +325,7 @@ pub(super) proof fn take_cut(s: State, d: int, h: int)
 }
 
 /// `h` names one more map, that of `d`: no other cut sees a difference.
-pub(super) proof fn after_with_cut(r: Region, r2: Region, h: int, d: int, i: int, b: int)
+pub(crate) proof fn after_with_cut(r: Region, r2: Region, h: int, d: int, i: int, b: int)
     requires
         r.shape(), no_taking(r), r.held(d), r.held(h), r.next_to(d, h), r.held(i),
         r2 == r.taking(Heir::Cut(h), r.cuts[d].first, r.cuts[d].lo),
@@ -349,7 +349,7 @@ pub(super) proof fn after_with_cut(r: Region, r2: Region, h: int, d: int, i: int
 }
 
 /// `covered` is about the records and the cut's number alone.
-pub(super) proof fn covered_same(r: Region, r2: Region, i: int, b: int)
+pub(crate) proof fn covered_same(r: Region, r2: Region, i: int, b: int)
     requires r2.records == r.records, r2.cuts[i].number == r.cuts[i].number,
     ensures r2.covered(i, b) == r.covered(i, b),
 {
@@ -362,7 +362,7 @@ pub(super) proof fn covered_same(r: Region, r2: Region, i: int, b: int)
 }
 
 /// The same instants are recent while the same cuts are held.
-pub(super) proof fn recent_same(s: State, s2: State)
+pub(crate) proof fn recent_same(s: State, s2: State)
     requires
         s2.past.released == s.past.released, s2.region.count == s.region.count,
         forall|i: int| #[trigger] s2.region.held(i) == s.region.held(i),
@@ -392,7 +392,7 @@ pub(super) proof fn recent_same(s: State, s2: State)
 
 /// The records are right while the same cuts are held and no map loses a
 /// block.
-pub(super) proof fn records_same(s: State, s2: State)
+pub(crate) proof fn records_same(s: State, s2: State)
     requires
         s.rule(), s2.region.records == s.region.records, s2.files.copies == s.files.copies,
         s2.past.at == s.past.at,
@@ -430,7 +430,7 @@ pub(super) proof fn records_same(s: State, s2: State)
 }
 
 /// The store that makes the open map the heir of the newest cut.
-pub(super) proof fn take_open(s: State, d: int)
+pub(crate) proof fn take_open(s: State, d: int)
     requires
         s.rule(), no_taking(s.region), s.region.held(d), s.region.is_last(d),
         s.region.only(d) ==> s.region.open_lo == s.region.cuts[d].lo,
@@ -487,7 +487,7 @@ pub(super) proof fn take_open(s: State, d: int)
     past_same(s, s2);
 }
 
-pub(super) proof fn next_to_same(r: Region, r2: Region, i: int, j: int)
+pub(crate) proof fn next_to_same(r: Region, r2: Region, i: int, j: int)
     requires
         forall|i: int| #[trigger] r2.held(i) == r.held(i),
         forall|i: int| #[trigger] r.held(i) ==> r2.cuts[i].number == r.cuts[i].number,
@@ -509,7 +509,7 @@ pub(super) proof fn next_to_same(r: Region, r2: Region, i: int, j: int)
 }
 
 /// Everything that `cut_right` speaks of is the same.
-pub(super) proof fn cuts_same(s: State, s2: State)
+pub(crate) proof fn cuts_same(s: State, s2: State)
     requires
         s.rule(), s2.cache == s.cache, s2.files == s.files, s2.past == s.past,
         s2.region.records == s.region.records, s2.region.whole == s.region.whole,
@@ -541,7 +541,7 @@ pub(super) proof fn cuts_same(s: State, s2: State)
     }
 }
 
-pub(super) proof fn past_same(s: State, s2: State)
+pub(crate) proof fn past_same(s: State, s2: State)
     requires
         s.rule(), s2.cache == s.cache, s2.files.present == s.files.present, s2.past == s.past,
         s2.region.records == s.region.records, s2.region.whole == s.region.whole,
@@ -571,13 +571,13 @@ pub(super) proof fn past_same(s: State, s2: State)
 
 
 /// `heir` names the map of the held cut `d` as the part that it is taking.
-pub open(super) spec fn names(r: Region, heir: Heir, d: int) -> bool {
+pub open(crate) spec fn names(r: Region, heir: Heir, d: int) -> bool {
     &&& heir matches Heir::Cut(h) ==> r.held(h)
     &&& r.held(d) && r.also_of(heir) == Some(r.cuts[d].first)
 }
 
 /// What a taking says of the donor and its heir.
-pub(super) proof fn donor_facts(r: Region, d: int, heir: Heir)
+pub(crate) proof fn donor_facts(r: Region, d: int, heir: Heir)
     requires r.shape(), names(r, heir, d),
     ensures
         r.cuts[d].also is None,
@@ -609,7 +609,7 @@ pub(super) proof fn donor_facts(r: Region, d: int, heir: Heir)
 
 /// Without the donor, two cuts are next to each other that were, or it was
 /// between them.
-pub(super) proof fn drop_next(r: Region, d: int, heir: Heir, i: int, j: int)
+pub(crate) proof fn drop_next(r: Region, d: int, heir: Heir, i: int, j: int)
     requires r.shape(), names(r, heir, d), r.held(i), r.held(j), i != d, j != d,
     ensures
         r.next_to(i, j) ==> r.without_cut(d).next_to(i, j),
@@ -642,7 +642,7 @@ pub(super) proof fn drop_next(r: Region, d: int, heir: Heir, i: int, j: int)
     }
 }
 
-pub(super) proof fn drop_shape(r: Region, d: int, heir: Heir)
+pub(crate) proof fn drop_shape(r: Region, d: int, heir: Heir)
     requires r.shape(), names(r, heir, d),
     ensures r.without_cut(d).shape(),
 {
@@ -660,7 +660,7 @@ pub(super) proof fn drop_shape(r: Region, d: int, heir: Heir)
     }
 }
 
-pub(super) proof fn drop_past(s: State, d: int, heir: Heir)
+pub(crate) proof fn drop_past(s: State, d: int, heir: Heir)
     requires s.rule(), names(s.region, heir, d),
     ensures with_region(s, s.region.without_cut(d)).past_right(),
 {
@@ -698,7 +698,7 @@ pub(super) proof fn drop_past(s: State, d: int, heir: Heir)
 }
 
 /// The heir names the donor's map, so every older cut still sees it.
-pub(super) proof fn drop_after(r: Region, d: int, heir: Heir, i: int, b: int)
+pub(crate) proof fn drop_after(r: Region, d: int, heir: Heir, i: int, b: int)
     requires r.shape(), names(r, heir, d), r.held(i), i != d,
     ensures r.without_cut(d).after_by_another(i, b) == r.after_by_another(i, b),
 {
@@ -723,7 +723,7 @@ pub(super) proof fn drop_after(r: Region, d: int, heir: Heir, i: int, b: int)
     }
 }
 
-pub(super) proof fn drop_open(s: State, d: int, heir: Heir, b: int)
+pub(crate) proof fn drop_open(s: State, d: int, heir: Heir, b: int)
     requires s.rule(), names(s.region, heir, d),
     ensures with_region(s, s.region.without_cut(d)).open_right(b),
 {
@@ -771,7 +771,7 @@ pub(super) proof fn drop_open(s: State, d: int, heir: Heir, b: int)
     }
 }
 
-pub(super) proof fn drop_records(s: State, d: int, heir: Heir)
+pub(crate) proof fn drop_records(s: State, d: int, heir: Heir)
     requires s.rule(), names(s.region, heir, d),
     ensures
         forall|k: int, i: int| #[trigger] with_region(s, s.region.without_cut(d)).record_right(k, i),
@@ -807,7 +807,7 @@ pub(super) proof fn drop_records(s: State, d: int, heir: Heir)
 }
 
 /// The store that lets a donor go, once its heir names its map.
-pub(super) proof fn drop_donor(s: State, d: int, heir: Heir)
+pub(crate) proof fn drop_donor(s: State, d: int, heir: Heir)
     requires s.rule(), names(s.region, heir, d),
     ensures with_region(s, s.region.without_cut(d)).rule(),
 {
@@ -828,7 +828,7 @@ pub(super) proof fn drop_donor(s: State, d: int, heir: Heir)
 
 /// The store that lets the oldest cut go when it is uploaded: nobody takes
 /// its map.
-pub(super) proof fn drop_released(s: State, d: int, s2: State)
+pub(crate) proof fn drop_released(s: State, d: int, s2: State)
     requires
         s.rule(), no_taking(s.region), s.region.held(d), s.region.is_oldest(d),
         s.region.only(d) ==> s.region.open_lo == s.region.cuts[d].number,
@@ -938,14 +938,14 @@ pub(super) proof fn drop_released(s: State, d: int, s2: State)
 
 /// `heir` has two parts, and the second is named by nothing else: the donor
 /// is gone.
-pub open(super) spec fn taken(r: Region, heir: Heir, a: int) -> bool {
+pub open(crate) spec fn taken(r: Region, heir: Heir, a: int) -> bool {
     &&& heir matches Heir::Cut(h) ==> r.held(h)
     &&& r.also_of(heir) == Some(a) && a != r.first_of(heir)
     &&& forall|i: int| #[trigger] r.held(i) ==> r.cuts[i].first != a
 }
 
 /// The maps of the other cuts are not `heir`'s.
-pub(super) proof fn taken_facts(r: Region, heir: Heir, a: int)
+pub(crate) proof fn taken_facts(r: Region, heir: Heir, a: int)
     requires r.shape(), taken(r, heir, a),
     ensures
         0 <= a < map_count(), 0 <= r.first_of(heir) < map_count(),
@@ -987,7 +987,7 @@ pub(crate) proof fn shape_of_maps(r: Region, r2: Region)
 
 /// Any part of the move leaves every map what it was: the two parts are one
 /// map.
-pub(super) proof fn move_keeps(s: State, heir: Heir, a: int, from: int, to: int, reached: spec_fn(int) -> nat)
+pub(crate) proof fn move_keeps(s: State, heir: Heir, a: int, from: int, to: int, reached: spec_fn(int) -> nat)
     requires
         s.rule(), taken(s.region, heir, a),
         (from == a && to == s.region.first_of(heir)) || (to == a && from == s.region.first_of(heir)),
@@ -1023,7 +1023,7 @@ pub(super) proof fn move_keeps(s: State, heir: Heir, a: int, from: int, to: int,
     same_view_keeps(s, with_region(s, r2));
 }
 
-pub(super) proof fn after_same(r: Region, r2: Region, heir: Heir, a: int, i: int, b: int)
+pub(crate) proof fn after_same(r: Region, r2: Region, heir: Heir, a: int, i: int, b: int)
     requires
         r.shape(), r2.shape(), r2.cuts == r.cuts, r2.open == r.open, r2.also == r.also, r2.count == r.count,
         taken(r, heir, a), r.held(i),
@@ -1052,7 +1052,7 @@ pub(super) proof fn after_same(r: Region, r2: Region, heir: Heir, a: int, i: int
 
 /// The larger part is named alone. For the open map this is `also == a`
 /// going, with `a` empty or the first part's own.
-pub(super) proof fn name_cut_keeps(s: State, h: int, a: int, large: int)
+pub(crate) proof fn name_cut_keeps(s: State, h: int, a: int, large: int)
     requires
         s.rule(), taken(s.region, Heir::Cut(h), a),
         (large == a && s.region.maps[s.region.cuts[h].first] == ISet::<int>::empty())
@@ -1094,7 +1094,7 @@ pub(super) proof fn name_cut_keeps(s: State, h: int, a: int, large: int)
 }
 
 /// The open map names the larger part `m` first as both.
-pub(super) proof fn name_open_keeps(s: State, m: int)
+pub(crate) proof fn name_open_keeps(s: State, m: int)
     requires s.rule(), taken(s.region, Heir::Open, m), s.region.maps[s.region.open] == ISet::<int>::empty(),
     ensures with_region(s, Region { open: m, ..s.region }).rule(),
         same_view(s.region, Region { open: m, ..s.region }),
@@ -1120,7 +1120,7 @@ pub(super) proof fn name_open_keeps(s: State, m: int)
 }
 
 /// Only how the open map is named differs.
-pub(super) proof fn after_named(r: Region, r2: Region, i: int, b: int)
+pub(crate) proof fn after_named(r: Region, r2: Region, i: int, b: int)
     requires
         r2.cuts == r.cuts, r2.maps == r.maps, r2.count == r.count,
         (r2.has(r2.open, b) || r2.changed_by(i, r2.also, b)) == (r.has(r.open, b)
@@ -1140,7 +1140,7 @@ pub(super) proof fn after_named(r: Region, r2: Region, i: int, b: int)
 }
 
 /// The second part of the open map goes: it is empty, or the first.
-pub(super) proof fn unname_open_keeps(s: State)
+pub(crate) proof fn unname_open_keeps(s: State)
     requires
         s.rule(), s.region.also matches Some(m)
             && (m == s.region.open
@@ -1171,7 +1171,7 @@ pub(super) proof fn unname_open_keeps(s: State)
 
 /// The words of an entry that is no held cut, and stays none; the phase of
 /// one that is.
-pub(super) proof fn entry_keeps(s: State, e: int, cut: Cut)
+pub(crate) proof fn entry_keeps(s: State, e: int, cut: Cut)
     requires
         s.rule(), 0 <= e < most_held(),
         s.region.held(e) ==> cut == (Cut { phase: cut.phase, ..s.region.cuts[e] })
@@ -1223,7 +1223,7 @@ pub(super) proof fn entry_keeps(s: State, e: int, cut: Cut)
 }
 
 /// The open map's own `lo`, while a cut is held.
-pub(super) proof fn open_lo_keeps(s: State, lo: nat)
+pub(crate) proof fn open_lo_keeps(s: State, lo: nat)
     requires s.rule(), s.region.also is None, !s.region.none_held(),
     ensures with_region(s, Region { open_lo: lo, ..s.region }).rule(),
         same_view(s.region, Region { open_lo: lo, ..s.region }),
@@ -1248,7 +1248,7 @@ pub(super) proof fn open_lo_keeps(s: State, lo: nat)
 }
 
 /// Any part of the clearing of a map that nothing names.
-pub(super) proof fn clear_keeps(s: State, m: int, reached: spec_fn(int) -> nat)
+pub(crate) proof fn clear_keeps(s: State, m: int, reached: spec_fn(int) -> nat)
     requires s.rule(), 0 <= m < map_count(), !s.region.named(m),
     ensures with_region(s, s.region.clearing(m, reached)).rule(),
         same_view(s.region, s.region.clearing(m, reached)),
@@ -1291,12 +1291,12 @@ pub(super) proof fn clear_keeps(s: State, m: int, reached: spec_fn(int) -> nat)
 
 /// The bits of `blocks`: each may be set once every cut that carries the
 /// block has it in a copy.
-pub open(super) spec fn may_set(s: State, b: int) -> bool {
+pub open(crate) spec fn may_set(s: State, b: int) -> bool {
     s.region.in_open(b) || forall|i: int| #[trigger] s.region.held(i) && s.carries(i, b)
         ==> s.region.covered(i, b)
 }
 
-pub(super) proof fn bits_keep(s: State, blocks: ISet<int>, reached: spec_fn(int) -> nat)
+pub(crate) proof fn bits_keep(s: State, blocks: ISet<int>, reached: spec_fn(int) -> nat)
     requires s.rule(), s.region.also is None, forall|b: int| #[trigger] blocks.contains(b) ==> may_set(s, b),
     ensures with_region(s, s.region.setting(blocks, reached)).rule(),
 {
@@ -1356,7 +1356,7 @@ pub(super) proof fn bits_keep(s: State, blocks: ISet<int>, reached: spec_fn(int)
 }
 
 /// Slots that no record names may hold anything.
-pub(super) proof fn copies_keep(s: State, copies: spec_fn(int) -> Content)
+pub(crate) proof fn copies_keep(s: State, copies: spec_fn(int) -> Content)
     requires
         s.rule(),
         forall|k: int| 0 <= k < s.region.records.len() && (#[trigger] s.region.records[k]).block is Some
@@ -1383,7 +1383,7 @@ pub(super) proof fn copies_keep(s: State, copies: spec_fn(int) -> Content)
 
 /// A new record in slot `k`, of what `b` holds now, is right for every held
 /// cut.
-pub open(super) spec fn record_fits(s: State, k: int, record: Record) -> bool {
+pub open(crate) spec fn record_fits(s: State, k: int, record: Record) -> bool {
     let r = s.region;
     let b = record.block->0;
     &&& record.lo < record.hi && record.hi == r.count + 1
@@ -1398,7 +1398,7 @@ pub open(super) spec fn record_fits(s: State, k: int, record: Record) -> bool {
             && r.in_cut(m, b)
 }
 
-pub(super) proof fn records_keep(s: State, records: Seq<Record>)
+pub(crate) proof fn records_keep(s: State, records: Seq<Record>)
     requires
         s.rule(), records.len() == s.region.records.len(),
         forall|k: int| 0 <= k < records.len() ==> #[trigger] records[k] == s.region.records[k]
@@ -1492,7 +1492,7 @@ pub(crate) proof fn shape_of_records(r: Region, r2: Region)
 /// Records that no held cut needs go, in any order and as far as it gets.
 /// `told` is what the cut state believes of the volume: a start frees
 /// fewer.
-pub(super) proof fn free_keeps(s: State, told: bool, reached: spec_fn(int) -> nat)
+pub(crate) proof fn free_keeps(s: State, told: bool, reached: spec_fn(int) -> nat)
     requires s.rule(), told ==> s.cache,
     ensures with_region(s, s.freeing(told, reached)).rule(),
 {
@@ -1562,7 +1562,7 @@ pub(super) proof fn free_keeps(s: State, told: bool, reached: spec_fn(int) -> na
 
 /// A record that has `b` for cut `i` is needed, if `i` or an older cut
 /// reads `b`: the newest of those is in the record's epochs too.
-pub(super) proof fn needed_by_newest(s: State, told: bool, i: int, b: int) -> (q: int)
+pub(crate) proof fn needed_by_newest(s: State, told: bool, i: int, b: int) -> (q: int)
     requires s.rule(), told ==> s.cache, s.region.held(i), s.carries(i, b), s.region.covered(i, b),
     ensures s.region.records_for(q, b, s.region.cuts[i].number), s.needed(q, told),
 {
@@ -1586,7 +1586,7 @@ pub(super) proof fn needed_by_newest(s: State, told: bool, i: int, b: int) -> (q
 }
 
 /// The threads may write `blocks` from here on.
-pub(super) proof fn out_keeps(s: State, blocks: ISet<int>)
+pub(crate) proof fn out_keeps(s: State, blocks: ISet<int>)
     requires s.rule(), s.region.also is None, forall|b: int| #[trigger] blocks.contains(b)
         ==> s.region.in_open(b),
     ensures
@@ -1623,7 +1623,7 @@ pub(super) proof fn out_keeps(s: State, blocks: ISet<int>)
 // ---- a cut is made ----
 
 /// The entry that `freeze` wrote for the cut that it is about to count.
-pub open(super) spec fn written(r: Region, e: int) -> bool {
+pub open(crate) spec fn written(r: Region, e: int) -> bool {
     let cut = r.cuts[e];
     &&& 0 <= e < most_held() && cut.number == r.count + 1 && cut.first == r.open && cut.also is None
         && cut.phase is Flushing
@@ -1631,7 +1631,7 @@ pub open(super) spec fn written(r: Region, e: int) -> bool {
 }
 
 /// The store of the count: `s2` has one cut more, and its instant.
-pub(super) proof fn count_keeps(w: World, e: int, clean: int)
+pub(crate) proof fn count_keeps(w: World, e: int, clean: int)
     requires
         !w.dead, w.steps > 0,
         w.state.rule(), no_taking(w.state.region), written(w.state.region, e),
@@ -1775,7 +1775,7 @@ pub(super) proof fn count_keeps(w: World, e: int, clean: int)
 }
 
 /// The map that was open is the new cut's: an older cut still sees it.
-pub(super) proof fn count_after(r: Region, r2: Region, e: int, clean: int, i: int, b: int)
+pub(crate) proof fn count_after(r: Region, r2: Region, e: int, clean: int, i: int, b: int)
     requires
         r.shape(), no_taking(r), written(r, e), !r.held(e), r.held(i), r.cuts[i].first != r.open,
         r2 == (Region { count: r.count + 1, open: clean, ..r }),
@@ -1800,7 +1800,7 @@ pub(super) proof fn count_after(r: Region, r2: Region, e: int, clean: int, i: in
 }
 
 /// The new cut, at one block.
-pub(super) proof fn count_new(w: World, e: int, clean: int, b: int)
+pub(crate) proof fn count_new(w: World, e: int, clean: int, b: int)
     requires
         !w.dead, w.steps > 0, w.state.rule(), no_taking(w.state.region), written(w.state.region, e),
         !w.state.region.held(e),
@@ -1839,7 +1839,7 @@ pub(super) proof fn count_new(w: World, e: int, clean: int, b: int)
 // ---- the rest ----
 
 /// The whole volume counts as changed, with no cut held.
-pub(super) proof fn whole_keeps(s: State)
+pub(crate) proof fn whole_keeps(s: State)
     requires
         s.rule(), s.region.none_held(), s.region.also is None,
         s.cache ==> forall|b: int| #[trigger] s.files.present.contains(b) ==> s.region.in_open(b),
@@ -1861,7 +1861,7 @@ pub(super) proof fn whole_keeps(s: State)
 }
 
 /// The hole set goes once no cut with `lo` 0 is held or can come.
-pub(super) proof fn holes_keep(s: State)
+pub(crate) proof fn holes_keep(s: State)
     requires
         s.rule(), forall|i: int| #[trigger] s.region.held(i) ==> s.region.cuts[i].lo != 0,
         !(s.region.none_held() && s.region.open_lo == 0),
@@ -1910,7 +1910,7 @@ pub(super) proof fn holes_keep(s: State)
 /// that is being written or that the open map has. A block that goes absent
 /// is in no map that counts, and the base stays as it is where a cut leaves
 /// a block to it.
-pub open(super) spec fn files_allowed(s: State, files: Files) -> bool {
+pub open(crate) spec fn files_allowed(s: State, files: Files) -> bool {
     let r = s.region;
     &&& files.copies == s.files.copies
     &&& !s.cache ==> files.present == s.files.present
@@ -1925,7 +1925,7 @@ pub open(super) spec fn files_allowed(s: State, files: Files) -> bool {
     }
 }
 
-pub(super) proof fn files_keep(s: State, files: Files)
+pub(crate) proof fn files_keep(s: State, files: Files)
     requires s.rule(), files_allowed(s, files),
     ensures (State { files, ..s }).rule(),
 {
@@ -1958,7 +1958,7 @@ pub(super) proof fn files_keep(s: State, files: Files)
 }
 
 /// More blocks are free, on a volume that notes it.
-pub(super) proof fn discard_keeps(s: State, free: ISet<int>)
+pub(crate) proof fn discard_keeps(s: State, free: ISet<int>)
     requires s.rule(), !s.cache, forall|b: int| #[trigger] s.past.free.contains(b) ==> free.contains(b),
     ensures (State { past: Past { free, ..s.past }, ..s }).rule(),
 {
@@ -1981,7 +1981,7 @@ pub(super) proof fn discard_keeps(s: State, free: ISet<int>)
 }
 
 /// The discards are in memory: the rule does not speak of them.
-pub(super) proof fn discards_keep(s: State, discards: Seq<ISet<int>>)
+pub(crate) proof fn discards_keep(s: State, discards: Seq<ISet<int>>)
     requires s.rule(),
     ensures (State { discards, ..s }).rule(),
 {
@@ -1989,7 +1989,7 @@ pub(super) proof fn discards_keep(s: State, discards: Seq<ISet<int>>)
 }
 
 /// What a state may begin as.
-pub(super) proof fn begun_right(s: State)
+pub(crate) proof fn begun_right(s: State)
     requires begun(s),
     ensures s.rule(), s.rest(), s.noted_right(),
 {
@@ -2022,7 +2022,7 @@ pub(super) proof fn begun_right(s: State)
 }
 
 
-pub(super) proof fn same_view_after(r: Region, r2: Region, r3: Region)
+pub(crate) proof fn same_view_after(r: Region, r2: Region, r3: Region)
     requires same_view(r, r2), same_view(r2, r3),
     ensures same_view(r, r3),
 {

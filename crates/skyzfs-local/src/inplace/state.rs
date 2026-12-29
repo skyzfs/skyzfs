@@ -22,13 +22,14 @@ use skyzfs_blk::BLOCK_SIZE;
 use skyzfs_mapped::{Mapped, Opened};
 use skyzfs_proved::region::{self, Words};
 use skyzfs_proved::state as proved;
+use skyzfs_uberblock::State;
 #[cfg(test)]
 use {
     proved::{
         hole_bits, hole_chunks, hole_words, maps::Maps, MOST_CUTS_AT_START, OPEN_SHIFT, RUN_LOOK,
     },
     skyzfs_proved::region::Region as _,
-    skyzfs_uberblock::{State, ROOT_WORDS},
+    skyzfs_uberblock::ROOT_WORDS,
 };
 
 pub(crate) use proved::{at, words_of, MAGIC};
@@ -351,7 +352,11 @@ pub trait Copier {
 pub struct Medium<R> {
     region: R,
     #[cfg(any(test, feature = "test-hooks"))]
+    mutants: Mutants,
+    #[cfg(any(test, feature = "test-hooks"))]
     unrecorded: planted::Unrecorded,
+    #[cfg(any(test, feature = "test-hooks"))]
+    split: planted::Split,
     #[cfg(any(test, feature = "test-hooks"))]
     uncounted: planted::Uncounted,
 }
@@ -365,7 +370,11 @@ impl<R: Region> Medium<R> {
         Self {
             region,
             #[cfg(any(test, feature = "test-hooks"))]
+            mutants,
+            #[cfg(any(test, feature = "test-hooks"))]
             unrecorded: planted::Unrecorded::new(mutants),
+            #[cfg(any(test, feature = "test-hooks"))]
+            split: planted::Split::new(mutants),
             #[cfg(any(test, feature = "test-hooks"))]
             uncounted: planted::Uncounted::default(),
         }
@@ -375,7 +384,7 @@ impl<R: Region> Medium<R> {
 impl<R: Region> Words for Medium<R> {
     fn load(&self, at: usize) -> u64 {
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(value) = self.unrecorded.load(at) {
+        if let Some(value) = self.unrecorded.load(at).or_else(|| self.split.load(at)) {
             return value;
         }
         let word = self.region.load(at);
@@ -390,9 +399,16 @@ impl<R: Region> region::Region for Medium<R> {
 
     fn store(&mut self, at: usize, value: u64) {
         #[cfg(any(test, feature = "test-hooks"))]
-        if self.unrecorded.store(&self.region, at, value) {
-            return;
+        {
+            if !self.unrecorded.store(&self.region, at, value)
+                && !planted::left_uncleared(self.mutants, &self.region, at, value)
+            {
+                for (at, value) in self.split.store(&self.region, at, value) {
+                    self.region.store(at, value);
+                }
+            }
         }
+        #[cfg(not(any(test, feature = "test-hooks")))]
         self.region.store(at, value);
     }
 }
@@ -614,6 +630,22 @@ impl<R: Region> CutState<R> {
             return noted;
         }
         self.state.discard(first, count)
+    }
+
+    /// [`skyzfs_proved::state::CutState::freeze`].
+    pub(crate) fn freeze(&mut self, state: &State, itself: bool) -> u64 {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.state.freeze_planted(state, itself);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.state.freeze(state, itself)
+    }
+
+    /// [`skyzfs_proved::state::CutState::flushed`].
+    pub(crate) fn flushed(&mut self, number: u64) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.state.flushed_planted(number);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.state.flushed(number);
     }
 
     /// The word as a daemon from before it left it, for the tests.

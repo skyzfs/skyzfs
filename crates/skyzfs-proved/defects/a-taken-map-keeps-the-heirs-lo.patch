@@ -1,0 +1,24 @@
+The defect: a cut that takes over the map of the one before keeps its own
+`lo` in the code (rule P17 of docs/fip-0001-stage2-model.md;
+`model-heir-keeps-its-lo` has it in the model). The blocks of the map that it
+took would be counted in the wrong epochs, and an older cut's content would
+be missed. The lower of the two, written with the comparison the other way
+round, is proved.
+
+Proof: skyzfs_proved::state::CutState::take
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..82725edf 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -271,7 +271,7 @@ impl<R: Region> CutState<R> {
+             Heir::Cut(entry) => {
+                 proof { take_cut(s, d, entry as int); }
+                 let own = self.lo(entry);
+-                self.name(entry, Parts { also: Some(map), ..parts }, own.min(lo), Ghost(s), Ghost(r.taking(h, map as int, lo as nat)));
++                self.name(entry, Parts { also: Some(map), ..parts }, own, Ghost(s), Ghost(r.taking(h, map as int, lo as nat)));
+             }
+             Heir::Open => {
+                 let holds = self.holds();

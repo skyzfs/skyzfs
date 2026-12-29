@@ -1,9 +1,10 @@
 //! What the cut state does: the specification, apart from its proofs
 //! (`proof.rs`) and from the code (`state.rs`).
 //!
-//! **So far it is of five things**: where everything lies in the region,
+//! **So far it is of six things**: where everything lies in the region,
 //! what a begin leaves there, which region a start takes up, which records
-//! are freed, and what a part of a change does. The rest
+//! are freed, what a part of a change does, and what happens to the held
+//! cuts. The rest
 //! follows (`docs/fip-0001-stage2-model.md`, "the note"; `TRUSTED.md` has
 //! what the verifier does not look at yet). The rules P1 to P70 are those
 //! of the note's §3.1.
@@ -30,6 +31,15 @@
 //!   record says, are the model's own words (`planned`, `wanted`,
 //!   `recording` in [`crate::cuts::model`]). `a_change_keeps_the_rule` in
 //!   `proof.rs`: each step keeps the rule of the theorem.
+//! - **What happens to the held cuts** (P16 to P23, P52 to P56, P59):
+//!   `after_freeze`, `after_flushed`, `after_failed` and `after_release` are
+//!   what the model's operations leave ([`crate::cuts::model`]), and
+//!   `went_from` what they leave alone. `keeps` is what may lie in the region
+//!   between two of their stores, and from the store that makes a cut on it
+//!   is `frozen`. `rests` is what there is between two operations, and
+//!   `nothing_left` (P54, P56, P63) is a part of it.
+//! - **The pool's states beside the cuts** (P29): `doubling` is what may lie
+//!   there while the mark or the newest cut's state is replaced.
 //! - **`region_of`** reads the words as the region of the theorem of the
 //!   held cuts ([`crate::cuts::spec`]). A begin leaves one that the theorem
 //!   may begin with: `begun_as_the_theorem_asks` in `proof.rs`.
@@ -38,7 +48,7 @@ use super::*;
 #[cfg(verus_keep_ghost)]
 use crate::{
     cuts::{
-        model::done,
+        model::{self, done, Fate, World},
         spec::{self as theorem, Content, Files},
     },
     intent::spec::tally,
@@ -743,6 +753,343 @@ impl<R: Region<Rest = Beside>> CutState<R> {
             #[trigger] before.changed(before.words(), before.files(), from, to, self.words(), self.files(), fail, slot)
                 && before.called(from, to, fail, slot, calls)
         &&& self.room() >= 0 || self.room() == before.room()
+    }
+}
+
+// ---- cuts come and go ----
+
+/// A process of the model that does not die, at a moment with everything as
+/// `s` says ([`crate::cuts::model`]). `stays` is what `finish` finds of the
+/// two parts of a map: that the heir's own is not the smaller (P59).
+pub open(super) spec fn alive(s: theorem::State, stays: bool) -> World {
+    World { state: s, dead: false, steps: 99, fate: Fate { first_is_larger: |n: nat| stays, reached: done(), ..arbitrary() } }
+}
+
+/// How many words the summary of map `m` names in its first `n` words.
+pub open(super) spec fn weight_to(maps: crate::maps::Maps, v: Seq<u64>, m: int, n: int) -> nat
+    decreases n,
+{
+    if n <= 0 { 0 } else { weight_to(maps, v, m, n - 1) + v[maps.at(m, n - 1)].count_ones() as nat }
+}
+
+/// The words that the summary of map `m` names: what a pass over it costs.
+pub open(super) spec fn weight_of(maps: crate::maps::Maps, v: Seq<u64>, m: int) -> nat {
+    weight_to(maps, v, m, maps.summary as int)
+}
+
+impl<R: Region> CutState<R> {
+    /// P59: a part `first` that takes over the part `also` stays, and the
+    /// other is moved into it: its summary names as many words or more.
+    pub open(super) spec fn stays(&self, also: int, first: int) -> bool {
+        let m = maps_of(self.blocks as int);
+        weight_of(m, self.words(), also) <= weight_of(m, self.words(), first)
+    }
+
+    /// The same for a cut that gives its map to `heir`.
+    pub open(super) spec fn heir_stays(&self, donor: int, heir: model::Heir) -> bool {
+        let r = self.region_in(self.words());
+        self.stays(r.cuts[donor].first, r.first_of(heir))
+    }
+
+    /// Every map's summary names each of its words that is not zero (P2).
+    pub open(super) spec fn summed(&self, v: Seq<u64>) -> bool {
+        forall|m: int, i: int| 0 <= m < MAPS && 0 <= i < maps_of(self.blocks as int).bits
+            ==> #[trigger] maps_of(self.blocks as int).noted(v, m, i)
+    }
+
+    /// The plane of the discards, if there is one, has room for its maps.
+    pub open(super) spec fn plane_fits(&self) -> bool {
+        self.discards matches Some(plane) ==> self.dmaps.inner().fits(crate::region::Words::view(&plane).len())
+    }
+
+    /// Word `k` is one that [`Self::region_in`] reads of the cuts, the maps
+    /// and the records: all that it reads but the epoch of the whole volume.
+    pub open(super) spec fn tells(&self, k: int) -> bool {
+        ||| k == at::COUNT || k == at::OPEN_LO || k == at::OPEN_ALSO || self.holes_base == Some(k as usize)
+        ||| is_of_entry(k) && (k - at::CUTS) % (CUT_WORDS as int) < 3
+        ||| at::HEADER <= k < record_at(self.blocks as int, self.capacity as int)
+    }
+
+    /// Every word that does not tell of cuts is as it was: the names and the
+    /// version, the epoch of the whole volume, the count of abandoned cuts,
+    /// the mark, the newest state, the held cuts' own states, the holes, and
+    /// the note.
+    pub open(super) spec fn beside(&self, v0: Seq<u64>, v: Seq<u64>) -> bool {
+        v.len() == v0.len() && forall|k: int| 0 <= k < v.len() && !self.tells(k) ==> #[trigger] v[k] == v0[k]
+    }
+
+    /// **What may lie in the region between two stores while cuts come and
+    /// go**, where `s` is everything but the region: words that keep the
+    /// rule of the theorem ([`theorem::State::rule`]), so that a start finds
+    /// every held cut whole. The words that do not tell of cuts are as they
+    /// were, but for those of an entry that is no cut.
+    pub open(super) spec fn keeps(&self, s: theorem::State, v: Seq<u64>) -> bool {
+        &&& v.len() == self.words().len() && self.summed(v)
+        &&& forall|k: int| 0 <= k < v.len() && !self.tells(k) && !(is_of_entry(k) && !self.region_in(v).held(entry_of(k)))
+            ==> #[trigger] v[k] == self.words()[k]
+        &&& (theorem::State { region: self.region_in(v), ..s }).rule()
+    }
+
+    /// The region's rule allows all of that.
+    pub open(super) spec fn held_to(&self, s: theorem::State) -> bool {
+        forall|v: Seq<u64>| #[trigger] self.keeps(s, v) ==> (self.over_region().rule())(v)
+    }
+
+    /// **`s` is everything at this moment**, and its region the one that
+    /// lies in the words: it keeps the rule of the theorem.
+    pub open(super) spec fn stands(&self, s: theorem::State) -> bool {
+        &&& self.ready() && self.summed(self.words()) && self.plane_fits()
+        &&& s.region == self.region_in(self.words()) && s.cache == self.is_cache()
+        &&& s.rule()
+    }
+
+    /// And nothing is half done, as between two operations: no taking, no
+    /// entry that is no cut yet, and nothing that a step has yet to let go
+    /// ([`nothing_left`]). So this is what an operation needs, and what it
+    /// leaves. In the middle of one, and before a start has repaired what a
+    /// death left, there is only `stands`.
+    pub open(super) spec fn rests(&self, s: theorem::State) -> bool {
+        self.stands(s) && s.rest() && s.noted_right() && nothing_left(s) && self.newest_known()
+    }
+
+    /// The newest cut's state is that of the last cut made, while that one is
+    /// held (P53).
+    pub open(super) spec fn newest_known(&self) -> bool {
+        let (v, r) = (self.words(), self.region_in(self.words()));
+        forall|e: int| #[trigger] is_numbered(r, r.count as u64, e)
+            ==> (newest_of(v).0 matches Some(state) && entry_has(v, e, state, newest_of(v).1 != 0))
+    }
+
+    /// Nothing changed in memory but the index, the free slots, the discards
+    /// (pull request 10 says how) and the count of replaced cuts, which has
+    /// `replaced` more.
+    pub open(super) spec fn like(&self, before: &Self, replaced: int) -> bool {
+        self.replaced == before.replaced + replaced
+            && self.as_it_was(&CutState { replaced: self.replaced, discards: self.discards, ..*before })
+    }
+}
+
+/// Word `k` is one of the entries of the held cuts, and of which.
+pub open(super) spec fn is_of_entry(k: int) -> bool {
+    at::CUTS <= k < at::CUTS + HELD * CUT_WORDS
+}
+
+pub open(super) spec fn entry_of(k: int) -> int {
+    (k - at::CUTS) / (CUT_WORDS as int)
+}
+
+/// Entry `i` is the held cut with this number.
+pub open(super) spec fn is_numbered(r: theorem::Region, number: u64, i: int) -> bool {
+    r.held(i) && r.cuts[i].number == number
+}
+
+/// **Every slot that is in use holds what a held cut reads by it** (P56): one
+/// that nothing needs would count toward the bound, and a cut would go for it.
+pub open(super) spec fn in_use(s: theorem::State) -> bool {
+    forall|k: int| 0 <= k < s.region.records.len() && s.region.records[k].block is Some ==> #[trigger] s.needed(k, s.cache)
+}
+
+/// A cut may read a block as a hole, or the next one may.
+pub open(super) spec fn holes_needed(r: theorem::Region) -> bool {
+    (exists|i: int| #[trigger] r.held(i) && r.cuts[i].lo == 0) || (r.none_held() && r.open_lo == 0)
+}
+
+/// **Nothing is left over**: no record that no cut needs (P56), no cut that
+/// waits while none is being uploaded (P54), and the hole set, if the state
+/// began with one, exactly while it is needed (P63).
+pub open(super) spec fn nothing_left(s: theorem::State) -> bool {
+    let r = s.region;
+    &&& in_use(s)
+    &&& r.in_phase(theorem::Phase::Waiting) is Some ==> r.in_phase(theorem::Phase::Uploading) is Some
+    &&& r.holes is None || (r.holes is Held <==> holes_needed(r))
+}
+
+// ---- the pool's states beside the cuts ----
+
+/// The words that a pool's state is kept in.
+pub open spec fn state_words(state: State) -> Seq<u64> {
+    seq![state.txg] + state.root@
+}
+
+/// The words that a state says, if there is one.
+pub open spec fn words_in(state: Option<&State>) -> Option<Seq<u64>> {
+    match state { Some(state) => Some(state_words(*state)), None => None }
+}
+
+pub open spec fn words_of_state(state: Option<State>) -> Option<Seq<u64>> {
+    match state { Some(state) => Some(state_words(state)), None => None }
+}
+
+/// **A state in one of two slots** (P29), as the mark and the newest cut's
+/// are: `sel` says in which, or that there is none.
+pub open spec fn double(v: Seq<u64>, sel: int, slots: int) -> Option<Seq<u64>> {
+    let slot = v[sel] & 0xff;
+    if slot == 1 { Some(v.subrange(slots, slots + 17)) } else if slot == 2 { Some(v.subrange(slots + 17, slots + 34)) } else { None }
+}
+
+/// The mark: the state of an applied uberblock write that no cut has taken.
+pub open spec fn mark_of(v: Seq<u64>) -> Option<Seq<u64>> {
+    double(v, at::MARK_SEL as int, at::MARK as int)
+}
+
+/// The newest cut's state, and the bit that says whether it opens as itself.
+pub open spec fn newest_of(v: Seq<u64>) -> (Option<Seq<u64>>, u64) {
+    (double(v, at::NEWEST_SEL as int, at::NEWEST as int), v[at::NEWEST_SEL as int] & 0x100)
+}
+
+/// The same for a state that a cut was made with.
+pub open spec fn newest_is(state: Seq<u64>, itself: bool) -> (Option<Seq<u64>>, u64) {
+    (Some(state), if itself { 0x100 } else { 0 })
+}
+
+/// Only the two slots and what chooses between them may differ.
+pub open spec fn beside_double(v0: Seq<u64>, v: Seq<u64>, sel: int, slots: int) -> bool {
+    v.len() == v0.len() && forall|k: int| 0 <= k < v.len() && k != sel && !(slots <= k < slots + 34) ==> #[trigger] v[k] == v0[k]
+}
+
+/// `state` is chosen, with `flags` beside the slot's number and no other.
+pub open spec fn chosen(v: Seq<u64>, sel: int, slots: int, state: Option<Seq<u64>>, flags: u64) -> bool {
+    double(v, sel, slots) == state && v[sel] & 0xff <= 2 && v[sel] & 0x100 == flags && v[sel] < 0x200
+}
+
+/// **Between two stores of a new state** (P29): the old one is chosen or
+/// the new one, whole, and nothing beside them differs.
+pub open spec fn doubling(v0: Seq<u64>, v: Seq<u64>, sel: int, slots: int, state: Option<Seq<u64>>, flags: u64) -> bool {
+    &&& beside_double(v0, v, sel, slots)
+    &&& (double(v, sel, slots) == double(v0, sel, slots) && v[sel] == v0[sel]) || chosen(v, sel, slots, state, flags)
+}
+
+/// What entry `e` has besides: whether the cut opens as itself, and its
+/// state.
+pub open(super) spec fn entry_has(v: Seq<u64>, e: int, state: Seq<u64>, itself: bool) -> bool {
+    v[cut_at(e) + 3] == (if itself { 1u64 } else { 0 }) && v.subrange(cut_at(e) + 4, cut_at(e) + 21) == state
+}
+
+impl HeldCut {
+    /// It is `held`, with the state that its entry has.
+    pub(super) open(super) spec fn tells(self, held: Held, v: Seq<u64>) -> bool {
+        &&& self.number == held.number && self.lo == held.lo && self.phase == held.phase
+        &&& self.itself == (v[cut_at(held.entry as int) + 3] == 1)
+        &&& state_words(self.state) == v.subrange(cut_at(held.entry as int) + 4, cut_at(held.entry as int) + 21)
+    }
+}
+
+// ---- what happens to cuts ----
+
+/// The heir of a cut that goes: the next newer one that is held, or the open
+/// map.
+pub open(super) spec fn next_after(r: theorem::Region, e: int) -> model::Heir {
+    if exists|i: int| #[trigger] r.held(i) && r.next_to(e, i) {
+        model::Heir::Cut(choose|i: int| #[trigger] r.held(i) && r.next_to(e, i))
+    } else {
+        model::Heir::Open
+    }
+}
+
+/// `s` once cut `e` is let go for having been uploaded.
+pub open(super) spec fn uploaded(s: theorem::State, e: int) -> theorem::State {
+    theorem::State { past: theorem::Past { released: s.region.cuts[e].number, ..s.past }, ..s }
+}
+
+impl<R: Region> CutState<R> {
+    /// The model's process, at a moment with everything as `s` says, where
+    /// `donor`, if there is one, is to give its map to `heir`.
+    pub open(super) spec fn on(&self, s: theorem::State, donor: Option<int>, heir: model::Heir) -> World {
+        alive(s, donor matches Some(d) && self.heir_stays(d, heir))
+    }
+
+    /// **What the operations leave of `s`** is what the model's leave
+    /// ([`crate::cuts::model`]), which the theorem of the held cuts is about.
+    /// A freeze (P17, P20, P52, P53): a cut whose flush is under way gives
+    /// way, and the open map becomes a cut.
+    pub open(super) spec fn after_freeze(&self, s: theorem::State) -> theorem::State {
+        self.on(s, s.region.in_phase(theorem::Phase::Flushing), model::Heir::Open).freeze().state
+    }
+
+    /// The flush of cut `e` completed (P18, P19).
+    pub open(super) spec fn after_flushed(&self, s: theorem::State, e: int) -> theorem::State {
+        self.on(s, s.region.in_phase(theorem::Phase::Waiting), model::Heir::Cut(e)).flushed(e, s.cache).state
+    }
+
+    /// The flush of cut `e` failed (P22). It was in its flush
+    /// ([`Self::may_fail`]), so it is the last, and the open map has its map.
+    pub open(super) spec fn after_failed(&self, s: theorem::State, e: int) -> theorem::State {
+        self.on(s, Some(e), model::Heir::Open).flush_failed(e).state
+    }
+
+    /// The cut that is being uploaded is (P21).
+    pub open(super) spec fn after_release(&self, s: theorem::State) -> theorem::State {
+        self.on(s, None, model::Heir::Open).release().state
+    }
+
+    /// `held` has every held cut, the oldest first.
+    pub open(super) spec fn tells_all(&self, held: Seq<HeldCut>) -> bool {
+        exists|holds: Seq<Held>| #[trigger] lists_cuts(holds, self.region_in(self.words())) && held.len() == holds.len()
+            && forall|j: int| 0 <= j < held.len() ==> (#[trigger] held[j]).tells(holds[j], self.words())
+    }
+
+    /// The count of replaced cuts has room for one more. It is in memory
+    /// alone and begins with 0.
+    pub open(super) spec fn can_count(&self) -> bool {
+        self.replaced < u64::MAX
+    }
+
+    /// `number` is a held cut in this phase.
+    pub open(super) spec fn is_in(&self, number: u64, phase: theorem::Phase) -> bool {
+        let r = self.region_in(self.words());
+        exists|e: int| #[trigger] is_numbered(r, number, e) && r.cuts[e].phase == phase
+    }
+
+    /// **`before` went on to this**: every word that does not tell of cuts
+    /// is as it was, and so is the memory, but that `replaced` more cuts were
+    /// replaced; and the region is held to the same rule.
+    pub open(super) spec fn went_from(&self, before: &Self, replaced: int) -> bool {
+        self.ready() && self.beside(before.words(), self.words()) && self.like(before, replaced) && self.beside_same(before)
+    }
+
+    /// Everything is at rest, and the region is held to no more than the
+    /// rule of the theorem: what each operation needs.
+    pub open(super) spec fn may_go(&self) -> bool {
+        exists|s: theorem::State| #[trigger] self.rests(s) && self.held_to(s)
+    }
+
+    /// The same for a flush that failed: the cut is gone, or its flush is
+    /// still under way. **One whose flush completed is not to be reported as
+    /// failed**: it would go all the same, and leave one waiting for it for
+    /// good (P54).
+    pub open(super) spec fn may_fail(&self, number: u64) -> bool {
+        let r = self.region_in(self.words());
+        self.may_go() && forall|e: int| #[trigger] is_numbered(r, number, e) ==> r.cuts[e].phase is Flushing
+    }
+
+    /// And for a release, which moves what the past still needs too.
+    pub open(super) spec fn may_release(&self, number: u64) -> bool {
+        exists|s: theorem::State| #[trigger] self.rests(s) && self.held_to(s)
+            && forall|e: int| #[trigger] is_numbered(s.region, number, e) ==> self.held_to(uploaded(s, e))
+    }
+
+    /// And for a freeze: no write of the image is under way (A6), and from
+    /// the store that makes the cut on, the region is held to no more than
+    /// `frozen`.
+    pub open(super) spec fn may_freeze(&self, state: Seq<u64>, itself: bool) -> bool {
+        exists|s: theorem::State| #[trigger] self.rests(s) && self.held_to(s) && s.files.image.dom() == ISet::<int>::full()
+            && forall|v: Seq<u64>| #[trigger] self.frozen(self.after_freeze(s), v, state, itself) ==> (self.over_region().rule())(v)
+    }
+
+    /// **After the store that makes a cut** (P20, P52, P53), to the end of
+    /// the freeze: `t` is everything after that store (`World::count`), and
+    /// the region is that of `t`. The cut has its state, whole; the newest
+    /// state is the old one or this one; and the mark is as it was, or this
+    /// state was the mark, and it is gone once the newest one is this.
+    pub open(super) spec fn frozen(&self, t: theorem::State, v: Seq<u64>, state: Seq<u64>, itself: bool) -> bool {
+        let v0 = self.words();
+        &&& v.len() == v0.len() && self.summed(v) && self.region_in(v) == t.region
+        &&& forall|k: int| 0 <= k < v.len() && !self.tells(k) && !is_of_entry(k) && !(at::MARK_SEL <= k < at::CUTS) ==> #[trigger] v[k] == v0[k]
+        &&& forall|k: int| is_of_entry(k) && (k - at::CUTS) % (CUT_WORDS as int) >= 3 && t.region.held(entry_of(k))
+            && t.region.cuts[entry_of(k)].number != t.region.count ==> #[trigger] v[k] == v0[k]
+        &&& forall|e: int| is_numbered(t.region, t.region.count as u64, e) ==> #[trigger] entry_has(v, e, state, itself)
+        &&& newest_of(v) == newest_is(state, itself) || (newest_of(v) == newest_of(v0) && mark_of(v) == mark_of(v0))
+        &&& mark_of(v) == mark_of(v0) || (mark_of(v0) == Some(state) && mark_of(v) is None)
     }
 }
 

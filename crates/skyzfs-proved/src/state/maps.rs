@@ -5,7 +5,7 @@
 //! [`MAPS`], and asks of it six things, never how it is laid out:
 //! whether a block is in it (`Maps::contains`), to put a block in it
 //! ([`Maps::insert`]), to move all of one map into another
-//! (`Maps::move_into`), to clear one (`Maps::clear`), what a pass
+//! ([`proved::Maps::move_into`]), to clear one ([`proved::Maps::clear`]), what a pass
 //! over one costs ([`Maps::weight`]), and the blocks in some maps, in
 //! order ([`Maps::blocks`]), some of them from a block on
 //! ([`Maps::blocks_from`]), or the first of them in a range of blocks
@@ -29,15 +29,16 @@
 //! function that stores into a map are in [`crate::maps`], whose
 //! `spec.rs` states the guarantees above and more, function by function,
 //! and Verus proves them (FIP-0001). [`Maps`] here gives that code the
-//! cut state's [`Region`], and has the listings that no theorem speaks
+//! cut state's [`Region`], counts what a pass over a map costs
+//! ([`Maps::weight`]), and has the listings that no theorem speaks
 //! of, which read through the proved functions: [`Maps::set_words`],
-//! [`Maps::weight`], [`Maps::blocks`] and [`Maps::blocks_from`].
+//! [`Maps::blocks`] and [`Maps::blocks_from`].
 //!
 //! The proofs ask one thing of the code here, that the region holds the
 //! maps, which every call checks in a build with debug assertions. What
 //! they assume besides is in `TRUSTED.md`. Of this module only
-//! [`Maps::words`] and [`Maps::new`] are proved, for now; it is public for
-//! its tests, which are in `skyzfs-local`.
+//! [`Maps::words`], [`Maps::new`] and [`Maps::weight`] are proved, for now;
+//! it is public for its tests, which are in `skyzfs-local`.
 //!
 //! # A layout in proportion to a cache (M3; design goal 9)
 //!
@@ -78,7 +79,10 @@ use vstd::prelude::*;
 use super::{Region, MAPS};
 use crate::maps as proved;
 #[cfg(verus_keep_ghost)]
-use crate::maps::spec::words_of;
+use {
+    super::spec::{weight_of, weight_to},
+    crate::maps::spec::words_of,
+};
 
 const _: () = assert!(MAPS == proved::MAPS);
 
@@ -110,6 +114,30 @@ impl Maps {
         ensures maps.inner().made(base as int, blocks as int),
     {
         Self(proved::Maps::new(base, blocks))
+    }
+
+    /// Its bits can be counted in 64 bits (A12).
+    pub open(crate) spec fn small(&self) -> bool {
+        self.inner().wf() && self.inner().summary < 0x100_0000_0000_0000
+    }
+
+    /// What a pass over map `map` costs, in words visited.
+    pub fn weight<R: Region>(&self, region: &R, map: usize) -> (weight: u64)
+        requires map < MAPS, self.inner().fits(region.view().len()), self.small(),
+        ensures weight == weight_of(self.inner(), region.view(), map as int),
+    {
+        let mut weight: u64 = 0;
+        let mut i: usize = 0;
+        while i < self.0.summary_words()
+            invariant
+                map < MAPS, self.inner().fits(region.view().len()), self.small(), i <= self.inner().summary,
+                weight == weight_to(self.inner(), region.view(), map as int, i as int), weight <= 64 * i,
+            decreases self.inner().summary - i,
+        {
+            weight += self.0.summary_word(region, map, i).count_ones() as u64;
+            i += 1;
+        }
+        weight
     }
 }
 
@@ -171,17 +199,6 @@ impl Maps {
         self.0.noted_words(self.within(region), map)
     }
 
-    /// Move every block of map `from` into map `to`: a death leaves the
-    /// union whole, and `from` is empty after.
-    pub(super) fn move_into(&self, region: &mut impl Region, from: usize, to: usize) {
-        self.0.move_into(self.within_mut(region), from, to);
-    }
-
-    /// Clear map `map`.
-    pub(super) fn clear(&self, region: &mut impl Region, map: usize) {
-        self.0.clear(self.within_mut(region), map);
-    }
-
     /// Word `word` of map `map`: blocks `64 word .. 64 word + 64`.
     pub(super) fn word(&self, region: &impl Region, map: usize, word: usize) -> u64 {
         self.0.word(self.within(region), map, word)
@@ -198,34 +215,6 @@ impl Maps {
     pub fn remove_range(&self, region: &mut impl Region, map: usize, first: u64, count: u64) {
         self.0
             .remove_range(self.within_mut(region), map, first, count);
-    }
-
-    /// Move the words `words` of map `from` into map `to`, then clear
-    /// `from`'s summary: [`Maps::move_into`] walking the words given
-    /// rather than `from`'s own summary (the discard plane's, whose
-    /// defect walks the changed blocks' summary instead).
-    pub(super) fn move_words(
-        &self,
-        region: &mut impl Region,
-        from: usize,
-        to: usize,
-        words: &[usize],
-    ) {
-        self.0.move_words(self.within_mut(region), from, to, words);
-    }
-
-    /// Clear the words `words` of map `map`, then its summary:
-    /// [`Maps::clear`] walking the words given.
-    pub(super) fn clear_words(&self, region: &mut impl Region, map: usize, words: &[usize]) {
-        self.0.clear_words(self.within_mut(region), map, words);
-    }
-
-    /// What a pass over map `map` costs, in words visited.
-    pub fn weight(&self, region: &impl Region, map: usize) -> u64 {
-        let region = self.within(region);
-        (0..self.0.summary_words())
-            .map(|i| u64::from(self.0.summary_word(region, map, i).count_ones()))
-            .sum()
     }
 
     /// The blocks in any of `maps` from block `from` on, in order, at

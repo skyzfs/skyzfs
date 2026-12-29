@@ -1,0 +1,22 @@
+The defect, in the statement: a cut may be reported as failed after its flush
+completed (`may_fail` in state/spec.rs; rule P54 of
+docs/fip-0001-stage2-model.md). It would go, and the next cut would wait with
+none being uploaded. As it was, a failed flush is proved.
+
+Proof: skyzfs_proved::state::CutState::flush_failed
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index a20e1b94..77680f55 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1059,7 +1059,7 @@ impl<R: Region> CutState<R> {
+     /// good (P54).
+     pub open(super) spec fn may_fail(&self, number: u64) -> bool {
+         let r = self.region_in(self.words());
+-        self.may_go() && forall|e: int| #[trigger] is_numbered(r, number, e) ==> r.cuts[e].phase is Flushing
++        self.may_go()
+     }
+ 
+     /// And for a release, which moves what the past still needs too.

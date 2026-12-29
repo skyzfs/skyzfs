@@ -1,0 +1,21 @@
+The defect: a cut that waits is released, as the one being uploaded is (rules
+P23 and P55 of docs/fip-0001-stage2-model.md). With the phase compared with
+`Phase::Uploading` it is proved.
+
+Proof: skyzfs_proved::state::CutState::release
+Package: skyzfs-local
+Test: inplace::state::tests::only_the_cut_being_uploaded_is_released
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..be5f5d3e 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -703,7 +703,7 @@ impl<R: Region> CutState<R> {
+         };
+         let ghost i = cut.entry as int;
+         assert(is_numbered(r, number, i));
+-        if !matches!(cut.phase, Phase::Uploading) {
++        if matches!(cut.phase, Phase::Flushing) {
+             return false;
+         }
+         let ghost w = self.on(s, None, model::Heir::Open);

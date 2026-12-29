@@ -10,18 +10,18 @@ verus! {
 // ---- what holds while the process lives ----
 
 /// Every map that nothing names is clean.
-pub open(super) spec fn tidy(s: State) -> bool {
+pub open(crate) spec fn tidy(s: State) -> bool {
     forall|m: int| 0 <= m < map_count() && !#[trigger] s.region.named(m) ==> s.clean(m)
 }
 
 /// No entry is written and not counted.
-pub open(super) spec fn counted(r: Region) -> bool {
+pub open(crate) spec fn counted(r: Region) -> bool {
     forall|i: int| 0 <= i < most_held() ==> (#[trigger] r.cuts[i]).number <= r.count
 }
 
 /// What is the same after an operation that only lets cuts go: which cuts
 /// are held may be fewer.
-pub open(super) spec fn kept(s: State, s2: State) -> bool {
+pub open(crate) spec fn kept(s: State, s2: State) -> bool {
     &&& s2.cache == s.cache && s2.files == s.files && s2.past == s.past
     &&& s2.region.count == s.region.count && s2.region.whole == s.region.whole
 }
@@ -30,13 +30,13 @@ pub open(super) spec fn kept(s: State, s2: State) -> bool {
 
 /// `finish` may be called for `heir`: if it has two parts, the donor is
 /// gone.
-pub open(super) spec fn ready(r: Region, heir: Heir) -> bool {
+pub open(crate) spec fn ready(r: Region, heir: Heir) -> bool {
     &&& heir matches Heir::Cut(h) ==> r.held(h)
     &&& r.also_of(heir) matches Some(a) ==> (heir is Open && a == r.open) || taken(r, heir, a)
 }
 
 /// The entries but for the names of `heir`'s maps.
-pub open(super) spec fn same_but(r: Region, r2: Region, heir: Heir) -> bool {
+pub open(crate) spec fn same_but(r: Region, r2: Region, heir: Heir) -> bool {
     &&& r2.records == r.records && r2.holes == r.holes && r2.open_lo == r.open_lo
         && r2.cuts.len() == r.cuts.len()
     &&& heir is Cut ==> r2.open == r.open && r2.also == r.also
@@ -48,7 +48,7 @@ pub open(super) spec fn same_but(r: Region, r2: Region, heir: Heir) -> bool {
 }
 
 /// What `finish` leaves, if the process lives.
-pub open(super) spec fn finished(w: World, w2: World, heir: Heir) -> bool {
+pub open(crate) spec fn finished(w: World, w2: World, heir: Heir) -> bool {
     let r = w.region();
     let r2 = w2.region();
     &&& kept(w.state, w2.state) && same_but(r, r2, heir) && same_view(r, r2)
@@ -61,7 +61,7 @@ pub open(super) spec fn finished(w: World, w2: World, heir: Heir) -> bool {
 }
 
 /// All that the parts of a taking say is free is free.
-pub(super) proof fn free_together(s: State, first: int, a: int, free: ISet<int>, b: int)
+pub(crate) proof fn free_together(s: State, first: int, a: int, free: ISet<int>, b: int)
     requires s.free_in(first, Some(a), free, b),
     ensures s.discards[first].contains(b) || (s.discards[a].contains(b) && !s.region.has(first, b))
         ==> free.contains(b),
@@ -69,7 +69,7 @@ pub(super) proof fn free_together(s: State, first: int, a: int, free: ISet<int>,
 }
 
 /// The moves of `finish`: the discards, then the blocks.
-pub(super) proof fn moved_keeps(w: World, heir: Heir, a: int, small: int, large: int)
+pub(crate) proof fn moved_keeps(w: World, heir: Heir, a: int, small: int, large: int)
     requires
         w.state.rule(), !w.dead, taken(w.region(), heir, a), w.state.noted_right(),
         (small == a && large == w.region().first_of(heir))
@@ -104,7 +104,7 @@ pub(super) proof fn moved_keeps(w: World, heir: Heir, a: int, small: int, large:
 }
 
 /// The larger part is named alone, by one store or by two.
-pub(super) proof fn name_larger(w2: World, heir: Heir, a: int, small: int, large: int)
+pub(crate) proof fn name_larger(w2: World, heir: Heir, a: int, small: int, large: int)
     requires
         w2.state.rule(), !w2.dead, taken(w2.region(), heir, a),
         w2.region().maps[small] == ISet::<int>::empty(),
@@ -142,7 +142,7 @@ pub(super) proof fn name_larger(w2: World, heir: Heir, a: int, small: int, large
     }
 }
 
-pub(super) proof fn finish_two(w: World, heir: Heir, a: int)
+pub(crate) proof fn finish_two(w: World, heir: Heir, a: int)
     requires w.state.rule(), !w.dead, taken(w.region(), heir, a), w.state.noted_right(),
     ensures w.finish(heir).state.rule(), !w.finish(heir).dead ==> finished(w, w.finish(heir), heir),
 {
@@ -170,7 +170,7 @@ pub(super) proof fn finish_two(w: World, heir: Heir, a: int)
 }
 
 /// What the names and the discards are once `large` is named alone.
-pub(super) proof fn finished_right(w: World, w2: World, w3: World, heir: Heir, a: int, small: int, large: int)
+pub(crate) proof fn finished_right(w: World, w2: World, w3: World, heir: Heir, a: int, small: int, large: int)
     requires
         w.state.rule(), taken(w.region(), heir, a), w.state.noted_right(),
         (small == a && large == w.region().first_of(heir))
@@ -240,7 +240,7 @@ pub(super) proof fn finished_right(w: World, w2: World, w3: World, heir: Heir, a
     }
 }
 
-pub(super) proof fn finish_keeps(w: World, heir: Heir)
+pub(crate) proof fn finish_keeps(w: World, heir: Heir)
     requires w.state.rule(), !w.dead ==> ready(w.region(), heir) && w.state.noted_right(),
     ensures
         w.finish(heir).state.rule(),
@@ -261,7 +261,7 @@ pub(super) proof fn finish_keeps(w: World, heir: Heir)
 
 /// A death came between the two stores that name the open map's larger
 /// part.
-pub(super) proof fn finish_same(w: World)
+pub(crate) proof fn finish_same(w: World)
     requires w.state.rule(), !w.dead, w.region().also == Some(w.region().open), w.state.noted_right(),
     ensures w.finish(Heir::Open).state.rule(), !w.finish(Heir::Open).dead
         ==> finished(w, w.finish(Heir::Open), Heir::Open),
@@ -306,7 +306,7 @@ pub(super) proof fn finish_same(w: World)
 
 /// Who may give a map to whom: the cut before an heir to it, or the newest
 /// cut to the open map. Or a death left a taking, which goes on.
-pub open(super) spec fn may_give(r: Region, d: int, heir: Heir) -> bool {
+pub open(crate) spec fn may_give(r: Region, d: int, heir: Heir) -> bool {
     &&& r.held(d)
     &&& names(r, heir, d) || (no_taking(r) && match heir {
         Heir::Cut(h) => r.held(h) && r.next_to(d, h),
@@ -315,7 +315,7 @@ pub open(super) spec fn may_give(r: Region, d: int, heir: Heir) -> bool {
 }
 
 /// What `give` leaves, if the process lives.
-pub open(super) spec fn given(w: World, w2: World, d: int, heir: Heir) -> bool {
+pub open(crate) spec fn given(w: World, w2: World, d: int, heir: Heir) -> bool {
     let r = w.region();
     let r2 = w2.region();
     &&& kept(w.state, w2.state) && r2.records == r.records && r2.holes == r.holes
@@ -334,7 +334,7 @@ pub open(super) spec fn given(w: World, w2: World, d: int, heir: Heir) -> bool {
 }
 
 /// What the store that names the donor's map leaves.
-pub open(super) spec fn donor_named(w: World, w1: World, d: int, heir: Heir) -> bool {
+pub open(crate) spec fn donor_named(w: World, w1: World, d: int, heir: Heir) -> bool {
     let r = w.region();
     let r1 = w1.region();
     &&& kept(w.state, w1.state) && r1.records == r.records && r1.holes == r.holes
@@ -349,7 +349,7 @@ pub open(super) spec fn donor_named(w: World, w1: World, d: int, heir: Heir) -> 
     &&& heir is Cut ==> r1.also == r.also
 }
 
-pub(super) proof fn name_donor_keeps(w: World, d: int, heir: Heir)
+pub(crate) proof fn name_donor_keeps(w: World, d: int, heir: Heir)
     requires w.state.rule(), !w.dead, may_give(w.region(), d, heir), w.state.noted_right(),
     ensures
         w.name_donor(d, heir).state.rule(),
@@ -405,7 +405,7 @@ pub(super) proof fn name_donor_keeps(w: World, d: int, heir: Heir)
 
 /// A donor's discard stands for a block that its heir did not change, and
 /// such a block was free at the heir's instant too.
-pub(super) proof fn take_cut_noted(s: State, d: int, h: int)
+pub(crate) proof fn take_cut_noted(s: State, d: int, h: int)
     requires s.rule(), s.noted_right(), no_taking(s.region), s.region.held(d), s.region.held(h),
         s.region.next_to(d, h),
     ensures with_region(s,
@@ -430,7 +430,7 @@ pub(super) proof fn take_cut_noted(s: State, d: int, h: int)
     }
 }
 
-pub(super) proof fn take_open_noted(s: State, s2: State, d: int)
+pub(crate) proof fn take_open_noted(s: State, s2: State, d: int)
     requires
         s.rule(), s.noted_right(), no_taking(s.region), s.region.held(d), s.region.is_last(d),
         s2.region.cuts == s.region.cuts, s2.region.count == s.region.count, s2.region.maps == s.region.maps,
@@ -457,7 +457,7 @@ pub(super) proof fn take_open_noted(s: State, s2: State, d: int)
 }
 
 /// The donor is gone.
-pub(super) proof fn donor_gone(s: State, d: int, heir: Heir)
+pub(crate) proof fn donor_gone(s: State, d: int, heir: Heir)
     requires s.rule(), s.noted_right(), names(s.region, heir, d),
     ensures ({
         let s2 = with_region(s, s.region.without_cut(d));
@@ -500,14 +500,14 @@ pub(super) proof fn donor_gone(s: State, d: int, heir: Heir)
 }
 
 /// A dead process does nothing.
-pub(super) proof fn give_dead(w: World, d: int, heir: Heir)
+pub(crate) proof fn give_dead(w: World, d: int, heir: Heir)
     requires w.dead,
     ensures w.give(d, heir) == w,
 {
     assert(forall|heir: Heir| #[trigger] w.finish(heir) == w);
 }
 
-pub(super) proof fn give_keeps(w: World, d: int, heir: Heir)
+pub(crate) proof fn give_keeps(w: World, d: int, heir: Heir)
     requires w.state.rule(), !w.dead ==> may_give(w.region(), d, heir) && w.state.noted_right(),
     ensures
         w.give(d, heir).state.rule(),
@@ -549,7 +549,7 @@ proof fn right_length(s: State)
 {
 }
 
-pub(super) proof fn give_done(w: World, w1: World, w2: World, w3: World, d: int, heir: Heir)
+pub(crate) proof fn give_done(w: World, w1: World, w2: World, w3: World, d: int, heir: Heir)
     requires
         w.state.rule(), may_give(w.region(), d, heir), donor_named(w, w1, d, heir),
         w2.state == with_region(w1.state, w1.region().without_cut(d)), finished(w2, w3, heir),

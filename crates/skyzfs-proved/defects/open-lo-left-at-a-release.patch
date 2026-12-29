@@ -1,0 +1,22 @@
+The defect: the release of the only held cut leaves the open map's `lo` as it
+was, and the release of one of two stores it (rule P17 of
+docs/fip-0001-stage2-model.md). The next cut would be a difference from a cut
+that is not the last one uploaded. With 1 in the place of 2 it is proved.
+
+Proof: skyzfs_proved::state::CutState::take_off
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..254dc466 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -757,7 +757,7 @@ impl<R: Region> CutState<R> {
+         let ghost (w0, w1) = (letting_go(w, i, 0), letting_go(w, i, 1));
+         let holds = self.holds();
+         proof { only_one(holds@, w.region(), i); }
+-        if holds.len() == 1 {
++        if holds.len() == 2 {
+             proof { self.one_word(at::OPEN_LO as int, cut.number); }
+             self.put(at::OPEN_LO, cut.number, Ghost(s), Ghost(w0.state));
+         }

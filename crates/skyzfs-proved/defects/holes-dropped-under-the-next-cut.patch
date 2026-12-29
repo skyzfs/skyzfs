@@ -1,0 +1,21 @@
+The defect: the hole set is dropped while no cut is held and the next one will
+read by it (rules P32 and P63 of docs/fip-0001-stage2-model.md), and is kept
+where it will not. With `== 0` it is proved.
+
+Proof: skyzfs_proved::state::CutState::drop_unneeded_holes
+Package: skyzfs-local
+Test: inplace::state::tests::the_hole_set_holds_until_the_first_whole_cut_is_uploaded
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..9bd45bb8 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -381,7 +381,7 @@ impl<R: Region> CutState<R> {
+             return;
+         }
+         let holds = self.holds();
+-        let mut needed = holds.is_empty() && self.load(at::OPEN_LO) == 0;
++        let mut needed = holds.is_empty() && self.load(at::OPEN_LO) != 0;
+         let mut j: usize = 0;
+         while j < holds.len()
+             invariant

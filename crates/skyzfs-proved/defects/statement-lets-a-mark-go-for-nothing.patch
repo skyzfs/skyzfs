@@ -1,0 +1,22 @@
+The defect, in the statement: a freeze may take away the mark of a state that
+no cut has (`frozen` in state/spec.rs; rule P52 of
+docs/fip-0001-stage2-model.md). A state that the pool was told is durable
+would be in no cut. As it was, what a death leaves is proved.
+
+Proof: skyzfs_proved::state::stores::a_death_in_a_freeze
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index a20e1b94..9d630e40 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1089,7 +1089,7 @@ impl<R: Region> CutState<R> {
+             && t.region.cuts[entry_of(k)].number != t.region.count ==> #[trigger] v[k] == v0[k]
+         &&& forall|e: int| is_numbered(t.region, t.region.count as u64, e) ==> #[trigger] entry_has(v, e, state, itself)
+         &&& newest_of(v) == newest_is(state, itself) || (newest_of(v) == newest_of(v0) && mark_of(v) == mark_of(v0))
+-        &&& mark_of(v) == mark_of(v0) || (mark_of(v0) == Some(state) && mark_of(v) is None)
++        &&& mark_of(v) == mark_of(v0) || mark_of(v) is None
+     }
+ }
+ 

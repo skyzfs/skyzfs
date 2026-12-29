@@ -1,0 +1,20 @@
+The defect: a release leaves the records that only the released cut needed
+(rule P56 of docs/fip-0001-stage2-model.md). Their slots count toward the
+bound, so a cut goes too early. With the pass over the records it is proved.
+
+Proof: skyzfs_proved::state::CutState::let_go_cut
+Package: skyzfs-local
+Test: inplace::state::tests::a_change_copies_each_run_in_one_read_and_one_write
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..77c8d5c4 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -739,7 +739,6 @@ impl<R: Region> CutState<R> {
+         if let Some(waiting) = waiting {
+             self.set_phase(waiting, Phase::Uploading, Ghost(w2.state));
+         }
+-        self.free(Ghost(w3));
+         proof { step_free(w3, s.cache); }
+         self.drop_unneeded_holes(Ghost(w3.free_unneeded(s.cache)));
+     }

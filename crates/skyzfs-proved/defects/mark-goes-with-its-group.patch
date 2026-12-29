@@ -1,0 +1,23 @@
+The defect: two states of the pool with one group count as the same, whatever
+their root block pointers, and so do two with one word of these in common
+(rule P52 of docs/fip-0001-stage2-model.md). A freeze then clears the mark of
+a state that no cut has, as after a rewind. With `&&` in the place of `||` it
+is proved.
+
+Proof: skyzfs_proved::state::cuts::is_same
+Package: skyzfs-local
+Test: inplace::state::tests::a_freeze_leaves_the_mark_of_another_state
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..578354ca 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -1118,7 +1118,7 @@ fn is_same(state: &State, other: &State) -> (same: bool)
+         invariant i <= ROOT, same == (state.txg == other.txg && forall|k: int| 0 <= k < i ==> #[trigger] state.root@[k] == other.root@[k]),
+         decreases ROOT - i,
+     {
+-        same = same && state.root[i] == other.root[i];
++        same = same || state.root[i] == other.root[i];
+         i += 1;
+     }
+     proof {

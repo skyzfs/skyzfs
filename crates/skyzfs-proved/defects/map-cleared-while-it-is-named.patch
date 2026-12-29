@@ -1,0 +1,22 @@
+The defect: a map that is let go is cleared if the open map or a held cut
+names it, and stays as it is if nothing does (rule P19 of
+docs/fip-0001-stage2-model.md). The cut loses its blocks, and the next open
+map is not clean. Without the `!` it is proved.
+
+Proof: skyzfs_proved::state::CutState::let_go
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..272dd567 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -342,7 +342,7 @@ impl<R: Region> CutState<R> {
+         ensures final(self).went(old(self), w.let_go(map as int).state), lives(w.let_go(map as int), w.steps - 1),
+     {
+         proof { let_go_keeps(w, map as int); }
+-        if self.is_named(map) {
++        if !self.is_named(map) {
+             return;
+         }
+         self.let_go_discards(map);

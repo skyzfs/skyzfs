@@ -1,11 +1,12 @@
-//! A held cut as the cut state hands it on. **Not proved yet**: the pool's
-//! state in it is a type of `skyzfs-uberblock`, which the verifier does not
-//! see. `TRUSTED.md` has the row. What the cut state itself goes by is
-//! `Held` in `records.rs`.
+//! A held cut as the cut state hands it on, with the pool's state that
+//! marked it. What the cut state itself goes by is `Held` in `records.rs`.
 
 use skyzfs_uberblock::State;
+use vstd::prelude::*;
 
 use super::Phase;
+
+verus! {
 
 /// A held cut, as the state records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,3 +22,5 @@ pub struct HeldCut {
     /// Whether it opens as itself (`cuts.rs`).
     pub itself: bool,
 }
+
+} // verus!

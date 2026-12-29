@@ -1,0 +1,24 @@
+The defect: a cut that gives its map away is gone before the heir names the
+map (rule P18 of docs/fip-0001-stage2-model.md). A death between the two
+stores leaves a map that nothing names, and an older cut reads blocks as
+unchanged that are not. In the right order the two are proved.
+
+Proof: skyzfs_proved::state::CutState::give
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 271b4768..01c4cf83 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -231,9 +231,9 @@ impl<R: Region> CutState<R> {
+         ensures final(self).went(old(self), w.give(donor as int, heir.it()).state), lives(w.give(donor as int, heir.it()), w.steps - 9),
+     {
+         let ghost (d, h, s) = (donor as int, heir.it(), w.name_donor(donor as int, heir.it()).state);
+-        self.take(donor, heir, Ghost(w));
+         proof { name_donor_keeps(w, d, h); donor_gone(s, d, h); drop_donor(s, d, h); }
+         self.drop_cut(donor, Ghost(s), Ghost(theorem::State { region: s.region.without_cut(d), ..s }));
++        self.take(donor, heir, Ghost(w));
+         proof {
+             maps_fit(self);
+             let m = maps_of(self.blocks as int);

@@ -1,0 +1,26 @@
+The defect, in the statement: between two operations a slot may be in use
+that no held cut needs (`nothing_left` in state/spec.rs; rule P56 of
+docs/fip-0001-stage2-model.md). It would count toward the bound. As it was,
+what there is at rest is proved.
+
+The lemmas on a flush and on a new cut have to know of it before to say it
+after, so they fail too.
+
+Proof: skyzfs_proved::state::stores::a_state_at_rest
+Proof: skyzfs_proved::state::stores::flushed_leaves
+Proof: skyzfs_proved::state::stores::new_cut_leaves
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index a20e1b94..9b47fa82 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -899,7 +899,6 @@ pub open(super) spec fn holes_needed(r: theorem::Region) -> bool {
+ /// began with one, exactly while it is needed (P63).
+ pub open(super) spec fn nothing_left(s: theorem::State) -> bool {
+     let r = s.region;
+-    &&& in_use(s)
+     &&& r.in_phase(theorem::Phase::Waiting) is Some ==> r.in_phase(theorem::Phase::Uploading) is Some
+     &&& r.holes is None || (r.holes is Held <==> holes_needed(r))
+ }
