@@ -2,7 +2,12 @@ The defect: the mark's selector lies over the count of the cuts abandoned,
 so that recording a mark changes that count (rule P1 of
 docs/fip-0001-stage2-model.md).
 
+The lemma that a store in the mark leaves the cuts and the counts, and the
+one on the store that makes a cut, rest on the layout too.
+
 Proof: skyzfs_proved::state::proof::parts_lie_apart
+Proof: skyzfs_proved::state::CutState::cuts_beside
+Proof: skyzfs_proved::state::CutState::frozen_first
 Package: skyzfs-local
 Test: inplace::tests::cuts::a_death_while_a_refused_copy_lets_a_cut_go_counts_it_once
 

@@ -2,11 +2,12 @@ The defect: a held cut's `lo` lies in its map word over the number of the
 map that the cut is taking (rule P1 of docs/fip-0001-stage2-model.md). With
 `lo` above both numbers the code is proved.
 
-Two functions rest on the constant: the one that packs the word, and the
-one that reads a held cut from it.
+Three functions rest on the constant: the one that packs the word, and the
+two that read a held cut or its `lo` from it.
 
 Proof: skyzfs_proved::state::Parts::with_lo
 Proof: skyzfs_proved::state::CutState::held_at
+Proof: skyzfs_proved::state::CutState::lo
 Package: skyzfs-local
 Test: inplace::state::tests::cuts_of_large_numbers_read_as_the_volume_at_their_instants
 
