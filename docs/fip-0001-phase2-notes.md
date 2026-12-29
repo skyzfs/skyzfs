@@ -513,6 +513,11 @@ no test does, and a patch has to name a test. A form of patch for a defect that
 only the proof notices would keep the second. That is for a pull request of its
 own.
 
+**For 8:** that no abandoning is half done in a state at rest (P40) is carried
+to pull request 8. `TRUSTED.md` names what else is not proved to leave `rests`:
+`abandon_uploading`, `abandon_all` and `abandon_all_present`, and
+`hold_present_only(true)` after `take_up` (model note §3.1).
+
 **For 10:** patches that leave out `take_discards` and `let_go_discards`. Both
 are proved today, as said above; once the discards are, both must fail.
 
