@@ -682,6 +682,245 @@ pub(super) proof fn not_flushing<R: Region>(state: &CutState<R>, number: u64, i:
     numbers_differ(state.region_in(state.words()));
 }
 
+// ---- nothing is left over ----
+
+/// The hole set is needed as long as no cut was released: the oldest cut's
+/// `lo` is the last that was, and so is that of the next while none is held.
+proof fn holes_by_the_past(s: theorem::State)
+    requires s.rule(),
+    ensures holes_needed(s.region) == (s.past.released == 0),
+{
+    oldest_found(s.region);
+}
+
+/// The pass over the records leaves those that a cut needs.
+proof fn freed(w: World)
+    requires !w.free_unneeded(w.state.cache).dead,
+    ensures in_use(w.free_unneeded(w.state.cache).state),
+{
+    let (s, s2) = (w.state, w.free_unneeded(w.state.cache).state);
+    assert forall|k: int| 0 <= k < s2.region.records.len() && s2.region.records[k].block is Some implies #[trigger] s2.needed(k, s2.cache) by { needed_alike(s, s2, k); }
+}
+
+/// A record is needed as long as the cuts that read by it are there.
+proof fn still_in_use(s: theorem::State, s2: theorem::State)
+    requires
+        in_use(s), s2.cache == s.cache, s2.region.records == s.region.records,
+        forall|i: int| #[trigger] s.region.held(i) ==> s2.region.held(i) && s2.region.cuts[i].number == s.region.cuts[i].number && forall|b: int| #[trigger] s.reads(i, b) ==> s2.reads(i, b),
+    ensures in_use(s2),
+{
+    assert forall|k: int| 0 <= k < s2.region.records.len() && s2.region.records[k].block is Some implies #[trigger] s2.needed(k, s2.cache) by {
+        assert(s.needed(k, s.cache));
+        let b = s.region.records[k].block->0;
+        let i = choose|i: int| #[trigger] s.region.held(i) && s.region.records_for(k, b, s.region.cuts[i].number) && (theorem::State { cache: s.cache, ..s }).reads(i, b);
+        assert(s.reads(i, b) && s2.region.held(i) && s2.region.records_for(k, b, s2.region.cuts[i].number));
+    }
+}
+
+/// A cut that is not being uploaded gives its map on.
+proof fn give_leaves(w: World, d: int, h: model::Heir)
+    requires
+        good(w), !w.dead, may_give(w.region(), d, h), nothing_left(w.state), !(w.region().cuts[d].phase is Uploading),
+        !w.give(d, h).free_unneeded(w.state.cache).dead,
+    ensures ({
+        let w2 = w.give(d, h).free_unneeded(w.state.cache);
+        nothing_left(w2.state) && fewer(w.state, w2.state) && good(w2)
+    }),
+{
+    hide(World::give);
+    hide(theorem::State::rule);
+    let (w1, w2) = (w.give(d, h), w.give(d, h).free_unneeded(w.state.cache));
+    step_give(w, d, h);
+    if w1.dead { assert(w2 == w1); }
+    given_less(w, w1, d, h);
+    step_free(w1, w.state.cache);
+    freed(w1);
+    fewer_after(w.state, w1.state, w2.state);
+    holes_by_the_past(w.state);
+    holes_by_the_past(w2.state);
+    let (r, r2) = (w.region(), w2.region());
+    phase_found(r2, theorem::Phase::Waiting);
+    phase_found(r2, theorem::Phase::Uploading);
+    phase_found(r, theorem::Phase::Waiting);
+    phase_found(r, theorem::Phase::Uploading);
+    if let Some(j) = r2.in_phase(theorem::Phase::Waiting) {
+        assert(w1.region().held(j) && r.held(j));
+        let u = r.in_phase(theorem::Phase::Uploading)->0;
+        assert(w1.region().held(u) && r2.held(u));
+    }
+}
+
+/// The open map is a cut now.
+proof fn new_cut_leaves(w: World)
+    requires
+        good(w), !w.dead, tidy(w.state), nothing_left(w.state), w.state.files.image.dom() == ISet::<int>::full(),
+        forall|i: int| #[trigger] w.region().held(i) ==> !(w.region().cuts[i].phase is Flushing), !w.new_cut().dead,
+    ensures nothing_left(w.new_cut().state),
+{
+    hide(theorem::State::rule);
+    hide(tidy);
+    hide(theorem::Region::newest);
+    let (s, s2, e) = (w.state, w.new_cut().state, w.region().free_entry());
+    let (r, r2) = (s.region, s2.region);
+    calm_room(s);
+    new_cut_keeps(w);
+    assert(r2 == (theorem::Region { count: r.count + 1, open: r.free_map(), cuts: r2.cuts, ..r }) && r2.cuts =~= r.cuts.update(e, new_cut(w)));
+    assert(forall|i: int| #[trigger] r.held(i) ==> i != e && r2.held(i) && r2.cuts[i] == r.cuts[i]);
+    still_in_use(s, s2);
+    holes_by_the_past(s);
+    holes_by_the_past(s2);
+    phase_found(r2, theorem::Phase::Waiting);
+    phase_found(r2, theorem::Phase::Uploading);
+    phase_found(r, theorem::Phase::Waiting);
+    phase_found(r, theorem::Phase::Uploading);
+    if let Some(j) = r2.in_phase(theorem::Phase::Waiting) {
+        assert(r.held(j));
+        assert(r2.held(r.in_phase(theorem::Phase::Uploading)->0));
+    }
+}
+
+/// Both parts of a freeze.
+proof fn freeze_leaves(w: World)
+    requires
+        good(w), !w.dead, tidy(w.state), nothing_left(w.state), w.settled() == w, w.state.files.image.dom() == ISet::<int>::full(), !w.freeze().dead,
+    ensures nothing_left(w.freeze().state),
+{
+    hide(World::give);
+    hide(World::free_unneeded);
+    hide(World::new_cut);
+    hide(theorem::State::rule);
+    hide(tidy);
+    hide(nothing_left);
+    shape_of(w.state);
+    cleared_way(w);
+    new_cut_keeps(way(w));
+    phase_found(w.region(), theorem::Phase::Flushing);
+    if let Some(i) = w.region().in_phase(theorem::Phase::Flushing) { flushing_is_last(w.region(), i); give_leaves(w, i, model::Heir::Open); }
+    new_cut_leaves(way(w));
+}
+
+/// A flush is done (`World::flushed`).
+proof fn flushed_leaves(w: World, i: int)
+    requires good(w), !w.dead, nothing_left(w.state), !w.flushed(i, w.state.cache).dead,
+    ensures nothing_left(w.flushed(i, w.state.cache).state), fewer(w.state, w.flushed(i, w.state.cache).state),
+{
+    hide(World::give);
+    hide(theorem::State::rule);
+    hide(fewer);
+    let (r, w2) = (w.region(), w.flushed(i, w.state.cache));
+    let r2 = w2.region();
+    shape_of(w.state);
+    flushed_keeps(w, i, w.state.cache);
+    if r.held(i) && r.cuts[i].phase is Flushing {
+        reveal(fewer);
+        phase_found(r, theorem::Phase::Waiting);
+        phase_found(r, theorem::Phase::Uploading);
+        phase_found(r2, theorem::Phase::Waiting);
+        phase_found(r2, theorem::Phase::Uploading);
+        holes_by_the_past(w.state);
+        holes_by_the_past(w2.state);
+        if let Some(d) = r.in_phase(theorem::Phase::Waiting) {
+            let u = r.in_phase(theorem::Phase::Uploading)->0;
+            replacing_steps(w, d, i);
+            let w1 = w.give(d, model::Heir::Cut(i));
+            step_give(w, d, model::Heir::Cut(i));
+            given_less(w, w1, d, model::Heir::Cut(i));
+            freed(replacing(w, d, i, 2));
+            assert(w1.region().held(u) && r2.held(u) && r2.cuts[u].phase is Uploading);
+        } else {
+            moves_on(w, i);
+            assert(forall|j: int| #[trigger] r2.held(j) == r.held(j));
+            still_in_use(w.state, w2.state);
+            if let Some(u) = r.in_phase(theorem::Phase::Uploading) { assert(r2.held(u)); } else { assert(r2.held(i)); }
+        }
+    }
+}
+
+/// The cut that was uploaded is gone (`World::release`).
+#[verifier::spinoff_prover]
+proof fn release_leaves(w: World, i: int)
+    requires
+        good(w), !w.dead, w.steps >= 9, tidy(w.state), nothing_left(w.state), !w.release().dead,
+        w.region().in_phase(theorem::Phase::Uploading) == Some(i),
+    ensures
+        nothing_left(w.release().state), w.release().region().count == w.region().count,
+        forall|j: int| #[trigger] w.release().region().held(j) ==> w.region().held(j) && w.release().region().cuts[j].number == w.region().cuts[j].number,
+{
+    hide(theorem::State::rule);
+    hide(tidy);
+    hide(letting_go);
+    hide(theorem::Region::in_phase);
+    hide(theorem::Region::clearing);
+    hide(World::free_unneeded);
+    hide(World::release);
+    hide(World::let_go);
+    hide(in_use);
+    let r = w.region();
+    shape_of(w.state);
+    phase_found(r, theorem::Phase::Uploading);
+    phase_found(r, theorem::Phase::Waiting);
+    release_steps(w, i);
+    release_keeps(w);
+    let (w2, w4) = (letting_go(w, i, 1), letting_go(w, i, 3));
+    let w5 = w4.free_unneeded(w.state.cache);
+    let_go_keeps(w2, r.cuts[i].first);
+    step_free(w4, w.state.cache);
+    if !w5.dead { freed(w4); }
+    last_holes(w5);
+    let r6 = w.release().region();
+    assert(r6.cuts == w4.region().cuts && r6.count == r.count);
+    phase_found(r6, theorem::Phase::Waiting);
+    phase_found(r6, theorem::Phase::Uploading);
+    if let Some(j) = r.in_phase(theorem::Phase::Waiting) { only_in_phase(r, j); assert(r6.held(j)); }
+    if let Some(k) = r6.in_phase(theorem::Phase::Waiting) { assert(r.held(k)); only_in_phase(r, k); }
+}
+
+/// The hole set goes once no cut can read by it, and no record with it.
+proof fn last_holes(w: World)
+    requires good(w), !w.dead ==> in_use(w.state) && w.state.past.released > 0,
+    ensures
+        !w.drop_unneeded_holes().dead ==> !w.dead && in_use(w.drop_unneeded_holes().state) && !(w.drop_unneeded_holes().region().holes is Held)
+            && w.drop_unneeded_holes().region() == (theorem::Region { holes: w.drop_unneeded_holes().region().holes, ..w.region() })
+            && !holes_needed(w.drop_unneeded_holes().region()),
+{
+    hide(theorem::State::rule);
+    let w2 = w.drop_unneeded_holes();
+    if !w2.dead {
+        step_holes(w);
+        holes_by_the_past(w.state);
+        holes_by_the_past(w2.state);
+        assert(forall|j: int| #[trigger] w2.region().held(j) == w.region().held(j));
+        still_in_use(w.state, w2.state);
+    }
+}
+
+/// The last cut made is the same, if it is still held.
+pub(super) proof fn newest_stays<R: Region>(before: &CutState<R>, now: &CutState<R>)
+    requires
+        before.laid_out(), before.newest_known(), now.words().len() == before.words().len(),
+        now.region_in(now.words()).count == before.region_in(before.words()).count,
+        forall|e: int| #[trigger] now.region_in(now.words()).held(e) ==> before.region_in(before.words()).held(e)
+            && now.region_in(now.words()).cuts[e].number == before.region_in(before.words()).cuts[e].number,
+        forall|k: int| at::NEWEST_SEL <= k < at::CUTS || (is_of_entry(k) && (k - at::CUTS) % (CUT_WORDS as int) >= 3) ==> #[trigger] now.words()[k] == before.words()[k],
+    ensures now.newest_known(),
+{
+    let (v0, v) = (before.words(), now.words());
+    double_same(v0, v, at::NEWEST_SEL as int, at::NEWEST as int);
+    let r = now.region_in(v);
+    assert forall|e: int| #[trigger] is_numbered(r, r.count as u64, e) implies (newest_of(v).0 matches Some(state) && entry_has(v, e, state, newest_of(v).1 != 0)) by {
+        assert(is_numbered(before.region_in(v0), r.count as u64, e));
+        entry_words(e);
+        assert(v.subrange(cut_at(e) + 4, cut_at(e) + 21) =~= v0.subrange(cut_at(e) + 4, cut_at(e) + 21));
+    }
+}
+
+/// A freeze makes it the new one.
+proof fn newest_made<R: Region>(before: &CutState<R>, now: &CutState<R>, t: theorem::State, state: Seq<u64>, itself: bool)
+    requires before.frozen(t, now.words(), state, itself), t.region == now.region_in(now.words()), newest_of(now.words()) == newest_is(state, itself),
+    ensures now.newest_known(),
+{
+}
+
 // ---- what an operation leaves, for every state with that region ----
 
 /// `now` has the region that the model leaves of `s`, so it has the one that
@@ -689,11 +928,17 @@ pub(super) proof fn not_flushing<R: Region>(state: &CutState<R>, number: u64, i:
 pub(super) proof fn frozen_right<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State, state: Seq<u64>, itself: bool)
     requires
         before.rests(s), s.files.image.dom() == ISet::<int>::full(), now.stands(before.after_freeze(s)),
-        before.frozen(before.after_freeze(s), now.words(), state, itself), !before.on(s, s.region.in_phase(theorem::Phase::Flushing), model::Heir::Open).freeze().dead,
+        before.frozen(before.after_freeze(s), now.words(), state, itself), newest_of(now.words()) == newest_is(state, itself), !before.on(s, s.region.in_phase(theorem::Phase::Flushing), model::Heir::Open).freeze().dead,
     ensures
         forall|s2: theorem::State| #[trigger] before.rests(s2) && s2.files.image.dom() == ISet::<int>::full()
             ==> now.rests(before.after_freeze(s2)) && before.frozen(before.after_freeze(s2), now.words(), state, itself),
 {
+    hide(World::freeze);
+    hide(theorem::State::rule);
+    hide(tidy);
+    hide(nothing_left);
+    hide(newest_of);
+    newest_made(before, now, before.after_freeze(s), state, itself);
     assert forall|s2: theorem::State| #[trigger] before.rests(s2) && s2.files.image.dom() == ISet::<int>::full()
         implies now.rests(before.after_freeze(s2)) && before.frozen(before.after_freeze(s2), now.words(), state, itself) by {
         let flushing = s.region.in_phase(theorem::Phase::Flushing);
@@ -703,17 +948,23 @@ pub(super) proof fn frozen_right<R: Region>(before: &CutState<R>, now: &CutState
         is_settled(w2);
         freeze_keeps(w2);
         twin_freeze(w, w2);
+        freeze_leaves(w2);
         calm_rests(w2.freeze().state);
     }
 }
 
 pub(super) proof fn flushed_right<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State, i: int)
     requires
-        before.rests(s), s.region.held(i), now.stands(before.after_flushed(s, i)),
+        before.rests(s), s.region.held(i), now.stands(before.after_flushed(s, i)), before.beside(before.words(), now.words()),
         !before.on(s, s.region.in_phase(theorem::Phase::Waiting), model::Heir::Cut(i)).flushed(i, s.cache).dead,
     ensures
         forall|s2: theorem::State, e: int| #[trigger] before.rests(s2) && #[trigger] is_numbered(s2.region, s.region.cuts[i].number as u64, e) ==> now.rests(before.after_flushed(s2, e)),
 {
+    hide(World::flushed);
+    hide(theorem::State::rule);
+    hide(tidy);
+    hide(nothing_left);
+    hide(CutState::newest_known);
     numbers_differ(s.region);
     assert forall|s2: theorem::State, e: int| #[trigger] before.rests(s2) && #[trigger] is_numbered(s2.region, s.region.cuts[i].number as u64, e) implies now.rests(before.after_flushed(s2, e)) by {
         let waiting = s.region.in_phase(theorem::Phase::Waiting);
@@ -723,46 +974,59 @@ pub(super) proof fn flushed_right<R: Region>(before: &CutState<R>, now: &CutStat
         flushed_keeps(w2, i, s2.cache);
         twin_flushed(w, w2, i);
         calm_rests(w2.flushed(i, s2.cache).state);
+        flushed_leaves(w2, i);
+        newest_stays(before, now);
     }
 }
 
 pub(super) proof fn failed_right<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State, i: int)
     requires
-        before.rests(s), s.region.held(i), now.stands(before.after_failed(s, i)),
-        !before.on(s, Some(i), next_after(s.region, i)).give(i, next_after(s.region, i)).free_unneeded(s.cache).dead,
+        before.rests(s), s.region.held(i), s.region.cuts[i].phase is Flushing, now.stands(before.after_failed(s, i)), now.went_from(before, 0),
+        !before.on(s, Some(i), model::Heir::Open).flush_failed(i).dead,
     ensures
         forall|s2: theorem::State, e: int| #[trigger] before.rests(s2) && #[trigger] is_numbered(s2.region, s.region.cuts[i].number as u64, e) ==> now.rests(before.after_failed(s2, e)),
 {
+    hide(nothing_left);
+    hide(CutState::newest_known);
     hide(World::give);
     hide(World::free_unneeded);
     hide(theorem::State::rule);
     hide(tidy);
     numbers_differ(s.region);
-    let h = next_after(s.region, i);
+    flushing_is_last(s.region, i);
+    let h = model::Heir::Open;
     assert forall|s2: theorem::State, e: int| #[trigger] before.rests(s2) && #[trigger] is_numbered(s2.region, s.region.cuts[i].number as u64, e) implies now.rests(before.after_failed(s2, e)) by {
         let (w, w2) = (before.on(s, Some(i), h), before.on(s2, Some(i), h));
         assert(e == i);
         rest_is_calm(s2);
-        may_give_next(s2, i);
-        step_give(w2, i, h);
         twin_give(w, w2, i, h);
         twin_give(w2, w, i, h);
-        step_free(w2.give(i, h), s2.cache);
         twin_free(w.give(i, h), w2.give(i, h));
-        calm_rests(w2.give(i, h).free_unneeded(s2.cache).state);
+        give_leaves(w2, i, h);
+        calm_rests(w2.flush_failed(i).state);
+        newest_stays(before, now);
     }
 }
 
-pub(super) proof fn released_right<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State)
-    requires before.rests(s), now.stands(before.after_release(s)), !before.on(s, None, model::Heir::Open).release().dead,
+pub(super) proof fn released_right<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State, i: int)
+    requires
+        before.rests(s), s.region.in_phase(theorem::Phase::Uploading) == Some(i), now.stands(before.after_release(s)), now.went_from(before, 0),
+        !before.on(s, None, model::Heir::Open).release().dead,
     ensures forall|s2: theorem::State| #[trigger] before.rests(s2) ==> now.rests(before.after_release(s2)),
 {
+    hide(World::release);
+    hide(theorem::State::rule);
+    hide(tidy);
+    hide(nothing_left);
+    hide(CutState::newest_known);
     assert forall|s2: theorem::State| #[trigger] before.rests(s2) implies now.rests(before.after_release(s2)) by {
         let (w, w2) = (before.on(s, None, model::Heir::Open), before.on(s2, None, model::Heir::Open));
         rest_is_calm(s2);
         release_keeps(w2);
         twin_release(w, w2);
         calm_rests(w2.release().state);
+        release_leaves(w2, i);
+        newest_stays(before, now);
     }
 }
 
@@ -912,16 +1176,6 @@ proof fn next_there(r: theorem::Region, e: int)
     }
 }
 
-/// For a cut in its flush, what `flush_failed` leaves is what the model's
-/// leaves.
-proof fn a_failed_flush_is_the_models<R: Region>(state: &CutState<R>, s: theorem::State, e: int)
-    requires s.rule(), s.region.held(e), s.region.cuts[e].phase is Flushing,
-    ensures state.after_failed(s, e) == state.on(s, Some(e), model::Heir::Open).flush_failed(e).state,
-{
-    flushing_is_last(s.region, e);
-    assert(next_after(s.region, e) is Open);
-}
-
 pub(super) proof fn twin_release(w: World, w2: World)
     requires twins(w, w2),
     ensures twins(w.release(), w2.release()),
@@ -965,6 +1219,39 @@ proof fn a_death_in_a_freeze<R: Region>(state: &CutState<R>, s: theorem::State, 
 {
     rest_is_calm(s);
     freeze_keeps(state.on(s, s.region.in_phase(theorem::Phase::Flushing), model::Heir::Open));
+}
+
+/// **What there is between two operations**, in the words of the rules: a
+/// record that a held cut reads by, in every slot in use (P56); a cut that
+/// waits only behind one that is being uploaded (P54); the hole set, if there
+/// was one, until the first cut is released (P63); and the newest cut's state
+/// (P53).
+proof fn a_state_at_rest<R: Region>(state: &CutState<R>, s: theorem::State)
+    requires state.rests(s),
+    ensures
+        forall|k: int| 0 <= k < s.region.records.len() && #[trigger] s.region.records[k].block is Some ==>
+            exists|i: int| #[trigger] s.region.held(i) && s.region.records[k].lo <= s.region.cuts[i].number < s.region.records[k].hi && s.reads(i, s.region.records[k].block->0),
+        forall|i: int| #[trigger] s.region.held(i) && s.region.cuts[i].phase is Waiting ==>
+            exists|j: int| #[trigger] s.region.held(j) && s.region.cuts[j].phase is Uploading && s.region.cuts[j].number < s.region.cuts[i].number,
+        s.region.holes is Held ==> s.past.released == 0, s.region.holes is Dropped ==> s.past.released > 0,
+        forall|e: int| #[trigger] is_numbered(s.region, s.region.count as u64, e) ==> newest_of(state.words()).0 == Some(state.words().subrange(cut_at(e) + 4, cut_at(e) + 21))
+            && (newest_of(state.words()).1 != 0 <==> state.words()[cut_at(e) + 3] == 1),
+{
+    let r = s.region;
+    holes_by_the_past(s);
+    assert forall|k: int| 0 <= k < r.records.len() && #[trigger] r.records[k].block is Some implies
+        exists|i: int| #[trigger] r.held(i) && r.records[k].lo <= r.cuts[i].number < r.records[k].hi && s.reads(i, r.records[k].block->0) by {
+        assert(s.needed(k, s.cache));
+        let i = choose|i: int| #[trigger] r.held(i) && r.records_for(k, r.records[k].block->0, r.cuts[i].number) && (theorem::State { cache: s.cache, ..s }).reads(i, r.records[k].block->0);
+        assert(r.held(i));
+    }
+    phase_found(r, theorem::Phase::Uploading);
+    assert forall|i: int| #[trigger] r.held(i) && r.cuts[i].phase is Waiting implies
+        exists|j: int| #[trigger] r.held(j) && r.cuts[j].phase is Uploading && r.cuts[j].number < r.cuts[i].number by {
+        only_in_phase(r, i);
+        let j = r.in_phase(theorem::Phase::Uploading)->0;
+        assert(r.held(j) && r.entries_right(i, j) && r.entries_right(j, i));
+    }
 }
 
 /// **What the operations ask for is there after a begin** (`begun` in

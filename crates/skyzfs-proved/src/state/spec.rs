@@ -31,12 +31,13 @@
 //!   record says, are the model's own words (`planned`, `wanted`,
 //!   `recording` in [`crate::cuts::model`]). `a_change_keeps_the_rule` in
 //!   `proof.rs`: each step keeps the rule of the theorem.
-//! - **What happens to the held cuts** (P16 to P23, P52 to P55, P59):
+//! - **What happens to the held cuts** (P16 to P23, P52 to P56, P59):
 //!   `after_freeze`, `after_flushed`, `after_failed` and `after_release` are
 //!   what the model's operations leave ([`crate::cuts::model`]), and
 //!   `went_from` what they leave alone. `keeps` is what may lie in the region
 //!   between two of their stores, and from the store that makes a cut on it
-//!   is `frozen`.
+//!   is `frozen`. `rests` is what there is between two operations, and
+//!   `nothing_left` (P54, P56, P63) is a part of it.
 //! - **The pool's states beside the cuts** (P29): `doubling` is what may lie
 //!   there while the mark or the newest cut's state is replaced.
 //! - **`region_of`** reads the words as the region of the theorem of the
@@ -842,9 +843,21 @@ impl<R: Region> CutState<R> {
         &&& s.rule()
     }
 
-    /// And nothing is half done, as between two operations.
+    /// And nothing is half done, as between two operations: no taking, no
+    /// entry that is no cut yet, and nothing that a step has yet to let go
+    /// ([`nothing_left`]). So this is what an operation needs, and what it
+    /// leaves. In the middle of one, and before a start has repaired what a
+    /// death left, there is only `stands`.
     pub open(super) spec fn rests(&self, s: theorem::State) -> bool {
-        self.stands(s) && s.rest() && s.noted_right()
+        self.stands(s) && s.rest() && s.noted_right() && nothing_left(s) && self.newest_known()
+    }
+
+    /// The newest cut's state is that of the last cut made, while that one is
+    /// held (P53).
+    pub open(super) spec fn newest_known(&self) -> bool {
+        let (v, r) = (self.words(), self.region_in(self.words()));
+        forall|e: int| #[trigger] is_numbered(r, r.count as u64, e)
+            ==> (newest_of(v).0 matches Some(state) && entry_has(v, e, state, newest_of(v).1 != 0))
     }
 
     /// Nothing changed in memory but the index, the free slots, the discards
@@ -868,6 +881,27 @@ pub open(super) spec fn entry_of(k: int) -> int {
 /// Entry `i` is the held cut with this number.
 pub open(super) spec fn is_numbered(r: theorem::Region, number: u64, i: int) -> bool {
     r.held(i) && r.cuts[i].number == number
+}
+
+/// **Every slot that is in use holds what a held cut reads by it** (P56): one
+/// that nothing needs would count toward the bound, and a cut would go for it.
+pub open(super) spec fn in_use(s: theorem::State) -> bool {
+    forall|k: int| 0 <= k < s.region.records.len() && s.region.records[k].block is Some ==> #[trigger] s.needed(k, s.cache)
+}
+
+/// A cut may read a block as a hole, or the next one may.
+pub open(super) spec fn holes_needed(r: theorem::Region) -> bool {
+    (exists|i: int| #[trigger] r.held(i) && r.cuts[i].lo == 0) || (r.none_held() && r.open_lo == 0)
+}
+
+/// **Nothing is left over**: no record that no cut needs (P56), no cut that
+/// waits while none is being uploaded (P54), and the hole set, if the state
+/// began with one, exactly while it is needed (P63).
+pub open(super) spec fn nothing_left(s: theorem::State) -> bool {
+    let r = s.region;
+    &&& in_use(s)
+    &&& r.in_phase(theorem::Phase::Waiting) is Some ==> r.in_phase(theorem::Phase::Uploading) is Some
+    &&& r.holes is None || (r.holes is Held <==> holes_needed(r))
 }
 
 // ---- the pool's states beside the cuts ----
@@ -977,12 +1011,10 @@ impl<R: Region> CutState<R> {
         self.on(s, s.region.in_phase(theorem::Phase::Waiting), model::Heir::Cut(e)).flushed(e, s.cache).state
     }
 
-    /// The flush of cut `e` failed (P22). For one that is in its flush, and
-    /// so the last, this is the model's `flush_failed`
-    /// (`a_failed_flush_is_the_models` in `stores.rs`).
+    /// The flush of cut `e` failed (P22). It was in its flush
+    /// ([`Self::may_fail`]), so it is the last, and the open map has its map.
     pub open(super) spec fn after_failed(&self, s: theorem::State, e: int) -> theorem::State {
-        let heir = next_after(s.region, e);
-        self.on(s, Some(e), heir).give(e, heir).free_unneeded(s.cache).state
+        self.on(s, Some(e), model::Heir::Open).flush_failed(e).state
     }
 
     /// The cut that is being uploaded is (P21).
@@ -1021,7 +1053,16 @@ impl<R: Region> CutState<R> {
         exists|s: theorem::State| #[trigger] self.rests(s) && self.held_to(s)
     }
 
-    /// The same for a release, which moves what the past still needs too.
+    /// The same for a flush that failed: the cut is gone, or its flush is
+    /// still under way. **One whose flush completed is not to be reported as
+    /// failed**: it would go all the same, and leave one waiting for it for
+    /// good (P54).
+    pub open(super) spec fn may_fail(&self, number: u64) -> bool {
+        let r = self.region_in(self.words());
+        self.may_go() && forall|e: int| #[trigger] is_numbered(r, number, e) ==> r.cuts[e].phase is Flushing
+    }
+
+    /// And for a release, which moves what the past still needs too.
     pub open(super) spec fn may_release(&self, number: u64) -> bool {
         exists|s: theorem::State| #[trigger] self.rests(s) && self.held_to(s)
             && forall|e: int| #[trigger] is_numbered(s.region, number, e) ==> self.held_to(uploaded(s, e))

@@ -44,7 +44,8 @@
 //!   part of a change. The code counts slots and lets them go in between,
 //!   so a `lo` may have been planned before a cut went; the model takes any
 //!   such `lo` (`planned_lo`). That a cut goes *only* when it must, and a
-//!   copy is made only when it is needed (P11, P45, P56), is not stated.
+//!   copy is made only when it is needed (P11, P45), is not stated. That a
+//!   slot stays in use only while it is needed (P56) is in `state/spec.rs`.
 //! - **The mark, the newest cut's state, the figures, the count of
 //!   abandoned cuts** (P27, P29, P40, P52, P53) and the word that vouches
 //!   for the whole cuts (P69, A18). Of the first two, `state/spec.rs` says

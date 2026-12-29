@@ -418,6 +418,8 @@ impl<R: Region> CutState<R> {
             newest_of(final(self).words()) == newest_is(state_words(*state), itself),
             mark_of(final(self).words()) == if mark_of(old(self).words()) == Some(state_words(*state)) { None } else { mark_of(old(self).words()) },
     {
+        hide(nothing_left);
+        hide(CutState::newest_known);
         hide(CutState::frozen);
         hide(theorem::State::rule);
         hide(World::freeze);
@@ -578,6 +580,7 @@ impl<R: Region> CutState<R> {
     /// The flush of cut `number` has completed without error: it
     /// replaces the cut that waits and takes its map, or is the one
     /// being uploaded if none is.
+    #[verifier::spinoff_prover]
     pub fn flushed(&mut self, number: u64)
         requires old(self).may_go(), old(self).can_count(),
         ensures
@@ -585,6 +588,8 @@ impl<R: Region> CutState<R> {
             old(self).is_in(number, theorem::Phase::Flushing) ==> final(self).went_from(old(self), if old(self).region_in(old(self).words()).in_phase(theorem::Phase::Waiting) is Some { 1 } else { 0 }),
             forall|s: theorem::State, e: int| #[trigger] old(self).rests(s) && #[trigger] is_numbered(s.region, number, e) ==> final(self).rests(old(self).after_flushed(s, e)),
     {
+        hide(nothing_left);
+        hide(CutState::newest_known);
         hide(World::give);
         hide(World::flushed);
         hide(theorem::State::rule);
@@ -642,14 +647,18 @@ impl<R: Region> CutState<R> {
     /// The flush of cut `number` failed: the volume has failed, and the
     /// cut is never uploaded. Its map goes to the next cut held after
     /// it, or to the open map: an older cut reads by it which blocks
-    /// changed after its instant.
+    /// changed after its instant. A cut whose flush has completed is not to
+    /// be told of here; the store tells of each flush once.
+    #[verifier::spinoff_prover]
     pub fn flush_failed(&mut self, number: u64)
-        requires old(self).may_go(),
+        requires old(self).may_fail(number),
         ensures
             final(self).went_from(old(self), 0),
             (forall|e: int| !#[trigger] is_numbered(old(self).region_in(old(self).words()), number, e)) ==> *final(self) == *old(self),
             forall|s: theorem::State, e: int| #[trigger] old(self).rests(s) && #[trigger] is_numbered(s.region, number, e) ==> final(self).rests(old(self).after_failed(s, e)),
     {
+        hide(nothing_left);
+        hide(CutState::newest_known);
         hide(World::give);
         hide(World::free_unneeded);
         hide(theorem::State::rule);
@@ -663,7 +672,7 @@ impl<R: Region> CutState<R> {
         let ghost (i, h) = (cut.entry as int, heir.it());
         assert(is_numbered(s.region, number, i));
         let ghost w = self.on(s, Some(i), h);
-        proof { may_give_next(s, i); step_give(w, i, h); }
+        proof { flushing_is_last(s.region, i); assert(h is Open); may_give_next(s, i); step_give(w, i, h); }
         self.give(cut.entry, heir, Ghost(w));
         self.free(Ghost(w.give(i, h)));
         proof { step_free(w.give(i, h), s.cache); assert(s.region.cuts[i].number as u64 == number); failed_right(old(self), self, s, i); }
@@ -679,6 +688,8 @@ impl<R: Region> CutState<R> {
             released == old(self).is_in(number, theorem::Phase::Uploading), final(self).went_from(old(self), 0), !released ==> *final(self) == *old(self),
             released ==> forall|s: theorem::State| #[trigger] old(self).rests(s) ==> final(self).rests(old(self).after_release(s)),
     {
+        hide(nothing_left);
+        hide(CutState::newest_known);
         hide(World::release);
         hide(World::let_go);
         hide(theorem::State::rule);
@@ -698,7 +709,7 @@ impl<R: Region> CutState<R> {
         let ghost w = self.on(s, None, model::Heir::Open);
         proof { only_in_phase(r, i); assert(self.held_to(uploaded(s, i))); }
         self.let_go_cut(&cut, Ghost(w));
-        proof { released_right(old(self), self, s); }
+        proof { released_right(old(self), self, s, i); }
         true
     }
 
@@ -1049,7 +1060,10 @@ impl<R: Region> CutState<R> {
             forall|s: theorem::State| #[trigger] old(self).rests(s) ==> final(self).rests(s),
     {
         self.put_double(at::MARK_SEL, at::MARK, state, 0);
-        proof { old(self).beside_cuts(self.words()); }
+        proof {
+            old(self).beside_cuts(self.words());
+            if old(self).newest_known() { newest_stays(old(self), self); }
+        }
     }
 
     /// The newest cut's state, which a repeat may equal.
