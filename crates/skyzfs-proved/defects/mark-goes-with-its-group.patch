@@ -9,10 +9,10 @@ Package: skyzfs-local
 Test: inplace::state::tests::a_freeze_leaves_the_mark_of_another_state
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..6e144217 100644
+index 271b4768..578354ca 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
-@@ -1104,7 +1104,7 @@ fn is_same(state: &State, other: &State) -> (same: bool)
+@@ -1118,7 +1118,7 @@ fn is_same(state: &State, other: &State) -> (same: bool)
          invariant i <= ROOT, same == (state.txg == other.txg && forall|k: int| 0 <= k < i ==> #[trigger] state.root@[k] == other.root@[k]),
          decreases ROOT - i,
      {

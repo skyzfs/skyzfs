@@ -7,10 +7,10 @@ Package: skyzfs-local
 Test: inplace::state::tests::only_the_cut_being_uploaded_is_released
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..bc0f2d53 100644
+index 271b4768..be5f5d3e 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
-@@ -692,7 +692,7 @@ impl<R: Region> CutState<R> {
+@@ -703,7 +703,7 @@ impl<R: Region> CutState<R> {
          };
          let ghost i = cut.entry as int;
          assert(is_numbered(r, number, i));

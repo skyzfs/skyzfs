@@ -8,10 +8,10 @@ Package: skyzfs-proved
 Test: none
 
 diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
-index 92bc3f3e..a630e7df 100644
+index a20e1b94..218d928f 100644
 --- a/crates/skyzfs-proved/src/state/spec.rs
 +++ b/crates/skyzfs-proved/src/state/spec.rs
-@@ -823,7 +823,7 @@ impl<R: Region> CutState<R> {
+@@ -824,7 +824,7 @@ impl<R: Region> CutState<R> {
      /// every held cut whole. The words that do not tell of cuts are as they
      /// were, but for those of an entry that is no cut.
      pub open(super) spec fn keeps(&self, s: theorem::State, v: Seq<u64>) -> bool {

@@ -8,7 +8,7 @@ Package: skyzfs-local
 Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..43e86e74 100644
+index 271b4768..272dd567 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
 @@ -342,7 +342,7 @@ impl<R: Region> CutState<R> {

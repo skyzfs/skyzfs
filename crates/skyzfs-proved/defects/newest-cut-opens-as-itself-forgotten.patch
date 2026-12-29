@@ -7,10 +7,10 @@ Package: skyzfs-local
 Test: inplace::tests::cuts::the_newest_cut_says_it_opens_as_itself_after_it_is_let_go
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..4071687e 100644
+index 271b4768..160becd4 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
-@@ -1016,7 +1016,7 @@ impl<R: Region> CutState<R> {
+@@ -1027,7 +1027,7 @@ impl<R: Region> CutState<R> {
              assert(v.subrange(base as int, base + 17) =~= v1.subrange(base as int, base + 17));
              assert(doubling(v0, v, sel as int, slots as int, words_in(Some(state)), flags));
          }

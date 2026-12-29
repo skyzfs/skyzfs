@@ -7,10 +7,10 @@ Package: skyzfs-local
 Test: inplace::state::tests::the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..7731f1b8 100644
+index 271b4768..f09004da 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
-@@ -609,7 +609,7 @@ impl<R: Region> CutState<R> {
+@@ -614,7 +614,7 @@ impl<R: Region> CutState<R> {
          if let Some(waiting) = self.in_phase(Phase::Waiting) {
              self.replace(waiting, cut.entry, Ghost(w));
          } else {

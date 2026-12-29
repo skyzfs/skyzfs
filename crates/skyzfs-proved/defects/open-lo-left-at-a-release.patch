@@ -8,10 +8,10 @@ Package: skyzfs-local
 Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..4245334f 100644
+index 271b4768..254dc466 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
-@@ -746,7 +746,7 @@ impl<R: Region> CutState<R> {
+@@ -757,7 +757,7 @@ impl<R: Region> CutState<R> {
          let ghost (w0, w1) = (letting_go(w, i, 0), letting_go(w, i, 1));
          let holds = self.holds();
          proof { only_one(holds@, w.region(), i); }

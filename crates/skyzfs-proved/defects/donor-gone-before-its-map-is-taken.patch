@@ -8,7 +8,7 @@ Package: skyzfs-local
 Test: inplace::state::tests::a_death_at_any_store_leaves_every_held_cut_whole
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..7e984e3c 100644
+index 271b4768..01c4cf83 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
 @@ -231,9 +231,9 @@ impl<R: Region> CutState<R> {

@@ -8,10 +8,10 @@ Package: skyzfs-local
 Test: inplace::state::tests::a_death_while_a_mark_is_replaced_leaves_the_old_or_the_new
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 75303701..535d555c 100644
+index 271b4768..cf210d23 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
-@@ -1008,6 +1008,7 @@ impl<R: Region> CutState<R> {
+@@ -1019,6 +1019,7 @@ impl<R: Region> CutState<R> {
                  assert(doubling(v0, v, sel as int, slots as int, words_in(Some(state)), flags));
              }
          }
@@ -19,7 +19,7 @@ index 75303701..535d555c 100644
          self.put_state(base, state);
          proof {
              let (v1, v) = (self.words(), self.words().update(sel as int, next | flags));
-@@ -1016,7 +1017,6 @@ impl<R: Region> CutState<R> {
+@@ -1027,7 +1028,6 @@ impl<R: Region> CutState<R> {
              assert(v.subrange(base as int, base + 17) =~= v1.subrange(base as int, base + 17));
              assert(doubling(v0, v, sel as int, slots as int, words_in(Some(state)), flags));
          }
