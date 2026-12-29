@@ -128,7 +128,7 @@ in `TRUSTED.md`, "Words in the source".
 |---|---|---|---|---|
 | 5: layout, begin, check | P1, P3, P4, P37, P42, P44, P46, P47, P49 to P51 for a begin, P63, P65 and P69 for a begin; P2 for the functions that are proved; P5 but for the order in `take_up`; P48 but for the bound in force | 774 | 383 | 2.02 |
 | 6: records and change, with what 5 has | P7 to P10, P12, P15 and P38; P6, P11, P45, P56, P57 and P58 for a part of a change or a pass over the records; P48 in force there | 2780 | 801 | 3.47 |
-| 7: cuts, with what 5 and 6 have | P16, P17 and P20 to P23; P18, P19, P29, P52 to P56, P59 and P63 for the operations of 7; P40 for the count of replaced cuts; P41 and P49 for `is_whole_cut` | 4354 | 1255 | 3.47 |
+| 7: cuts, with what 5 and 6 have | P16, P17 and P20 to P23; P18, P19, P29, P52 to P56, P59 and P63 for the operations of 7; P40 for the count of replaced cuts; P41 and P49 for `is_whole_cut` | 4646 | 1255 | 3.70 |
 
 Counted as `fip-0001-phase1-gate-lines.py` counts, on the files of the state
 between `verus! {` and its end (`state.rs`, `state/maps.rs`,
@@ -139,8 +139,8 @@ and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
 1.65, for 5, and 2780 to 953, or 2.92, for 6. The limit is 5.00. What 6 alone
 adds is 2006 lines to 418, or 4.80. The 121 lines that it adds to the proof of
 the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
-What 7 alone
-adds is 1577 to 457, or 3.45. (From 7 on the line `verus! {` itself is not
+What 7
+alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
 counted; without it 6 is 2777 to 798.)
 
 ## Pull request 5: layout, begin, check
@@ -416,6 +416,28 @@ every such state. The region does not say what the image holds or what the past
 was, so there is more than one. That there is one to begin with:
 `a_begun_state_rests` in `state/stores.rs`.
 
+**At rest nothing is left over** (`rests` with `nothing_left` and
+`newest_known`). Each slot in use has a record that a held cut reads by (P56), a
+cut waits only while one is being uploaded (P54), the hole set is there exactly
+while a cut may read by it (P63), and the newest state is that of the last cut
+made, while it is held (P53). A begin leaves that and each operation of 7 leaves
+it again. In the first version it was missing: the operations were proved to do
+the right thing, but to a state that could hold a copy nobody needed, or a cut
+that waited for no one (review of skyzfs/skyzfs#427). Between two steps, and
+before a start's repair, there is only `stands`. **8 has to prove that a start's
+repair and a change leave the same.** `a_state_at_rest` in `state/stores.rs` has
+it in the words of the rules.
+
+**A failed flush.** `flush_failed` asks that the cut is in its flush, or held no
+more (`may_fail`). The code does not look at the phase. Told that the flush of a
+cut had failed after it had completed, it would let that cut go, and the next
+one would wait with none being uploaded; the model does nothing there. The store
+cannot do that (`TRUSTED.md` says why), so this is asked of it, and the code is as
+it was. With a check in the code, a cut would stay whose flush had both completed
+and failed, and which of the two is true nothing here can say. `flushed` and
+`release` look at the phase themselves, and are proved to change nothing for a
+cut in another one.
+
 **What a death leaves** is said once more, for a reader of the statement and to
 hold it: `a_death_among_the_cuts` and `a_death_in_a_freeze` in
 `state/stores.rs`. The second has P52 in so many words: a mark of another state
@@ -441,10 +463,12 @@ go" on:
 - `state_words`, `words_in`, `words_of_state`, `double`, `mark_of`,
   `newest_of`, `newest_is`, `beside_double`, `chosen`, `doubling`: the mark and
   the newest cut's state.
+- `rests` has `newest_known`, `in_use`, `holes_needed` and `nothing_left`: what
+  there is between two operations.
 - `next_after`, `uploaded`, `after_freeze`, `after_flushed`, `after_failed`,
   `after_release`, `is_in`, `frozen`: the operations.
 - `HeldCut::tells`, `tells_all`: the list for the store.
-- `can_count`, `may_go`, `may_release`, `may_freeze`: what the operations ask.
+- `can_count`, `may_go`, `may_fail`, `may_release`, `may_freeze`: what the operations ask.
 
 No approved line changed: `cuts/spec.rs`, `cuts/rule.rs`, `cuts/model.rs`, and
 what `state/spec.rs` had, but for its head text and its list of imports. In the
@@ -453,7 +477,7 @@ proofs of the model (`cuts/proof.rs`,
 and two of them say two things more that they had proved.
 
 **New rows in `TRUSTED.md`.** What the callers in the store give (`may_go`,
-`may_release`, `may_freeze`), A6 among it, and the type of a pool's state,
+`may_fail`, `may_release`, `may_freeze`), A6 among it, and the type of a pool's state,
 which is of `skyzfs-uberblock` (`PoolState`).
 
 **What else changed in the code**, none of it on disk: the functions name a held
@@ -475,33 +499,40 @@ were, and pass. `GIVE_NO_MASK`, `D_BY_C_SUMMARY` and `D_NOT_CLEARED_AT_LET_GO`
 are still branches in `state/discard.rs`, whose functions are proved only not to
 touch anything else; 10 moves them out.
 
-**Mutations.** Sixty-four edits of the code and of the statement were tried, one
+**Mutations.** Eighty-two edits of the code and of the statement were tried, one
 at a time, the patches' own among them. All but three make a proof
 fail. Two of the three leave out the call that moves the discards of a map or
 the one that clears them, which 10 is to prove. The third leaves out a `finish`
 of the heir before it takes a map: there is nothing to finish, by the shape of
 the region, and the code was so before.
 
-**Two that no test notices.** A failed flush with a newer cut held (P22), which
-the note says cannot happen, and which part of a map is moved (P59, CS311). The
-proof fails on the wrong one of each, but a patch names a test too, so there is
-none for these.
+**Two that CI does not keep.** A failed flush with a newer cut held (P22): the
+contract rules it out now, so no proof looks at what the code does with it. And
+which part of a map is moved (P59, CS311): the proof fails on the wrong one, but
+no test does, and a patch has to name a test. A form of patch for a defect that
+only the proof notices would keep the second. That is for a pull request of its
+own.
 
-**The patches.** Thirteen are new, 65 in all: eleven defects of the code, each
-noticed by a proof and a test, and two of the statement. Four of the older
-patches make one or two more proofs fail now, since the code proved here rests
+**For 10:** patches that leave out `take_discards` and `let_go_discards`. Both
+are proved today, as said above; once the discards are, both must fail.
+
+**The patches.** Sixteen are new, 68 in all: twelve defects of the code, each
+noticed by a proof and a test, and four of the statement. Five of the older
+patches make one to three more proofs fail now, since the code proved here rests
 on the same constants or the same step of the model. Their heads name these;
 the defects and their tests are as they were.
 
-**The solver.** `verus.sh verify` proves 870 functions in 49 s of solver time
-(741 in 27 s before), and the slowest takes 4.7 s of its 10. The solver seeds 1
-to 8 pass, seed 4 among them, which failed in stage 1's `write_begin` before
-this. Ten functions of `state/cuts.rs` and `begin_marked` have a solver of
-their own (`spinoff_prover`). Without it an edit of one function made others
-run out of their limit, and `verus.sh defects` would have named them too.
+**The solver.** `verus.sh verify` proves 881 functions in about 70 s of solver time
+(741 in 27 s before), and the slowest takes 5 to 6 s of its 10, on a runner
+too. The solver seeds 1 to 8 pass, seed 4 among them, which failed in stage 1's
+`write_begin` before this. Twelve functions of `state/cuts.rs`, `begin_marked`
+and `release_leaves` have a solver of their own (`spinoff_prover`). Without it
+an edit of one function made others run out of their limit, and
+`verus.sh defects` would have named them too.
 
 **The time of the defects.** Each patch proves the whole crate, so each takes
 longer now: 65 patches took 111 minutes on the four cores that this was made
-on (one run), the longest 2 min 13 s. A runner took about a quarter longer for
-pull request 6. Four jobs would each need 35 to 40 minutes of their 30, so the
-list in `ci.yml` has eight now, of 8 or 9 patches each.
+on (one run), the longest 2 min 13 s. Four jobs would come close to their limit
+of 30 minutes or pass it, so the list in `ci.yml` has eight now. With 65 patches
+the slowest of them took 18 minutes for its 9 on a runner (at add7f8c3,
+2026-12-29). Three patches came after that.
