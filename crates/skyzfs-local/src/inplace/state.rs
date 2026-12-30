@@ -597,6 +597,14 @@ impl<R: Region> CutState<R> {
         self
     }
 
+    /// The store's start: a volume that holds its present blocks alone, a
+    /// `cache` one, says so before the repair. Which copies a held cut
+    /// needs, and so which the repair frees, depends on it.
+    pub(crate) fn take_up_of(mut self, start: [u8; 16], present_only: bool) -> Self {
+        self.hold_present_only(present_only);
+        self.take_up(start)
+    }
+
     /// [`skyzfs_proved::state::CutState::hold_present_only`].
     pub(crate) fn hold_present_only(&mut self, present_only: bool) {
         #[cfg(any(test, feature = "test-hooks"))]

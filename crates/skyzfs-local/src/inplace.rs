@@ -3217,14 +3217,10 @@ impl<D: Dir> InPlace<D> {
             }
         };
         let cut_state = match trusted {
-            Ok(mut cut_state) => {
-                // Before the repair: which records a held cut needs, and so
-                // which it frees, depends on it.
-                cut_state.hold_present_only(
-                    self.cache.is_some()
-                        && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
-                );
-                let mut cut_state = cut_state.take_up(start);
+            Ok(cut_state) => {
+                let present_only = self.cache.is_some()
+                    && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT);
+                let mut cut_state = cut_state.take_up_of(start, present_only);
                 self.mark_found = cut_state.mark();
                 if !taken_over
                     && cut_state.mark().is_some()
