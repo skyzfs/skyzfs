@@ -1,0 +1,20 @@
+The defect: the cut that waits goes on waiting when the one being uploaded is
+given up (rule P54 of docs/fip-0001-stage2-model.md). No cut would be uploaded
+until the next start. With the call it is proved.
+
+Proof: skyzfs_proved::state::CutState::abandon
+Package: skyzfs-local
+Test: inplace::state::tests::the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 59cdacc9..1ffa568a 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -49,7 +49,6 @@ impl<R: Region> CutState<R> {
+         let ghost mid = *self;
+         proof { old(self).is_recorded(self, s, e, word); }
+         self.give(cut.entry, heir, Ghost(w));
+-        self.next_uploads(Ghost(w.give(e, h)));
+         self.free(Ghost(w.give(e, h).next_uploads()));
+         let ghost now = *self;
+         proof { old(self).may_count(&mid, self, s, e, word); }

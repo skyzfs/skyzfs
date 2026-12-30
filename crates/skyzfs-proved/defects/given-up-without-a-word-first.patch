@@ -1,0 +1,20 @@
+The defect: a cut is given up with no word of it stored first (rule P27 of
+docs/fip-0001-stage2-model.md). A death before the count leaves no trace of
+the cut, and no start counts it. With the store it is proved.
+
+Proof: skyzfs_proved::state::CutState::abandon
+Package: skyzfs-local
+Test: inplace::state::tests::a_second_start_after_a_death_in_an_abandoning_counts_the_cut_once
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 59cdacc9..ea191c71 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -45,7 +45,6 @@ impl<R: Region> CutState<R> {
+             self.entry_recorded(s, e, word);
+             given_up_steps(w, e, h);
+         }
+-        self.region.store(at::ABANDONED, word);
+         let ghost mid = *self;
+         proof { old(self).is_recorded(self, s, e, word); }
+         self.give(cut.entry, heir, Ghost(w));

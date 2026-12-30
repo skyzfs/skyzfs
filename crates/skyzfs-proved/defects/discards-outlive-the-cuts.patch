@@ -1,0 +1,20 @@
+The defect: when every cut goes, the blocks noted as discarded stay noted
+(rule P64 of docs/fip-0001-stage2-model.md). The next cut would read them as
+zeros. With the call it is proved.
+
+Proof: skyzfs_proved::state::CutState::abandon_all_present
+Package: skyzfs-local
+Test: inplace::state::tests::abandoning_every_cut_clears_every_discard
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 59cdacc9..399c00cc 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -356,7 +356,6 @@ impl<R: Region<Rest = Beside>> CutState<R> {
+         // a block trimmed before a rewind that the rewound pool needs.
+         // The plane is in memory, so where this falls among the stores
+         // changes nothing a death leaves.
+-        self.clear_discards();
+         self.count_all(present, Ghost(way), Ghost(states.last()));
+         proof { assert(gives_up_all(states, abandoned@)); }
+         abandoned

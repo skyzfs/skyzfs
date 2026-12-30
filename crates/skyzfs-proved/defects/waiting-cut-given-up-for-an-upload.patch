@@ -1,0 +1,21 @@
+The defect: the cut that waits may be given up for an upload that failed,
+which was not its own (rule P55 of docs/fip-0001-stage2-model.md). With
+`Uploading` alone it is proved.
+
+Proof: skyzfs_proved::state::CutState::abandon_uploading
+Package: skyzfs-local
+Test: inplace::state::tests::only_the_cut_being_uploaded_is_abandoned_for_its_upload
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 59cdacc9..10960e22 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -439,7 +439,7 @@ impl<R: Region> CutState<R> {
+     {
+         proof { numbers_differ(self.region_in(self.words())); }
+         match self.hold(number) {
+-            Some(cut) if matches!(cut.phase, Phase::Uploading) => {
++            Some(cut) if !matches!(cut.phase, Phase::Flushing) => {
+                 assert(is_numbered(self.region_in(self.words()), number, cut.entry as int));
+                 self.abandon(&cut);
+                 true

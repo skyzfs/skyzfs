@@ -1,0 +1,23 @@
+The defect: a start does not see that the open map was about to take a cut's
+map when the daemon died (rules P18 and P28 of docs/fip-0001-stage2-model.md).
+Both would go on with one map. With the open map among those it looks at it is
+proved.
+
+Proof: skyzfs_proved::state::CutState::left_taking
+Package: skyzfs-local
+Test: inplace::state::tests::a_death_while_the_cuts_that_need_a_failed_copy_go_leaves_the_others_right
+
+diff --git a/crates/skyzfs-proved/src/state/repair.rs b/crates/skyzfs-proved/src/state/repair.rs
+index 14d03f63..1ef1b6a6 100644
+--- a/crates/skyzfs-proved/src/state/repair.rs
++++ b/crates/skyzfs-proved/src/state/repair.rs
+@@ -249,9 +249,6 @@ impl<R: Region> CutState<R> {
+             taken matches Some((donor, heir)) ==> donor < HELD && names(self.region_in(self.words()), heir.it(), donor as int),
+     {
+         let ghost r = self.region_in(self.words());
+-        if let Some(donor) = self.donor_of(Heir::Open) {
+-            return Some((donor, Heir::Open));
+-        }
+         let mut entry: usize = 0;
+         while entry < HELD
+             invariant

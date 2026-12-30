@@ -1,0 +1,21 @@
+The defect: a start leaves the third entry as it is, though it may be of a cut
+that was not counted (rules P16 and P28 of docs/fip-0001-stage2-model.md). The
+next freeze counts to its number, and it would be a held cut that was never
+made. With the call it is proved.
+
+Proof: skyzfs_proved::state::CutState::forget_all
+Package: skyzfs-local
+Test: inplace::state::tests::a_cut_recorded_and_not_counted_is_none
+
+diff --git a/crates/skyzfs-proved/src/state/repair.rs b/crates/skyzfs-proved/src/state/repair.rs
+index 14d03f63..f894b7ef 100644
+--- a/crates/skyzfs-proved/src/state/repair.rs
++++ b/crates/skyzfs-proved/src/state/repair.rs
+@@ -180,7 +180,6 @@ impl<R: Region> CutState<R> {
+         hide(CutState::own_stays);
+         self.forget(0, Ghost(w));
+         self.forget(1, Ghost(w.forget_uncounted(0)));
+-        self.forget(2, Ghost(w.forget_uncounted(0).forget_uncounted(1)));
+         proof { forgotten(w); maps_fit(old(self)); shape_of(w.state); old(self).own_stays_still(self); }
+     }
+ 

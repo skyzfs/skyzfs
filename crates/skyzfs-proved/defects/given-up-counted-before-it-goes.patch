@@ -1,0 +1,27 @@
+The defect: a cut that is given up is counted before its map goes to the next
+one, and not after all of it (rule P27 of docs/fip-0001-stage2-model.md).
+After a death in between the count has a cut that is held. With the store at
+the end it is proved.
+
+Proof: skyzfs_proved::state::CutState::abandon
+Package: skyzfs-local
+Test: inplace::state::tests::a_second_start_after_a_death_in_an_abandoning_counts_the_cut_once
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 59cdacc9..38ecd066 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -48,12 +48,12 @@ impl<R: Region> CutState<R> {
+         self.region.store(at::ABANDONED, word);
+         let ghost mid = *self;
+         proof { old(self).is_recorded(self, s, e, word); }
++        self.region.store(at::ABANDONED, abandoned + 1);
+         self.give(cut.entry, heir, Ghost(w));
+         self.next_uploads(Ghost(w.give(e, h)));
+         self.free(Ghost(w.give(e, h).next_uploads()));
+         let ghost now = *self;
+         proof { old(self).may_count(&mid, self, s, e, word); }
+-        self.region.store(at::ABANDONED, abandoned + 1);
+         proof { abandoned_right(old(self), &now, self, s, e); }
+     }
+ 

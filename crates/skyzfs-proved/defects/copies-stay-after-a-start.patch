@@ -1,0 +1,21 @@
+The defect: a start leaves the copies that no held cut reads (rules P28 and
+P56 of docs/fip-0001-stage2-model.md). They would count towards the bound
+until the next cut goes. With the call it is proved.
+
+Proof: skyzfs_proved::state::CutState::settle_rest
+Package: skyzfs-local
+Test: inplace::state::tests::a_start_after_a_death_in_a_release_frees_the_copies_no_cut_needs
+Test: inplace::state::tests::a_cache_volumes_start_frees_only_the_copies_that_no_cut_needs
+
+diff --git a/crates/skyzfs-proved/src/state/repair.rs b/crates/skyzfs-proved/src/state/repair.rs
+index 14d03f63..f44ba7a1 100644
+--- a/crates/skyzfs-proved/src/state/repair.rs
++++ b/crates/skyzfs-proved/src/state/repair.rs
+@@ -363,7 +363,6 @@ impl<R: Region> CutState<R> {
+         self.let_go(2, Ghost(w2.let_go(0).let_go(1)));
+         self.let_go(3, Ghost(w2.let_go(0).let_go(1).let_go(2)));
+         proof { step_free(w2.let_go(0).let_go(1).let_go(2).let_go(3), t.cache); }
+-        self.free(Ghost(w2.let_go(0).let_go(1).let_go(2).let_go(3)));
+         self.drop_unneeded_holes(Ghost(w2.let_go(0).let_go(1).let_go(2).let_go(3).free_unneeded(t.cache)));
+         Ghost(stays)
+     }

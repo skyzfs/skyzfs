@@ -1,0 +1,21 @@
+The defect: a start counts a cut that a death left half given up although it
+is held (rule P27 of docs/fip-0001-stage2-model.md). It would be counted again
+when it goes. With the question whether it is held it is proved.
+
+Proof: skyzfs_proved::state::CutState::count_gone
+Package: skyzfs-local
+Test: inplace::state::tests::a_second_start_after_a_death_in_an_abandoning_counts_the_cut_once
+
+diff --git a/crates/skyzfs-proved/src/state/repair.rs b/crates/skyzfs-proved/src/state/repair.rs
+index 14d03f63..8a6f0571 100644
+--- a/crates/skyzfs-proved/src/state/repair.rs
++++ b/crates/skyzfs-proved/src/state/repair.rs
+@@ -309,7 +309,7 @@ impl<R: Region> CutState<R> {
+         let entry = (word >> ABANDONING_SHIFT) as usize;
+         proof { all_count(word); assert(word & 0xff_ffff_ffff_ffff <= 0xff_ffff_ffff_ffff) by (bit_vector); }
+         if entry != 0 {
+-            let gone = if self.held_at(entry - 1).is_none() { 1 } else { 0 };
++            let gone = 1;
+             self.region.store(at::ABANDONED, (word & COUNT_MASK) + gone);
+         } else {
+             assert(self.words() =~= self.words().update(at::ABANDONED as int, word));

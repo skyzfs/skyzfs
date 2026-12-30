@@ -1,0 +1,19 @@
+The defect: a start keeps a hole set that no cut reads by any more (rule P63
+of docs/fip-0001-stage2-model.md). With the call it is proved.
+
+Proof: skyzfs_proved::state::CutState::settle_rest
+Package: skyzfs-local
+Test: inplace::state::tests::the_hole_set_holds_until_the_first_whole_cut_is_uploaded
+
+diff --git a/crates/skyzfs-proved/src/state/repair.rs b/crates/skyzfs-proved/src/state/repair.rs
+index 14d03f63..ddda133c 100644
+--- a/crates/skyzfs-proved/src/state/repair.rs
++++ b/crates/skyzfs-proved/src/state/repair.rs
+@@ -364,7 +364,6 @@ impl<R: Region> CutState<R> {
+         self.let_go(3, Ghost(w2.let_go(0).let_go(1).let_go(2)));
+         proof { step_free(w2.let_go(0).let_go(1).let_go(2).let_go(3), t.cache); }
+         self.free(Ghost(w2.let_go(0).let_go(1).let_go(2).let_go(3)));
+-        self.drop_unneeded_holes(Ghost(w2.let_go(0).let_go(1).let_go(2).let_go(3).free_unneeded(t.cache)));
+         Ghost(stays)
+     }
+ 
