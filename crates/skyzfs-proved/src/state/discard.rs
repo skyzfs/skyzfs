@@ -37,7 +37,7 @@
 //!   a `D` block is not read; it goes as a zero extent
 //!   ([`Slice::discards`](super::Slice::discards)).
 //! - **A map handed on** (`finish`, the end of every taking: a freeze's,
-//!   `flushed`, `flush_failed`, every abandoning, `abandon_needing`) gives
+//!   `flushed`, `flush_failed`, every abandoning) gives
 //!   the heir `D_heir | (D_donor & !C_heir)`, by role and not by size:
 //!   `first` is the heir, `also` the donor, `C_first` read before the
 //!   move. A donor's discard stands for a block the heir did not change;

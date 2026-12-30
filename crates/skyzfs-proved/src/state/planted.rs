@@ -292,7 +292,7 @@ impl<R: Region> CutState<R> {
 
     /// Record that `held` is being abandoned, before anything of it
     /// changes: the count of abandoned cuts, which the caller stores
-    /// plus one once the cut is gone, and which `settle` finishes after
+    /// plus one once the cut is gone, and which a start finishes after
     /// a death.
     fn begin_abandoning(&mut self, held: &Held) -> u64 {
         let abandoned = self.abandoned();

@@ -7,10 +7,11 @@
 //! lies in the region, what a begin leaves there whole or not at all,
 //! which region a start takes up, the records of the copies with their
 //! index in memory, a part of a change (`state/records.rs`: which
-//! blocks need a copy, copy, record, bit), and what happens to the held
+//! blocks need a copy, copy, record, bit), what happens to the held
 //! cuts (`state/cuts.rs`: a freeze, a flush that completes or fails, a
-//! release, and the maps that change hands), but for their discards and
-//! for a start and the bound. The rest is marked
+//! release, and the maps that change hands), a change as a whole with the
+//! cuts that are given up (`state/bound.rs`), and a start's repair and the
+//! imports' note (`state/repair.rs`), all but for the discards. The rest is marked
 //! `verifier::external`, and its tests alone speak for it until it is
 //! proved too: `TRUSTED.md` has the rows. The tests are `skyzfs-local`'s
 //! (`inplace/state/tests.rs`), and so are the regions that a state lives in

@@ -27,7 +27,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | done: `fip-0001-stage2-model.md`, #391 merged 2026-12-25 |
 | 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | done: `fip-0001-stage2-defects.md`, 311 defects, planted on `319ce00f`; 68 caught by no test, 16 of them harmful, each with a test in `fip-0001-stage2-defects-tests.rs` |
 | 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | done: approved by the owner 2026-12-25 |
-| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152, and 2026-12-28 with what pull request 6 adds, as at f52c18b3. What pull request 7 adds to it is not yet approved ("Pull request 7", below) |
+| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152, and 2026-12-28 with what pull request 6 adds, as at f52c18b3. And 2026-12-29 with what pull request 7 adds, as at f0296758. What pull request 8 adds and changes is not yet approved ("Pull request 8", below) |
 | 8a | The rig check of A5 (note §7, question 5) | testing | before 11 |
 | 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | done: CS312 to CS372 in `fip-0001-stage2-defects.md`; 14 caught by no test, 7 of them harmful, with three tests there for coding to add |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
@@ -115,8 +115,15 @@ group of §5.3 needs a refactoring and a proposal of its own.
   f52c18b3, on the same day, as the lead reported it. It merged as aff4aa0e
   (skyzfs/skyzfs#425).
 - 2026-12-28: pull request 7 of the stage, "cuts" ("Pull request 7", below).
-  It adds statements to `state/spec.rs` and changes no approved one. **They
-  wait for the owner.**
+  It adds statements to `state/spec.rs` and changes no approved one. It merged
+  as 7632f152 (skyzfs/skyzfs#427).
+- 2026-12-29: **the owner approved** `skyzfs-proved/src/state/spec.rs` as pull
+  request 7 left it, and the row of `TRUSTED.md` on what the callers in the
+  store give, both as they were at f0296758, as the lead reported it.
+- 2026-12-30: pull request 8 of the stage, "bound and repair" ("Pull request
+  8", below), is proved, and **is over the size limit by itself**: 6.18 lines a
+  line, where 5.00 is allowed. The total is 4.17. What to do about it is not
+  decided, and its defect patches are not written yet.
 
 ## The cut state, proved part by part
 
@@ -129,19 +136,22 @@ in `TRUSTED.md`, "Words in the source".
 | 5: layout, begin, check | P1, P3, P4, P37, P42, P44, P46, P47, P49 to P51 for a begin, P63, P65 and P69 for a begin; P2 for the functions that are proved; P5 but for the order in `take_up`; P48 but for the bound in force | 774 | 383 | 2.02 |
 | 6: records and change, with what 5 has | P7 to P10, P12, P15 and P38; P6, P11, P45, P56, P57 and P58 for a part of a change or a pass over the records; P48 in force there | 2780 | 801 | 3.47 |
 | 7: cuts, with what 5 and 6 have | P16, P17 and P20 to P23; P18, P19, P29, P52 to P56, P59 and P63 for the operations of 7; P40 for the count of replaced cuts; P41 and P49 for `is_whole_cut` | 4646 | 1255 | 3.70 |
+| 8: bound and repair, with what 5 to 7 have | P5, P11, P13, P14, P24 to P29, P40, P45 and P57; P52 to P56 and P63 for these operations and a start; P44's step to version 4 | 6451 | 1547 | 4.17 |
 
 Counted as `fip-0001-phase1-gate-lines.py` counts, on the files of the state
 between `verus! {` and its end (`state.rs`, `state/maps.rs`,
 `state/discard.rs`, from 6 on `state/records.rs` and `state/index.rs`, and
-from 7 on `state/cuts.rs`, `state/held.rs` and `state/planted.rs`),
-and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
-7 on `state/stores.rs` whole. With the constants and types counted as product it is 774 to 468, or
+from 7 on `state/cuts.rs`, `state/held.rs` and `state/planted.rs`, and from 8
+on `state/bound.rs` and `state/repair.rs`), and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
+7 on `state/stores.rs` whole, and from 8 on `state/lemmas.rs` and
+`state/starts.rs`. With the constants and types counted as product it is 774 to 468, or
 1.65, for 5, and 2780 to 953, or 2.92, for 6. The limit is 5.00. What 6 alone
 adds is 2006 lines to 418, or 4.80. The 121 lines that it adds to the proof of
 the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
 What 7
 alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
-counted; without it 6 is 2777 to 798.)
+counted; without it 6 is 2777 to 798.) **What 8 alone adds is 1805 to 292, or
+6.18**, over the limit.
 
 ## Pull request 5: layout, begin, check
 
@@ -541,3 +551,81 @@ on (one run), the longest 2 min 13 s. Four jobs would come close to their limit
 of 30 minutes or pass it, so the list in `ci.yml` has eight now. With 65 patches
 the slowest of them took 18 minutes for its 9 on a runner (at add7f8c3,
 2026-12-29). Three patches came after that.
+
+## Pull request 8: bound and repair
+
+**The boundary.** Proved, in `state/bound.rs` with the proofs in
+`state/lemmas.rs`: `change` as a whole, the giving up of a cut (`abandon`), of
+the one being uploaded (`abandon_uploading`) and of all (`abandon_all`,
+`abandon_all_present`). In `state/repair.rs` with the proofs in
+`state/starts.rs`: `take_up` as a whole, its step to version 4 among it, and
+`note` and `set_note`. Not proved: what a cut reads and the listings (9), and
+the discards and the promotion (10).
+
+**What is said.** `after_abandon` and `after_start` are the model's own
+functions, as for the operations of 7. A change is a list of steps
+(`Turn::goes_to`, `leads`), and there is no other: the oldest cut goes only
+where a part does not fit under the bound, and the newest only where a copy
+failed that a held cut reads. So P45 is said by what the steps are. A start
+leaves the model's start for every state that it may have found (`taken_up`),
+and between any two of its stores the words are as `starting` says.
+
+**What holds at rest, and where it is said.** `rests` has all of these. A begin
+and a start leave them, and each proved operation leaves them again.
+
+| Rules | Said by |
+|---|---|
+| P1, P37, P48 | `laid_out`, in `ready` |
+| P10, P15 | `indexed`, in `ready` |
+| P7 to P9, P16, P17, P20, P30, and P54's order by age | the rule of the theorem, in `stands` |
+| P18, P19: no map in two parts, and one that nothing names is clean | `rest` in `cuts/rule.rs` |
+| P27, P40: no cut half given up, and the count | `tallied`, new in 8 |
+| P44: the version | `versioned`, new in 8 |
+| P51, P64 for what is noted | `noted_right` |
+| P53 | `newest_known` |
+| P54's last sentence, P56, P63 | `nothing_left` |
+
+Three are no part of it. The slots in use may be more than a bound that a later
+start is given, so P11 is said of each step of a change (`crowded`, and
+`went_on`). The mark may be the newest cut's state, if the store sets it so:
+that a freeze and a start clear it is said of these two (P29, P52). P42 and
+P69 are of words that `went_from` says no operation changes.
+
+**The order of a start** is another one than it was: the token; the note's zeros
+and the version; the newest cut's state, and then the mark; the entries that
+were not counted; the taking and what it left; the count of a cut half given
+up; and then the flush that the start's sync completes, the next upload, the
+maps, the records and the holes. The count comes before the flush, since a cut
+that is replaced there was not given up. The loops of `settle` over takings and
+over waiting cuts are gone: the shape of the region allows one of each.
+
+**The store tells the state first whose it is.** `take_up_cut_state` called
+`hold_present_only` after `take_up`. The repair of a `cache` volume's state then
+kept records that no cut needs, until the next operation, and so did not leave a
+state at rest (P56). It is called before now, which settles model note §3.1's
+`hold_present_only(true)` after `take_up`.
+
+**What is assumed of a start** has a row of its own in `TRUSTED.md`: `found`. That
+the next start finds a state as `found` says after a death at any store is not
+proved in one piece. In particular, `starting` does not say which cuts are held
+between two stores of a start, as `keeps` does not for the operations. So the
+proof does not say that a start which dies, and the one after it, count a cut
+that was half given up once between them. **No test looks at that count**:
+`a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right` looks at
+what the cuts hold. Pull request 11 gives the region one rule for all.
+
+**Statements for the owner**, in `state/spec.rs`. Changed: `rests` has `tallied`,
+which every operation has to leave now. New: `versioned`, `tallied`,
+`abandoned_in`, `after_abandon`, `is_held_as`; from "a cut is given up" to the
+end of the file `but`, `abandoning`, `abandons`, `may_abandon`, `went_without`,
+`Turn` with `goes_to`, `now`, `gave_up`, `may_change`, `open_to`, `rule_beside`,
+`starting_over`, `may_start_over`, `started_over`, `gives_up_all`,
+`gives_up_next`, `part_to`, `end_of`, `is_read`, `follows`, `leads`, `found`,
+`has_room`, `renewed`, `own_stays`, `after_takings`, `after_start`, `given_up`,
+`newest_due`, `mark_due`, `settling`, `starting`, `may_take_up`, `taken_up`,
+`starts_with`, `has_note`, `notes`, `keeps_note` and `noted`. In the model
+(`cuts/model.rs`) `settle` is in two parts and `give_up` has a name; what they
+do is the same. `cuts/spec.rs` is as it was.
+
+**Not done:** the defect patches of 8, and `waits-with-none-uploading.patch`,
+which does not apply any more, since its line moved to `flush_done`.

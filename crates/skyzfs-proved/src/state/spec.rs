@@ -1,13 +1,13 @@
 //! What the cut state does: the specification, apart from its proofs
 //! (`proof.rs`) and from the code (`state.rs`).
 //!
-//! **So far it is of six things**: where everything lies in the region,
+//! **So far it is of nine things**: where everything lies in the region,
 //! what a begin leaves there, which region a start takes up, which records
-//! are freed, what a part of a change does, and what happens to the held
-//! cuts. The rest
-//! follows (`docs/fip-0001-stage2-model.md`, "the note"; `TRUSTED.md` has
-//! what the verifier does not look at yet). The rules P1 to P70 are those
-//! of the note's §3.1.
+//! are freed, what a part of a change does, what happens to the held
+//! cuts, which cuts a change gives up, what a start repairs, and the
+//! imports' note. The rest follows (`docs/fip-0001-stage2-model.md`, "the
+//! note"; `TRUSTED.md` has what the verifier does not look at yet). The rules
+//! P1 to P70 are those of the note's §3.1.
 //!
 //! # How to read it
 //!
@@ -40,6 +40,17 @@
 //!   `nothing_left` (P54, P56, P63) is a part of it.
 //! - **The pool's states beside the cuts** (P29): `doubling` is what may lie
 //!   there while the mark or the newest cut's state is replaced.
+//! - **A cut is given up** (P13, P24, P27, P40): `after_abandon` is what the
+//!   model's step leaves, and `abandoning` what may lie in the region
+//!   between two stores. A start counts the cut exactly if it is gone
+//!   (`abandoned_in`). `started_over` is after every cut went (P25, P26, P49).
+//! - **A change, cut by cut** (P11, P13, P14, P45): `Turn::goes_to` says each
+//!   step that a change may take, which cut goes in it and why, and `leads`
+//!   that there is no other.
+//! - **A start's repair** (P5, P27, P28, P40, P52 to P54, P56, P63): `found`
+//!   is what a start finds, `starting` what may lie in the region between two
+//!   of its stores, and `taken_up` what it leaves.
+//! - **The imports' note**: `noted`.
 //! - **`region_of`** reads the words as the region of the theorem of the
 //!   held cuts ([`crate::cuts::spec`]). A begin leaves one that the theorem
 //!   may begin with: `begun_as_the_theorem_asks` in `proof.rs`.
@@ -1214,7 +1225,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         forall|v: Seq<u64>| #[trigger] (self.over_region().rule())(v) == (self.over_region().rest().allows)(self.files(), v)
     }
 
-    /// **Once every cut is given up** (P24, P27): the open map gets blocks,
+    /// **Once every cut is given up** (P25, P26): the open map gets blocks,
     /// and then the whole volume counts as changed in this epoch. What the
     /// rule asks of that is that a `cache` volume's present blocks are in
     /// the map by then.

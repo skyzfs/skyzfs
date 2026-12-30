@@ -1,4 +1,4 @@
-//! The proofs of `bound.rs` and `repair.rs`. Nothing here needs a review as a
+//! The proofs of `bound.rs`. Nothing here needs a review as a
 //! statement; the verifier checks all of it.
 
 #[cfg(verus_keep_ghost)]
@@ -243,7 +243,7 @@ pub(super) proof fn abandoned_right<R: Region>(before: &CutState<R>, now: &CutSt
 /// How a change, or the giving up of every cut, has gone so far: what there
 /// was and what everything was as it began, what everything is now, and the
 /// steps of the change up to `end`, from the first.
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code, reason = "only proofs read it"))]
+#[allow(dead_code, reason = "only proofs read it")]
 #[verifier::reject_recursive_types(R)]
 pub ghost struct Way<R: Region> {
     pub first: CutState<R>,
