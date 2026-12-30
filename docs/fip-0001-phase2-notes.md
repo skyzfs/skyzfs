@@ -627,5 +627,6 @@ end of the file `but`, `abandoning`, `abandons`, `may_abandon`, `went_without`,
 (`cuts/model.rs`) `settle` is in two parts and `give_up` has a name; what they
 do is the same. `cuts/spec.rs` is as it was.
 
-**Not done:** the defect patches of 8, and `waits-with-none-uploading.patch`,
-which does not apply any more, since its line moved to `flush_done`.
+**Not done:** the defect patches of 8. `waits-with-none-uploading.patch` is written
+anew, since its line moved to `flush_done`. Which of the other older patches make
+more proofs fail now is not tried yet.
