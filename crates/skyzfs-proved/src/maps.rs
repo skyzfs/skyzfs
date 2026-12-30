@@ -641,6 +641,7 @@ impl Maps {
 
     /// The first block from `from` on that word `word` of any of `maps`
     /// has.
+    #[verifier::spinoff_prover]
     fn first_in_word<R: Words>(&self, region: &R, maps: &[usize], word: u64, from: u64) -> (first: Option<u64>)
         requires self.fits(region.view().len()), word < self.bits, from / 64 <= word,
         ensures match first {
@@ -649,6 +650,7 @@ impl Maps {
             None => forall|c: int| from <= c && c / 64 == word ==> !#[trigger] self.any(region.view(), maps@, self.summary + word, c % 64),
         },
     {
+        hide(Maps::any);
         proof { use_type_invariant(self); }
         let bits = from_on(self.union(region, maps, self.summary + word as usize), word, from);
         if bits == 0 {
