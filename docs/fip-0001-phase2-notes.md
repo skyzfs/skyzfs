@@ -121,7 +121,7 @@ group of §5.3 needs a refactoring and a proposal of its own.
   request 7 left it, and the row of `TRUSTED.md` on what the callers in the
   store give, both as they were at f0296758, as the lead reported it.
 - 2026-12-30: pull request 8 of the stage, "bound and repair" ("Pull request
-  8", below). By itself it has 6.18 lines a line, and the total is 4.17. The lead
+  8", below). By itself it has 6.37 lines a line, and the total is 4.20. The lead
   reads the limit of 5.00 as one on the total of the cut state (model note §5),
   and decided to go on. **The total may pass 5.00 with the pull requests that
   are left** ("The size, ahead", below), which goes to the owner.
@@ -137,7 +137,7 @@ in `TRUSTED.md`, "Words in the source".
 | 5: layout, begin, check | P1, P3, P4, P37, P42, P44, P46, P47, P49 to P51 for a begin, P63, P65 and P69 for a begin; P2 for the functions that are proved; P5 but for the order in `take_up`; P48 but for the bound in force | 774 | 383 | 2.02 |
 | 6: records and change, with what 5 has | P7 to P10, P12, P15 and P38; P6, P11, P45, P56, P57 and P58 for a part of a change or a pass over the records; P48 in force there | 2780 | 801 | 3.47 |
 | 7: cuts, with what 5 and 6 have | P16, P17 and P20 to P23; P18, P19, P29, P52 to P56, P59 and P63 for the operations of 7; P40 for the count of replaced cuts; P41 and P49 for `is_whole_cut` | 4646 | 1255 | 3.70 |
-| 8: bound and repair, with what 5 to 7 have | P5, P11, P13, P14, P24 to P29, P40, P45 and P57; P52 to P56 and P63 for these operations and a start; P44's step to version 4 | 6451 | 1547 | 4.17 |
+| 8: bound and repair, with what 5 to 7 have | P5, P11, P13, P14, P24 to P29, P40, P45 and P57; P52 to P56 and P63 for these operations and a start; P44's step to version 4 | 6505 | 1547 | 4.20 |
 
 Counted as `fip-0001-phase1-gate-lines.py` counts, on the files of the state
 between `verus! {` and its end (`state.rs`, `state/maps.rs`,
@@ -151,8 +151,9 @@ adds is 2006 lines to 418, or 4.80. The 121 lines that it adds to the proof of
 the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
 What 7
 alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
-counted; without it 6 is 2777 to 798.) **What 8 alone adds is 1805 to 292, or
-6.18.**
+counted; without it 6 is 2777 to 798.) **What 8 alone adds is 1859 to 292, or
+6.37.** Of these 1859 lines, 54 are the four lemmas that say a rule in its own words
+("The patches" of 8).
 
 ## Pull request 5: layout, begin, check
 
@@ -615,13 +616,14 @@ cuts are gone: the shape of the region allows one of each. Tested by
 death at every store of seven operations and then at every store of the start.
 
 **The store tells the state first whose it is.** `take_up_cut_state` called
-`hold_present_only` after `take_up`, and calls it before now. It makes no store: it
-says in memory whether the volume is a `cache` one, and by that the repair decides
-which copies a held cut needs. So the repair of such a volume's state may free a
-copy that it kept before, and that a later pass over the records freed. It is one that no cut
-reads: a whole cut of a `cache` volume holds the blocks of its map and no other
-(P51). A start after a death says it again before its own repair. This settles
-model note §3.1's `hold_present_only(true)` after `take_up`. Tested by
+`hold_present_only` after `take_up`, and calls it before now. It makes no store:
+it says in memory whether the volume is a `cache` one, and by that the repair
+decides which copies a held cut needs. So the repair of such a volume's state
+may free a copy that it kept before, and that a later pass over the records
+freed. It is one that no cut reads: a whole cut of a `cache` volume holds the
+blocks of its map and no other (P51). A start after a death says it again before
+its own repair. This settles model note §3.1's `hold_present_only(true)` after
+`take_up`. Tested by
 `a_cache_volumes_start_frees_only_the_copies_that_no_cut_needs`, new, on a state
 made by hand: I know of no way for the store to make a copy that only the older
 order kept.
@@ -652,6 +654,50 @@ end of the file `but`, `abandoning`, `abandons`, `may_abandon`, `went_without`,
 (`cuts/model.rs`) `settle` is in two parts and `give_up` has a name; what they
 do is the same. `cuts/spec.rs` is as it was.
 
-**Not done:** the defect patches of 8. `waits-with-none-uploading.patch` is written
-anew, since its line moved to `flush_done`. Which of the other older patches make
-more proofs fail now is not tried yet.
+**The size, ahead.** The cut state is at 6505 lines to 1547, or 4.20. A forecast
+for the end of 11, not a measurement: about 430 lines of product are left to
+prove, 300 of them for 9 (what a cut reads, the listings, what `state/maps.rs`
+passes on) and 130 for 10. 11 proves no product, only one rule for the region
+and that a start finds what `found` says.
+
+| | 9, a line | 10, a line | 11, lines | Total |
+|---|---|---|---|---|
+| Low | 3 | 4 | 500 | 4.26 |
+| Middle | 4 | 5 | 850 | 4.66 |
+| High | 5 | 6.4 | 1200 | 5.08 |
+
+The parts so far had 2.02 (5), 4.80 (6), 4.09 (7) and 6.37 (8). 9 changes
+nothing in the region, so it has no states between two stores, and I take it to
+be cheaper than 6 to 8; 10 has them again. The lines of 11 are a guess with no
+part to compare. **So the total probably stays below 5.00, but may pass it.**
+There is room for about 3,380 more lines. If 9 and 10 cost as much a line as 8,
+and 11 as in the middle row, it is 5.11. My first estimate of 8 was 4.6 a line,
+and it was 6.37. The figure is to be counted again after 9.
+
+**The patches.** Seventeen are new, 85 in all: fifteen defects of the code, each
+noticed by a proof and a test, and two of the statement. The two are noticed by
+two of four lemmas that say what is proved in the words of the rules: why a cut
+goes in a change, and what a start leaves. `waits-with-none-uploading.patch` is
+written anew, since its line moved to `flush_done`. Five of the older patches
+make one to six more proofs fail now, and their heads name these. One of the
+five, the mark's selector over the count of the cuts given up, has another test:
+a start clears the mark before it counts now, so the older test does not see it.
+
+**Mutations that no test notices.** Twenty-four edits of the code of 8 were tried,
+one at a time, the patches' own among them, and each makes a proof fail. Seven of
+them fail no test of `inplace::state`, so they are no patches: the note's zeros
+after the version; the repair before the token; the note's first word last; the
+count of a cut half given up after the flush; the mark left as it is at a start;
+the last map not cleared at a start; and, for a failed copy, a cut that reads the
+block let go in place of the newest.
+
+**The time.** `verus.sh verify` proves 1002 functions in 107 to 135 s of solver
+time (three runs on one development machine, whose speed changes: 999 of them
+took 96 s in an earlier run). The slowest took 6 to 9 s of its 10, and it
+was another one in each run. On a runner that is slow one could pass the limit, so
+the time there is to be watched. All 85 patches were run on the code as it is here
+(2026-12-30), two at a time on four cores, in 2 hours 45 minutes. One patch
+alone takes 200 s, and took 163 s before 8 on the same machine. By that a runner
+needs about two and a half minutes for one, and eight jobs of up to eleven
+patches would come close to their limit of 30. So the list in `ci.yml` has
+twelve now, with seven or eight patches each.
