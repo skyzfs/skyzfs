@@ -335,11 +335,9 @@ jobs:
         shard: ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"]
     runs-on: ubuntu-latest
     # Each patch proves the crate and builds the tests of skyzfs-local
-    # anew: two minutes on a runner with the 881 functions of 2026-12-29
-    # (9 patches took 18), and I expect two and a half with the 1002 of
-    # 2026-12-30: one patch takes a fifth longer than before on the same
-    # machine. With twelve jobs a part has 7 or 8 patches, about twenty
-    # minutes. The limit leaves room for about 130 patches.
+    # anew: about two minutes. With twelve jobs a part has 7 or 8 patches,
+    # and 85 patches took 12 to 21 minutes a job (2026-12-30, one run). The
+    # limit leaves room for about 120.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
