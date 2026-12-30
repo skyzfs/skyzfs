@@ -648,6 +648,48 @@ impl<R: Region> CutState<R> {
         self.state.flushed(number);
     }
 
+    /// [`skyzfs_proved::state::CutState::change`], which has no error to
+    /// give: a copy that cannot be made costs a cut, never the write. Only a
+    /// planted defect fails here.
+    pub(crate) fn change<Io: ?Sized>(
+        &mut self,
+        first: u64,
+        count: u64,
+        io: &mut Io,
+    ) -> io::Result<()>
+    where
+        Medium<R>: proved::Medium<Io>,
+    {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.state.change_planted(first, count, io);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            self.state.change(first, count, io);
+            Ok(())
+        }
+    }
+
+    /// [`skyzfs_proved::state::CutState::abandon_uploading`].
+    pub(crate) fn abandon_uploading(&mut self, number: u64) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.state.abandon_uploading_planted(number);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.state.abandon_uploading(number)
+    }
+
+    /// [`skyzfs_proved::state::CutState::abandon_all`].
+    pub(crate) fn abandon_all(&mut self) -> Vec<u64> {
+        self.abandon_all_present(&[])
+    }
+
+    /// [`skyzfs_proved::state::CutState::abandon_all_present`].
+    pub(crate) fn abandon_all_present(&mut self, present: &[(u64, u64)]) -> Vec<u64> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.state.abandon_all_planted(present);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.state.abandon_all_present(present)
+    }
+
     /// The word as a daemon from before it left it, for the tests.
     #[cfg(test)]
     pub(crate) fn unvouched_as_before(&mut self) {

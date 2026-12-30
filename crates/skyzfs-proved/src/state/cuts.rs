@@ -49,12 +49,6 @@ impl Phase {
     }
 }
 
-/// For a call from code that is not proved yet, which has no state of the
-/// theorem to name (pull request 8).
-pub(super) fn unproved<T>() -> Ghost<T> {
-    Ghost(arbitrary())
-}
-
 /// `w` lives, with steps to spare.
 pub(super) open(super) spec fn lives(w: World, steps: int) -> bool {
     !w.dead && w.steps >= steps
@@ -75,7 +69,7 @@ impl<R: Region> CutState<R> {
 
     /// Store one word that tells of cuts, in the header or the hole set's
     /// first: `s2` is everything after it.
-    fn put(&mut self, at: usize, value: u64, Ghost(s): Ghost<theorem::State>, Ghost(s2): Ghost<theorem::State>)
+    pub(super) fn put(&mut self, at: usize, value: u64, Ghost(s): Ghost<theorem::State>, Ghost(s2): Ghost<theorem::State>)
         requires
             old(self).stands(s), old(self).held_on(s, s2), old(self).tells(at as int), at < at::HEADER || old(self).holes_base == Some(at) && holes_of(value) is Dropped,
             old(self).region_in(old(self).words().update(at as int, value)) == s2.region, s2.rule(), s2.cache == s.cache, s2.region.count == s.region.count,
@@ -91,7 +85,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// The parts of `heir`'s map.
-    fn parts_of(&self, heir: Heir) -> (parts: Parts)
+    pub(super) fn parts_of(&self, heir: Heir) -> (parts: Parts)
         requires
             self.laid_out(), self.region_in(self.words()).shape(), heir matches Heir::Cut(entry) ==> self.region_in(self.words()).held(entry as int),
         ensures
@@ -311,7 +305,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// The records that no held cut needs are freed.
-    fn free(&mut self, Ghost(w): Ghost<World>)
+    pub(super) fn free(&mut self, Ghost(w): Ghost<World>)
         requires old(self).stands(w.state), old(self).held_to(w.state), good(w), lives(w, 1),
         ensures final(self).went(old(self), w.free_unneeded(w.state.cache).state), lives(w.free_unneeded(w.state.cache), w.steps - 1),
     {
@@ -606,20 +600,36 @@ impl<R: Region> CutState<R> {
             return;
         }
         let ghost w = self.on(s, s.region.in_phase(theorem::Phase::Waiting), model::Heir::Cut(i));
-        proof {
-            flushing_is_last(s.region, i);
-            phase_found(s.region, theorem::Phase::Waiting);
-            phase_found(s.region, theorem::Phase::Uploading);
-        }
-        if let Some(waiting) = self.in_phase(Phase::Waiting) {
-            self.replace(waiting, cut.entry, Ghost(w));
-        } else {
-            let phase = if self.in_phase(Phase::Uploading).is_none() { Phase::Uploading } else { Phase::Waiting };
-            proof { moves_on(w, i); }
-            self.set_phase(cut.entry, phase, Ghost(s));
-        }
+        self.flush_done(cut.entry, Ghost(w));
         assert(s.region.cuts[i].number as u64 == number);
         proof { flushed_right(old(self), self, s, i); }
+    }
+
+    /// The flush of the cut in `entry` is done: it replaces the one that
+    /// waits, or is the next itself.
+    pub(super) fn flush_done(&mut self, entry: usize, Ghost(w): Ghost<World>)
+        requires
+            old(self).stands(w.state), old(self).held_to(w.state), old(self).can_count(), good(w), lives(w, 20), w.region().held(entry as int), w.region().cuts[entry as int].phase is Flushing,
+            w.region().in_phase(theorem::Phase::Waiting) matches Some(d) ==> forall|n: nat| #[trigger] (w.fate.first_is_larger)(n) == old(self).heir_stays(d, model::Heir::Cut(entry as int)),
+        ensures
+            final(self).stands(w.flushed(entry as int, w.state.cache).state), final(self).held_to(w.flushed(entry as int, w.state.cache).state), lives(w.flushed(entry as int, w.state.cache), w.steps - 11),
+            final(self).went_from(old(self), if w.region().in_phase(theorem::Phase::Waiting) is Some { 1 } else { 0 }),
+    {
+        hide(World::give);
+        hide(theorem::State::rule);
+        proof {
+            shape_of(w.state);
+            flushing_is_last(w.region(), entry as int);
+            phase_found(w.region(), theorem::Phase::Waiting);
+            phase_found(w.region(), theorem::Phase::Uploading);
+        }
+        if let Some(waiting) = self.in_phase(Phase::Waiting) {
+            self.replace(waiting, entry, Ghost(w));
+        } else {
+            let phase = if self.in_phase(Phase::Uploading).is_none() { Phase::Uploading } else { Phase::Waiting };
+            proof { moves_on(w, entry as int); }
+            self.set_phase(entry, phase, Ghost(w.state));
+        }
     }
 
     /// The cut in `entry`, whose flush is done, replaces the one that waits.
@@ -630,7 +640,8 @@ impl<R: Region> CutState<R> {
             w.region().cuts[entry as int].phase is Flushing, w.region().in_phase(theorem::Phase::Waiting) == Some(waiting as int),
             forall|n: nat| #[trigger] (w.fate.first_is_larger)(n) == old(self).heir_stays(waiting as int, model::Heir::Cut(entry as int)),
         ensures
-            final(self).stands(w.flushed(entry as int, w.state.cache).state), !w.flushed(entry as int, w.state.cache).dead, final(self).went_from(old(self), 1),
+            final(self).stands(w.flushed(entry as int, w.state.cache).state), final(self).held_to(w.flushed(entry as int, w.state.cache).state), lives(w.flushed(entry as int, w.state.cache), w.steps - 11),
+            final(self).went_from(old(self), 1),
     {
         hide(World::give);
         hide(World::flushed);
@@ -641,7 +652,9 @@ impl<R: Region> CutState<R> {
         self.give(waiting, Heir::Cut(entry), Ghost(w));
         self.set_phase(entry, Phase::Waiting, Ghost(w1.state));
         self.free(Ghost(w2));
+        let ghost now = *self;
         self.replaced += 1;
+        proof { self.goes_on(&now, w.flushed(i, w.state.cache).state, w.flushed(i, w.state.cache).state); }
     }
 
     /// The flush of cut `number` failed: the volume has failed, and the
@@ -834,7 +847,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// The held cut in this phase.
-    fn in_phase(&self, phase: Phase) -> (entry: Option<usize>)
+    pub(super) fn in_phase(&self, phase: Phase) -> (entry: Option<usize>)
         requires self.laid_out(), self.region_in(self.words()).shape(),
         ensures self.region_in(self.words()).in_phase(phase.it()) == match entry { Some(entry) => Some(entry as int), None => None },
     {
@@ -868,7 +881,7 @@ impl<R: Region> CutState<R> {
 
     /// Who takes the map of the held cut `cut` if it goes: the next newer
     /// one, or the open map.
-    fn heir_of(&self, cut: &Held) -> (heir: Heir)
+    pub(super) fn heir_of(&self, cut: &Held) -> (heir: Heir)
         requires self.laid_out(), self.region_in(self.words()).shape(), cut.is_cut(self.region_in(self.words())),
         ensures heir.it() == next_after(self.region_in(self.words()), cut.entry as int),
     {
@@ -934,7 +947,7 @@ impl<R: Region> CutState<R> {
 // ---- the pool's states: the mark and the newest cut's ----
 
 impl<R: Region> CutState<R> {
-    fn state_at(&self, base: usize) -> (state: State)
+    pub(super) fn state_at(&self, base: usize) -> (state: State)
         requires base + STATE_WORDS <= self.words().len(), base + STATE_WORDS <= usize::MAX,
         ensures state_words(state) == self.words().subrange(base as int, base + STATE_WORDS),
     {
@@ -994,7 +1007,7 @@ impl<R: Region> CutState<R> {
     /// A state held in one of two slots, chosen by `sel`: written into
     /// the other slot, then chosen by one store.
     /// `flags` go into the selector beside the slot's number.
-    fn put_double(&mut self, sel: usize, slots: usize, state: Option<&State>, flags: u64)
+    pub(super) fn put_double(&mut self, sel: usize, slots: usize, state: Option<&State>, flags: u64)
         requires
             sel < slots, slots + 34 <= old(self).words().len(), slots + 34 <= usize::MAX, flags == 0 || (flags == 0x100 && state is Some),
             forall|v: Seq<u64>| #[trigger] doubling(old(self).words(), v, sel as int, slots as int, words_in(state), flags) ==> (old(self).over_region().rule())(v),
@@ -1109,7 +1122,7 @@ impl<R: Region> CutState<R> {
 const ROOT: usize = STATE_WORDS - 1;
 
 /// Whether `state` is `other`, word by word.
-fn is_same(state: &State, other: &State) -> (same: bool)
+pub(super) fn is_same(state: &State, other: &State) -> (same: bool)
     ensures same == (state_words(*state) == state_words(*other)),
 {
     let mut same = state.txg == other.txg;

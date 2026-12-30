@@ -109,6 +109,11 @@ impl<R: Region> CutState<R> {
         *self == (CutState { discards: self.discards, ..*before }) && self.plane_fits()
     }
 
+    /// This with no plane.
+    pub open(super) spec fn no_discards(self) -> Self {
+        CutState { discards: None, ..self }
+    }
+
     /// The words of `map` a pass over the plane walks: the plane's own
     /// summary's, or under the defect `D_BY_C_SUMMARY` the changed
     /// blocks'.
@@ -179,6 +184,32 @@ impl<R: Region> CutState<R> {
             self.discards = Some(plane);
         }
     }
+
+    /// Every `D` goes: a rewind's, and every `abandon_all`'s.
+    pub fn clear_discards(&mut self)
+        ensures *final(self) == old(self).no_discards(),
+    {
+        self.discards = None;
+    }
+
+    /// Blocks `first` to `end` are about to be written or zeroed: their
+    /// `D` goes from the open map, both its parts.
+    pub(super) fn clear_written(&mut self, first: u64, end: u64)
+        requires old(self).laid_out(), old(self).region_in(old(self).words()).shape(), old(self).plane_fits(),
+        ensures final(self).plane_moved(old(self)),
+    {
+        if self.more.has(MoreMutants::DISCARD_KEEPS_ON_WRITE) || end <= first {
+            return;
+        }
+        let open = self.open();
+        if let Some(mut plane) = self.discards.take() {
+            self.dmaps.0.remove_range(&mut plane, open.first, first, end - first);
+            if let Some(also) = open.also {
+                self.dmaps.0.remove_range(&mut plane, also, first, end - first);
+            }
+            self.discards = Some(plane);
+        }
+    }
 }
 
 } // verus!
@@ -226,24 +257,6 @@ impl<R: Region> CutState<R> {
         end - first
     }
 
-    /// Blocks `first` to `end` are about to be written or zeroed: their
-    /// `D` goes from the open map, both its parts.
-    pub(super) fn clear_written(&mut self, first: u64, end: u64) {
-        if self.more.has(MoreMutants::DISCARD_KEEPS_ON_WRITE) || end <= first {
-            return;
-        }
-        let open = self.open();
-        let dmaps = self.dmaps;
-        let Some(plane) = &mut self.discards else {
-            return;
-        };
-        for map in std::iter::once(open.first).chain(open.also) {
-            if map < MAPS {
-                dmaps.remove_range(plane, map, first, end - first);
-            }
-        }
-    }
-
     /// Whether the map `parts` make up holds `block` as discarded.
     pub(super) fn discarded_in(&self, parts: Parts, block: u64) -> bool {
         let Some(plane) = &self.discards else {
@@ -255,11 +268,6 @@ impl<R: Region> CutState<R> {
         std::iter::once(parts.first)
             .chain(parts.also)
             .any(|map| map < MAPS && self.dmaps.contains(plane, map, block))
-    }
-
-    /// Every `D` goes: a rewind's, and every `abandon_all`'s.
-    pub fn clear_discards(&mut self) {
-        self.discards = None;
     }
 
     /// Whether the state holds a `D` anywhere: for the tests.
