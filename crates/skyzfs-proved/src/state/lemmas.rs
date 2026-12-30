@@ -593,6 +593,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         &&& forall|i: int| 0 <= i < before.capacity ==> v[#[trigger] record_at(before.blocks as int, i)] == before.words()[record_at(before.blocks as int, i)]
     }
 
+    #[verifier::spinoff_prover]
     pub(super) proof fn allows_opened(&self, s0: theorem::State, before: &Self, s: theorem::State, v: Seq<u64>, blocks: ISet<int>, whole: nat)
         requires
             self.further(s0, before, s), s.region.none_held(), before.opened(before, v, blocks, whole), whole == s.region.whole || whole == s.region.count + 1,
@@ -600,6 +601,8 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         ensures self.starting_over(theorem::State { files: s.files, ..s0 }, v), (theorem::State { region: before.region_in(v), ..s }).rule(),
     {
         hide(nothing_left);
+        hide(tidy);
+        hide(theorem::State::rule);
         rest_is_calm(s);
         bits_keep(s, blocks, done());
         let s1 = theorem::State { region: s.region.setting(blocks, done()), ..s };
