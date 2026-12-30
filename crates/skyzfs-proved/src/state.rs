@@ -825,6 +825,8 @@ pub struct CutState<R: Region> {
     /// Where the imports' note begins: none in a state from before it.
     note_base: Option<usize>,
     bound: u64,
+    /// Only a planted defect reads it.
+    #[cfg_attr(not(feature = "planted-defects"), allow(dead_code))]
     mutants: Mutants,
     /// Where each block's records are, by block.
     by_block: Index,
