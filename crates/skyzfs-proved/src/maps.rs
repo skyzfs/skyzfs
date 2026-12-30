@@ -298,6 +298,7 @@ impl Maps {
 
     /// Take blocks `first..first + count` out of map `map`, a word at a
     /// time; the summary stays, a superset.
+    #[verifier::spinoff_prover]
     pub fn remove_range<R: Region>(&self, region: &mut R, map: usize, first: u64, count: u64)
         requires
             self.fits(old(region).view().len()),
