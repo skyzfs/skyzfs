@@ -152,7 +152,7 @@ the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
 What 7
 alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
 counted; without it 6 is 2777 to 798.) **What 8 alone adds is 1862 to 292, or
-6.38.** Of these 1862 lines, 54 are the four lemmas that say a rule in its own words
+6.38.** Of these 1862 lines, 54 are the three lemmas that say a rule in its own words
 ("The patches" of 8).
 
 ## Pull request 5: layout, begin, check
@@ -676,7 +676,7 @@ and it was 6.38. The figure is to be counted again after 9.
 
 **The patches.** Seventeen are new, 85 in all: fifteen defects of the code, each
 noticed by a proof and a test, and two of the statement. The two are noticed by
-two of four lemmas that say what is proved in the words of the rules: why a cut
+two of three lemmas that say what is proved in the words of the rules: why a cut
 goes in a change, and what a start leaves. `waits-with-none-uploading.patch` is
 written anew, since its line moved to `flush_done`. Five of the older patches
 make one to six more proofs fail now, and their heads name these. One of the
