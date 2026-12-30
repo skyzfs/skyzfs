@@ -121,9 +121,10 @@ group of §5.3 needs a refactoring and a proposal of its own.
   request 7 left it, and the row of `TRUSTED.md` on what the callers in the
   store give, both as they were at f0296758, as the lead reported it.
 - 2026-12-30: pull request 8 of the stage, "bound and repair" ("Pull request
-  8", below), is proved, and **is over the size limit by itself**: 6.18 lines a
-  line, where 5.00 is allowed. The total is 4.17. What to do about it is not
-  decided, and its defect patches are not written yet.
+  8", below). By itself it has 6.18 lines a line, and the total is 4.17. The lead
+  reads the limit of 5.00 as one on the total of the cut state (model note §5),
+  and decided to go on. **The total may pass 5.00 with the pull requests that
+  are left** ("The size, ahead", below), which goes to the owner.
 
 ## The cut state, proved part by part
 
@@ -151,7 +152,7 @@ the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
 What 7
 alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
 counted; without it 6 is 2777 to 798.) **What 8 alone adds is 1805 to 292, or
-6.18**, over the limit.
+6.18.**
 
 ## Pull request 5: layout, begin, check
 
@@ -591,28 +592,52 @@ start is given, so P11 is said of each step of a change (`crowded`, and
 that a freeze and a start clear it is said of these two (P29, P52). P42 and
 P69 are of words that `went_from` says no operation changes.
 
-**The order of a start** is another one than it was: the token; the note's zeros
-and the version; the newest cut's state, and then the mark; the entries that
-were not counted; the taking and what it left; the count of a cut half given
-up; and then the flush that the start's sync completes, the next upload, the
-maps, the records and the holes. The count comes before the flush, since a cut
-that is replaced there was not given up. The loops of `settle` over takings and
-over waiting cuts are gone: the shape of the region allows one of each.
+**The order of a start's stores** is now: the token; the note's zeros and the
+version; the newest cut's state, and then the mark; the entries that were not
+counted; the taking, and the parts it left; the count of a cut half given up;
+the flush that the start's sync completes; the next upload; the maps, the
+records and the holes. Three things moved.
+
+- *The newest cut's state* went before the entries that were not counted, which
+  came first. It is of a counted cut that is held, and those entries are neither.
+- *The mark* is cleared right after it, and no longer after the next upload.
+  Nothing in between reads either.
+- *The count of a cut half given up* comes after the parts of each map are one,
+  and no longer before. That joins maps and lets no cut go, so whether the cut is
+  gone is the same before and after. It still comes before the flush: a cut that
+  is replaced there was not given up, and must not count.
+
+The proof has every one of these stores: what lies in the region after it keeps
+the rule of the theorem, by which each held cut reads right, and what the last one
+leaves is the model's start. The loops of `settle` over takings and over waiting
+cuts are gone: the shape of the region allows one of each. Tested by
+`a_start_lost_at_any_store_leaves_the_next_one_to_finish_the_same`, new, with a
+death at every store of seven operations and then at every store of the start.
 
 **The store tells the state first whose it is.** `take_up_cut_state` called
-`hold_present_only` after `take_up`. The repair of a `cache` volume's state then
-kept records that no cut needs, until the next operation, and so did not leave a
-state at rest (P56). It is called before now, which settles model note §3.1's
-`hold_present_only(true)` after `take_up`.
+`hold_present_only` after `take_up`, and calls it before now. It makes no store: it
+says in memory whether the volume is a `cache` one, and by that the repair decides
+which copies a held cut needs. So the repair of such a volume's state may free a
+copy that it kept before, and that a later pass over the records freed. It is one that no cut
+reads: a whole cut of a `cache` volume holds the blocks of its map and no other
+(P51). A start after a death says it again before its own repair. This settles
+model note §3.1's `hold_present_only(true)` after `take_up`. Tested by
+`a_cache_volumes_start_frees_only_the_copies_that_no_cut_needs`, new, on a state
+made by hand: I know of no way for the store to make a copy that only the older
+order kept.
 
 **What is assumed of a start** has a row of its own in `TRUSTED.md`: `found`. That
 the next start finds a state as `found` says after a death at any store is not
 proved in one piece. In particular, `starting` does not say which cuts are held
-between two stores of a start, as `keeps` does not for the operations. So the
-proof does not say that a start which dies, and the one after it, count a cut
-that was half given up once between them. **No test looks at that count**:
-`a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right` looks at
-what the cuts hold. Pull request 11 gives the region one rule for all.
+between two stores of a start, as `keeps` does not for the operations. **A cut
+that was half given up when a start died**: proved is that a start which ends
+counts it once if it is gone and not if it is held (`given_up`), for whatever it
+finds; and that at each store in between the word has the old count with the
+entry, or the new one without. Not proved is that the next start, after a death
+in between, comes to the same number: that a cut found gone there was gone for
+having been given up. The new test above shows it for a death at every store of
+the start, after one at every store of a giving up. Pull request 11 gives the
+region one rule for all.
 
 **Statements for the owner**, in `state/spec.rs`. Changed: `rests` has `tallied`,
 which every operation has to leave now. New: `versioned`, `tallied`,
