@@ -759,4 +759,47 @@ pub(super) proof fn ends_of_list(holds: Seq<Held>, r: theorem::Region)
     }
 }
 
+// ---- in the words of the rules ----
+
+/// **A death while a cut is given up** (P27): what a start takes up, with
+/// every held cut whole, and the cut counts exactly if it is gone.
+proof fn a_death_while_a_cut_is_given_up<R: Region>(state: &CutState<R>, s: theorem::State, v: Seq<u64>, e: int)
+    requires state.rests(s), s.region.held(e), state.abandoning(s, v, e),
+    ensures
+        (theorem::State { region: state.region_in(v), ..s }).rule(),
+        state.abandoned_in(v) == state.abandoned_in(state.words()) + if state.region_in(v).held(e) { 0int } else { 1 },
+{
+    hide(theorem::State::rule);
+    state.cuts_beside(but(state.words(), v, at::ABANDONED), v);
+    all_count(state.words()[at::ABANDONED as int]);
+    all_count(v[at::ABANDONED as int]);
+}
+
+/// **No cut goes in a change but for the bound or a failed copy** (P13, P14,
+/// P45): the oldest where copies do not fit, and the newest where one failed
+/// for a block that some held cut reads.
+proof fn a_cut_goes_in_a_change_for_a_reason<R: Region<Rest = Beside>>(turn: Turn<R>, after: Turn<R>, end: int, s: theorem::State, e: int)
+    requires
+        turn.goes_to(after, end), turn.at.rests(s), turn.at.region_in(turn.at.words()).held(e), !after.at.region_in(after.at.words()).held(e),
+    ensures ({
+        let r = turn.at.region_in(turn.at.words());
+        ||| turn.failed is None && r.is_oldest(e) && exists|blocks: Seq<int>| turn.at.crowded(turn.next, part_to(turn.next, end), blocks)
+        ||| turn.failed matches Some(f) && r.is_last(e) && turn.at.is_read(f)
+    }),
+{
+    hide(nothing_left);
+    hide(theorem::State::rule);
+    hide(World::give_up);
+    hide(tidy);
+    let (a, b) = (turn.at, after.at);
+    assert forall|d: int| #[trigger] a.region_in(a.words()).held(d) && b.gave_up(&a, d) implies d == e by {
+        let (h, w) = (next_after(s.region, d), a.on(s, Some(d), next_after(s.region, d)));
+        rest_is_calm(s);
+        may_give_next(s, d);
+        given_up_alive(w, d, h);
+        given_up_leaves(w, d, h);
+        assert(b.rests(a.after_abandon(s, d)));
+    }
+}
+
 } // verus!

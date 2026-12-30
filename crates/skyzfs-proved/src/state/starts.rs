@@ -553,4 +553,29 @@ impl<R: Region> CutState<R> {
     }
 }
 
+/// **What a start leaves, in the words of the rules**: the state is its own
+/// (P5), nothing is half done, a cut that was half given up is counted if it is
+/// gone (P27, P40), no cut is in its flush, and the newest cut is not the one
+/// that is marked (P29, P52).
+proof fn a_state_taken_up<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State, start: Seq<u8>, stays: bool)
+    requires before.found(s), now.taken_up(before, start, stays), start.len() == 16,
+    ensures
+        now.rests(before.after_start(s, stays)),
+        holds_id(now.words(), at::START as int, start), now.words()[at::ABANDONED as int] == before.given_up(s),
+        mark_of(now.words()) matches Some(mark) ==> newest_of(now.words()).0 != Some(mark),
+        mark_of(before.words()) matches Some(mark) ==> mark_of(now.words()) == Some(mark) || newest_of(now.words()).0 == Some(mark),
+{
+    hide(theorem::State::rule);
+    hide(World::settle_rest);
+    hide(World::settle_takings);
+    hide(CutState::rests);
+    hide(CutState::own_stays);
+    hide(newest_of);
+    hide(mark_of);
+    hide(tidy);
+    hide(nothing_left);
+    assert(now.starts_with(before, s, start, stays));
+    before.names_same(start);
+}
+
 } // verus!
