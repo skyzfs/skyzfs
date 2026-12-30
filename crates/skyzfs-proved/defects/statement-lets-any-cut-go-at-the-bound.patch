@@ -7,10 +7,10 @@ Package: skyzfs-proved
 Test: none
 
 diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
-index 2812238d..d32347c1 100644
+index c26a9bf7..2f65d69f 100644
 --- a/crates/skyzfs-proved/src/state/spec.rs
 +++ b/crates/skyzfs-proved/src/state/spec.rs
-@@ -1292,7 +1292,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
+@@ -1299,7 +1299,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
          let same = after == (Turn { at: b, ..self });
          ||| same && b.plane_moved(&a)
          ||| same && self.failed is None && self.next < end && (exists|blocks: Seq<int>| a.crowded(self.next, to, blocks))
@@ -18,4 +18,4 @@ index 2812238d..d32347c1 100644
 +            && (exists|e: int| #[trigger] r.held(e) && b.gave_up(&a, e))
          ||| {
              let fail = if after.failed is Some { after.next } else { to };
-             &&& self.failed is None && self.next < end && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)
+             &&& self.failed is None && self.next < end && a.fits(self.next, to) && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)

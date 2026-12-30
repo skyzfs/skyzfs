@@ -1,0 +1,22 @@
+The defect: a change plans its copies by the slots that the region has, and
+not by a smaller bound that a start gave (rules P11 and P24 of
+docs/fip-0001-stage2-model.md). A copy is tried where the oldest cut has to
+go, and a refusal costs the newest. With the smaller of the two it is proved.
+
+Proof: skyzfs_proved::state::CutState::plan
+Package: skyzfs-local
+Test: inplace::state::tests::past_a_smaller_bound_the_oldest_cut_goes_before_a_copy_is_tried
+
+diff --git a/crates/skyzfs-proved/src/state/records.rs b/crates/skyzfs-proved/src/state/records.rs
+index c660777b..9742e362 100644
+--- a/crates/skyzfs-proved/src/state/records.rs
++++ b/crates/skyzfs-proved/src/state/records.rs
+@@ -574,7 +574,7 @@ impl<R: Region> CutState<R> {
+         }
+         let (open, epoch) = (self.open(), self.epoch());
+         let slots = (self.bound / BLOCK_SIZE) as usize;
+-        let slots = if slots < self.capacity { slots } else { self.capacity };
++        let slots = self.capacity;
+         proof { free_fit(self.by_block@, self.free_records@); }
+         let used = self.capacity - self.free_records.len();
+         let mut block = from;
