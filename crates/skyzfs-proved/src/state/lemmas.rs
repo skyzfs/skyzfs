@@ -290,7 +290,7 @@ impl<R: Region<Rest = Beside>> Way<R> {
 
     pub(super) proof fn went_on(self, before: &CutState<R>, now: &CutState<R>, was: Turn<R>, last: Turn<R>) -> (way: Way<R>)
         requires
-            self.leads_to(before, was), was.failed is None, was.next < self.end, last.at == *now, now.ready(), now.rule_beside(), was.calls.is_prefix_of(last.calls),
+            self.leads_to(before, was), was.failed is None, was.next < self.end, before.fits(was.next, part_to(was.next, self.end)), last.at == *now, now.ready(), now.rule_beside(), was.calls.is_prefix_of(last.calls),
             now.went_on(before, was.next, part_to(was.next, self.end), last.next, more(was.calls, last.calls)),
             if last.failed is None { last.next == part_to(was.next, self.end) } else { last.failed == Some(last.next) && before.seen(before.words()).planned(was.next, part_to(was.next, self.end), last.next) },
         ensures
@@ -803,6 +803,15 @@ proof fn a_cut_goes_in_a_change_for_a_reason<R: Region<Rest = Beside>>(turn: Tur
         given_up_leaves(w, d, h);
         assert(b.rests(a.after_abandon(s, d)));
     }
+}
+
+/// **A copy fails only where the oldest cut need not go** (P13, P24): the
+/// bound had room for all that the part needed. So the newest cut never goes
+/// in the place of the oldest.
+proof fn a_copy_fails_only_under_the_bound<R: Region<Rest = Beside>>(turn: Turn<R>, after: Turn<R>, end: int, blocks: Seq<int>)
+    requires turn.goes_to(after, end), turn.failed is None, after.failed is Some,
+    ensures !turn.at.crowded(turn.next, part_to(turn.next, end), blocks),
+{
 }
 
 } // verus!

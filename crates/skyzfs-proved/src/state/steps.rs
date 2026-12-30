@@ -380,6 +380,28 @@ pub(super) proof fn too_many<R: Region>(state: &CutState<R>, copies: Seq<Planned
     assert(state.crowded(from, to, blocks));
 }
 
+/// No more copies than that, and they are all that are needed.
+pub(super) proof fn all_fit<R: Region>(state: &CutState<R>, copies: Seq<Planned>, from: int, to: int)
+    requires plans(state.seen(state.words()), copies, from, to, to), copies.len() > 0 ==> copies.len() <= state.room(),
+    ensures state.fits(from, to),
+{
+    let s = state.seen(state.words());
+    let all = Seq::new(copies.len(), |i: int| copies[i].block as int);
+    assert forall|blocks: Seq<int>| !#[trigger] state.crowded(from, to, blocks) by {
+        if state.crowded(from, to, blocks) {
+            assert forall|b: int| #[trigger] blocks.to_set().contains(b) implies all.to_set().contains(b) by {
+                let j = choose|j: int| 0 <= j < blocks.len() && blocks[j] == b;
+                assert(s.planned(from, to, blocks[j]));
+                let i = choose|i: int| 0 <= i < copies.len() && (#[trigger] copies[i]).block == b;
+                assert(all[i] == b);
+            }
+            blocks.unique_seq_to_set();
+            all.lemma_cardinality_of_set();
+            vstd::set_lib::lemma_len_subset(blocks.to_set(), all.to_set());
+        }
+    }
+}
+
 // ---- the free slots ----
 
 /// There are no more free slots than slots.

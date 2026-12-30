@@ -5036,11 +5036,10 @@ fn a_cache_volumes_start_frees_only_the_copies_that_no_cut_needs() {
     assert_eq!(state.figures().copied, 2 * BLOCK_SIZE);
     drop(state);
     let start = |region: &MemRegion, cache: bool| {
-        let mut state = CutState::view(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+        CutState::view(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
             .map_err(|(e, _)| e)
-            .expect("the state");
-        state.hold_present_only(cache);
-        state.take_up(OWNER.start)
+            .expect("the state")
+            .take_up_of(OWNER.start, cache)
     };
     let complete = start(&region.snapshot(), false);
     assert_eq!(complete.figures().copied, 2 * BLOCK_SIZE);
@@ -5223,6 +5222,48 @@ fn a_write_that_needs_no_copy_lets_no_cut_go_under_a_smaller_bound() {
 
     state.change(1, 1, &mut io).expect("the change");
     assert_eq!(held(&state), (vec![], 1), "block 1 needs a copy");
+}
+
+/// A start gives a bound of two blocks to a state whose copies take two,
+/// with slots free beyond it. A write that needs one more finds no room: the
+/// oldest cut goes for it, whose copies they were, and only then is the copy
+/// for the newest made. P11, P24: were the copy tried first, into a slot past
+/// the bound, a refusal would cost the newest cut in the place of the oldest.
+#[test]
+fn past_a_smaller_bound_the_oldest_cut_goes_before_a_copy_is_tried() {
+    let region = refusing_region();
+    let (mut state, mut io) = first_uploaded(&region);
+    let numbers = |state: &CutState<MemRegion>| -> Vec<u64> {
+        state.held().iter().map(|cut| cut.number).collect()
+    };
+    for block in [10, 30, 50] {
+        write_block(&mut state, &mut io, block, 2);
+    }
+    state.freeze(&marked(2), true);
+    state.flushed(2);
+    // Cut 2 reads blocks 30 and 50 by a copy, and cut 3 has its own.
+    for block in [30, 50] {
+        write_block(&mut state, &mut io, block, 3);
+    }
+    state.freeze(&marked(3), true);
+    state.flushed(3);
+    assert_eq!(
+        (numbers(&state), state.figures().copied),
+        (vec![2, 3], 2 * BLOCK_SIZE)
+    );
+    drop(state);
+
+    let mut state = CutState::view(region, SIZE, 2 * BLOCK_SIZE, OWNER, Mutants(0))
+        .map_err(|(e, _)| e)
+        .expect("the state")
+        .take_up(OWNER.start);
+    let mut calls = Counting::new(BLOCKS);
+    state.change(10, 1, &mut calls).expect("the change");
+    let (reads, writes) = calls.taken();
+    assert_eq!((reads.len(), writes.len()), (1, 1), "one copy is tried");
+    assert_eq!((numbers(&state), state.figures().abandoned), (vec![3], 1));
+    assert_eq!(state.figures().copied, BLOCK_SIZE);
+    assert!(matches!(state.read(3, 10), Some(Read::Copy(_))));
 }
 
 /// Only the cut being uploaded is let go as uploaded. For the one that

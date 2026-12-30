@@ -752,6 +752,12 @@ impl<R: Region> CutState<R> {
         &&& blocks.no_duplicates() && blocks.len() > 0 && blocks.len() > self.room()
         &&& forall|j: int| 0 <= j < blocks.len() ==> self.seen(self.words()).planned(from, to, #[trigger] blocks[j])
     }
+
+    /// **The copies that the blocks of `from..to` need all fit** under the
+    /// bound (P11, P45).
+    pub open(super) spec fn fits(&self, from: int, to: int) -> bool {
+        forall|blocks: Seq<int>| !#[trigger] self.crowded(from, to, blocks)
+    }
 }
 
 impl<R: Region<Rest = Beside>> CutState<R> {
@@ -1281,8 +1287,9 @@ impl<R: Region<Rest = Beside>> Turn<R> {
     /// 1. the discards of what is written go (pull request 10 says which);
     /// 2. a part does not fit under the bound, and **the oldest cut** is given
     ///    up for it (P11, P13);
-    /// 3. a part goes on, to its end or to a block whose copy failed
-    ///    ([`CutState::went_on`]);
+    /// 3. a part whose copies all fit goes on, to its end or to a block whose
+    ///    copy failed ([`CutState::went_on`]). So no copy is tried, and none
+    ///    fails, where 2 is due;
     /// 4. some held cut still reads that block's content by the image, and
     ///    **the newest cut** is given up for it (P14, P45);
     /// 5. none does, and the block's bit is set: the change goes on behind it.
@@ -1295,7 +1302,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
             && (exists|e: int| #[trigger] r.is_oldest(e) && b.gave_up(&a, e))
         ||| {
             let fail = if after.failed is Some { after.next } else { to };
-            &&& self.failed is None && self.next < end && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)
+            &&& self.failed is None && self.next < end && a.fits(self.next, to) && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)
             &&& after.next == fail && (after.failed is Some ==> after.failed == Some(fail) && a.seen(a.words()).planned(self.next, to, fail))
             &&& forall|s: theorem::State| #[trigger] a.rests(s) && s.files == a.files() ==> b.rests(b.now(s))
         }
