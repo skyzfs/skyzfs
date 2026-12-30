@@ -5242,6 +5242,27 @@ fn only_the_cut_being_uploaded_is_released() {
     assert!(state.release(2));
 }
 
+/// Only the cut being uploaded is abandoned for an upload that failed. For
+/// any other number the answer is no, and nothing is stored. P55: the cut
+/// that waits goes too (CS135).
+#[test]
+fn only_the_cut_being_uploaded_is_abandoned_for_its_upload() {
+    let region = refusing_region();
+    let (mut state, _) = three_held(&region);
+    let (held, stores) = (state.held(), region.stores());
+    for number in [1, 3, 4, 5] {
+        assert!(!state.abandon_uploading(number), "cut {number}");
+        assert_eq!(state.held(), held, "after the abandoning of cut {number}");
+    }
+    assert_eq!(
+        region.stores(),
+        stores,
+        "a refused abandoning stored a word"
+    );
+    assert!(state.abandon_uploading(2));
+    assert_eq!(state.figures().abandoned, 1);
+}
+
 /// A daemon lost while it lets go the cut being uploaded leaves copies
 /// that no cut needs: the start frees them, so that they do not count
 /// towards the bound, and keeps the one that the other cut reads. P28:
