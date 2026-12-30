@@ -160,7 +160,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// [`CutState::change`], with [`Mutants::COPY_FAILURE_FAILS`], those of
-    /// [`Self::abandon_oldest`] and [`MoreMutants::DISCARD_COPY_SKIPPED`]:
+    /// `abandon_oldest` and [`MoreMutants::DISCARD_COPY_SKIPPED`]:
     /// the same loop, with the defects in it.
     pub fn change_planted<Io: ?Sized>(
         &mut self,
@@ -220,7 +220,7 @@ impl<R: Region> CutState<R> {
         }
     }
 
-    /// Whether one of the defects of [`Self::abandon_oldest`] is planted. Where
+    /// Whether one of the defects of `abandon_oldest` is planted. Where
     /// none is, the proved functions run.
     fn abandons_wrongly(&self) -> bool {
         [
@@ -279,7 +279,7 @@ impl<R: Region> CutState<R> {
     }
 
     /// [`CutState::abandon_uploading`], with the defects of
-    /// [`Self::abandon_oldest`].
+    /// `abandon_oldest`.
     pub fn abandon_uploading_planted(&mut self, number: u64) -> bool {
         if !self.abandons_wrongly() {
             return self.abandon_uploading(number);
@@ -327,7 +327,7 @@ impl<R: Region> CutState<R> {
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<R: Region<Rest = Beside>> CutState<R> {
     /// [`CutState::abandon_all_present`], with the defects of
-    /// [`Self::abandon_oldest`] and [`MoreMutants::REWIND_KEEPS_D`].
+    /// `abandon_oldest` and [`MoreMutants::REWIND_KEEPS_D`].
     pub fn abandon_all_planted(&mut self, present: &[(u64, u64)]) -> Vec<u64> {
         let mut abandoned = Vec::new();
         let keeps = self.more.has(MoreMutants::REWIND_KEEPS_D);
