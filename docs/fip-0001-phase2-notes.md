@@ -27,7 +27,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | done: `fip-0001-stage2-model.md`, #391 merged 2026-12-25 |
 | 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | done: `fip-0001-stage2-defects.md`, 311 defects, planted on `319ce00f`; 68 caught by no test, 16 of them harmful, each with a test in `fip-0001-stage2-defects-tests.rs` |
 | 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | done: approved by the owner 2026-12-25 |
-| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152, and 2026-12-28 with what pull request 6 adds, as at f52c18b3. And 2026-12-29 with what pull request 7 adds, as at f0296758. What pull request 8 adds and changes is not yet approved ("Pull request 8", below) |
+| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152, and 2026-12-28 with what pull request 6 adds, as at f52c18b3. And 2026-12-29 with what pull request 7 adds, as at f0296758. And 2026-12-30 with what pull request 8 adds and changes, as merged at 006da5aa. What pull request 9 adds is not yet approved ("Pull request 9", below) |
 | 8a | The rig check of A5 (note §7, question 5) | testing | before 11 |
 | 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | done: CS312 to CS372 in `fip-0001-stage2-defects.md`; 14 caught by no test, 7 of them harmful, with three tests there for coding to add |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
@@ -125,6 +125,12 @@ group of §5.3 needs a refactoring and a proposal of its own.
   reads the limit of 5.00 as one on the total of the cut state (model note §5),
   and decided to go on. **The total may pass 5.00 with the pull requests that
   are left** ("The size, ahead", below), which goes to the owner.
+- 2026-12-30: **the owner approved** what pull request 8 adds and changes in
+  `skyzfs-proved/src/state/spec.rs`, as the lead reported it. It merged as
+  006da5aa (skyzfs/skyzfs#428).
+- 2026-12-31: pull request 9 of the stage, "reading" ("Pull request 9", below).
+  It adds statements to `state/spec.rs` and changes no approved one. The total is
+  3.91, and the forecast is below 5.00 in each of its rows.
 
 ## The cut state, proved part by part
 
@@ -138,14 +144,15 @@ in `TRUSTED.md`, "Words in the source".
 | 6: records and change, with what 5 has | P7 to P10, P12, P15 and P38; P6, P11, P45, P56, P57 and P58 for a part of a change or a pass over the records; P48 in force there | 2780 | 801 | 3.47 |
 | 7: cuts, with what 5 and 6 have | P16, P17 and P20 to P23; P18, P19, P29, P52 to P56, P59 and P63 for the operations of 7; P40 for the count of replaced cuts; P41 and P49 for `is_whole_cut` | 4646 | 1255 | 3.70 |
 | 8: bound and repair, with what 5 to 7 have | P5, P11, P13, P14, P24 to P29, P40, P45 and P57; P52 to P56 and P63 for these operations and a start; P44's step to version 4 | 6539 | 1547 | 4.23 |
+| 9: reading, with what 5 to 8 have | P30 to P33, P43, P60 to P62 and P64 for a read; P40, P48 and P65 for the figures and a slice | 7461 | 1909 | 3.91 |
 
 Counted as `fip-0001-phase1-gate-lines.py` counts, on the files of the state
 between `verus! {` and its end (`state.rs`, `state/maps.rs`,
 `state/discard.rs`, from 6 on `state/records.rs` and `state/index.rs`, and
 from 7 on `state/cuts.rs`, `state/held.rs` and `state/planted.rs`, and from 8
-on `state/bound.rs` and `state/repair.rs`), and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
-7 on `state/stores.rs` whole, and from 8 on `state/lemmas.rs` and
-`state/starts.rs`. With the constants and types counted as product it is 774 to 468, or
+on `state/bound.rs` and `state/repair.rs`, and from 9 on `state/reads.rs`), and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
+7 on `state/stores.rs` whole, from 8 on `state/lemmas.rs` and
+`state/starts.rs`, and from 9 on `state/lists.rs`. With the constants and types counted as product it is 774 to 468, or
 1.65, for 5, and 2780 to 953, or 2.92, for 6. The limit is 5.00. What 6 alone
 adds is 2006 lines to 418, or 4.80. The 121 lines that it adds to the proof of
 the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
@@ -153,7 +160,7 @@ What 7
 alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
 counted; without it 6 is 2777 to 798.) **What 8 alone adds is 1893 to 292, or
 6.48.** Of these 1893 lines, 60 are the four lemmas that say a rule in its own words
-("The patches" of 8).
+("The patches" of 8). What 9 alone adds is 922 to 362, or 2.55.
 
 ## Pull request 5: layout, begin, check
 
@@ -643,7 +650,8 @@ having been given up. The new test above shows it for a death at every store of
 the start, after one at every store of a giving up. Pull request 11 gives the
 region one rule for all.
 
-**Statements for the owner**, in `state/spec.rs`. Changed: `rests` has `tallied`,
+**Statements for the owner**, in `state/spec.rs`, approved 2026-12-30 (the log).
+Changed: `rests` has `tallied`,
 which every operation has to leave now. New: `versioned`, `tallied`,
 `abandoned_in`, `after_abandon`, `is_held_as`; from "a cut is given up" to the
 end of the file `but`, `abandoning`, `abandons`, `may_abandon`, `went_without`,
@@ -709,3 +717,135 @@ jobs `lint`, `test` and `unit-arm64`, word by word.
 **A proof that was not steady**, `first_in_word` of the maps (stage 1), ran out of
 its limit after an edit in another file, and here with one solver seed of twelve.
 It hides what it does not need now, and passes with seeds 1 to 14.
+
+## Pull request 9: reading
+
+**The boundary.** Proved, in `state/reads.rs` with the proofs in
+`state/lists.rs`: `read`, `map`, `map_from`, `slice_from`, `changed_after`,
+`figures`, and what they use. In `state/discard.rs`: `discarded`,
+`discarded_in` and `with_discarded`. All of `state/maps.rs`: what it passes on to
+the maps of stage 1, and the listings. In `state.rs` `read_from`, which is `view`
+but for the words of a refusal. Not proved: what a discard notes (`discard`), what
+the operations do with the discards, and the promotion (`whole_held`,
+`hold_every_block_if_whole`, `whole_cuts_vouched`, `vouch_whole_cuts`), all of
+them for 10.
+
+**What is said.**
+
+- `read` answers what the theorem allows (`answers` in `cuts/spec.rs`) for the
+  state as it `looks`: the region, the kind of volume, and the discards that are
+  noted in memory. It says `None` exactly where no such cut is held.
+- A list has each block of a set once and in order (`lists`), and a part of a list
+  as many as the limit allows and the one after them (`lists_first`).
+- A slice (`slices`, `is_slice`) names each block that is read, each run of
+  zeros and each run of discards, up to where the next one begins. It is full if
+  there is a next one, and that one begins later. A run of zeros ends only where
+  P61 lets it.
+- `changed_after` names exactly the words that have a block of the open map or of
+  a newer held cut's (`changed_since`, `lists_words`). It says "anything" where
+  the whole volume counts as changed since, or a map's number is out of range,
+  which the shape of a sound region rules out.
+- The figures (`figures_of`).
+
+**The rules in their own words.** The contracts speak of maps and lists, so four
+lemmas in `state/proof.rs` say what follows from them, and fail if a contract is
+made to say less:
+
+| Lemma | Rules | It says |
+|---|---|---|
+| `a_read_is_right` | P30, P32, P64 | Between two operations each answer of `read` is right, as the table of the model note §2.1 has it |
+| `a_slice_says_what_a_read_answers` | P31 | A block is listed to be read exactly where `read` says `Image` or `Copy`, and lies in a run exactly where it says `Zero` |
+| `slices_of_two_turns_are_of_one_cut` | P43 | Whether zeros, or "as before", is right for a block depends on the cut and its instant alone, and not on when a slice was read |
+| `a_word_not_named_did_not_change` | P33, P62 | A block in no word that `changed_after` names holds what it held at the cut's instant. The store asks this of the cut that was just uploaded, while it is held, and then clears the bits of the intent map |
+
+**What is not proved in one piece, and who takes it.** Rows in `TRUSTED.md`.
+
+- *The discards in memory are the theorem's*, and their summary names every word
+  of theirs that is not zero (`plane_summed`). `a_read_is_right` and the lists ask
+  for that. 10 carries both through the operations.
+- *No record lies in a slot past 32 bits* (`in_reach`). `read` gives a slot in 32
+  bits. A change never records a copy past that, which is proved of the part that
+  copies, and no statement on the region says it. It belongs in the one rule of 11.
+- *P43 in its strong form*: that what the uploading cut's map holds does not change
+  while it is held. The third lemma says what the upload needs of it: each slice is
+  right when it is read, for the one instant, and the next begins where it ended.
+- *P39*, that slices go over the map and the hole set once, is a count of loads.
+  No contract speaks of cost, and its tests stay.
+
+**What else changed in the code.** Every answer and every list is what it was. Nothing on disk is touched.
+
+- The listings go by one look per block or per word (`first_in` of stage 1).
+  Before, they made a list of words of each map, sorted it and took out what was
+  there twice. One run each on a development machine: the words of a map of 2^26
+  blocks with a block in every word took 70 ms, and 66 before; 256 blocks of a list
+  took 17 to 105 us, and 2 to 86 before.
+- The figures of the copies and of the bound stop at the largest number, and did
+  overflow. Neither can come near it.
+- The debug assertion that the region holds the maps was in every call of
+  `state/maps.rs`. The proved callers do not need it. It is now in the two that
+  are not proved, `discard` and `hold_every_block_if_whole`.
+- `SLICE_DISCARDS_UNCOUNTED` was a branch in `slice_from`, and is planted around it
+  now (`slice_from_planted`).
+
+**New statements for the owner**, in `state/spec.rs` from "what a held cut reads,
+and the lists of it" on: `lists`, `at_most`, `lists_first`, `in_runs`, `are_runs`,
+`blocks_in`, `to_read`, `saved`, `found_in`, `has_one_of`, `lists_words`,
+`newer_has`, `changed_since`, `least`, `Parts::maps`, `Read::it`, `slices`; of the
+state `is_read_from`, `noted_discards`, `looks`, `plane_summed`, `listable`,
+`in_reach`, `volume`, `holds_blocks`, `discarded_blocks`, `carried`, `either_found`,
+`is_slice`, `is_whole_run_of_zeros`; and `maps_of_plane` and `figures_of`. **No
+approved statement is changed**, and `cuts/spec.rs` is as it was. In `TRUSTED.md` one
+row is new (what reads the cut state from outside), and one place that the verifier did
+not look at is gone (`impl Maps`).
+
+**The size, ahead.** The cut state is at 7461 lines to 1909, or 3.91. 9 alone
+is 922 to 362, or 2.55: it has no states between two stores, as I took
+it to, and it cost less than the 3 a line of the low row. What is left, a forecast
+and not a measurement: about 75 lines of product, all for 10, which also has to
+say what the operations do with the discards. That product is counted already. So
+the lines of 10 are given as a sum, not by the line.
+
+| | 10, lines | 11, lines | Total |
+|---|---|---|---|
+| Low | 300 | 500 | 4.16 |
+| Middle | 600 | 850 | 4.49 |
+| High | 1000 | 1200 | 4.87 |
+
+**So the total should stay below 5.00.** There is room for about 2,450 more lines.
+The lines of 11 are still a guess with no part to compare.
+
+**The patches.** Seventeen are new, 104 in all: fourteen defects of the code, each
+noticed by a proof and a test, and three of the statement, each noticed by one of
+the four lemmas. Of the older ones, the 22 that change a constant of the
+layout, a statement or the model were run again. In each the named proofs fail and
+no other, so no head changes. `ci.yml` runs them in fourteen jobs now, not twelve, so each
+has 7 or 8 as before.
+
+**Mutations that no test notices.** Thirty-four edits of the code of 9 were tried, one
+at a time, the patches' own among them, before the last changes to the lemmas. One
+did not compile. One verifies, and changes no answer: a test in the merge of two
+lists that the rest of the condition makes needless. Each of the others makes a proof
+fail. Two of those fail no
+test: `discarded` and `discarded_in` that look at the first part of a map alone.
+A map with discards is in two parts only inside an operation, and a death takes the
+discards, so no test can see it there.
+
+**The tests.** Three defects that no test noticed (the reviewer's list) have one:
+CS272 (`the_words_changed_after_a_cut_are_of_every_newer_map`, with a death at every
+store of a giving up), CS187 (`the_bound_in_force_is_no_more_than_the_room_for_records`),
+and CS305 (a limit of 0, in `a_slice_counts_the_discarded_blocks_in_its_limit`).
+Two more tests ask for more, for mutations that they let pass: words next to each
+other in `the_words_set_in_several_maps_are_those_not_zero_in_order`, and runs of
+discards that are joined in `slices_over_a_long_discard`.
+
+**The time.** On a development machine with four cores `verus.sh verify` proves 1081
+functions in 64 s of solver time, the slowest (`twin_release`, of 7) in 4.8 s of its
+10, and none of 9 is among the five slowest. Of the new proofs, those of
+`state/lists.rs` pass with 12 solver seeds at a fifth of the resource limit, and those of
+`state/reads.rs`, `state/discard.rs`, `state/maps.rs` and `state/proof.rs` with eight
+seeds at two fifths.
+
+**A proof that was not steady.** `same_now`, that a block that did not change after a
+cut is as it was then, passed with ten seeds and failed under a patch that has
+nothing to do with it. It is in two parts now. The planted defects found it: the patch's
+named proofs failed and one more.
