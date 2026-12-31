@@ -776,11 +776,11 @@ made to say less:
 
 **What else changed in the code.** Every answer and every list is what it was. Nothing on disk is touched.
 
-- The listings go by one look per block or per word (`first_in` of stage 1).
-  Before, they made a list of words of each map, sorted it and took out what was
-  there twice. One run each on a development machine: the words of a map of 2^26
-  blocks with a block in every word took 70 ms, and 66 before; 256 blocks of a list
-  took 17 to 105 us, and 2 to 86 before.
+- The listings go by one look per word (`first_in` of stage 1, and
+  `Maps::rest_of_word` beside it). Before, they made a list of words of each map,
+  sorted it and took out what was there twice. One run each on a development
+  machine: the words of a map of 2^26 blocks with a block in every word took 70 ms,
+  and 66 before. A list of blocks: "The cost of the lists", below.
 - The figures of the copies and of the bound stop at the largest number, and did
   overflow. Neither can come near it.
 - The debug assertion that the region holds the maps was in every call of
@@ -788,6 +788,27 @@ made to say less:
   are not proved, `discard` and `hold_every_block_if_whole`.
 - `SLICE_DISCARDS_UNCOUNTED` was a branch in `slice_from`, and is planted around it
   now (`slice_from_planted`).
+
+**The cost of the lists** (the review of #429). As first pushed, the lists took one
+look a block, and that cost in two ways that no test noticed:
+
+- A cut of its own changes that has many discards and few writes: each slice looked
+  for the next changed block up to the volume's end. Over a volume discarded whole,
+  in slices of 64 blocks, those looks alone made 2.1 million loads at 4 GiB and 33.6
+  million at 16 GiB. `with_discarded` looks in both over the same `RUN_LOOK` blocks
+  now, and goes on only when neither has more there. That bounds the discards' side
+  too, where the writes are many. All loads of the slices at 16 GiB: 9.2 million, and
+  42.6 before; at 4 GiB a quarter of that. What is left is two loads for each block
+  that a slice names.
+- A dense map: 257 blocks in five words took 514 loads, and take 15 now, three a
+  word. The code before pull request 9 took six, by the reviewer's count. A list of 256 blocks next to
+  each other took 10.4 us and takes 0.7; with one block a word it took 15 us and
+  takes 17 (the best of 200, one run).
+
+No contract speaks of cost (P39), so a test counts the loads of each:
+`the_slices_of_a_discarded_volume_read_the_map_once_over` and
+`a_list_of_a_dense_map_reads_its_words_and_not_its_blocks`. Both failed on the code as
+it was. The loads of the discards' side are not counted: they are not in the region.
 
 **New statements for the owner**, in `state/spec.rs` from "what a held cut reads,
 and the lists of it" on: `lists`, `at_most`, `lists_first`, `in_runs`, `are_runs`,
@@ -800,8 +821,8 @@ approved statement is changed**, and `cuts/spec.rs` is as it was. In `TRUSTED.md
 row is new (what reads the cut state from outside), and one place that the verifier did
 not look at is gone (`impl Maps`).
 
-**The size, ahead.** The cut state is at 7461 lines to 1909, or 3.91. 9 alone
-is 922 to 362, or 2.55: it has no states between two stores, as I took
+**The size, ahead.** The cut state is at 7514 lines to 1930, or 3.89. 9 alone
+is 975 to 383, or 2.55: it has no states between two stores, as I took
 it to, and it cost less than the 3 a line of the low row. What is left, a forecast
 and not a measurement: about 75 lines of product, all for 10, which also has to
 say what the operations do with the discards. That product is counted already. So
@@ -809,19 +830,21 @@ the lines of 10 are given as a sum, not by the line.
 
 | | 10, lines | 11, lines | Total |
 |---|---|---|---|
-| Low | 300 | 500 | 4.16 |
-| Middle | 600 | 850 | 4.49 |
-| High | 1000 | 1200 | 4.87 |
+| Low | 300 | 500 | 4.15 |
+| Middle | 600 | 850 | 4.47 |
+| High | 1000 | 1200 | 4.84 |
 
-**So the total should stay below 5.00.** There is room for about 2,450 more lines.
+**So the total should stay below 5.00.** There is room for about 2,500 more lines.
 The lines of 11 are still a guess with no part to compare.
 
-**The patches.** Seventeen are new, 104 in all: fourteen defects of the code, each
+**The patches.** Nineteen are new, 106 in all: sixteen defects of the code, each
 noticed by a proof and a test, and three of the statement, each noticed by one of
 the four lemmas. Of the older ones, the 22 that change a constant of the
 layout, a statement or the model were run again. In each the named proofs fail and
-no other, so no head changes. `ci.yml` runs them in fourteen jobs now, not twelve, so each
-has 7 or 8 as before.
+no other, so no head changes. The review's change to the lists took one patch to be
+written again (`merge-loses-a-discard`) and added two
+(`look-goes-on-past-a-discard`, `block-past-the-end-listed`). `ci.yml` runs them in
+fourteen jobs now, not twelve, so each has 7 or 8 as before.
 
 **Mutations that no test notices.** Thirty-four edits of the code of 9 were tried, one
 at a time, the patches' own among them, before the last changes to the lemmas. One
@@ -830,7 +853,9 @@ lists that the rest of the condition makes needless. Each of the others makes a 
 fail. Two of those fail no
 test: `discarded` and `discarded_in` that look at the first part of a map alone.
 A map with discards is in two parts only inside an operation, and a death takes the
-discards, so no test can see it there.
+discards, so no test can see it there. Of the lists as they are since the review six
+edits were tried. Tests notice each. One, a look up to the volume's end, verifies: it
+costs loads and changes no answer.
 
 **The tests.** Three defects that no test noticed (the reviewer's list) have one:
 CS272 (`the_words_changed_after_a_cut_are_of_every_newer_map`, with a death at every
@@ -840,12 +865,15 @@ Two more tests ask for more, for mutations that they let pass: words next to eac
 other in `the_words_set_in_several_maps_are_those_not_zero_in_order`, and runs of
 discards that are joined in `slices_over_a_long_discard`.
 
-**The time.** On a development machine with four cores `verus.sh verify` proves 1081
-functions in 64 s of solver time, the slowest (`twin_release`, of 7) in 4.8 s of its
-10, and none of 9 is among the five slowest. Of the new proofs, those of
+**The time.** On a development machine with four cores `verus.sh verify` proves 1090
+functions in 89 s of solver time, the slowest (`twin_release`, of 7) in 5.4 s of its
+10, and none of 9 is among the five slowest. Before the review of #429 one run gave
+1081 functions and 64 s, with 4.8 s for `twin_release`, which has not changed since,
+so part of the difference is the machine. Of the new proofs, those of
 `state/lists.rs` pass with 12 solver seeds at a fifth of the resource limit, and those of
 `state/reads.rs`, `state/discard.rs`, `state/maps.rs` and `state/proof.rs` with eight
-seeds at two fifths.
+seeds at two fifths. The lists as they are since the review pass with eight seeds at two
+fifths, with all of `state/lists.rs` and `maps.rs`.
 
 **A proof that was not steady.** `same_now`, that a block that did not change after a
 cut is as it was then, passed with ten seeds and failed under a patch that has
