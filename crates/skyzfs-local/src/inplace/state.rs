@@ -677,6 +677,14 @@ impl<R: Region> CutState<R> {
         }
     }
 
+    /// [`skyzfs_proved::state::CutState::slice_from`].
+    pub(crate) fn slice_from(&self, number: u64, from: u64, limit: usize) -> Option<Slice> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.state.slice_from_planted(number, from, limit);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.state.slice_from(number, from, limit)
+    }
+
     /// [`skyzfs_proved::state::CutState::abandon_uploading`].
     pub(crate) fn abandon_uploading(&mut self, number: u64) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]

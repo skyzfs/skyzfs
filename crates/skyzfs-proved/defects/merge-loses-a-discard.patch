@@ -1,0 +1,22 @@
+The defect: where a word of 64 blocks has changed blocks and discarded ones,
+the discarded ones are not listed (rule P31 of docs/fip-0001-stage2-model.md).
+The object store would keep their old content. With the bits of both it is
+proved.
+
+Proof: skyzfs_proved::state::CutState::with_discarded
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index fe55a359..f5aac190 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -285,7 +285,7 @@ impl<R: Region> CutState<R> {
+             } else if discarded.0 < changed.0 {
+                 discarded
+             } else {
+-                (changed.0, changed.1 | discarded.1)
++                (changed.0, changed.1)
+             };
+             proof { either_next(self, maps@, at as int, changed, discarded); }
+             match list_word(&mut blocks, next, limit, self.blocks, Ghost(set), Ghost(from as int), Ghost(at as int)) {

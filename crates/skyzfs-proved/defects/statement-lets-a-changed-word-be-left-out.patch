@@ -1,0 +1,21 @@
+The defect, in the statement: the words that changed after a cut may lack one
+(`lists_words` in state/spec.rs; rules P33 and P62 of
+docs/fip-0001-stage2-model.md). As it was, it is proved.
+
+Proof: skyzfs_proved::state::lists::word_listed
+Proof: skyzfs_proved::state::proof::a_word_not_named_did_not_change
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 703585dc..c091139d 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1560,7 +1560,6 @@ pub open spec fn has_one_of(set: ISet<int>, w: int) -> bool {
+ pub open spec fn lists_words(set: ISet<int>, words: Seq<usize>) -> bool {
+     &&& forall|i: int, j: int| 0 <= i < j < words.len() ==> #[trigger] words[i] < #[trigger] words[j]
+     &&& forall|i: int| 0 <= i < words.len() ==> has_one_of(set, #[trigger] words[i] as int)
+-    &&& forall|b: int| #[trigger] set.contains(b) ==> words.contains((b / 64) as usize)
+ }
+ 
+ /// The epochs after cut `number` have map `m`: it is a part of the open map

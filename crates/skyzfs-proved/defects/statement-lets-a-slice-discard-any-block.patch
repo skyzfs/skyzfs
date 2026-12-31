@@ -1,0 +1,21 @@
+The defect, in the statement: a slice may name a block as discarded that the
+cut holds with its content (`slices` in state/spec.rs; rule P31 of
+docs/fip-0001-stage2-model.md). As it was, it is proved.
+
+Proof: skyzfs_proved::state::proof::a_slice_says_what_a_read_answers
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 703585dc..09909964 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1606,7 +1606,7 @@ pub open(super) spec fn slices(s: theorem::State, e: int, from: int, upto: int,
+     &&& lists(to_read(s, e), slice.blocks@, from, upto)
+     &&& are_runs(slice.zeroes@) && are_runs(slice.discards@)
+     &&& forall|b: int| #[trigger] in_runs(slice.zeroes@, b) ==> from <= b < upto && s.hole_of(e, b) && !s.region.in_cut(e, b)
+-    &&& forall|b: int| #[trigger] in_runs(slice.discards@, b) ==> from <= b < upto && s.discarded_in(e, b) && !in_runs(slice.zeroes@, b)
++    &&& forall|b: int| #[trigger] in_runs(slice.discards@, b) ==> from <= b < upto && !in_runs(slice.zeroes@, b)
+     &&& forall|b: int| from <= b < upto && #[trigger] s.answers(e, b, theorem::Answer::Zero) ==> in_runs(slice.zeroes@, b) || in_runs(slice.discards@, b)
+     &&& slice.discard_saved == tally(saved(s, e, slice.discards@), from, upto)
+ }

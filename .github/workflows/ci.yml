@@ -323,7 +323,7 @@ jobs:
   # The patches are divided among the jobs of the matrix, each patch in one
   # of them (`verus.sh patches --shard K/N` prints a job's part). A new
   # patch needs no change here. To add a job, write the whole list anew
-  # (1/13 to 13/13): test_verus_shards.py holds that it names each part once.
+  # (1/15 to 15/15): test_verus_shards.py holds that it names each part once.
   # `proved-defects` below is the result of them all.
   proved-defects-shard:
     needs: changes
@@ -332,12 +332,12 @@ jobs:
       # A defect that goes unnoticed in one part says nothing of the others.
       fail-fast: false
       matrix:
-        shard: ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"]
+        shard: ["1/14", "2/14", "3/14", "4/14", "5/14", "6/14", "7/14", "8/14", "9/14", "10/14", "11/14", "12/14", "13/14", "14/14"]
     runs-on: ubuntu-latest
     # Each patch proves the crate and builds the tests of skyzfs-local
-    # anew: about two minutes. With twelve jobs a part has 7 or 8 patches,
-    # and 85 patches took 12 to 21 minutes a job (2026-12-30, one run). The
-    # limit leaves room for about 120.
+    # anew: two to three minutes. With 14 jobs a part has 7 or 8 patches, and
+    # 104 patches took 11 to 23 minutes a job (2026-12-31, one run). Add jobs
+    # before a part has more than 8, at about 110 patches.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6

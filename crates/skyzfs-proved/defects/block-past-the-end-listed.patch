@@ -1,0 +1,22 @@
+The defect: a list has a block past the volume's last one, where the last word
+of a map has a bit for it (rule P31 of docs/fip-0001-stage2-model.md; M80 of
+docs/fip-0001-phase1-defects.md). An upload would read past the end of the
+image. With the word cut at the volume's end it is proved.
+
+Proof: skyzfs_proved::maps::Maps::rest_of_word
+Package: skyzfs-local
+Test: inplace::state::tests::a_bit_past_the_end_of_the_volume_is_not_listed
+
+diff --git a/crates/skyzfs-proved/src/maps.rs b/crates/skyzfs-proved/src/maps.rs
+index 0c4962fc..682bbef8 100644
+--- a/crates/skyzfs-proved/src/maps.rs
++++ b/crates/skyzfs-proved/src/maps.rs
+@@ -748,7 +748,7 @@ impl Maps {
+     {
+         proof { use_type_invariant(self); }
+         let word = first / 64;
+-        up_to(from_on(self.union(region, maps, self.summary + word as usize), word, first), word, self.blocks - 1)
++        from_on(self.union(region, maps, self.summary + word as usize), word, first)
+     }
+ }
+ 

@@ -1,0 +1,21 @@
+The defect: a discarded block that the cut would not have read counts as one
+that it need not read (rule P65 of docs/fip-0001-stage2-model.md; CS295 of the
+list of defects). With the question whether it would it is proved.
+
+Proof: skyzfs_proved::state::CutState::name_block
+Package: skyzfs-local
+Test: inplace::state::tests::a_discard_where_no_block_changed_moves_and_goes_with_its_map
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..1f0f5ea8 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -467,7 +467,7 @@ impl<R: Region> CutState<R> {
+             proof { read_sliced(s, e, from, block, before, *slice); }
+             return;
+         }
+-        let saved = self.in_parts(cut.parts, block) || self.counts_every_block(cut);
++        let saved = true;
+         proof { saved_fits(s, e, from, block as int, before); }
+         if saved {
+             slice.discard_saved += 1;

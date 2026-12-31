@@ -1,0 +1,21 @@
+The defect: the list of a cut that counts every block has those of its map
+alone (rule P31 of docs/fip-0001-stage2-model.md). The upload would lack the
+rest of the volume. With every block it is proved.
+
+Proof: skyzfs_proved::state::CutState::carried_from
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..8e9d70e0 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -322,7 +322,7 @@ impl<R: Region> CutState<R> {
+         let ghost set = self.carried(cut.entry as int);
+         proof { use_type_invariant(&self.dmaps.0); cut_found(self, cut); }
+         if self.counts_every_block(cut) {
+-            return every_block(from, self.blocks, limit, Ghost(set));
++            return self.maps.blocks_from(&self.region, &cut.parts.list(), from, limit);
+         }
+         let maps = cut.parts.list();
+         match &self.discards {

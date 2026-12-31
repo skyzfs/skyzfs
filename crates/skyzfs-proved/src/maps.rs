@@ -738,11 +738,23 @@ impl Maps {
         }
         None
     }
+
+    /// The blocks that any of `maps` has in the word of `first`, from it on:
+    /// a bit for each, and none for what is past the volume's end.
+    pub(crate) fn rest_of_word<R: Words>(&self, region: &R, maps: &[usize], first: u64) -> (bits: u64)
+        requires self.fits(region.view().len()), first < self.blocks,
+        ensures forall|k: int| 0 <= k < 64 ==> #[trigger] bit(bits, k)
+            == (first <= 64 * (first / 64) + k < self.blocks && self.any(region.view(), maps@, self.summary + first / 64, k)),
+    {
+        proof { use_type_invariant(self); }
+        let word = first / 64;
+        up_to(from_on(self.union(region, maps, self.summary + word as usize), word, first), word, self.blocks - 1)
+    }
 }
 
 /// `x`, the word `word` of a map or of a summary, without the bits of
 /// what comes before `first`.
-fn from_on(x: u64, word: u64, first: u64) -> (kept: u64)
+pub(crate) fn from_on(x: u64, word: u64, first: u64) -> (kept: u64)
     requires first / 64 <= word,
     ensures forall|k: int| 0 <= k < 64 ==> #[trigger] bit(kept, k) == (bit(x, k) && first <= 64 * word + k),
 {
@@ -777,7 +789,7 @@ fn range_step(block: u64, end: u64) -> (step: (u64, u64, u64))
 }
 
 /// The lowest bit set in `x`, and `x` without it.
-fn take_lowest(x: u64) -> (split: (u32, u64))
+pub(crate) fn take_lowest(x: u64) -> (split: (u32, u64))
     requires x != 0,
     ensures
         split.0 < 64, bit(x, split.0 as int), split.1 < x,

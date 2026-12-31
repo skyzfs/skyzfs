@@ -1,0 +1,20 @@
+The defect: the words that changed after a cut are those of the open map
+alone, and not of the newer held cuts too (rules P33 and P62 of
+docs/fip-0001-stage2-model.md). With them it is proved.
+
+Proof: skyzfs_proved::state::CutState::changed_after
+Package: skyzfs-local
+Test: inplace::state::tests::the_words_changed_after_a_cut_are_of_every_newer_map
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..aad9cddd 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -61,7 +61,6 @@ impl<R: Region> CutState<R> {
+             let ghost before = maps@;
+             if holds[j].number > number {
+                 let mut more = holds[j].parts.list();
+-                maps.append(&mut more);
+             }
+             proof { newer_goes_on(r, holds@, number, j as int, before, maps@); }
+             j += 1;

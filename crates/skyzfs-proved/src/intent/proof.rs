@@ -223,7 +223,7 @@ pub(super) proof fn pages_insert(regions: ISet<int>, r: int)
     assert(pages_of(more) =~= pages_of(regions).insert(page_of(r)));
 }
 
-pub(super) proof fn tally_same(a: ISet<int>, b: ISet<int>, from: int, to: int)
+pub(crate) proof fn tally_same(a: ISet<int>, b: ISet<int>, from: int, to: int)
     requires forall|r: int| from <= r < to ==> a.contains(r) == b.contains(r),
     ensures tally(a, from, to) == tally(b, from, to),
     decreases to - from,

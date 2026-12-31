@@ -1,0 +1,22 @@
+The defect: a read does not look at the discards, and answers with what the
+block held before (rule P64 of docs/fip-0001-stage2-model.md). With the look
+it is proved.
+
+Proof: skyzfs_proved::state::CutState::read
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..e8cd7e01 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -238,9 +238,6 @@ impl<R: Region> CutState<R> {
+         let ghost (r, e) = (self.region_in(self.words()), cut.entry as int);
+         proof { assert(is_numbered(r, number, e) && r.entry_right(e)); }
+         // Discarded in the cut's epochs and not written after (M4.2).
+-        if self.discarded_in(cut.parts, block) {
+-            return Some(Read::Zero);
+-        }
+         if !self.in_parts(cut.parts, block) {
+             if !self.counts_every_block(&cut) {
+                 return Some(Read::Unchanged);

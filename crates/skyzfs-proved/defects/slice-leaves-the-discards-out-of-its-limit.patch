@@ -1,0 +1,23 @@
+The defect: a slice does not count the discarded blocks in its limit (rule P60
+of docs/fip-0001-stage2-model.md). One turn of the queue's thread would take
+as long as the discard is large. With each block counted it is proved.
+
+Proof: skyzfs_proved::state::CutState::slice_with_holes
+Package: skyzfs-local
+Test: inplace::state::tests::a_slice_counts_the_discarded_blocks_in_its_limit
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..881fca62 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -423,8 +423,9 @@ impl<R: Region> CutState<R> {
+             decreases self.blocks - block,
+         {
+             if !self.in_hole(block) || self.in_parts(cut.parts, block) || self.discarded_in(cut.parts, block) {
++                let discarded = self.discarded_in(cut.parts, block);
+                 self.name_block(cut, block, &mut slice, Ghost(from as int));
+-                named += 1;
++                named += if discarded { 0 } else { 1 };
+                 block += 1;
+             } else {
+                 let end = self.zero_run_end(&maps, block);

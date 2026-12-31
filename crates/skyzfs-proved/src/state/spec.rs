@@ -1,11 +1,12 @@
 //! What the cut state does: the specification, apart from its proofs
 //! (`proof.rs`) and from the code (`state.rs`).
 //!
-//! **So far it is of nine things**: where everything lies in the region,
+//! **So far it is of ten things**: where everything lies in the region,
 //! what a begin leaves there, which region a start takes up, which records
 //! are freed, what a part of a change does, what happens to the held
-//! cuts, which cuts a change gives up, what a start repairs, and the
-//! imports' note. The rest follows (`docs/fip-0001-stage2-model.md`, "the
+//! cuts, which cuts a change gives up, what a start repairs, the
+//! imports' note, and what a held cut reads. The rest follows
+//! (`docs/fip-0001-stage2-model.md`, "the
 //! note"; `TRUSTED.md` has what the verifier does not look at yet). The rules
 //! P1 to P70 are those of the note's §3.1.
 //!
@@ -51,6 +52,23 @@
 //!   is what a start finds, `starting` what may lie in the region between two
 //!   of its stores, and `taken_up` what it leaves.
 //! - **The imports' note**: `noted`.
+//! - **A read** (P30, P32, P64): [`CutState::read`] gives an answer that the
+//!   theorem allows (`answers` in [`crate::cuts::spec`]), of the state as it
+//!   `looks`: the region, the kind of volume, and the discards in memory.
+//!   `a_read_is_right` in `proof.rs`: between two operations it is right.
+//! - **The lists of a cut** (P31, P43, P60, P61, P65): `lists` and
+//!   `lists_first` say what a list has, `slices` what a slice says of each
+//!   block, and `is_slice` how far one goes. `proof.rs` has the rules in
+//!   their own words: a slice says of a block what a read answers
+//!   (`a_slice_says_what_a_read_answers`), and whether zeros, or "as
+//!   before", is right for a block does not depend on the turn, while the
+//!   cut's entry, its instant, the base and whether it is whole are as they
+//!   were. That they are is assumed and not proved
+//!   (`slices_of_two_turns_are_of_one_cut`).
+//! - **What changed after a cut** (P33, P62): `changed_since`, by words
+//!   (`lists_words`). A block that no word names holds what it held at the
+//!   cut's instant (`a_word_not_named_did_not_change`).
+//! - **The figures** (P40, P48, P65): `figures_of`.
 //! - **`region_of`** reads the words as the region of the theorem of the
 //!   held cuts ([`crate::cuts::spec`]). A begin leaves one that the theorem
 //!   may begin with: `begun_as_the_theorem_asks` in `proof.rs`.
@@ -1476,6 +1494,233 @@ impl<R: Region> CutState<R> {
             None => self.words(),
         }
     }
+}
+
+// ---- what a held cut reads, and the lists of it ----
+
+/// **`blocks` lists `set` from `from` up to `upto`**: each of its blocks
+/// there, once and in order, and no other.
+pub open spec fn lists(set: ISet<int>, blocks: Seq<u64>, from: int, upto: int) -> bool {
+    &&& forall|i: int, j: int| 0 <= i < j < blocks.len() ==> #[trigger] blocks[i] < #[trigger] blocks[j]
+    &&& forall|i: int| 0 <= i < blocks.len() ==> from <= #[trigger] blocks[i] < upto && set.contains(blocks[i] as int)
+    &&& forall|b: int| from <= b < upto && #[trigger] set.contains(b) ==> blocks.contains(b as u64)
+}
+
+/// P60: what a list may have: `limit` blocks, and one where that is 0.
+pub open spec fn at_most(limit: usize) -> int {
+    if limit == 0 { 1 } else { limit as int }
+}
+
+/// **The first blocks of `set` from `from` on, and the one after them**
+/// (P60): as many as the limit allows and the next, or all of them, up to
+/// the volume's end.
+pub open spec fn lists_first(set: ISet<int>, from: int, blocks: int, limit: usize, got: (Seq<u64>, Option<u64>)) -> bool {
+    match got.1 {
+        Some(next) => from <= next < blocks && set.contains(next as int) && got.0.len() == at_most(limit) && lists(set, got.0, from, next as int),
+        None => got.0.len() <= at_most(limit) && lists(set, got.0, from, blocks),
+    }
+}
+
+/// Block `b` is in one of these runs of blocks, each a first one and how many
+/// they are.
+pub open spec fn in_runs(runs: Seq<(u64, u64)>, b: int) -> bool {
+    exists|j: int| 0 <= j < runs.len() && (#[trigger] runs[j]).0 <= b < runs[j].0 + runs[j].1
+}
+
+/// P61: none is empty, they are in order, and no two could be one.
+pub open spec fn are_runs(runs: Seq<(u64, u64)>) -> bool {
+    &&& forall|i: int| 0 <= i < runs.len() ==> (#[trigger] runs[i]).1 > 0
+    &&& forall|i: int, j: int| 0 <= i < j < runs.len() ==> (#[trigger] runs[i]).0 + runs[i].1 < (#[trigger] runs[j]).0
+}
+
+/// How many blocks of `from..upto` are in them.
+pub open spec fn blocks_in(runs: Seq<(u64, u64)>, from: int, upto: int) -> nat {
+    tally(ISet::new(|b: int| in_runs(runs, b)), from, upto)
+}
+
+/// The blocks of cut `e` whose content its upload reads.
+pub open spec fn to_read(s: theorem::State, e: int) -> ISet<int> {
+    ISet::new(|b: int| s.reads(e, b) && !s.discarded_in(e, b))
+}
+
+/// Those of `discards` that would be read if they were not discarded (P65).
+pub open spec fn saved(s: theorem::State, e: int, discards: Seq<(u64, u64)>) -> ISet<int> {
+    ISet::new(|b: int| in_runs(discards, b) && (s.region.in_cut(e, b) || s.counts_every_block(e)))
+}
+
+/// The blocks of maps `maps` that the summaries lead to.
+pub open(crate) spec fn found_in(maps: crate::maps::Maps, v: Seq<u64>, of: Seq<usize>) -> ISet<int> {
+    ISet::new(|b: int| 0 <= b < maps.blocks && maps.found(v, of, b))
+}
+
+/// One of `set` is in word `w` of 64 blocks.
+pub open spec fn has_one_of(set: ISet<int>, w: int) -> bool {
+    exists|b: int| #[trigger] set.contains(b) && b / 64 == w
+}
+
+/// `words` has each word of 64 blocks that has one of `set`, once and in
+/// order.
+pub open spec fn lists_words(set: ISet<int>, words: Seq<usize>) -> bool {
+    &&& forall|i: int, j: int| 0 <= i < j < words.len() ==> #[trigger] words[i] < #[trigger] words[j]
+    &&& forall|i: int| 0 <= i < words.len() ==> has_one_of(set, #[trigger] words[i] as int)
+    &&& forall|b: int| #[trigger] set.contains(b) ==> words.contains((b / 64) as usize)
+}
+
+/// The epochs after cut `number` have map `m`: it is a part of the open map
+/// or of a newer held cut's.
+pub open spec fn newer_has(r: theorem::Region, number: u64, m: int) -> bool {
+    ||| m == r.open || r.also == Some(m)
+    ||| exists|j: int| #[trigger] r.held(j) && r.cuts[j].number > number && (m == r.cuts[j].first || r.cuts[j].also == Some(m))
+}
+
+/// The blocks that changed after cut `number`'s instant, as those maps say.
+pub open spec fn changed_since(r: theorem::Region, number: u64) -> ISet<int> {
+    ISet::new(|b: int| r.in_open(b) || exists|j: int| #[trigger] r.held(j) && r.cuts[j].number > number && r.in_cut(j, b))
+}
+
+/// The smaller of two numbers.
+pub open spec fn least(a: int, b: int) -> int {
+    if a < b { a } else { b }
+}
+
+impl Parts {
+    /// Its maps, one or two.
+    pub open(super) spec fn maps(self) -> Seq<usize> {
+        match self.also { Some(also) => seq![self.first, also], None => seq![self.first] }
+    }
+}
+
+impl Read {
+    /// As the theorem has it.
+    pub open spec fn it(self) -> theorem::Answer {
+        match self {
+            Read::Unchanged => theorem::Answer::Unchanged,
+            Read::Image => theorem::Answer::Image,
+            Read::Copy(slot) => theorem::Answer::Copy(slot as int),
+            Read::Zero => theorem::Answer::Zero,
+        }
+    }
+}
+
+/// What a slice gives of cut `e` of `s`, block by block (P31, P61, P65): `b`
+/// is to be read, or it reads as zeros and is in a run of zeros or in one of
+/// discards, or it is in neither and is as in the cut before.
+pub open(super) spec fn slices(s: theorem::State, e: int, from: int, upto: int, slice: Slice) -> bool {
+    &&& lists(to_read(s, e), slice.blocks@, from, upto)
+    &&& are_runs(slice.zeroes@) && are_runs(slice.discards@)
+    &&& forall|b: int| #[trigger] in_runs(slice.zeroes@, b) ==> from <= b < upto && s.hole_of(e, b) && !s.region.in_cut(e, b)
+    &&& forall|b: int| #[trigger] in_runs(slice.discards@, b) ==> from <= b < upto && s.discarded_in(e, b) && !in_runs(slice.zeroes@, b)
+    &&& forall|b: int| from <= b < upto && #[trigger] s.answers(e, b, theorem::Answer::Zero) ==> in_runs(slice.zeroes@, b) || in_runs(slice.discards@, b)
+    &&& slice.discard_saved == tally(saved(s, e, slice.discards@), from, upto)
+}
+
+impl<R: Region> CutState<R> {
+    /// **What a reader of a region gets**, that finishes nothing (P4): the state
+    /// that lies in it, of its version, and in memory the index and the free
+    /// slots as the records have them, and nothing else.
+    pub open(super) spec fn is_read_from(&self, region: R, size: u64, bound: u64) -> bool {
+        &&& self.over_region() == region && self.laid_out() && self.indexed() && self.versioned(self.words())
+        &&& self.blocks == size as int / 4096 && self.capacity == self.words()[at::RECORDS as int] && self.bound == bound
+        &&& !self.is_cache() && self.discards is None && self.replaced == 0
+    }
+
+    /// The discards that are noted in memory, map by map: none without a
+    /// plane.
+    pub open(super) spec fn noted_discards(&self) -> Seq<ISet<int>> {
+        Seq::new(4, |m: int| ISet::new(|b: int| 0 <= b < self.blocks
+            && (self.discards matches Some(plane) && maps_of_plane(self.blocks as int).has(crate::region::Words::view(&plane), m, b))))
+    }
+
+    /// The theorem's state as a read of a cut sees it: the region, whether the
+    /// volume is a `cache` one, and the discards.
+    pub open(super) spec fn looks(&self) -> theorem::State {
+        theorem::State { discards: self.noted_discards(), ..self.seen(self.words()) }
+    }
+
+    /// The summary of each map of discards names each of its words that is not
+    /// zero, as those of the region's do: so a list misses none.
+    pub open(super) spec fn plane_summed(&self) -> bool {
+        self.discards matches Some(plane) ==> forall|m: int, i: int| 0 <= m < MAPS && 0 <= i < maps_of(self.blocks as int).bits
+            ==> #[trigger] maps_of_plane(self.blocks as int).noted(crate::region::Words::view(&plane), m, i)
+    }
+
+    /// What the lists of a cut ask for.
+    pub open(super) spec fn listable(&self) -> bool {
+        self.ready() && self.summed(self.words()) && self.plane_fits() && self.plane_summed()
+    }
+
+    /// Every record is in a slot that the answer of a read has room for: 32
+    /// bits, as the copies file's slots have. A change records no copy past it
+    /// ([`stopped_at`]).
+    pub open(super) spec fn in_reach(&self) -> bool {
+        forall|k: int| u32::MAX < k < self.capacity ==> (#[trigger] self.region_in(self.words()).records[k]).block is None
+    }
+
+    /// The blocks of the volume, by their number.
+    pub open(super) spec fn volume(&self) -> int {
+        self.blocks as int
+    }
+
+    /// The blocks of the volume that cut `e` holds: every one if it counts
+    /// them all, and else those that changed in its epochs.
+    pub open(super) spec fn holds_blocks(&self, e: int) -> ISet<int> {
+        ISet::new(|b: int| 0 <= b < self.blocks && (self.looks().counts_every_block(e) || self.looks().region.in_cut(e, b)))
+    }
+
+    /// Those that it holds as discarded.
+    pub open(super) spec fn discarded_blocks(&self, e: int) -> ISet<int> {
+        ISet::new(|b: int| self.looks().discarded_in(e, b))
+    }
+
+    /// What its upload carries (P31): both.
+    pub open(super) spec fn carried(&self, e: int) -> ISet<int> {
+        self.holds_blocks(e).union(self.discarded_blocks(e))
+    }
+
+    /// The blocks that a look through `maps` finds in the region or among the
+    /// discards.
+    pub open(super) spec fn either_found(&self, maps: Seq<usize>) -> ISet<int> {
+        let changed = found_in(self.maps.inner(), self.words(), maps);
+        match self.discards {
+            Some(plane) => changed.union(found_in(self.dmaps.inner(), crate::region::Words::view(&plane), maps)),
+            None => changed,
+        }
+    }
+
+    /// **A slice of cut `e`** from `from` on (P31, P60, P61, P65): everything
+    /// up to the next one, or up to the volume's end. If there is a next one,
+    /// this one is full, and it begins later.
+    pub open(super) spec fn is_slice(&self, e: int, from: int, limit: usize, slice: Slice) -> bool {
+        let upto = match slice.next { Some(next) => next as int, None => self.blocks as int };
+        let named = slice.blocks.len() + blocks_in(slice.discards@, from, upto);
+        &&& slices(self.looks(), e, from, upto, slice)
+        &&& named <= at_most(limit) && slice.zeroes.len() <= 256
+        &&& forall|j: int| 0 <= j < slice.zeroes.len() ==> self.is_whole_run_of_zeros(e, #[trigger] slice.zeroes@[j])
+        &&& slice.next is Some ==> from < upto < self.blocks && (named == at_most(limit) || slice.zeroes.len() == 256)
+    }
+
+    /// P61: it ends only at a block of the cut's map, at one that is in no
+    /// hole, or at the volume's end.
+    pub open(super) spec fn is_whole_run_of_zeros(&self, e: int, run: (u64, u64)) -> bool {
+        let (r, end) = (self.region_in(self.words()), run.0 + run.1);
+        end <= self.blocks && (end == self.blocks || r.in_cut(e, end) || !r.in_hole(end))
+    }
+}
+
+/// The maps of the discards: those of the region, from word 0 on.
+pub open(crate) spec fn maps_of_plane(blocks: int) -> crate::maps::Maps {
+    crate::maps::Maps { base: 0, ..maps_of(blocks) }
+}
+
+/// The status's figures (P40, P48, P65), of a state with these free slots.
+pub open(super) spec fn figures_of<R: Region>(state: &CutState<R>, figures: Figures) -> bool {
+    let v = state.words();
+    &&& figures.held == how_many(state.region_in(v))
+    &&& figures.copied == least((state.capacity - state.free_records.len()) * 4096, u64::MAX as int)
+    &&& figures.bound == least(state.bound as int, state.capacity * 4096)
+    &&& figures.abandoned == count_of(v[at::ABANDONED as int]) && figures.replaced == state.replaced
+    &&& figures.holes == match state.holes_base { Some(base) => holes_of(v[base as int]), None => Holes::None }
+    &&& figures.hole_chunks == match state.holes_base { Some(base) => v[base + 1], None => 0 }
 }
 
 } // verus!

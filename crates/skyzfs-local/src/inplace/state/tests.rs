@@ -2726,6 +2726,94 @@ fn a_death_while_a_mismatch_abandons_the_held_cuts() {
     }
 }
 
+/// The bound in force is the one that a start gives, up to the room for
+/// records that the region was made with (P48 of
+/// `docs/fip-0001-stage2-model.md`; CS187 of FIP-0001's list of defects).
+#[test]
+fn the_bound_in_force_is_no_more_than_the_room_for_records() {
+    let made = 4 * BLOCK_SIZE;
+    let region = MemRegion::new(words_for(BLOCKS, records_for(made)));
+    let state = CutState::begin(region.clone(), SIZE, made, OWNER, Mutants(0));
+    assert_eq!(state.figures().bound, made);
+    drop(state);
+    for (given, bound) in [
+        (3 * BLOCK_SIZE, 3 * BLOCK_SIZE),
+        (16 * BLOCK_SIZE, made),
+        (u64::MAX, made),
+    ] {
+        let state = CutState::view(region.clone(), SIZE, given, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state that was begun");
+        assert_eq!(state.figures().bound, bound, "given {given}");
+    }
+}
+
+/// [`CutState::changed_after`] names the words of the open map and of every
+/// newer held cut's, and no other: of both parts of a map too, which a death
+/// at any store of a giving up can leave (P62 of
+/// `docs/fip-0001-stage2-model.md`; CS272 of FIP-0001's list of defects).
+/// The heir is the next cut, and then the open map.
+#[test]
+fn the_words_changed_after_a_cut_are_of_every_newer_map() {
+    quiet_deaths();
+    for cuts in [1, 2] {
+        let mut deaths = 0;
+        for death in 0u64.. {
+            let region = MemRegion::new(words_for(BLOCKS, records_for(REFUSING_BOUND)));
+            let none: &[(u64, u64)] = &[];
+            let mut state = CutState::begin_with(
+                region.clone(),
+                SIZE,
+                REFUSING_BOUND,
+                OWNER,
+                Mutants(0),
+                Some(none),
+                None,
+            );
+            let mut disk = Disk {
+                image: vec![0; BLOCKS as usize],
+                copies: BTreeMap::new(),
+            };
+            for number in 1..=cuts {
+                state
+                    .change(64 * (number - 1), 1, &mut disk)
+                    .expect("the change");
+                assert_eq!(state.freeze(&marked(number), true), number);
+                state.flushed(number);
+            }
+            state.change(64 * cuts, 1, &mut disk).expect("the change");
+            for number in 0..=cuts {
+                let newer: Vec<usize> = (number as usize..=cuts as usize).collect();
+                assert_eq!(state.changed_after(number), Some(newer), "after {number}");
+            }
+            region.die_at(death);
+            let done = catch_unwind(AssertUnwindSafe(|| state.abandon_uploading(1)));
+            region.revive();
+            if let Err(payload) = &done {
+                assert!(payload.is::<Lost>(), "a panic that is no death");
+            }
+            drop(state);
+            let view = CutState::view(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+                .map_err(|(e, _)| e)
+                .expect("the state as it is");
+            let every: Vec<usize> = (0..=cuts as usize).collect();
+            assert_eq!(
+                view.changed_after(0),
+                Some(every),
+                "{cuts} held, a death at store {death}"
+            );
+            // The count, and not the word that has the cut's entry too (P40).
+            let given_up = view.figures().abandoned;
+            assert!(given_up <= 1, "store {death}: {given_up} given up");
+            if done.is_ok() {
+                break;
+            }
+            deaths += 1;
+        }
+        assert!(deaths > 3, "{cuts} held: {deaths} deaths");
+    }
+}
+
 /// Held cut `number` listed by `map_from` a block at a time, as an
 /// upload reads it in slices: what `map` lists.
 fn assert_listed_in_slices(state: &CutState<MemRegion>, number: u64, case: &str) {
@@ -3251,13 +3339,15 @@ fn maps_alone(blocks: u64) -> (Maps, MemRegion) {
 
 /// [`Maps::set_words`] gives the words that are not zero in any of the
 /// maps, in order and each once: one that a summary still names and that
-/// holds no block any more is not among them. No theorem speaks of the
-/// listings (design §5.2; M29 and M30 of FIP-0001's list of defects).
+/// holds no block any more is not among them (design §5.2; M29 and M30 of
+/// FIP-0001's list of defects).
 #[test]
 fn the_words_set_in_several_maps_are_those_not_zero_in_order() {
     const BLOCKS: u64 = 10_000;
     let (maps, mut region) = maps_alone(BLOCKS);
-    for (map, block) in [(0, 5 * 64), (0, 9 * 64 + 1), (0, 130 * 64)] {
+    // Words 2, 5, 6 and 130, two of them next to each other.
+    let first = [5 * 64, 6 * 64 + 63, 9 * 64 + 1, 130 * 64];
+    for (map, block) in first.map(|block| (0, block)) {
         maps.insert(&mut region, map, block);
     }
     for (map, block) in [(1, 2 * 64 + 3), (1, 5 * 64 + 7), (1, 7 * 64)] {
@@ -3265,10 +3355,10 @@ fn the_words_set_in_several_maps_are_those_not_zero_in_order() {
     }
     maps.remove_range(&mut region, 0, 9 * 64, 64);
     maps.remove_range(&mut region, 1, 7 * 64, 1);
-    assert_eq!(maps.noted_words(&region, 0), [5, 9, 130]);
+    assert_eq!(maps.noted_words(&region, 0), [5, 6, 9, 130]);
     assert_eq!(maps.noted_words(&region, 1), [2, 5, 7]);
-    assert_eq!(maps.set_words(&region, &[0, 1]), [2, 5, 130]);
-    assert_eq!(maps.set_words(&region, &[1, 0]), [2, 5, 130]);
+    assert_eq!(maps.set_words(&region, &[0, 1]), [2, 5, 6, 130]);
+    assert_eq!(maps.set_words(&region, &[1, 0]), [2, 5, 6, 130]);
     assert_eq!(maps.set_words(&region, &[1]), [2, 5]);
     assert!(maps.set_words(&region, &[2]).is_empty());
 }
@@ -3308,6 +3398,20 @@ fn a_slice_of_no_blocks_holds_one() {
     assert_eq!(maps.blocks_from(&region, &[0], 131, 0), (vec![], None));
 }
 
+/// A list of a dense map reads each of its words a few times, and not
+/// once a block: its 257 blocks lie in five words, and a look a block
+/// made 514 loads (the review of #429).
+#[test]
+fn a_list_of_a_dense_map_reads_its_words_and_not_its_blocks() {
+    let (maps, mut region) = maps_alone(RUN_LOOK);
+    maps.insert_range(&mut region, 0, 0, 257);
+    let before = region.loads();
+    let list = maps.blocks_from(&region, &[0], 0, 256);
+    let loads = region.loads() - before;
+    assert_eq!(list, ((0..256).collect(), Some(256)));
+    assert!(loads <= 4 * 5, "{loads} loads for five words");
+}
+
 /// A bit past the volume's last block is no block, in either listing: a
 /// word stored whole can have one (design §5.2; M80 and M89 of FIP-0001's
 /// list of defects).
@@ -3326,8 +3430,7 @@ fn a_bit_past_the_end_of_the_volume_is_not_listed() {
 }
 
 /// [`Maps::first_in`] passes on every map that it is given: the first
-/// block may lie in any of them. That the proved function finds it is
-/// proved; that this one asks it about all of them is not.
+/// block may lie in any of them.
 #[test]
 fn the_first_block_of_two_maps_is_found_in_either() {
     let (maps, mut region) = maps_alone(200);
@@ -3456,6 +3559,106 @@ fn empty_slicing(large: u64, written: Option<u64>) -> (u64, u64) {
     assert_eq!(zeroes, runs, "written {written:?}");
     assert_eq!(blocks, Vec::from_iter(written), "written {written:?}");
     (loads, large / 64 / 64 + hole_words(large) as u64)
+}
+
+/// The slices of a cut that discarded the whole volume and wrote nothing
+/// read the summary of its map once over: a look for the next changed
+/// block goes no further than one for the next discarded block. To the
+/// volume's end from each slice, it alone made 2.1 million loads at 4 GiB
+/// and 33.6 million at 16 GiB (the review of #429).
+#[test]
+fn the_slices_of_a_discarded_volume_read_the_map_once_over() {
+    // 16 GiB, and a quarter.
+    const LARGE: u64 = 1 << 22;
+    let loads = discarded_slicing(LARGE);
+    // Each block is looked for in the cut's map as it is named.
+    assert!(loads <= 4 * LARGE, "{loads} loads for {LARGE} blocks");
+    let quarter = discarded_slicing(LARGE / 4);
+    assert!(
+        loads <= 5 * quarter,
+        "{loads} loads at 16 GiB, {quarter} at 4 GiB"
+    );
+}
+
+/// The loads that the slices of 64 blocks take of a cut over a volume of
+/// `large` blocks that was discarded whole. The cut is not whole: it has
+/// its own changes, and has none.
+fn discarded_slicing(large: u64) -> u64 {
+    let (region, mut state) = with_no_block_present(large);
+    assert_eq!(state.discard(0, large), large);
+    let number = state.freeze(&marked(1), true);
+    state.flushed(number);
+    let before = region.loads();
+    let (mut from, mut discards) = (Some(0), 0);
+    while let Some(at) = from {
+        let slice = state.slice_from(number, at, 64).expect("held");
+        assert!(slice.blocks.is_empty() && slice.zeroes.is_empty());
+        discards += slice.discards.iter().map(|&(_, n)| n).sum::<u64>();
+        from = slice.next;
+    }
+    let loads = region.loads() - before;
+    assert_eq!(discards, large);
+    loads
+}
+
+/// A state begun over a volume of `blocks` blocks of which none is
+/// present, so that its cuts have their own changes alone; and its
+/// region.
+fn with_no_block_present(blocks: u64) -> (MemRegion, CutState<MemRegion>) {
+    let bound = 64 * BLOCK_SIZE;
+    let region = MemRegion::new(words_for(blocks, records_for(bound)));
+    let state = CutState::begin_with(
+        region.clone(),
+        blocks * BLOCK_SIZE,
+        bound,
+        OWNER,
+        Mutants(0),
+        Some(&[]),
+        None,
+    );
+    (region, state)
+}
+
+/// The list of what a cut wrote and what it discarded goes on over the
+/// stretches of [`RUN_LOOK`] blocks that it is looked for in, whichever
+/// of the two the next block is: both in one word, at the edges of a
+/// stretch, and after stretches that have one of them or none.
+#[test]
+fn a_list_of_writes_and_discards_goes_on_over_the_looks() {
+    const BLOCKS: u64 = 7 * RUN_LOOK + 100;
+    let written = [3, 9, 70, RUN_LOOK - 1, 4 * RUN_LOOK + 65, BLOCKS - 40];
+    let discarded = [
+        (5, 3),
+        (130, 2),
+        (RUN_LOOK, 1),
+        (3 * RUN_LOOK - 1, 2),
+        (4 * RUN_LOOK + 66, 1),
+        (BLOCKS - 1, 1),
+    ];
+    let (_, mut state) = with_no_block_present(BLOCKS);
+    for block in written {
+        state.change(block, 1, &mut NoCopies).expect("the change");
+    }
+    let mut all = written.to_vec();
+    for (first, count) in discarded {
+        state.discard(first, count);
+        all.extend(first..first + count);
+    }
+    all.sort_unstable();
+    let number = state.freeze(&marked(1), true);
+    state.flushed(number);
+    for limit in [1, 2, 5, 64] {
+        for from in (0..=all.len()).map(|n| if n == 0 { 0 } else { all[n - 1] + 1 }) {
+            let rest: Vec<u64> = all.iter().copied().filter(|&b| b >= from).collect();
+            let listed = rest[..limit.min(rest.len())].to_vec();
+            let got = state.map_from(number, from, limit).expect("held");
+            assert_eq!(
+                got,
+                (listed, rest.get(limit).copied()),
+                "from {from}, limit {limit}"
+            );
+        }
+    }
 }
 
 /// Slices of the first cut over volumes of a few stretches of
@@ -3765,8 +3968,9 @@ fn a_slice_names_at_most_its_runs_of_zeros() {
 /// Cut 1 of a new state, over blocks 2 to 149 discarded and blocks 0 and
 /// 60 written, is read in slices of `limit`: in a world with holes the
 /// cut reads them as zeros, in one without it does not. No slice names
-/// more than `limit` blocks to read and to discard together, and the
-/// slices hold every block once. With `more` planted.
+/// more than `limit` blocks to read and to discard together (one where that
+/// is 0), each goes on, and the slices hold every block once. With `more`
+/// planted.
 fn slices_over_a_long_discard(holes: bool, limit: usize, more: u32) -> Result<(), String> {
     let steps = [
         Step::Discard(2, 148),
@@ -3781,10 +3985,18 @@ fn slices_over_a_long_discard(holes: bool, limit: usize, more: u32) -> Result<()
         let slice = world.state.slice_from(1, at, limit).expect("held");
         let discards: u64 = slice.discards.iter().map(|&(_, n)| n).sum();
         let named = slice.blocks.len() as u64 + discards;
-        if named > limit as u64 {
+        if named > limit.max(1) as u64 {
             return Err(format!(
                 "holes {holes}, limit {limit}: the slice from {at} names {named} blocks"
             ));
+        }
+        assert!(
+            slice.next.is_none_or(|next| next > at),
+            "holes {holes}, limit {limit}: the slice from {at} goes nowhere"
+        );
+        for runs in slice.discards.windows(2) {
+            let end = runs[0].0 + runs[0].1;
+            assert!(end < runs[1].0, "two runs of discards that are one");
         }
         covered.extend(slice.blocks);
         for (first, n) in slice.zeroes.into_iter().chain(slice.discards) {
@@ -3799,16 +4011,33 @@ fn slices_over_a_long_discard(holes: bool, limit: usize, more: u32) -> Result<()
 
 /// A discarded block counts in a slice's limit as a block to read does,
 /// whether or not the cut reads holes as zeros: a slice is one turn of
-/// the queue's thread, and must not grow with the range discarded.
+/// the queue's thread, and must not grow with the range discarded. One that
+/// is asked for no block names one, or the upload would never get on (CS305
+/// of FIP-0001's list of defects).
 #[test]
 fn a_slice_counts_the_discarded_blocks_in_its_limit() {
     for holes in [false, true] {
-        for limit in [1, 7, 64] {
+        for limit in [0, 1, 7, 64] {
             if let Err(e) = slices_over_a_long_discard(holes, limit, 0) {
                 panic!("{e}");
             }
         }
     }
+    // A cut that has its own changes alone, and is asked for no block.
+    let steps = [
+        Step::Cut,
+        Step::Flushed,
+        Step::Release,
+        Step::Write(0, 1),
+        Step::Discard(2, 3),
+        Step::Cut,
+        Step::Flushed,
+    ];
+    let state = run(&steps, 0, 64, None).expect("runs").state;
+    let slice = state.slice_from(2, 0, 0).expect("held");
+    assert_eq!((slice.blocks, slice.next), (vec![0], Some(2)));
+    let slice = state.slice_from(2, 2, 0).expect("held");
+    assert_eq!((slice.discards, slice.next), (vec![(2, 1)], Some(3)));
     let uncounted = MoreMutants::SLICE_DISCARDS_UNCOUNTED;
     assert!(
         slices_over_a_long_discard(true, 64, uncounted).is_err(),

@@ -10,8 +10,11 @@
 //! blocks need a copy, copy, record, bit), what happens to the held
 //! cuts (`state/cuts.rs`: a freeze, a flush that completes or fails, a
 //! release, and the maps that change hands), a change as a whole with the
-//! cuts that are given up (`state/bound.rs`), and a start's repair and the
-//! imports' note (`state/repair.rs`), all but for the discards. The rest is marked
+//! cuts that are given up (`state/bound.rs`), a start's repair and the
+//! imports' note (`state/repair.rs`), all but for the discards, and what a
+//! held cut reads, with the lists that its upload goes by
+//! (`state/reads.rs`). The rest, what a discard notes and what a promotion
+//! does, is marked
 //! `verifier::external`, and its tests alone speak for it until it is
 //! proved too: `TRUSTED.md` has the rows. The tests are `skyzfs-local`'s
 //! (`inplace/state/tests.rs`), and so are the regions that a state lives in
@@ -244,7 +247,9 @@ mod error;
 mod held;
 mod index;
 mod lemmas;
+mod lists;
 mod proof;
+mod reads;
 mod records;
 mod repair;
 pub mod spec;
@@ -1238,6 +1243,7 @@ impl<R: Region> CutState<R> {
         ensures match found {
             Ok((blocks, capacity, version)) => {
                 let v = region.view();
+                &&& v.len() <= usize::MAX
                 &&& refusal(v, size, owner) is None
                 &&& blocks == v[at::BLOCKS as int] && capacity == v[at::RECORDS as int] && version == v[at::VERSION as int]
             },
@@ -1356,10 +1362,26 @@ impl<R: Region> CutState<R> {
         ensures
             state.over_region() == region, !state.is_cache(), state.laid_out(), state.indexed(),
             state.blocks == blocks && state.capacity == capacity && state.bound == bound,
+            state.holes_base is Some == (version >= 3) && state.note_base is Some == (version >= 4),
+            state.discards is None && state.replaced == 0,
     {
         let mut state = Self::over(region, blocks, capacity, bound, mutants, version);
         state.index();
         state
+    }
+
+    /// What [`CutState::view`] gives, with the reason as the check has it.
+    fn read_from(region: R, size: u64, bound: u64, owner: Owner, mutants: Mutants) -> (read: Result<Self, (Refused, R)>)
+        requires usize::BITS == 64,
+        ensures match read {
+            Ok(state) => refusal(region.view(), size, owner) is None && state.is_read_from(region, size, bound),
+            Err((refused, back)) => refusal(region.view(), size, owner) == Some(refused) && back == region,
+        },
+    {
+        match Self::check(&region, size, owner) {
+            Ok((blocks, capacity, version)) => Ok(Self::over_found(region, blocks, capacity, bound, mutants, version)),
+            Err(refused) => Err((refused, region)),
+        }
     }
 
     /// Mark this state as a `cache` volume's, or not
@@ -1471,8 +1493,8 @@ fn holds<R: Region>(region: &R, at: usize, id: [u8; 16]) -> (same: bool)
 
 } // verus!
 
-// What follows is not proved yet, and the verifier does not look at it:
-// `TRUSTED.md` has the row.
+// The promotion of a `cache` volume is not proved yet, and the verifier does not
+// look at it: `TRUSTED.md` has the row.
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<R: Region> CutState<R> {
     /// The state that `region` holds, read as it is, with nothing
@@ -1487,111 +1509,14 @@ impl<R: Region> CutState<R> {
         owner: Owner,
         mutants: Mutants,
     ) -> Result<Self, (RegionError, R)> {
-        match Self::check(&region, size, owner) {
-            Ok((blocks, capacity, version)) => Ok(Self::over_found(
-                region, blocks, capacity, bound, mutants, version,
-            )),
-            Err(refused) => {
-                let error = RegionError::of(refused, region.words(), size / BLOCK_SIZE);
-                Err((error, region))
-            }
-        }
-    }
-
-    /// The words of the maps that hold changes after held cut
-    /// `number`'s instant (the open map's, and every newer held cut's):
-    /// a word `w` holds blocks `64 w .. 64 w + 64`. `None` where the
-    /// whole volume counts as changed after it. A superset is safe for
-    /// what asks (the intent map keeps a bit it might have cleared).
-    pub fn changed_after(&self, number: u64) -> Option<Vec<usize>> {
-        if self.whole() > number {
-            return None;
-        }
-        let mut maps = Vec::new();
-        let parts = std::iter::once(self.open()).chain(
-            self.holds()
-                .into_iter()
-                .filter(|h| h.number > number)
-                .map(|h| h.parts),
-        );
-        for parts in parts {
-            maps.push(parts.first);
-            maps.extend(parts.also);
-        }
-        // A map out of range is a damaged state: the safe answer is
-        // that anything may have changed (the review of #105).
-        if maps.iter().any(|&map| map >= MAPS) {
-            return None;
-        }
-        maps.sort_unstable();
-        maps.dedup();
-        Some(self.maps.set_words(&self.region, &maps))
+        Self::read_from(region, size, bound, owner, mutants).map_err(|(refused, region)| {
+            let error = RegionError::of(refused, region.words(), size / BLOCK_SIZE);
+            (error, region)
+        })
     }
 
     fn store(&mut self, at: usize, value: u64) {
         self.region.store(at, value);
-    }
-
-    // ---- the hole set (M2.4e) ----
-
-    /// The end of the run of hole chunks that holds `block`, in blocks,
-    /// looked for no further than `stop` (at most the volume's end):
-    /// `block` itself where its chunk is no hole, and `stop` where the
-    /// run goes on to it. [`CutState::zero_run_end`] gives it a stop no
-    /// further than the next block of the cut's map, so a slice reads
-    /// the hole set up to there and no further (Codex on #125).
-    fn hole_run_end(&self, block: u64, stop: u64) -> u64 {
-        let Some(base) = self.holes_base else {
-            return block;
-        };
-        if !self.in_hole(block) {
-            return block;
-        }
-        let stop = stop.min(self.blocks);
-        let chunks = hole_chunks(self.blocks);
-        // The chunks up to the one that holds the block before `stop`.
-        let last = stop.div_ceil(HOLE_BLOCKS).min(chunks);
-        let mut chunk = block / HOLE_BLOCKS;
-        while chunk < last {
-            let word = self.load(base + HOLE_HEADER + (chunk / 64) as usize);
-            let left = 64 - chunk % 64;
-            let ones = u64::from((word >> (chunk % 64)).trailing_ones());
-            if ones < left {
-                chunk += ones;
-                break;
-            }
-            chunk += left;
-        }
-        (chunk.min(chunks) * HOLE_BLOCKS).min(stop)
-    }
-
-    /// The end of the run of zeros that begins at `block`, a block of a
-    /// hole chunk outside the map `maps` make up: the end of the run of
-    /// hole chunks that holds it, or the next block of the map, which
-    /// comes first. It looks [`RUN_LOOK`] blocks at a time, in the map
-    /// and the hole set together, so a run reads each over its own
-    /// length and one stretch more, wherever the map's next block lies,
-    /// and the slices of a cut read them once over. A look for the next
-    /// block of the map to the volume's end, once a slice (the code at
-    /// `af7b524`), made the slices of a sparse volume quadratic: about
-    /// two minutes at a TiB on the queue thread (F4 of the review of
-    /// #125).
-    fn zero_run_end(&self, maps: &[usize], block: u64) -> u64 {
-        let mut from = block;
-        loop {
-            let stretch = (from / RUN_LOOK + 1)
-                .saturating_mul(RUN_LOOK)
-                .min(self.blocks);
-            let stop = self
-                .maps
-                .first_in(&self.region, maps, from, stretch)
-                .unwrap_or(stretch);
-            let end = self.hole_run_end(from, stop);
-            if end < stretch || stretch >= self.blocks {
-                return end;
-            }
-            from = stretch;
-        }
     }
 
     /// Whether the next cut, made now, would hold the whole volume. Not
@@ -1630,6 +1555,7 @@ impl<R: Region> CutState<R> {
     pub fn hold_every_block_if_whole(&mut self) {
         if self.held().is_empty() && self.next_is_whole() {
             let open = self.open().first;
+            debug_assert!(self.maps.0.end() <= self.region.words());
             self.maps
                 .insert_range(&mut self.region, open, 0, self.blocks);
         }
@@ -1658,191 +1584,6 @@ impl<R: Region> CutState<R> {
             (false, NO_HOLES_VOUCHED) => self.store(base, 0),
             _ => {}
         }
-    }
-
-    // ---- records ----
-
-    /// The bytes the copies take.
-    fn copied(&self) -> u64 {
-        (self.capacity - self.free_records.len()) as u64 * BLOCK_SIZE
-    }
-
-    /// The bound in force: the one given, within the room for records.
-    fn bound(&self) -> u64 {
-        self.bound.min(self.capacity as u64 * BLOCK_SIZE)
-    }
-
-    /// The cuts abandoned, at the bound or for a copy that could not be
-    /// made.
-    fn abandoned(&self) -> u64 {
-        self.load(at::ABANDONED) & ((1 << ABANDONING_SHIFT) - 1)
-    }
-
-    /// The figures for the status.
-    pub fn figures(&self) -> Figures {
-        Figures {
-            held: self.held().len() as u64,
-            copied: self.copied(),
-            bound: self.bound(),
-            abandoned: self.abandoned(),
-            replaced: self.replaced,
-            holes: self.holes(),
-            hole_chunks: self.holes_base.map_or(0, |base| self.load(base + 1)),
-        }
-    }
-
-    // ---- reading a held cut ----
-
-    /// What held cut `number` reads for `block`, or `None` if no such
-    /// cut is held.
-    pub fn read(&self, number: u64, block: u64) -> Option<Read> {
-        let holds = self.holds();
-        let at = holds.iter().position(|h| h.number == number)?;
-        let cut = holds[at];
-        // Discarded in the cut's epochs and not written after (M4.2).
-        if self.discarded_in(cut.parts, block) {
-            return Some(Read::Zero);
-        }
-        if !self.in_parts(cut.parts, block) {
-            if !self.counts_every_block(&cut) {
-                return Some(Read::Unchanged);
-            }
-            if self.hole_of(&cut, block) {
-                return Some(Read::Zero);
-            }
-        }
-        let changed = self.in_parts(self.open(), block)
-            || holds[at + 1..]
-                .iter()
-                .any(|h| self.in_parts(h.parts, block));
-        if !changed {
-            return Some(Read::Image);
-        }
-        // The copy whose epochs hold the cut's number. With none, the
-        // cut reads what the block holds now. That is right while a
-        // later cut takes this cut's map, between the heir naming it and
-        // this cut going: the heir's part that makes the block look
-        // changed is this cut's own map, and the block did not change
-        // after this cut's instant. A reader beside the daemon (M2.4)
-        // must not take that for an error. Otherwise a defect lost the
-        // copy, which the tests see.
-        Some(match self.record_for(block, number) {
-            Some(slot) => Read::Copy(slot as u32),
-            None => Read::Image,
-        })
-    }
-
-    /// The blocks in held cut `number`'s map from block `from` on, in
-    /// order, at most `limit` of them (at least one), and the block of
-    /// the map after them (`None`: the map ends with them); `None` if no
-    /// such cut is held. The map of the cut being uploaded does not
-    /// change while it is held, since it is the oldest: no cut gives it
-    /// a map (M2.4 reads it so, a slice at a time). The map here is what
-    /// the upload carries: the blocks changed in the cut's epochs and
-    /// those it holds as discarded (`C` union `D`, M4.2).
-    pub fn map_from(
-        &self,
-        number: u64,
-        from: u64,
-        limit: usize,
-    ) -> Option<(Vec<u64>, Option<u64>)> {
-        let cut = self.hold(number)?;
-        if self.counts_every_block(&cut) {
-            let from = from.min(self.blocks);
-            let end = from.saturating_add(limit.max(1) as u64).min(self.blocks);
-            return Some(((from..end).collect(), (end < self.blocks).then_some(end)));
-        }
-        let maps: Vec<usize> = std::iter::once(cut.parts.first)
-            .chain(cut.parts.also)
-            .collect();
-        let changed = self.maps.blocks_from(&self.region, &maps, from, limit);
-        Some(self.with_discarded(&maps, changed, from, limit))
-    }
-
-    /// A slice of held cut `number` from block `from` on: the blocks to
-    /// read, at most `limit` of them (at least one), and the runs of
-    /// blocks that read as zeros ([`Read::Zero`]), at most
-    /// [`SLICE_ZERO_RUNS`]; `None` if no such cut is held. A cut that
-    /// reads no hole as zeros has no runs, and its blocks are those of
-    /// [`CutState::map_from`]. A run ends at the next block of the
-    /// cut's map, which is read. The cut being uploaded reads the same
-    /// whatever the queue does between two slices: its map does not
-    /// change while it is held, and the hole set does not change while
-    /// a cut reads by it. A slice reads the cut's map and the hole set
-    /// over its own blocks and a stretch more, so the slices of a cut
-    /// read them once over (F4 of the review of #125).
-    ///
-    /// The blocks the cut holds as discarded (M4.2) are taken out of
-    /// those to read and named as runs of their own
-    /// ([`Slice::discards`]); each counts in `limit` as a block read
-    /// would.
-    pub fn slice_from(&self, number: u64, from: u64, limit: usize) -> Option<Slice> {
-        let cut = self.hold(number)?;
-        if !self.hole_reader(&cut) {
-            let (blocks, next) = self.map_from(number, from, limit)?;
-            let mut slice = Slice {
-                next,
-                ..Slice::default()
-            };
-            for block in blocks {
-                if !self.take_discarded(&cut, block, &mut slice) {
-                    slice.blocks.push(block);
-                }
-            }
-            return Some(slice);
-        }
-        let maps: Vec<usize> = std::iter::once(cut.parts.first)
-            .chain(cut.parts.also)
-            .collect();
-        let limit = limit.max(1);
-        let mut block = from.min(self.blocks);
-        let mut slice = Slice::default();
-        // The blocks of `slice.discards`: a slice is one turn of the
-        // queue's thread, whatever the range discarded.
-        let mut discarded = 0;
-        while block < self.blocks
-            && slice.blocks.len() + discarded < limit
-            && slice.zeroes.len() < SLICE_ZERO_RUNS
-        {
-            if self.take_discarded(&cut, block, &mut slice) {
-                // Not under the defect, which leaves them uncounted.
-                if !self.more.has(MoreMutants::SLICE_DISCARDS_UNCOUNTED) {
-                    discarded += 1;
-                }
-                block += 1;
-                continue;
-            }
-            if !self.hole_of(&cut, block) || self.in_parts(cut.parts, block) {
-                slice.blocks.push(block);
-                block += 1;
-                continue;
-            }
-            let end = self.zero_run_end(&maps, block);
-            slice.zeroes.push((block, end - block));
-            block = end;
-        }
-        slice.next = (block < self.blocks).then_some(block);
-        Some(slice)
-    }
-
-    /// Whether `held` reads holes as zeros: a block of a hole chunk may
-    /// be one it reads so.
-    fn hole_reader(&self, held: &Held) -> bool {
-        held.lo == 0 && self.counts_every_block(held) && self.holes() == Holes::Held
-    }
-
-    /// The blocks in held cut `number`'s map, in order.
-    pub fn map(&self, number: u64) -> Vec<u64> {
-        let Some(cut) = self.hold(number) else {
-            return Vec::new();
-        };
-        if self.counts_every_block(&cut) {
-            return (0..self.blocks).collect();
-        }
-        let maps: Vec<usize> = std::iter::once(cut.parts.first)
-            .chain(cut.parts.also)
-            .collect();
-        self.maps.blocks(&self.region, &maps)
     }
 }
 

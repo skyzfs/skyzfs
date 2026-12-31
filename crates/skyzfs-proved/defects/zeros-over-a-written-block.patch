@@ -1,0 +1,21 @@
+The defect: a run of zeros goes on over a block that the cut's map holds
+(rules P31 and P61 of docs/fip-0001-stage2-model.md). The upload would have
+zeros for what was written. With `stop` it is proved.
+
+Proof: skyzfs_proved::state::CutState::zero_run_end
+Package: skyzfs-local
+Test: inplace::state::tests::a_run_of_zeros_goes_on_over_the_looks_to_the_next_block_of_the_map
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..35664b67 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -169,7 +169,7 @@ impl<R: Region> CutState<R> {
+                 Some(next) => next,
+                 None => stretch,
+             };
+-            let end = self.hole_run_end(from, stop);
++            let end = self.hole_run_end(from, stretch);
+             if end < stretch || stretch >= self.blocks {
+                 return end;
+             }
