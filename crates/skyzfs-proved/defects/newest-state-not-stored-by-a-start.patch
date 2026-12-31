@@ -1,0 +1,22 @@
+The defect: a start does not store the state of the newest cut that a death
+kept from being noted (rule P53 of docs/fip-0001-stage2-model.md), and goes on
+to the mark. A later freeze would take the same state for a new one. With the
+store it is proved.
+
+Proof: skyzfs_proved::state::CutState::know_newest
+Package: skyzfs-local
+Test: inplace::state::tests::a_cut_says_whether_it_opens_as_itself_after_a_death_in_its_freeze
+
+diff --git a/crates/skyzfs-proved/src/state/repair.rs b/crates/skyzfs-proved/src/state/repair.rs
+index 14d03f63..30f60fe3 100644
+--- a/crates/skyzfs-proved/src/state/repair.rs
++++ b/crates/skyzfs-proved/src/state/repair.rs
+@@ -124,7 +124,7 @@ impl<R: Region> CutState<R> {
+             let base = cut_base(holds[holds.len() - 1].entry);
+             let (state, itself) = (self.state_at(base + 4), self.load(base + 3) == 1);
+             proof { before.last_made(self, s, holds@.last(), state_words(state), itself); }
+-            let known = match self.newest_cut() { Some((newest, flag)) => is_same(&newest, &state) && flag == itself, None => false };
++            let known = true;
+             proof { flag_of(self.words()); }
+             if !known {
+                 proof {

@@ -2478,25 +2478,23 @@ pub(crate) proof fn takings_settled(w: World)
     all_finished(match w2.left_taking() { Some((donor, heir)) => w2.give(donor, heir), None => w2 });
 }
 
-/// The rest of `settle`.
 pub(crate) proof fn settle_keeps(w: World)
     requires w.state.rule(), !w.dead ==> no_discards(w.state),
     ensures good(w.settle()), !w.settle().dead ==> tidy(w.settle().state),
 {
-    let w0 = w.settle_takings();
     takings_settled(w);
-    phase_found(w0.region(), Phase::Flushing);
-    let w1 = match w0.region().in_phase(Phase::Flushing) { Some(i) => w0.flushed(i, false), None => w0 };
-    if w0.region().in_phase(Phase::Flushing) is Some {
-        flushed_keeps(w0, w0.region().in_phase(Phase::Flushing)->0, false);
-    }
-    let r = w1.region();
+    rest_settled(w.settle_takings());
+}
+
+/// `World::next_uploads`: of the steps of a start, and of a cut given up.
+pub(crate) proof fn now_uploads(w: World)
+    requires good(w),
+    ensures good(w.next_uploads()), !w.next_uploads().dead ==> !w.dead && fewer(w.state, w.next_uploads().state),
+{
+    let r = w.region();
     phase_found(r, Phase::Waiting);
     phase_found(r, Phase::Uploading);
-    let w2 = match r.in_phase(Phase::Waiting) {
-        Some(i) if r.in_phase(Phase::Uploading) is None => w1.store(r.with_phase(i, Phase::Uploading)),
-        _ => w1,
-    };
+    fewer_same(w.state);
     if r.in_phase(Phase::Waiting) is Some && r.in_phase(Phase::Uploading) is None {
         let i = r.in_phase(Phase::Waiting)->0;
         assert(phase_fits(r, i, Phase::Uploading)) by {
@@ -2506,13 +2504,72 @@ pub(crate) proof fn settle_keeps(w: World)
                 assert(r.entries_right(k, i));
             }
         }
-        step_phase(w1, i, Phase::Uploading);
+        step_phase(w, i, Phase::Uploading);
     }
+}
+
+/// A cut is given up, whichever it is.
+pub(crate) proof fn given_up_keeps(w: World, i: int, heir: Heir)
+    requires good(w), !w.dead, may_give(w.region(), i, heir),
+    ensures
+        good(w.give_up(i, heir)),
+        !w.give_up(i, heir).dead ==> fewer(w.state, w.give_up(i, heir).state) && !w.give(i, heir).dead
+            && !w.give(i, heir).next_uploads().dead && w.give(i, heir).next_uploads().state.cache == w.state.cache,
+{
+    let (w1, w2) = (w.give(i, heir), w.give(i, heir).next_uploads());
+    step_give(w, i, heir);
+    now_uploads(w1);
+    step_free(w2, w.state.cache);
+    if !w.give_up(i, heir).dead {
+        fewer_after(w.state, w1.state, w2.state);
+        fewer_after(w.state, w2.state, w.give_up(i, heir).state);
+    }
+}
+
+proof fn give_policy(w: World, donor: int, heir: Heir)
+    ensures w.give(donor, heir).state.cache == w.state.cache,
+{
+}
+
+proof fn free_policy(w: World, told: bool)
+    ensures w.free_unneeded(told).state.cache == w.state.cache,
+{
+}
+
+proof fn flushed_policy(w: World, i: int, told: bool)
+    ensures w.flushed(i, told).state.cache == w.state.cache,
+{
+    hide(World::give);
+    hide(World::free_unneeded);
+    if let Some(waiting) = w.region().in_phase(Phase::Waiting) {
+        let w1 = w.give(waiting, Heir::Cut(i));
+        give_policy(w, waiting, Heir::Cut(i));
+        free_policy(w1.store(w1.region().with_phase(i, Phase::Waiting)), told);
+    }
+}
+
+/// The rest of `settle`.
+pub(crate) proof fn rest_settled(w: World)
+    requires good(w),
+    ensures good(w.settle_rest()), !w.settle_rest().dead ==> !w.dead && tidy(w.settle_rest().state),
+{
+    hide(World::flushed);
+    hide(World::let_go);
+    hide(World::free_unneeded);
+    hide(World::next_uploads);
+    hide(tidy);
+    hide(good);
+    let flushing = w.region().in_phase(Phase::Flushing);
+    let w1 = match flushing { Some(i) => w.flushed(i, w.state.cache), None => w };
+    if flushing is Some { flushed_keeps(w, flushing->0, w.state.cache); }
+    now_uploads(w1);
+    if flushing is Some { flushed_policy(w, flushing->0, w.state.cache); }
+    assert(w1.next_uploads().state.cache == w1.state.cache) by { reveal(World::next_uploads); }
+    let w2 = w1.next_uploads();
     all_let_go(w2);
     let w3 = w2.let_go(0).let_go(1).let_go(2).let_go(3);
-    let w4 = w3.free_unneeded(false);
-    step_free(w3, false);
-    step_holes(w4);
+    step_free(w3, w.state.cache);
+    step_holes(w3.free_unneeded(w.state.cache));
 }
 
 /// `let_go` of every map: a start does not know which ones a death left
@@ -2521,7 +2578,8 @@ pub(crate) proof fn all_let_go(w: World)
     requires good(w),
     ensures ({
         let w2 = w.let_go(0).let_go(1).let_go(2).let_go(3);
-        good(w2) && (!w2.dead ==> !w.dead && tidy(w2.state))
+        good(w2) && w2.state.cache == w.state.cache && (!w2.dead ==> !w.dead && tidy(w2.state) && kept(w.state, w2.state)
+            && w2.region() == (Region { maps: w2.region().maps, ..w.region() }))
     }),
 {
     let a = w.let_go(0);

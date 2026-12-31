@@ -4899,6 +4899,168 @@ fn a_second_death_in_the_start_after_an_abandoning_leaves_every_cut_right() {
     }
 }
 
+/// What a start leaves, but for the count of replaced cuts, which is of one
+/// process: the held cuts with what each reads of every block, the count of
+/// cuts, those given up, the copies, the mark and the newest cut.
+fn left_by_a_start(state: &CutState<MemRegion>) -> impl PartialEq + std::fmt::Debug {
+    let cuts: Vec<_> = state
+        .held()
+        .into_iter()
+        .map(|cut| {
+            let reads: Vec<_> = (0..BLOCKS)
+                .map(|b| format!("{:?}", state.read(cut.number, b)))
+                .collect();
+            (
+                cut.number,
+                cut.lo,
+                cut.phase,
+                cut.itself,
+                cut.state,
+                state.map(cut.number),
+                reads,
+            )
+        })
+        .collect();
+    let figures = state.figures();
+    (
+        cuts,
+        state.count(),
+        figures.abandoned,
+        figures.copied,
+        state.mark(),
+        state.newest_cut(),
+    )
+}
+
+/// A start that is lost at any of its stores changes nothing of what the
+/// next one leaves: the same cuts with the same content, a cut that was
+/// half given up counted once and only if it is gone, the same mark. So for a
+/// daemon lost at any store of each operation that a start can have to
+/// finish. It is what the order of a start's stores rests on.
+#[test]
+fn a_start_lost_at_any_store_leaves_the_next_one_to_finish_the_same() {
+    type Step = fn(&mut CutState<MemRegion>, &mut Refusing);
+    // Cut 2 is being uploaded, cut 3 waits, cut 4 is in its flush and the
+    // group of cut 5 is marked. Each has a block of its own, and block 20.
+    let prepare = |region: &MemRegion| {
+        let (mut state, mut io) = first_uploaded(region);
+        for number in 2..=4 {
+            for block in [20, number * 30] {
+                write_block(&mut state, &mut io, block, number * 1000 + block);
+            }
+            state.freeze(&marked(number), number % 2 == 0);
+            if number < 4 {
+                state.flushed(number);
+            }
+        }
+        state.set_mark(Some(&marked(5)));
+        for block in [20, 60] {
+            write_block(&mut state, &mut io, block, 9000 + block);
+        }
+        (state, io)
+    };
+    let steps: [(&str, Step); 7] = [
+        ("a freeze", |state, _| {
+            state.freeze(&marked(5), true);
+        }),
+        ("a flush that completes", |state, _| state.flushed(4)),
+        ("a flush that fails", |state, _| state.flush_failed(4)),
+        ("a release", |state, _| assert!(state.release(2))),
+        ("the abandoning of one", |state, _| {
+            assert!(state.abandon_uploading(2));
+        }),
+        ("the abandoning of all", |state, _| {
+            assert_eq!(state.abandon_all(), [2, 3, 4]);
+        }),
+        ("a refused copy", |state, io| {
+            io.refuse = true;
+            state.change(90, 1, io).expect("the change");
+        }),
+    ];
+    for (name, step) in steps {
+        let mut second_deaths = 0;
+        for first in 0u64.. {
+            let region = refusing_region();
+            let (mut state, mut io) = prepare(&region);
+            if !lost_at(&region, first, || step(&mut state, &mut io)) {
+                assert!(first > 0 && second_deaths > 0, "{name}");
+                break;
+            }
+            drop(state);
+            let left = region.snapshot();
+            let start = |region: MemRegion| {
+                CutState::restore(region, SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+                    .map_err(|(e, _)| e)
+                    .expect("the state")
+            };
+            let once = start(left.snapshot());
+            let case = format!("{name}, a death at store {first}");
+            if name == "the abandoning of one" {
+                let held = once.held().iter().any(|cut| cut.number == 2);
+                assert_eq!(once.figures().abandoned, u64::from(!held), "{case}");
+            }
+            for second in 0u64.. {
+                let region = left.snapshot();
+                let lost = lost_at(&region, second, || drop(start(region.clone())));
+                assert_eq!(
+                    left_by_a_start(&start(region)),
+                    left_by_a_start(&once),
+                    "{case} and at store {second} of the start"
+                );
+                if !lost {
+                    break;
+                }
+                second_deaths += 1;
+            }
+        }
+    }
+}
+
+/// A start is told that the volume is a `cache` one before it repairs the
+/// state, and frees the copies that no cut of such a volume needs: a whole
+/// cut there holds the blocks of its map and no other. The copy that the cut
+/// does need stays, and so for a start lost at any store and the next one.
+/// The state is one of a `complete` volume, made by hand: a `cache` volume's
+/// store makes no copy that its cuts do not need.
+#[test]
+fn a_cache_volumes_start_frees_only_the_copies_that_no_cut_needs() {
+    let region = refusing_region();
+    let mut state = begun_in(&region);
+    let mut io = refusing_disk();
+    write_block(&mut state, &mut io, 30, 1030);
+    state.freeze(&marked(1), true);
+    state.flushed(1);
+    for block in [20, 30] {
+        write_block(&mut state, &mut io, block, 9000 + block);
+    }
+    assert_eq!(state.figures().copied, 2 * BLOCK_SIZE);
+    drop(state);
+    let start = |region: &MemRegion, cache: bool| {
+        CutState::view(region.clone(), SIZE, REFUSING_BOUND, OWNER, Mutants(0))
+            .map_err(|(e, _)| e)
+            .expect("the state")
+            .take_up_of(OWNER.start, cache)
+    };
+    let complete = start(&region.snapshot(), false);
+    assert_eq!(complete.figures().copied, 2 * BLOCK_SIZE);
+    assert_eq!(content_of(&complete, &io, 1, 20), 0);
+    let mut deaths = 0;
+    for death in 0u64.. {
+        let region = region.snapshot();
+        let lost = lost_at(&region, death, || drop(start(&region, true)));
+        let state = start(&region, true);
+        let case = format!("a death at store {death}");
+        assert_eq!(state.figures().copied, BLOCK_SIZE, "{case}");
+        assert_eq!(content_of(&state, &io, 1, 30), 1030, "{case}");
+        assert_eq!(state.read(1, 20), Some(Read::Unchanged), "{case}");
+        if !lost {
+            break;
+        }
+        deaths += 1;
+    }
+    assert!(deaths > 0);
+}
+
 // The next eight are for defects of the design note's own list
 // (`docs/fip-0001-stage2-model.md`, §3.4), named by the rule that each
 // breaks (P...).
@@ -5062,6 +5224,48 @@ fn a_write_that_needs_no_copy_lets_no_cut_go_under_a_smaller_bound() {
     assert_eq!(held(&state), (vec![], 1), "block 1 needs a copy");
 }
 
+/// A start gives a bound of two blocks to a state whose copies take two,
+/// with slots free beyond it. A write that needs one more finds no room: the
+/// oldest cut goes for it, whose copies they were, and only then is the copy
+/// for the newest made. P11, P24: were the copy tried first, into a slot past
+/// the bound, a refusal would cost the newest cut in the place of the oldest.
+#[test]
+fn past_a_smaller_bound_the_oldest_cut_goes_before_a_copy_is_tried() {
+    let region = refusing_region();
+    let (mut state, mut io) = first_uploaded(&region);
+    let numbers = |state: &CutState<MemRegion>| -> Vec<u64> {
+        state.held().iter().map(|cut| cut.number).collect()
+    };
+    for block in [10, 30, 50] {
+        write_block(&mut state, &mut io, block, 2);
+    }
+    state.freeze(&marked(2), true);
+    state.flushed(2);
+    // Cut 2 reads blocks 30 and 50 by a copy, and cut 3 has its own.
+    for block in [30, 50] {
+        write_block(&mut state, &mut io, block, 3);
+    }
+    state.freeze(&marked(3), true);
+    state.flushed(3);
+    assert_eq!(
+        (numbers(&state), state.figures().copied),
+        (vec![2, 3], 2 * BLOCK_SIZE)
+    );
+    drop(state);
+
+    let mut state = CutState::view(region, SIZE, 2 * BLOCK_SIZE, OWNER, Mutants(0))
+        .map_err(|(e, _)| e)
+        .expect("the state")
+        .take_up(OWNER.start);
+    let mut calls = Counting::new(BLOCKS);
+    state.change(10, 1, &mut calls).expect("the change");
+    let (reads, writes) = calls.taken();
+    assert_eq!((reads.len(), writes.len()), (1, 1), "one copy is tried");
+    assert_eq!((numbers(&state), state.figures().abandoned), (vec![3], 1));
+    assert_eq!(state.figures().copied, BLOCK_SIZE);
+    assert!(matches!(state.read(3, 10), Some(Read::Copy(_))));
+}
+
 /// Only the cut being uploaded is let go as uploaded. For the one that
 /// waits, the one whose flush is under way, one already let go and one
 /// never made, the answer is no, and nothing is stored. P23: any held
@@ -5077,6 +5281,27 @@ fn only_the_cut_being_uploaded_is_released() {
     }
     assert_eq!(region.stores(), stores, "a refused release stored a word");
     assert!(state.release(2));
+}
+
+/// Only the cut being uploaded is abandoned for an upload that failed. For
+/// any other number the answer is no, and nothing is stored. P55: the cut
+/// that waits goes too (CS135).
+#[test]
+fn only_the_cut_being_uploaded_is_abandoned_for_its_upload() {
+    let region = refusing_region();
+    let (mut state, _) = three_held(&region);
+    let (held, stores) = (state.held(), region.stores());
+    for number in [1, 3, 4, 5] {
+        assert!(!state.abandon_uploading(number), "cut {number}");
+        assert_eq!(state.held(), held, "after the abandoning of cut {number}");
+    }
+    assert_eq!(
+        region.stores(),
+        stores,
+        "a refused abandoning stored a word"
+    );
+    assert!(state.abandon_uploading(2));
+    assert_eq!(state.figures().abandoned, 1);
 }
 
 /// A daemon lost while it lets go the cut being uploaded leaves copies

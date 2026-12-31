@@ -8,7 +8,7 @@
 //! the branch that it guards is not in the program: `scripts/ci/planted_off.sh`
 //! sees to it that no program has the feature by default. The module is
 //! here for as long as a part of [`super`] is not proved: what is proved of
-//! the cut state carries no such branch, but for three in
+//! the cut state carries no such branch, but for those in
 //! `state/discard.rs`, whose proof so far says only what they leave alone.
 //! What a test still needs of a defect in proved code is planted around it:
 //! by the functions at the end of this module, in place of the call, or by
@@ -21,8 +21,12 @@
 use vstd::prelude::*;
 #[cfg(feature = "planted-defects")]
 use {
-    super::{CutState, Heir, Phase, Region},
+    super::{
+        at, records::Step, Beside, CutState, Heir, Held, Medium, Phase, Region, ABANDONING_SHIFT,
+        RUN_BLOCKS,
+    },
     skyzfs_uberblock::State,
+    std::io,
 };
 
 verus! {
@@ -55,6 +59,7 @@ impl Mutants {
     /// A copy that cannot be made fails the change.
     pub const COPY_FAILURE_FAILS: u128 = 1 << 61;
 
+    #[cfg(feature = "planted-defects")]
     pub(super) fn has(self, flag: u128) -> bool {
         PLANTED && self.0 & flag != 0
     }
@@ -91,8 +96,17 @@ impl MoreMutants {
 
 } // verus!
 
-/// A freeze and the end of a flush with a defect beside them: the proved
-/// function does its part, and the defect is done before or after it.
+/// For the proved functions that are called here, which want a state of the
+/// theorem named: nothing here is proved.
+#[cfg(feature = "planted-defects")]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn unproved<T>() -> Ghost<T> {
+    Ghost::assume_new()
+}
+
+/// The operations with a defect beside them. Where it can be, the proved
+/// function does its part, and the defect is done before or after it; where it
+/// cannot, the operation is here once more, with the defect in it.
 #[cfg(feature = "planted-defects")]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<R: Region> CutState<R> {
@@ -111,7 +125,7 @@ impl<R: Region> CutState<R> {
             // The defect: the cut that waits is replaced at the newer
             // cut's instant, not when its flush completes.
             if let Some(waiting) = self.waiting() {
-                self.give(waiting.entry, Heir::Cut(cut.entry), super::unproved());
+                self.give(waiting.entry, Heir::Cut(cut.entry), unproved());
                 self.free_all_of(waiting.number);
                 self.free_unneeded();
                 self.replaced += 1;
@@ -143,5 +157,191 @@ impl<R: Region> CutState<R> {
     /// The cut that waits.
     fn waiting(&self) -> Option<super::Held> {
         self.holds().into_iter().find(|h| h.phase == Phase::Waiting)
+    }
+
+    /// [`CutState::change`], with [`Mutants::COPY_FAILURE_FAILS`], those of
+    /// `abandon_oldest` and [`MoreMutants::DISCARD_COPY_SKIPPED`]:
+    /// the same loop, with the defects in it.
+    pub fn change_planted<Io: ?Sized>(
+        &mut self,
+        first: u64,
+        count: u64,
+        io: &mut Io,
+    ) -> io::Result<()>
+    where
+        R: Medium<Io>,
+    {
+        if !self.abandons_wrongly()
+            && !self.mutants.has(Mutants::COPY_FAILURE_FAILS)
+            && !self.more.has(MoreMutants::DISCARD_COPY_SKIPPED)
+        {
+            self.change(first, count, io);
+            return Ok(());
+        }
+        let end = first.saturating_add(count).min(self.blocks);
+        self.clear_written(first, end);
+        let mut from = first;
+        while from < end {
+            let to = end.min(from.saturating_add(RUN_BLOCKS));
+            if self.more.has(MoreMutants::DISCARD_COPY_SKIPPED) {
+                self.skip_discarded(from, to);
+            }
+            let next = match self.change_part(from, to, io) {
+                Step::Done => to,
+                Step::AtBound => {
+                    self.abandon_oldest();
+                    continue;
+                }
+                Step::Failed(block) => {
+                    if self.mutants.has(Mutants::COPY_FAILURE_FAILS) {
+                        return Err(io::Error::other("a copy could not be made"));
+                    }
+                    while let Some(newest) = self.needing(block) {
+                        self.abandon(&newest);
+                    }
+                    self.set_bits(block, block + 1);
+                    block + 1
+                }
+            };
+            self.clear_written(from, next);
+            from = next;
+        }
+        Ok(())
+    }
+
+    /// The defect: no copy for a block a held cut discarded. Its bit is set
+    /// first, so the change takes it for one that has its copy.
+    fn skip_discarded(&mut self, from: u64, to: u64) {
+        let holds = self.holds();
+        for block in from..to {
+            if holds.iter().any(|h| self.discarded_in(h.parts, block)) {
+                self.set_bits(block, block + 1);
+            }
+        }
+    }
+
+    /// Whether one of the defects of `abandon_oldest` is planted. Where
+    /// none is, the proved functions run.
+    fn abandons_wrongly(&self) -> bool {
+        [
+            Mutants::ABANDONED_MAP_DROPPED,
+            Mutants::ABANDONED_COPIES_FREED,
+            Mutants::ABANDONED_TO_FLUSHING,
+            Mutants::ABANDONED_TO_OPEN,
+        ]
+        .iter()
+        .any(|&defect| self.mutants.has(defect))
+    }
+
+    /// The oldest held cut is abandoned, as [`CutState::change`] and the
+    /// others do it, with the defects of the heir, the map and the copies. Its
+    /// number.
+    fn abandon_oldest(&mut self) -> Option<u64> {
+        let holds = self.holds();
+        let oldest = holds.first().copied()?;
+        let abandoned = self.begin_abandoning(&oldest);
+        let waiting = holds.iter().find(|h| h.phase == Phase::Waiting).copied();
+        let flushing = holds.iter().find(|h| h.phase == Phase::Flushing).copied();
+        let heir = if oldest.phase == Phase::Uploading {
+            match (waiting, flushing) {
+                (Some(_), Some(flushing)) if self.mutants.has(Mutants::ABANDONED_TO_FLUSHING) => {
+                    Heir::Cut(flushing.entry)
+                }
+                (Some(waiting), _) => Heir::Cut(waiting.entry),
+                (None, Some(_)) if self.mutants.has(Mutants::ABANDONED_TO_OPEN) => Heir::Open,
+                (None, Some(flushing)) => Heir::Cut(flushing.entry),
+                (None, None) => Heir::Open,
+            }
+        } else {
+            holds
+                .get(1)
+                .map_or(Heir::Open, |next| Heir::Cut(next.entry))
+        };
+        if self.mutants.has(Mutants::ABANDONED_MAP_DROPPED) {
+            if heir == Heir::Open && holds.len() == 1 {
+                self.store(at::OPEN_LO, oldest.number);
+            }
+            self.drop_map(oldest);
+        } else {
+            self.give(oldest.entry, heir, unproved());
+        }
+        if oldest.phase == Phase::Uploading {
+            if let Some(waiting) = waiting {
+                self.set_phase(waiting.entry, Phase::Uploading, unproved());
+            }
+        }
+        self.store(at::ABANDONED, abandoned + 1);
+        if self.mutants.has(Mutants::ABANDONED_COPIES_FREED) {
+            self.free_all_of(oldest.number);
+        }
+        self.free_unneeded();
+        Some(oldest.number)
+    }
+
+    /// [`CutState::abandon_uploading`], with the defects of
+    /// `abandon_oldest`.
+    pub fn abandon_uploading_planted(&mut self, number: u64) -> bool {
+        if !self.abandons_wrongly() {
+            return self.abandon_uploading(number);
+        }
+        let uploading = self
+            .hold(number)
+            .is_some_and(|cut| cut.phase == Phase::Uploading);
+        uploading && self.abandon_oldest() == Some(number)
+    }
+
+    /// Record that `held` is being abandoned, before anything of it
+    /// changes: the count of abandoned cuts, which the caller stores
+    /// plus one once the cut is gone, and which a start finishes after
+    /// a death.
+    fn begin_abandoning(&mut self, held: &Held) -> u64 {
+        let abandoned = self.abandoned();
+        self.store(
+            at::ABANDONED,
+            abandoned | ((held.entry as u64 + 1) << ABANDONING_SHIFT),
+        );
+        abandoned
+    }
+
+    /// `donor`, a held cut, is let go and its map with it (a defect).
+    fn drop_map(&mut self, donor: Held) {
+        self.drop_cut(donor.entry, unproved(), unproved());
+        self.let_go(donor.parts.first, unproved());
+    }
+
+    /// The defect: every record that holds a block for cut `number`, which
+    /// was just let go, is freed, whatever other cut needs it.
+    fn free_all_of(&mut self, number: u64) {
+        for slot in 0..self.capacity {
+            let Some(record) = self.record(slot) else {
+                continue;
+            };
+            if record.lo <= number && number < record.hi {
+                self.free_record(slot, record.block);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "planted-defects")]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<R: Region<Rest = Beside>> CutState<R> {
+    /// [`CutState::abandon_all_present`], with the defects of
+    /// `abandon_oldest` and [`MoreMutants::REWIND_KEEPS_D`].
+    pub fn abandon_all_planted(&mut self, present: &[(u64, u64)]) -> Vec<u64> {
+        let mut abandoned = Vec::new();
+        let keeps = self.more.has(MoreMutants::REWIND_KEEPS_D);
+        while self.abandons_wrongly() || keeps {
+            let Some(number) = self.abandon_oldest() else {
+                break;
+            };
+            abandoned.push(number);
+        }
+        let kept = self.discards.clone();
+        abandoned.extend(self.abandon_all_present(present));
+        if keeps {
+            self.discards = kept;
+        }
+        abandoned
     }
 }

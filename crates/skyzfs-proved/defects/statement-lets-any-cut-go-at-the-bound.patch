@@ -1,0 +1,21 @@
+The defect, in the statement: at the bound any held cut may go, and not the
+oldest alone (`goes_to` in state/spec.rs; rules P24 and P45 of
+docs/fip-0001-stage2-model.md). As it was, it is proved.
+
+Proof: skyzfs_proved::state::lemmas::a_cut_goes_in_a_change_for_a_reason
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index c26a9bf7..2f65d69f 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1299,7 +1299,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
+         let same = after == (Turn { at: b, ..self });
+         ||| same && b.plane_moved(&a)
+         ||| same && self.failed is None && self.next < end && (exists|blocks: Seq<int>| a.crowded(self.next, to, blocks))
+-            && (exists|e: int| #[trigger] r.is_oldest(e) && b.gave_up(&a, e))
++            && (exists|e: int| #[trigger] r.held(e) && b.gave_up(&a, e))
+         ||| {
+             let fail = if after.failed is Some { after.next } else { to };
+             &&& self.failed is None && self.next < end && a.fits(self.next, to) && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)

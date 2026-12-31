@@ -2,14 +2,21 @@ The defect: the mark's selector lies over the count of the cuts abandoned,
 so that recording a mark changes that count (rule P1 of
 docs/fip-0001-stage2-model.md).
 
-The lemma that a store in the mark leaves the cuts and the counts, and the
-one on the store that makes a cut, rest on the layout too.
+The lemma that a store in the mark leaves the cuts and the counts, those on
+the store that makes a cut, and those on what a start stores in the mark, in
+the newest cut's state and in that count rest on the layout too.
 
 Proof: skyzfs_proved::state::proof::parts_lie_apart
 Proof: skyzfs_proved::state::CutState::cuts_beside
 Proof: skyzfs_proved::state::CutState::frozen_first
+Proof: skyzfs_proved::state::CutState::is_known
+Proof: skyzfs_proved::state::CutState::may_count_gone
+Proof: skyzfs_proved::state::CutState::names_kept
+Proof: skyzfs_proved::state::CutState::names_settle
+Proof: skyzfs_proved::state::CutState::set_mark
+Proof: skyzfs_proved::state::stores::frozen_right
 Package: skyzfs-local
-Test: inplace::tests::cuts::a_death_while_a_refused_copy_lets_a_cut_go_counts_it_once
+Test: inplace::state::tests::a_start_lost_at_any_store_leaves_the_next_one_to_finish_the_same
 
 diff --git a/crates/skyzfs-proved/src/state.rs b/crates/skyzfs-proved/src/state.rs
 index 2a15f7d9..af0644f5 100644

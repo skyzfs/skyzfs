@@ -2,20 +2,20 @@ The defect: a cut whose flush is done waits where none is being uploaded, and
 is a second one that is uploaded where one is (rules P21 and P54 of
 docs/fip-0001-stage2-model.md). With `is_none` it is proved.
 
-Proof: skyzfs_proved::state::CutState::flushed
+Proof: skyzfs_proved::state::CutState::flush_done
 Package: skyzfs-local
 Test: inplace::state::tests::the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs
 
 diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
-index 271b4768..f09004da 100644
+index 20472091..b0ceaae9 100644
 --- a/crates/skyzfs-proved/src/state/cuts.rs
 +++ b/crates/skyzfs-proved/src/state/cuts.rs
-@@ -614,7 +614,7 @@ impl<R: Region> CutState<R> {
+@@ -626,7 +626,7 @@ impl<R: Region> CutState<R> {
          if let Some(waiting) = self.in_phase(Phase::Waiting) {
-             self.replace(waiting, cut.entry, Ghost(w));
+             self.replace(waiting, entry, Ghost(w));
          } else {
 -            let phase = if self.in_phase(Phase::Uploading).is_none() { Phase::Uploading } else { Phase::Waiting };
 +            let phase = if self.in_phase(Phase::Uploading).is_some() { Phase::Uploading } else { Phase::Waiting };
-             proof { moves_on(w, i); }
-             self.set_phase(cut.entry, phase, Ghost(s));
+             proof { moves_on(w, entry as int); }
+             self.set_phase(entry, phase, Ghost(w.state));
          }

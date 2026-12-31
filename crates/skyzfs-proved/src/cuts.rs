@@ -63,10 +63,10 @@
 //!   reader (A16): the statement is of one block.
 //! - **The rest of a promotion** (A17). The state is a `complete` volume's
 //!   at once, where the code tells it so at the next start (P68).
-//! - Two loops of `settle` that turn once: a death leaves one taking with
-//!   its donor held, and one cut that waits (P54). The first is proved
-//!   (`rule`, the shape), and so is that no newer cut than one in its flush
-//!   is held, so `flush_failed`'s other heir is not there.
+//! - That a start has one taking to go on with, and one cut that waits
+//!   (P54), is proved (`rule`, the shape), so neither the model nor the code
+//!   has a loop there. So is that no newer cut than one in its flush is
+//!   held: `flush_failed`'s other heir is not there.
 //!
 //! # What the store has to see to
 //!
@@ -116,8 +116,9 @@
 //!    theorem and not only for the upload: an absent block that was free,
 //!    and is not any more once a write to it is allowed, did not stay as it
 //!    was.
-//! 4. A start frees records before it is told that the volume is a `cache`
-//!    one. Then it frees fewer, which does no harm.
+//! 4. A start freed records before it was told that the volume is a `cache`
+//!    one, and so left some that no cut needs until the next operation. The
+//!    store tells it first now.
 
 mod example;
 pub mod model;

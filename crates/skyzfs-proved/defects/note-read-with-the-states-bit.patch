@@ -1,0 +1,22 @@
+The defect: the imports' note is read with the state's own bit in its first
+word, the one that says that there is a note (the note's part of
+`state/spec.rs`, `notes`). The store would take it for a flag of its own. With
+the bit masked it is proved.
+
+Proof: skyzfs_proved::state::CutState::note
+Package: skyzfs-local
+Test: inplace::state::tests::a_region_of_version_4_is_read_as_it_was_written
+
+diff --git a/crates/skyzfs-proved/src/state/repair.rs b/crates/skyzfs-proved/src/state/repair.rs
+index 14d03f63..12cc626d 100644
+--- a/crates/skyzfs-proved/src/state/repair.rs
++++ b/crates/skyzfs-proved/src/state/repair.rs
+@@ -379,7 +379,7 @@ impl<R: Region> CutState<R> {
+     {
+         let base = self.note_base?;
+         let first = self.load(base);
+-        if first & NOTE_KEPT != 0 { Some([first & !NOTE_KEPT, self.load(base + 1), self.load(base + 2)]) } else { None }
++        if first & NOTE_KEPT != 0 { Some([first, self.load(base + 1), self.load(base + 2)]) } else { None }
+     }
+ 
+     /// Record the note, before the request that changed it is answered: the

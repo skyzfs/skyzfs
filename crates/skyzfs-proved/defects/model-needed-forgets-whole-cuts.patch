@@ -7,11 +7,13 @@ changes one condition; with `reads`, and the cut held said once more, it
 is proved.
 
 The code is proved to do what the model does. So the proofs that tie
-the one to the other fail with it, and the one that a record in use stays so.
+the one to the other fail with it, the one that a record in use stays so, and
+the one that a change leaves no record that nothing needs.
 
 Proof: skyzfs_proved::cuts::stores::needed_by_newest
 Proof: skyzfs_proved::cuts::proof::needed_alike
 Proof: skyzfs_proved::state::CutState::needed
+Proof: skyzfs_proved::state::CutState::goes_into_rest
 Proof: skyzfs_proved::state::stores::still_in_use
 Package: skyzfs-proved
 Test: none

@@ -1,0 +1,21 @@
+The defect, in the statement: a start may leave the mark of the state that the
+newest cut has, or take away another (`starts_with` in state/spec.rs; rule P52
+of docs/fip-0001-stage2-model.md). As it was, it is proved.
+
+Proof: skyzfs_proved::state::starts::a_state_taken_up
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 2812238d..088285fa 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1438,7 +1438,7 @@ impl<R: Region> CutState<R> {
+     pub open(super) spec fn starts_with(&self, before: &Self, s: theorem::State, start: Seq<u8>, stays: bool) -> bool {
+         let (v, r) = (self.words(), before.after_takings(s).region);
+         &&& self.rests(before.after_start(s, stays)) && before.settling(s, before.renewed(start), v)
+-        &&& v[at::ABANDONED as int] == before.given_up(s) && newest_of(v) == before.newest_due() && mark_of(v) == before.mark_due()
++        &&& v[at::ABANDONED as int] == before.given_up(s) && newest_of(v) == before.newest_due()
+         &&& self.like(&CutState { note_base: self.note_base, ..*before }, if r.in_phase(theorem::Phase::Flushing) is Some && r.in_phase(theorem::Phase::Waiting) is Some { 1 } else { 0 })
+     }
+ 

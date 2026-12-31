@@ -3,7 +3,11 @@ word that is not zero (`keeps` in state/spec.rs; rule P2 of
 docs/fip-0001-stage2-model.md). A start after a death there would not find
 those blocks. As it was, what a death leaves is proved.
 
+The lemma that the repair of a start may use the steps of an operation rests on
+it too.
+
 Proof: skyzfs_proved::state::stores::a_death_among_the_cuts
+Proof: skyzfs_proved::state::CutState::repairs
 Package: skyzfs-proved
 Test: none
 

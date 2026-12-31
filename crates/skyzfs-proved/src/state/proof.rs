@@ -150,7 +150,7 @@ proof fn begun_is_indexed<R: Region>(state: &CutState<R>, g: Given, bound: u64)
 /// part, a death between any two of its stores or in the middle of a write
 /// of copies included. The region may therefore be held to the rule of the
 /// theorem.
-proof fn a_change_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: theorem::State, from: int, to: int,
+pub(super) proof fn a_change_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: theorem::State, from: int, to: int,
     v: Seq<u64>, f: theorem::Files, fail: int, slot: spec_fn(int) -> int, reached: spec_fn(int) -> nat)
     requires
         s.rule(), s.rest() && s.noted_right(), s.region == state.region_in(v0), s.cache == state.is_cache(),

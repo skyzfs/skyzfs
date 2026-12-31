@@ -1,0 +1,21 @@
+The defect: at the bound the newest cut goes, and not the oldest (rule P24 of
+docs/fip-0001-stage2-model.md). The volume would never have a cut uploaded
+while it is written much. With the first of the list it is proved.
+
+Proof: skyzfs_proved::state::CutState::oldest
+Package: skyzfs-local
+Test: inplace::state::tests::the_rules_of_the_bound_and_of_replacing_hold_on_fixed_programs
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 59cdacc9..f76efe30 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -251,7 +251,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
+     {
+         let holds = self.holds();
+         proof { ends_of_list(holds@, self.region_in(self.words())); }
+-        if holds.is_empty() { None } else { Some(holds[0]) }
++        if holds.is_empty() { None } else { Some(holds[holds.len() - 1]) }
+     }
+ 
+     /// The newest held cut, if one reads what the image holds of `block` now,

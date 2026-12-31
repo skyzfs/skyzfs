@@ -882,7 +882,7 @@ impl<R: Region> CutState<R> {
                 #[trigger] old(self).changing(old(self).words(), old(self).files(), from as int, to as int, v, f, fail, slot, reached)
                     ==> (old(self).over_region().rest().allows)(f, v),
         ensures
-            final(self).ready(), R::calls(old(io)).is_prefix_of(R::calls(final(io))),
+            final(self).ready(), R::calls(old(io)).is_prefix_of(R::calls(final(io))), step is AtBound || old(self).fits(from as int, to as int),
             match step {
                 Step::AtBound => *final(self) == *old(self)
                     && R::calls(final(io)) == R::calls(old(io))
@@ -895,7 +895,10 @@ impl<R: Region> CutState<R> {
         let Some(copies) = self.plan(from, to) else {
             return Step::AtBound;
         };
-        proof { free_fit(self.by_block@, self.free_records@); }
+        proof {
+            free_fit(self.by_block@, self.free_records@);
+            all_fit(self, copies@, from as int, to as int);
+        }
         self.order_free(copies.len());
         let ghost first = *self;
         proof { old(self).while_copying(&first, copies@, first.files(), from as int, to as int); }

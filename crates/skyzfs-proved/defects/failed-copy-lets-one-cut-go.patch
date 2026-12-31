@@ -1,0 +1,20 @@
+The defect: when a copy fails, one cut goes, and an older one that needs the
+block stays (rule P13 of docs/fip-0001-stage2-model.md). It would read the new
+content of the block. Without the `break` it is proved.
+
+Proof: skyzfs_proved::state::CutState::go_without
+Package: skyzfs-local
+Test: inplace::state::tests::a_refused_copy_for_the_oldest_cut_leaves_the_next_cut_its_lo
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 59cdacc9..dd8bc094 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -215,6 +215,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
+             let ghost before = *self;
+             let Ghost(now) = self.give_up(&newest, Ghost(way));
+             proof { way = way.on(&before, self, now, Turn { at: before, ..was }, Turn { at: *self, ..was }); }
++            break;
+         }
+         let ghost before = *self;
+         proof { way.first.allows_bit(way.s0, self, way.s, block as int); }

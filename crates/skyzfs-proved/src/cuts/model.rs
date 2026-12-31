@@ -302,8 +302,8 @@ impl World {
 
 impl State {
     /// `needed`: a held cut whose number is in record `r`'s epochs reads
-    /// its block. `told` is whether the cut state knows that the volume is
-    /// a `cache` one: a start tells it only after the repair.
+    /// its block. `told` is whether the cut state was told that the volume is
+    /// a `cache` one: the store tells it before a start's repair.
     pub open spec fn needed(self, r: int, told: bool) -> bool {
         let s = State { cache: told, ..self };
         exists|i: int| #[trigger] self.region.held(i) && self.region.records[r].block is Some
@@ -494,6 +494,12 @@ impl World {
                 w.free_unneeded(self.state.cache).drop_unneeded_holes()
             },
         }
+    }
+
+    /// Held cut `i` is given up (`CutState::abandon`): its map goes to
+    /// `heir`, and the cut that waits is next if this one was being uploaded.
+    pub open spec fn give_up(self, i: int, heir: Heir) -> World {
+        self.give(i, heir).next_uploads().free_unneeded(self.state.cache)
     }
 
     /// `abandon`: the oldest cut goes. If it was being uploaded, its map
@@ -837,19 +843,25 @@ impl World {
         w.finish_held(0).finish_held(1).finish_held(2).finish(Heir::Open)
     }
 
-    /// `settle`: a start finishes what a death interrupted. A cut whose
-    /// flush was under way takes the start's sync as its flush. The store
-    /// tells the cut state only afterwards that the volume is a `cache`
-    /// one, so until then it counts as a `complete` one's.
+    /// `settle`: a start finishes what a death interrupted.
     pub open spec fn settle(self) -> World {
-        let w = self.settle_takings();
-        let w = match w.region().in_phase(Phase::Flushing) { Some(i) => w.flushed(i, false), None => w };
-        let r = w.region();
-        let w = match r.in_phase(Phase::Waiting) {
-            Some(i) if r.in_phase(Phase::Uploading) is None => w.store(r.with_phase(i, Phase::Uploading)),
-            _ => w,
-        };
-        w.let_go(0).let_go(1).let_go(2).let_go(3).free_unneeded(false).drop_unneeded_holes()
+        self.settle_takings().settle_rest()
+    }
+
+    /// Its second part. A cut whose flush was under way takes the start's
+    /// sync as its flush.
+    pub open spec fn settle_rest(self) -> World {
+        let w = match self.region().in_phase(Phase::Flushing) { Some(i) => self.flushed(i, self.state.cache), None => self };
+        w.next_uploads().let_go(0).let_go(1).let_go(2).let_go(3).free_unneeded(self.state.cache).drop_unneeded_holes()
+    }
+
+    /// The cut that waits is the next to be uploaded, if none is.
+    pub open spec fn next_uploads(self) -> World {
+        let r = self.region();
+        match r.in_phase(Phase::Waiting) {
+            Some(i) if r.in_phase(Phase::Uploading) is None => self.store(r.with_phase(i, Phase::Uploading)),
+            _ => self,
+        }
     }
 
     /// A start, by a new process with a fate of its own: `view`, then

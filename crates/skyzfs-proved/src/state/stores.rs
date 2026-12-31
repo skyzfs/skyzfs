@@ -40,13 +40,13 @@ impl<R: Region> CutState<R> {
     /// Only words of the header changed, or whether the hole set holds.
     pub(super) proof fn header_changed(&self, v0: Seq<u64>, v: Seq<u64>)
         requires
-            self.laid_out(), self.maps.inner().wf(), v0.len() == self.words().len(), v.len() == v0.len(), v[at::WHOLE as int] == v0[at::WHOLE as int],
-            forall|k: int| at::HEADER <= k < v.len() && self.holes_base != Some(k as usize) ==> #[trigger] v[k] == v0[k],
+            self.laid_out(), self.maps.inner().wf(), v0.len() == self.words().len(), v.len() == v0.len(),
+            forall|k: int| at::HEADER <= k < v.len() && self.holes_base != Some(k as usize) && !self.is_aside(k) ==> #[trigger] v[k] == v0[k],
         ensures
             self.region_in(v) == (theorem::Region {
                 count: count_of(v[at::COUNT as int]) as nat, open: open_of(v[at::COUNT as int]) as int,
                 also: if v[at::OPEN_ALSO as int] == NO_MAP { None } else { Some(v[at::OPEN_ALSO as int] as int) },
-                open_lo: v[at::OPEN_LO as int] as nat, cuts: Seq::new(3, |i: int| cut_of(v, i)), holes: self.region_in(v).holes, ..self.region_in(v0)
+                open_lo: v[at::OPEN_LO as int] as nat, whole: v[at::WHOLE as int] as nat, cuts: Seq::new(3, |i: int| cut_of(v, i)), holes: self.region_in(v).holes, ..self.region_in(v0)
             }),
             (self.holes_base matches Some(base) ==> v[base as int] == v0[base as int]) ==> self.region_in(v).holes == self.region_in(v0).holes,
             self.holes_base matches Some(base) && holes_of(v[base as int]) is Dropped ==> self.region_in(v).holes is Dropped,
@@ -106,11 +106,18 @@ impl<R: Region> CutState<R> {
         }
     }
 
-    /// Only the mark, the newest state and what chooses them changed.
+    /// Word `k` is one that [`Self::region_in`] does not read: the version,
+    /// the token, the abandoned cuts, the mark and the newest state, and the
+    /// note, which is the last.
+    pub(super) open(super) spec fn is_aside(&self, k: int) -> bool {
+        k == at::VERSION || at::START <= k < at::START + 2 || k == at::ABANDONED || at::MARK_SEL <= k < at::CUTS || k >= note_at(self.blocks as int, self.capacity as int)
+    }
+
+    /// Only those changed.
     pub(super) proof fn beside_cuts(&self, v: Seq<u64>)
         requires
             self.ready(), v.len() == self.words().len(),
-            forall|k: int| 0 <= k < v.len() && !(at::MARK_SEL <= k < at::CUTS) ==> #[trigger] v[k] == self.words()[k],
+            forall|k: int| 0 <= k < v.len() && !self.is_aside(k) ==> #[trigger] v[k] == self.words()[k],
         ensures self.region_in(v) == self.region_in(self.words()), self.summed(self.words()) ==> self.summed(v),
             forall|i: int| 0 <= i < self.capacity ==> v[#[trigger] record_at(self.blocks as int, i)] == self.words()[record_at(self.blocks as int, i)],
     {
@@ -120,7 +127,7 @@ impl<R: Region> CutState<R> {
     pub(super) proof fn cuts_beside(&self, v0: Seq<u64>, v: Seq<u64>)
         requires
             self.laid_out(), self.maps.inner().wf(), v0.len() == self.words().len(), v.len() == v0.len(),
-            forall|k: int| 0 <= k < v.len() && !(at::MARK_SEL <= k < at::CUTS) ==> #[trigger] v[k] == v0[k],
+            forall|k: int| 0 <= k < v.len() && !self.is_aside(k) ==> #[trigger] v[k] == v0[k],
         ensures
             self.region_in(v) == self.region_in(v0), self.summed(v0) ==> self.summed(v),
             forall|i: int| 0 <= i < self.capacity ==> v[#[trigger] record_at(self.blocks as int, i)] == v0[record_at(self.blocks as int, i)],
@@ -538,6 +545,14 @@ pub(super) proof fn pack_open(count: u64, map: u64)
         requires count <= 0xff_ffff_ffff_ffff, map <= 0xff;
 }
 
+/// A word below 2^56 is all count.
+pub(super) proof fn all_count(word: u64)
+    ensures open_of(word) == 0 ==> count_of(word) == word, word <= 0xff_ffff_ffff_ffff ==> open_of(word) == 0 && count_of(word) == word,
+{
+    assert(word >> 56 == 0 ==> word & 0xff_ffff_ffff_ffff == word) by (bit_vector);
+    assert(word <= 0xff_ffff_ffff_ffff ==> word >> 56 == 0 && word & 0xff_ffff_ffff_ffff == word) by (bit_vector);
+}
+
 /// A double that did not change says what it said.
 pub(super) proof fn double_same(v0: Seq<u64>, v: Seq<u64>, sel: int, slots: int)
     requires v.len() == v0.len(), 0 <= sel < v.len(), 0 <= slots, slots + 34 <= v.len(), v[sel] == v0[sel], forall|k: int| slots <= k < slots + 34 ==> #[trigger] v[k] == v0[k],
@@ -686,7 +701,7 @@ pub(super) proof fn not_flushing<R: Region>(state: &CutState<R>, number: u64, i:
 
 /// The hole set is needed as long as no cut was released: the oldest cut's
 /// `lo` is the last that was, and so is that of the next while none is held.
-proof fn holes_by_the_past(s: theorem::State)
+pub(super) proof fn holes_by_the_past(s: theorem::State)
     requires s.rule(),
     ensures holes_needed(s.region) == (s.past.released == 0),
 {
@@ -694,7 +709,7 @@ proof fn holes_by_the_past(s: theorem::State)
 }
 
 /// The pass over the records leaves those that a cut needs.
-proof fn freed(w: World)
+pub(super) proof fn freed(w: World)
     requires !w.free_unneeded(w.state.cache).dead,
     ensures in_use(w.free_unneeded(w.state.cache).state),
 {
@@ -703,7 +718,7 @@ proof fn freed(w: World)
 }
 
 /// A record is needed as long as the cuts that read by it are there.
-proof fn still_in_use(s: theorem::State, s2: theorem::State)
+pub(super) proof fn still_in_use(s: theorem::State, s2: theorem::State)
     requires
         in_use(s), s2.cache == s.cache, s2.region.records == s.region.records,
         forall|i: int| #[trigger] s.region.held(i) ==> s2.region.held(i) && s2.region.cuts[i].number == s.region.cuts[i].number && forall|b: int| #[trigger] s.reads(i, b) ==> s2.reads(i, b),
@@ -755,7 +770,7 @@ proof fn new_cut_leaves(w: World)
     requires
         good(w), !w.dead, tidy(w.state), nothing_left(w.state), w.state.files.image.dom() == ISet::<int>::full(),
         forall|i: int| #[trigger] w.region().held(i) ==> !(w.region().cuts[i].phase is Flushing), !w.new_cut().dead,
-    ensures nothing_left(w.new_cut().state),
+    ensures nothing_left(w.new_cut().state), how_many(w.new_cut().region()) <= how_many(w.region()) + 1, w.new_cut().region().count == w.region().count + 1,
 {
     hide(theorem::State::rule);
     hide(tidy);
@@ -783,7 +798,7 @@ proof fn new_cut_leaves(w: World)
 proof fn freeze_leaves(w: World)
     requires
         good(w), !w.dead, tidy(w.state), nothing_left(w.state), w.settled() == w, w.state.files.image.dom() == ISet::<int>::full(), !w.freeze().dead,
-    ensures nothing_left(w.freeze().state),
+    ensures nothing_left(w.freeze().state), how_many(w.freeze().region()) <= how_many(w.region()) + 1, w.freeze().region().count == w.region().count + 1,
 {
     hide(World::give);
     hide(World::free_unneeded);
@@ -876,7 +891,7 @@ proof fn release_leaves(w: World, i: int)
 }
 
 /// The hole set goes once no cut can read by it, and no record with it.
-proof fn last_holes(w: World)
+pub(super) proof fn last_holes(w: World)
     requires good(w), !w.dead ==> in_use(w.state) && w.state.past.released > 0,
     ensures
         !w.drop_unneeded_holes().dead ==> !w.dead && in_use(w.drop_unneeded_holes().state) && !(w.drop_unneeded_holes().region().holes is Held)
@@ -892,6 +907,17 @@ proof fn last_holes(w: World)
         assert(forall|j: int| #[trigger] w2.region().held(j) == w.region().held(j));
         still_in_use(w.state, w2.state);
     }
+}
+
+/// No cut was given up, and no more are held than were made: the tally is
+/// right still.
+pub(super) proof fn tally_stays<R: Region>(before: &CutState<R>, now: &CutState<R>)
+    requires
+        before.tallied(before.words()), now.note_base == before.note_base, now.holes_base == before.holes_base,
+        now.words()[at::VERSION as int] == before.words()[at::VERSION as int], now.words()[at::ABANDONED as int] == before.words()[at::ABANDONED as int],
+        ({ let (r, r2) = (before.region_in(before.words()), now.region_in(now.words())); how_many(r2) + r.count <= how_many(r) + r2.count }),
+    ensures now.tallied(now.words()),
+{
 }
 
 /// The last cut made is the same, if it is still held.
@@ -927,12 +953,15 @@ proof fn newest_made<R: Region>(before: &CutState<R>, now: &CutState<R>, t: theo
 /// the model leaves of every other state at rest.
 pub(super) proof fn frozen_right<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State, state: Seq<u64>, itself: bool)
     requires
+        now.note_base == before.note_base, now.holes_base == before.holes_base,
         before.rests(s), s.files.image.dom() == ISet::<int>::full(), now.stands(before.after_freeze(s)),
         before.frozen(before.after_freeze(s), now.words(), state, itself), newest_of(now.words()) == newest_is(state, itself), !before.on(s, s.region.in_phase(theorem::Phase::Flushing), model::Heir::Open).freeze().dead,
     ensures
         forall|s2: theorem::State| #[trigger] before.rests(s2) && s2.files.image.dom() == ISet::<int>::full()
             ==> now.rests(before.after_freeze(s2)) && before.frozen(before.after_freeze(s2), now.words(), state, itself),
 {
+    hide(CutState::tallied);
+    hide(how_many);
     hide(World::freeze);
     hide(theorem::State::rule);
     hide(tidy);
@@ -950,16 +979,19 @@ pub(super) proof fn frozen_right<R: Region>(before: &CutState<R>, now: &CutState
         twin_freeze(w, w2);
         freeze_leaves(w2);
         calm_rests(w2.freeze().state);
+        tally_stays(before, now);
     }
 }
 
 pub(super) proof fn flushed_right<R: Region>(before: &CutState<R>, now: &CutState<R>, s: theorem::State, i: int)
     requires
+        now.note_base == before.note_base, now.holes_base == before.holes_base,
         before.rests(s), s.region.held(i), now.stands(before.after_flushed(s, i)), before.beside(before.words(), now.words()),
         !before.on(s, s.region.in_phase(theorem::Phase::Waiting), model::Heir::Cut(i)).flushed(i, s.cache).dead,
     ensures
         forall|s2: theorem::State, e: int| #[trigger] before.rests(s2) && #[trigger] is_numbered(s2.region, s.region.cuts[i].number as u64, e) ==> now.rests(before.after_flushed(s2, e)),
 {
+    hide(CutState::tallied);
     hide(World::flushed);
     hide(theorem::State::rule);
     hide(tidy);
@@ -976,6 +1008,7 @@ pub(super) proof fn flushed_right<R: Region>(before: &CutState<R>, now: &CutStat
         calm_rests(w2.flushed(i, s2.cache).state);
         flushed_leaves(w2, i);
         newest_stays(before, now);
+        tally_stays(before, now);
     }
 }
 
@@ -986,6 +1019,7 @@ pub(super) proof fn failed_right<R: Region>(before: &CutState<R>, now: &CutState
     ensures
         forall|s2: theorem::State, e: int| #[trigger] before.rests(s2) && #[trigger] is_numbered(s2.region, s.region.cuts[i].number as u64, e) ==> now.rests(before.after_failed(s2, e)),
 {
+    hide(CutState::tallied);
     hide(nothing_left);
     hide(CutState::newest_known);
     hide(World::give);
@@ -1005,6 +1039,7 @@ pub(super) proof fn failed_right<R: Region>(before: &CutState<R>, now: &CutState
         give_leaves(w2, i, h);
         calm_rests(w2.flush_failed(i).state);
         newest_stays(before, now);
+        tally_stays(before, now);
     }
 }
 
@@ -1014,6 +1049,7 @@ pub(super) proof fn released_right<R: Region>(before: &CutState<R>, now: &CutSta
         !before.on(s, None, model::Heir::Open).release().dead,
     ensures forall|s2: theorem::State| #[trigger] before.rests(s2) ==> now.rests(before.after_release(s2)),
 {
+    hide(CutState::tallied);
     hide(World::release);
     hide(theorem::State::rule);
     hide(tidy);
@@ -1027,6 +1063,7 @@ pub(super) proof fn released_right<R: Region>(before: &CutState<R>, now: &CutSta
         calm_rests(w2.release().state);
         release_leaves(w2, i);
         newest_stays(before, now);
+        tally_stays(before, now);
     }
 }
 
@@ -1076,7 +1113,7 @@ pub(super) proof fn twin_free(w: World, w2: World)
 
 pub(super) proof fn twin_flushed(w: World, w2: World, i: int)
     requires twins(w, w2),
-    ensures twins(w.flushed(i, w.state.cache), w2.flushed(i, w2.state.cache)),
+    ensures twins(w.flushed(i, w.state.cache), w2.flushed(i, w2.state.cache)), w.flushed(i, w.state.cache).state.cache == w.state.cache,
 {
     if let Some(d) = w.region().in_phase(theorem::Phase::Waiting) {
         twin_give(w, w2, d, model::Heir::Cut(i));
@@ -1260,12 +1297,15 @@ proof fn a_state_at_rest<R: Region>(state: &CutState<R>, s: theorem::State)
 proof fn a_begun_state_rests<R: Region>(state: &CutState<R>, g: Given, s: theorem::State)
     requires
         state.ready(), state.discards is None, begun(state.words(), g), g.blocks == state.blocks, g.records == state.capacity,
+        2 <= g.version <= 4, state.holes_base is Some == (g.version >= 3), state.note_base is Some == (g.version >= 4),
         theorem::begun(s), s.region == state.region_in(state.words()), s.cache == state.is_cache(),
     ensures state.rests(s),
 {
     let (v, m) = (state.words(), maps_of(state.blocks as int));
     begun_right(s);
     no_bits();
+    assert(v[at::VERSION as int] == g.header(at::VERSION as int) && v[at::ABANDONED as int] == g.header(at::ABANDONED as int));
+    all_count(0);
     assert forall|n: int, i: int| 0 <= n < MAPS && 0 <= i < m.bits implies #[trigger] m.noted(v, n, i) by {
         if n > 0 {
             in_maps(m, n, m.summary + i);

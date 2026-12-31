@@ -3218,11 +3218,9 @@ impl<D: Dir> InPlace<D> {
         };
         let cut_state = match trusted {
             Ok(cut_state) => {
-                let mut cut_state = cut_state.take_up(start);
-                cut_state.hold_present_only(
-                    self.cache.is_some()
-                        && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT),
-                );
+                let present_only = self.cache.is_some()
+                    && !self.mutants.has(Mutants::CACHE_MISMATCH_COUNTS_ABSENT);
+                let mut cut_state = cut_state.take_up_of(start, present_only);
                 self.mark_found = cut_state.mark();
                 if !taken_over
                     && cut_state.mark().is_some()
