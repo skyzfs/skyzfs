@@ -163,8 +163,7 @@ impl<R: Region> CutState<R> {
                 forall|b: int| block <= b < from ==> #[trigger] r.in_hole(b), forall|b: int| block <= b < from ==> !#[trigger] found.contains(b),
             decreases self.blocks - from,
         {
-            let stretch = (from / RUN_LOOK + 1) * RUN_LOOK;
-            let stretch = if stretch < self.blocks { stretch } else { self.blocks };
+            let stretch = stretch_end(from, self.blocks);
             let stop = match self.maps.first_in(&self.region, maps, from, stretch) {
                 Some(next) => next,
                 None => stretch,
@@ -506,6 +505,16 @@ impl<R: Region> CutState<R> {
         }
         self.maps.blocks(&self.region, &cut.parts.list())
     }
+}
+
+/// The end of the stretch of [`RUN_LOOK`] blocks that `from` lies in, or of the
+/// volume of `blocks`.
+pub(super) fn stretch_end(from: u64, blocks: u64) -> (end: u64)
+    requires from < blocks,
+    ensures from < end <= blocks, end % 64 == 0 || end == blocks,
+{
+    let left = RUN_LOOK - from % RUN_LOOK;
+    if left < blocks - from { from + left } else { blocks }
 }
 
 /// The first blocks from `from` on, where every one of the `blocks` is asked

@@ -76,11 +76,11 @@
 use vstd::prelude::*;
 
 use super::{Region, MAPS};
-use crate::maps as proved;
+use crate::maps::{self as proved, take_lowest};
 #[cfg(verus_keep_ghost)]
 use {
     super::{lists::*, spec::*},
-    crate::maps::spec::words_of,
+    crate::maps::{proof::no_bits, spec::words_of},
 };
 
 const _: () = assert!(MAPS == proved::MAPS);
@@ -221,6 +221,23 @@ impl Maps {
         self.0.first_in(region, maps, from, self.0.blocks())
     }
 
+    /// The word of the first block in any of `maps` in `from..until`, and a
+    /// bit for each block of it that they have from `from` on; no bit of the
+    /// last word before `until`, the end of a word or of the volume, where
+    /// there is none.
+    pub(super) fn next_word<R: Region>(&self, region: &R, maps: &[usize], from: u64, until: u64) -> (next: (u64, u64))
+        requires
+            self.inner().fits(region.view().len()), from < until <= self.inner().block_count(),
+            until % 64 == 0 || until == self.inner().block_count(),
+        ensures has_next(found_in(self.inner(), region.view(), maps@), from as int, next), from / 64 <= next.0 <= (until - 1) / 64,
+    {
+        proof { no_bits(); }
+        match self.0.first_in(region, maps, from, until) {
+            Some(first) => (first / 64, self.0.rest_of_word(region, maps, first)),
+            None => ((until - 1) / 64, 0),
+        }
+    }
+
     /// The words set in any of `maps`, in order: a word `w` holds blocks
     /// `64 w .. 64 w + 64`.
     pub fn set_words<R: Region>(&self, region: &R, maps: &[usize]) -> (words: Vec<usize>)
@@ -257,27 +274,22 @@ impl Maps {
         ensures lists_first(found_in(self.inner(), region.view(), maps@), from as int, self.inner().block_count(), limit, (list.0@, list.1)),
     {
         let ghost set = found_in(self.inner(), region.view(), maps@);
+        let end = self.0.blocks();
         let mut blocks: Vec<u64> = Vec::new();
-        let mut next = self.next_in(region, maps, from);
-        let ghost mut at = from as int;
-        loop
+        let mut at = from;
+        while at < end
             invariant
-                self.inner().fits(region.view().len()), set == found_in(self.inner(), region.view(), maps@), from <= at,
-                at <= self.inner().block_count() || at == from, blocks.len() <= at_most(limit), lists(set, blocks@, from as int, at), is_next(set, at, next),
-            decreases u64::MAX - at,
+                self.inner().fits(region.view().len()), set == found_in(self.inner(), region.view(), maps@), end == self.inner().block_count(),
+                from <= at, at <= end || at == from, blocks.len() <= at_most(limit), lists(set, blocks@, from as int, at as int),
+            decreases end - at,
         {
-            let Some(block) = next else {
-                proof { list_ends(set, blocks@, from as int, at, self.inner().block_count()); }
-                return (blocks, None);
-            };
-            proof { list_goes_on(set, blocks@, from as int, at, block); }
-            if blocks.len() >= limit && !blocks.is_empty() {
-                return (blocks, Some(block));
+            let next = self.next_word(region, maps, at, end);
+            match list_word(&mut blocks, next, limit, end, Ghost(set), Ghost(from as int), Ghost(at as int)) {
+                Ok(after) => at = after,
+                Err(block) => return (blocks, Some(block)),
             }
-            blocks.push(block);
-            next = self.next_in(region, maps, block + 1);
-            proof { at = block + 1; }
         }
+        (blocks, None)
     }
 
     /// The blocks in any of `maps`, in order.
@@ -289,6 +301,40 @@ impl Maps {
         proof { if let Some(next) = list.1 { list_is_short(list.0@, 0, next as int); } }
         list.0
     }
+}
+
+/// The blocks of `next`, a word and its bits, go into `blocks`, which has
+/// those before them. The block after the word, or `end`, that of the
+/// volume; or the first block that `limit` leaves no room for.
+pub(super) fn list_word(blocks: &mut Vec<u64>, next: (u64, u64), limit: usize, end: u64, Ghost(set): Ghost<ISet<int>>, Ghost(from): Ghost<int>, Ghost(at): Ghost<int>) -> (after: Result<u64, u64>)
+    requires
+        0 <= from <= at < end, old(blocks).len() <= at_most(limit), lists(set, old(blocks)@, from, at), has_next(set, at, next), at / 64 <= next.0 <= (end - 1) / 64,
+        forall|b: int| #[trigger] set.contains(b) ==> b < end,
+    ensures match after {
+        Ok(after) => at < after <= end && final(blocks).len() <= at_most(limit) && lists(set, final(blocks)@, from, after as int),
+        Err(next) => lists_first(set, from, end as int, limit, (final(blocks)@, Some(next))),
+    },
+{
+    let (word, mut bits) = next;
+    let ghost mut at = at;
+    while bits != 0
+        invariant
+            0 <= from <= at <= end, at <= 64 * word + 64, word <= (end - 1) / 64, blocks.len() <= at_most(limit), lists(set, blocks@, from, at),
+            has_next(set, at, (word, bits)), forall|b: int| #[trigger] set.contains(b) ==> b < end,
+        decreases bits,
+    {
+        let (lowest, others) = take_lowest(bits);
+        let block = 64 * word + lowest as u64;
+        proof { lowest_next(set, at, word, bits, lowest as int, others); list_goes_on(set, blocks@, from, at, block); }
+        if blocks.len() >= limit && !blocks.is_empty() {
+            return Err(block);
+        }
+        blocks.push(block);
+        bits = others;
+        proof { at = block + 1; }
+    }
+    proof { no_bits(); none_below(set, at, (word, bits), 64); }
+    if word < (end - 1) / 64 { Ok(64 * word + 64) } else { Ok(end) }
 }
 
 } // verus!

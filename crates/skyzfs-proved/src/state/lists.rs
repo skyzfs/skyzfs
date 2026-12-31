@@ -23,6 +23,39 @@ pub(super) open(super) spec fn is_next(set: ISet<int>, at: int, next: Option<u64
     }
 }
 
+/// `next` is a word, with none of `set` from `at` on before it, and a bit for
+/// each block of it that `set` has from `at` on.
+pub(super) open(super) spec fn has_next(set: ISet<int>, at: int, next: (u64, u64)) -> bool {
+    &&& forall|b: int| at <= b < 64 * next.0 ==> !#[trigger] set.contains(b)
+    &&& forall|k: int| 0 <= k < 64 ==> #[trigger] bit(next.1, k) == (at <= 64 * next.0 + k && set.contains(64 * next.0 + k))
+}
+
+/// There is no block before bit `k` of the word where no bit is lower: up to
+/// the word's end, where it has none.
+pub(super) proof fn none_below(set: ISet<int>, at: int, next: (u64, u64), k: int)
+    requires has_next(set, at, next), 0 <= k <= 64, forall|i: int| 0 <= i < k ==> !#[trigger] bit(next.1, i),
+    ensures forall|b: int| at <= b < 64 * next.0 + k ==> !#[trigger] set.contains(b),
+{
+    assert forall|b: int| at <= b < 64 * next.0 + k implies !#[trigger] set.contains(b) by {
+        if b >= 64 * next.0 {
+            let i = b - 64 * next.0;
+            assert(!bit(next.1, i) && 64 * next.0 + i == b);
+        }
+    }
+}
+
+/// The lowest bit of a word is its next block, and the others are what comes
+/// after that.
+pub(super) proof fn lowest_next(set: ISet<int>, at: int, word: u64, bits: u64, lowest: int, others: u64)
+    requires
+        has_next(set, at, (word, bits)), 0 <= lowest < 64, 64 * word + lowest <= u64::MAX, bit(bits, lowest), forall|k: int| 0 <= k < lowest ==> !#[trigger] bit(bits, k),
+        forall|k: int| 0 <= k < 64 ==> #[trigger] bit(others, k) == (bit(bits, k) && k != lowest),
+    ensures is_next(set, at, Some((64 * word + lowest) as u64)), has_next(set, 64 * word + lowest + 1, (word, others)),
+{
+    none_below(set, at, (word, bits), lowest);
+    assert(bit((word, bits).1, lowest));
+}
+
 /// A list goes on up to the next block, and with it.
 pub(super) proof fn list_goes_on(set: ISet<int>, blocks: Seq<u64>, from: int, at: int, next: u64)
     requires from <= at, lists(set, blocks, from, at), is_next(set, at, Some(next)),
@@ -110,6 +143,24 @@ proof fn found_is_there(maps: crate::maps::Maps, v: Seq<u64>, of: Seq<usize>, b:
         let j = choose|j: int| 0 <= j < of.len() && #[trigger] of[j] < MAPS && maps.has(v, of[j] as int, b);
         no_bits();
         assert(maps.noted(v, of[j] as int, b / 64));
+    }
+}
+
+/// The next word of the changed blocks or of the discarded ones, the one that
+/// comes first or both as one, is the next of either.
+pub(super) proof fn either_next<R: Region>(state: &CutState<R>, maps: Seq<usize>, at: int, changed: (u64, u64), discarded: (u64, u64))
+    requires
+        state.discards matches Some(plane) && has_next(found_in(state.dmaps.inner(), crate::region::Words::view(&plane), maps), at, discarded),
+        has_next(found_in(state.maps.inner(), state.words(), maps), at, changed),
+    ensures
+        changed.0 < discarded.0 ==> has_next(state.either_found(maps), at, changed),
+        discarded.0 < changed.0 ==> has_next(state.either_found(maps), at, discarded),
+        changed.0 == discarded.0 ==> has_next(state.either_found(maps), at, (changed.0, changed.1 | discarded.1)),
+{
+    let (x, y) = (changed.1, discarded.1);
+    assert forall|k: int| 0 <= k < 64 implies #[trigger] bit(x | y, k) == (bit(x, k) || bit(y, k)) by {
+        let k = k as u64;
+        assert((x | y) & (1u64 << k) != 0 <==> x & (1u64 << k) != 0 || y & (1u64 << k) != 0) by (bit_vector);
     }
 }
 

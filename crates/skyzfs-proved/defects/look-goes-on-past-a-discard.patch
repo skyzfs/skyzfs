@@ -1,0 +1,22 @@
+The defect: a list goes on to the next changed block, or to the end of the
+stretch where there is none, though a discarded block comes first (rule P31 of
+docs/fip-0001-stage2-model.md). The object store would keep the old content of
+the block. With the one that comes first it is proved.
+
+Proof: skyzfs_proved::state::CutState::with_discarded
+Package: skyzfs-local
+Test: inplace::state::tests::a_list_of_writes_and_discards_goes_on_over_the_looks
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index fe55a359..89b5e397 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -283,7 +283,7 @@ impl<R: Region> CutState<R> {
+             let next = if changed.0 < discarded.0 {
+                 changed
+             } else if discarded.0 < changed.0 {
+-                discarded
++                changed
+             } else {
+                 (changed.0, changed.1 | discarded.1)
+             };

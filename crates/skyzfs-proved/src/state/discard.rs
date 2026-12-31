@@ -54,7 +54,7 @@ use vstd::prelude::*;
 use super::planted::MoreMutants;
 #[cfg(verus_keep_ghost)]
 use super::{lists::*, spec::*, steps::*, stores::*};
-use super::{CutState, Parts, Region, MAPS};
+use super::{maps::list_word, reads::stretch_end, CutState, Parts, Region, MAPS};
 use crate::region::Words;
 
 verus! {
@@ -258,7 +258,10 @@ impl<R: Region> CutState<R> {
     /// The blocks of `maps` from `from` on as the upload lists them: the
     /// changed ones, by the region, and the discarded ones, by the plane, in
     /// order, at most `limit` of them (at least one), and the block after
-    /// them. Each block is looked for once in either.
+    /// them. It looks in both over one stretch of [`RUN_LOOK`] blocks, and
+    /// goes on to the next when neither has more in it: a look in the one to
+    /// the volume's end for each slice of what the other has would read its
+    /// summary again and again (the review of #429).
     pub(super) fn with_discarded(&self, plane: &Plane, maps: &[usize], from: u64, limit: usize) -> (list: (Vec<u64>, Option<u64>))
         requires self.laid_out(), self.discards == Some(*plane), self.plane_fits(),
         ensures lists_first(self.either_found(maps@), from as int, self.blocks as int, limit, (list.0@, list.1)),
@@ -266,39 +269,31 @@ impl<R: Region> CutState<R> {
         proof { use_type_invariant(&self.maps.0); maps_fit(self); }
         let ghost set = self.either_found(maps@);
         let mut blocks: Vec<u64> = Vec::new();
-        let mut changed = self.maps.next_in(&self.region, maps, from);
-        let mut discarded = self.dmaps.next_in(plane, maps, from);
-        let ghost mut at = from as int;
-        loop
+        let mut at = from;
+        while at < self.blocks
             invariant
                 self.laid_out(), self.discards == Some(*plane), self.plane_fits(), self.maps.inner().fits(self.words().len()),
-                set == self.either_found(maps@), from <= at, at <= self.blocks || at == from, blocks.len() <= at_most(limit), lists(set, blocks@, from as int, at),
-                is_next(found_in(self.maps.inner(), self.words(), maps@), at, changed),
-                is_next(found_in(self.dmaps.inner(), crate::region::Words::view(plane), maps@), at, discarded),
-            decreases u64::MAX - at,
+                self.maps.inner().block_count() == self.blocks, self.dmaps.inner().block_count() == self.blocks,
+                set == self.either_found(maps@), from <= at, at <= self.blocks || at == from, blocks.len() <= at_most(limit), lists(set, blocks@, from as int, at as int),
+            decreases self.blocks - at,
         {
-            let block = match (changed, discarded) {
-                (Some(a), Some(b)) => if a < b { a } else { b },
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => {
-                    proof { list_ends(set, blocks@, from as int, at, self.blocks as int); }
-                    return (blocks, None);
-                },
+            let stretch = stretch_end(at, self.blocks);
+            let changed = self.maps.next_word(&self.region, maps, at, stretch);
+            let discarded = self.dmaps.next_word(plane, maps, at, stretch);
+            let next = if changed.0 < discarded.0 {
+                changed
+            } else if discarded.0 < changed.0 {
+                discarded
+            } else {
+                (changed.0, changed.1 | discarded.1)
             };
-            proof { list_goes_on(set, blocks@, from as int, at, block); }
-            if blocks.len() >= limit && !blocks.is_empty() {
-                return (blocks, Some(block));
+            proof { either_next(self, maps@, at as int, changed, discarded); }
+            match list_word(&mut blocks, next, limit, self.blocks, Ghost(set), Ghost(from as int), Ghost(at as int)) {
+                Ok(after) => at = after,
+                Err(block) => return (blocks, Some(block)),
             }
-            blocks.push(block);
-            if changed == Some(block) {
-                changed = self.maps.next_in(&self.region, maps, block + 1);
-            }
-            if discarded == Some(block) {
-                discarded = self.dmaps.next_in(plane, maps, block + 1);
-            }
-            proof { at = block + 1; }
         }
+        (blocks, None)
     }
 }
 

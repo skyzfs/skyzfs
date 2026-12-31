@@ -3398,6 +3398,20 @@ fn a_slice_of_no_blocks_holds_one() {
     assert_eq!(maps.blocks_from(&region, &[0], 131, 0), (vec![], None));
 }
 
+/// A list of a dense map reads each of its words a few times, and not
+/// once a block: its 257 blocks lie in five words, and a look a block
+/// made 514 loads (the review of #429).
+#[test]
+fn a_list_of_a_dense_map_reads_its_words_and_not_its_blocks() {
+    let (maps, mut region) = maps_alone(RUN_LOOK);
+    maps.insert_range(&mut region, 0, 0, 257);
+    let before = region.loads();
+    let list = maps.blocks_from(&region, &[0], 0, 256);
+    let loads = region.loads() - before;
+    assert_eq!(list, ((0..256).collect(), Some(256)));
+    assert!(loads <= 4 * 5, "{loads} loads for five words");
+}
+
 /// A bit past the volume's last block is no block, in either listing: a
 /// word stored whole can have one (design §5.2; M80 and M89 of FIP-0001's
 /// list of defects).
@@ -3545,6 +3559,106 @@ fn empty_slicing(large: u64, written: Option<u64>) -> (u64, u64) {
     assert_eq!(zeroes, runs, "written {written:?}");
     assert_eq!(blocks, Vec::from_iter(written), "written {written:?}");
     (loads, large / 64 / 64 + hole_words(large) as u64)
+}
+
+/// The slices of a cut that discarded the whole volume and wrote nothing
+/// read the summary of its map once over: a look for the next changed
+/// block goes no further than one for the next discarded block. To the
+/// volume's end from each slice, it alone made 2.1 million loads at 4 GiB
+/// and 33.6 million at 16 GiB (the review of #429).
+#[test]
+fn the_slices_of_a_discarded_volume_read_the_map_once_over() {
+    // 16 GiB, and a quarter.
+    const LARGE: u64 = 1 << 22;
+    let loads = discarded_slicing(LARGE);
+    // Each block is looked for in the cut's map as it is named.
+    assert!(loads <= 4 * LARGE, "{loads} loads for {LARGE} blocks");
+    let quarter = discarded_slicing(LARGE / 4);
+    assert!(
+        loads <= 5 * quarter,
+        "{loads} loads at 16 GiB, {quarter} at 4 GiB"
+    );
+}
+
+/// The loads that the slices of 64 blocks take of a cut over a volume of
+/// `large` blocks that was discarded whole. The cut is not whole: it has
+/// its own changes, and has none.
+fn discarded_slicing(large: u64) -> u64 {
+    let (region, mut state) = with_no_block_present(large);
+    assert_eq!(state.discard(0, large), large);
+    let number = state.freeze(&marked(1), true);
+    state.flushed(number);
+    let before = region.loads();
+    let (mut from, mut discards) = (Some(0), 0);
+    while let Some(at) = from {
+        let slice = state.slice_from(number, at, 64).expect("held");
+        assert!(slice.blocks.is_empty() && slice.zeroes.is_empty());
+        discards += slice.discards.iter().map(|&(_, n)| n).sum::<u64>();
+        from = slice.next;
+    }
+    let loads = region.loads() - before;
+    assert_eq!(discards, large);
+    loads
+}
+
+/// A state begun over a volume of `blocks` blocks of which none is
+/// present, so that its cuts have their own changes alone; and its
+/// region.
+fn with_no_block_present(blocks: u64) -> (MemRegion, CutState<MemRegion>) {
+    let bound = 64 * BLOCK_SIZE;
+    let region = MemRegion::new(words_for(blocks, records_for(bound)));
+    let state = CutState::begin_with(
+        region.clone(),
+        blocks * BLOCK_SIZE,
+        bound,
+        OWNER,
+        Mutants(0),
+        Some(&[]),
+        None,
+    );
+    (region, state)
+}
+
+/// The list of what a cut wrote and what it discarded goes on over the
+/// stretches of [`RUN_LOOK`] blocks that it is looked for in, whichever
+/// of the two the next block is: both in one word, at the edges of a
+/// stretch, and after stretches that have one of them or none.
+#[test]
+fn a_list_of_writes_and_discards_goes_on_over_the_looks() {
+    const BLOCKS: u64 = 7 * RUN_LOOK + 100;
+    let written = [3, 9, 70, RUN_LOOK - 1, 4 * RUN_LOOK + 65, BLOCKS - 40];
+    let discarded = [
+        (5, 3),
+        (130, 2),
+        (RUN_LOOK, 1),
+        (3 * RUN_LOOK - 1, 2),
+        (4 * RUN_LOOK + 66, 1),
+        (BLOCKS - 1, 1),
+    ];
+    let (_, mut state) = with_no_block_present(BLOCKS);
+    for block in written {
+        state.change(block, 1, &mut NoCopies).expect("the change");
+    }
+    let mut all = written.to_vec();
+    for (first, count) in discarded {
+        state.discard(first, count);
+        all.extend(first..first + count);
+    }
+    all.sort_unstable();
+    let number = state.freeze(&marked(1), true);
+    state.flushed(number);
+    for limit in [1, 2, 5, 64] {
+        for from in (0..=all.len()).map(|n| if n == 0 { 0 } else { all[n - 1] + 1 }) {
+            let rest: Vec<u64> = all.iter().copied().filter(|&b| b >= from).collect();
+            let listed = rest[..limit.min(rest.len())].to_vec();
+            let got = state.map_from(number, from, limit).expect("held");
+            assert_eq!(
+                got,
+                (listed, rest.get(limit).copied()),
+                "from {from}, limit {limit}"
+            );
+        }
+    }
 }
 
 /// Slices of the first cut over volumes of a few stretches of
