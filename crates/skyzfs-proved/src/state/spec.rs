@@ -60,8 +60,11 @@
 //!   `lists_first` say what a list has, `slices` what a slice says of each
 //!   block, and `is_slice` how far one goes. `proof.rs` has the rules in
 //!   their own words: a slice says of a block what a read answers
-//!   (`a_slice_says_what_a_read_answers`), and slices of two turns are of
-//!   one cut.
+//!   (`a_slice_says_what_a_read_answers`), and whether zeros, or "as
+//!   before", is right for a block does not depend on the turn, while the
+//!   cut's entry, its instant, the base and whether it is whole are as they
+//!   were. That they are is assumed and not proved
+//!   (`slices_of_two_turns_are_of_one_cut`).
 //! - **What changed after a cut** (P33, P62): `changed_since`, by words
 //!   (`lists_words`). A block that no word names holds what it held at the
 //!   cut's instant (`a_word_not_named_did_not_change`).
