@@ -22,8 +22,8 @@ use vstd::prelude::*;
 #[cfg(feature = "planted-defects")]
 use {
     super::{
-        at, records::Step, Beside, CutState, Heir, Held, Medium, Phase, Region, ABANDONING_SHIFT,
-        RUN_BLOCKS,
+        at, records::Step, Beside, CutState, Heir, Held, Holes, Medium, Phase, Region, Slice,
+        ABANDONING_SHIFT, RUN_BLOCKS, SLICE_ZERO_RUNS,
     },
     skyzfs_uberblock::State,
     std::io,
@@ -218,6 +218,34 @@ impl<R: Region> CutState<R> {
                 self.set_bits(block, block + 1);
             }
         }
+    }
+
+    /// [`CutState::slice_from`], with
+    /// [`MoreMutants::SLICE_DISCARDS_UNCOUNTED`].
+    pub fn slice_from_planted(&self, number: u64, from: u64, limit: usize) -> Option<Slice> {
+        let mut slice = self.slice_from(number, from, limit)?;
+        let cut = self.hold(number)?;
+        let uncounted = self.more.has(MoreMutants::SLICE_DISCARDS_UNCOUNTED)
+            && cut.lo == 0
+            && self.counts_every_block(&cut)
+            && self.holes() == Holes::Held;
+        // The defect: the slice goes on until the blocks to read alone are
+        // as many as the limit.
+        while uncounted && slice.blocks.len() < limit && slice.zeroes.len() < SLICE_ZERO_RUNS {
+            let Some(next) = slice.next else { break };
+            let more = self.slice_from(number, next, limit - slice.blocks.len())?;
+            slice.blocks.extend(more.blocks);
+            slice.zeroes.extend(more.zeroes);
+            for (first, count) in more.discards {
+                match slice.discards.last_mut() {
+                    Some((before, blocks)) if *before + *blocks == first => *blocks += count,
+                    _ => slice.discards.push((first, count)),
+                }
+            }
+            slice.discard_saved += more.discard_saved;
+            slice.next = more.next;
+        }
+        Some(slice)
     }
 
     /// Whether one of the defects of `abandon_oldest` is planted. Where

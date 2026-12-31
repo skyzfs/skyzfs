@@ -30,15 +30,14 @@
 //! `spec.rs` states the guarantees above and more, function by function,
 //! and Verus proves them (FIP-0001). [`Maps`] here gives that code the
 //! cut state's [`Region`], counts what a pass over a map costs
-//! ([`Maps::weight`]), and has the listings that no theorem speaks
-//! of, which read through the proved functions: [`Maps::set_words`],
-//! [`Maps::blocks`] and [`Maps::blocks_from`].
+//! ([`Maps::weight`]), and has the listings, which read through the
+//! proved functions: [`Maps::set_words`], [`Maps::blocks`] and
+//! [`Maps::blocks_from`]. All of it is proved: `state/spec.rs` says what a
+//! listing has (`lists`, `lists_first`, `lists_words`).
 //!
-//! The proofs ask one thing of the code here, that the region holds the
-//! maps, which every call checks in a build with debug assertions. What
-//! they assume besides is in `TRUSTED.md`. Of this module only
-//! [`Maps::words`], [`Maps::new`] and [`Maps::weight`] are proved, for now;
-//! it is public for its tests, which are in `skyzfs-local`.
+//! The proofs ask one thing of the callers, that the region holds the
+//! maps. What they assume besides is in `TRUSTED.md`. The module is public
+//! for its tests, which are in `skyzfs-local`.
 //!
 //! # A layout in proportion to a cache (M3; design goal 9)
 //!
@@ -80,7 +79,7 @@ use super::{Region, MAPS};
 use crate::maps as proved;
 #[cfg(verus_keep_ghost)]
 use {
-    super::spec::{weight_of, weight_to},
+    super::{lists::*, spec::*},
     crate::maps::spec::words_of,
 };
 
@@ -141,160 +140,155 @@ impl Maps {
     }
 }
 
-} // verus!
-
-// The rest is not proved yet: `TRUSTED.md` has the row.
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+// What passes a call on to [`crate::maps`], and the listings. A list goes by
+// looks ([`proved::Maps::first_in`]): each begins after the last block found.
 impl Maps {
-    /// `region`, which must hold the maps.
-    fn within<'a, R: Region>(&self, region: &'a R) -> &'a R {
-        debug_assert!(self.0.end() <= region.words(), "the region holds the maps");
-        region
-    }
-
-    /// `region` to store into: it must hold the maps.
-    fn within_mut<'a, R: Region>(&self, region: &'a mut R) -> &'a mut R {
-        debug_assert!(self.0.end() <= region.words(), "the region holds the maps");
-        region
-    }
-
-    /// Whether block `block` is in map `map`.
-    pub(super) fn contains(&self, region: &impl Region, map: usize, block: u64) -> bool {
-        self.0.contains(self.within(region), map, block)
-    }
-
     /// Put block `block` in map `map`.
-    pub fn insert(&self, region: &mut impl Region, map: usize, block: u64) {
-        self.0.insert(self.within_mut(region), map, block);
+    pub fn insert<R: Region>(&self, region: &mut R, map: usize, block: u64)
+        requires
+            self.inner().fits(old(region).view().len()),
+            forall|v: Seq<u64>| #[trigger] self.inner().inserting(old(region).view(), v, map as int, block as int) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule() && final(region).rest() == old(region).rest(),
+            self.inner().inserted(old(region).view(), final(region).view(), map as int, block as int),
+    {
+        self.0.insert(region, map, block);
     }
 
     /// Put blocks `first..first + count` in map `map`. For a map nothing
     /// names yet (a state being begun, M2.3).
-    pub fn insert_range(&self, region: &mut impl Region, map: usize, first: u64, count: u64) {
-        self.0
-            .insert_range(self.within_mut(region), map, first, count);
+    pub fn insert_range<R: Region>(&self, region: &mut R, map: usize, first: u64, count: u64)
+        requires
+            self.inner().fits(old(region).view().len()),
+            forall|v: Seq<u64>| #[trigger] self.inner().inserting_range(old(region).view(), v, map as int, first as int,
+                self.inner().up_to(first + count)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule() && final(region).rest() == old(region).rest(),
+            self.inner().inserted_range(old(region).view(), final(region).view(), map as int, first as int, self.inner().up_to(first + count)),
+    {
+        self.0.insert_range(region, map, first, count);
+    }
+
+    /// The words of map `map` that its summary says may be set.
+    pub fn noted_words<R: Region>(&self, region: &R, map: usize) -> (words: Vec<usize>)
+        requires self.inner().fits(region.view().len()),
+        ensures self.inner().lists_names(region.view(), map as int, words@),
+    {
+        self.0.noted_words(region, map)
+    }
+
+    /// Store `value` as word `word` of map `map`.
+    pub fn put_word<R: Region>(&self, region: &mut R, map: usize, word: usize, value: u64)
+        requires
+            self.inner().fits(old(region).view().len()),
+            forall|v: Seq<u64>| #[trigger] self.inner().changing(old(region).view(), v, map as int,
+                self.inner().putting(old(region).view(), map as int, word as int, value)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule() && final(region).rest() == old(region).rest(),
+            self.inner().put(old(region).view(), final(region).view(), map as int, word as int, value),
+    {
+        self.0.put_word(region, map, word, value);
+    }
+
+    /// Take blocks `first..first + count` out of map `map`.
+    pub fn remove_range<R: Region>(&self, region: &mut R, map: usize, first: u64, count: u64)
+        requires
+            self.inner().fits(old(region).view().len()),
+            forall|v: Seq<u64>| #[trigger] self.inner().removing_range(old(region).view(), v, map as int, first as int,
+                self.inner().up_to(first + count)) ==> (old(region).rule())(v),
+        ensures
+            final(region).rule() == old(region).rule() && final(region).rest() == old(region).rest(),
+            self.inner().removed_range(old(region).view(), final(region).view(), map as int, first as int, self.inner().up_to(first + count)),
+    {
+        self.0.remove_range(region, map, first, count);
+    }
+
+    /// The first block in any of `maps` in `from..until`, or `None`
+    /// where there is none ([`proved::Maps::first_in`]).
+    pub fn first_in<R: Region>(&self, region: &R, maps: &[usize], from: u64, until: u64) -> (first: Option<u64>)
+        requires self.inner().fits(region.view().len()),
+        ensures self.inner().is_first(region.view(), maps@, from as int, self.inner().up_to(until as int), first),
+    {
+        self.0.first_in(region, maps, from, until)
+    }
+
+    /// The first block in any of `maps` from `from` on, or `None` where
+    /// there is none up to the volume's end.
+    pub(super) fn next_in<R: Region>(&self, region: &R, maps: &[usize], from: u64) -> (first: Option<u64>)
+        requires self.inner().fits(region.view().len()),
+        ensures is_next(found_in(self.inner(), region.view(), maps@), from as int, first),
+    {
+        self.0.first_in(region, maps, from, self.0.blocks())
     }
 
     /// The words set in any of `maps`, in order: a word `w` holds blocks
     /// `64 w .. 64 w + 64`.
-    pub fn set_words(&self, region: &impl Region, maps: &[usize]) -> Vec<usize> {
-        let mut words: Vec<usize> = maps
-            .iter()
-            .flat_map(|&map| self.noted_words(region, map))
-            .filter(|&word| self.union(region, maps, word) != 0)
-            .collect();
-        words.sort_unstable();
-        words.dedup();
-        words
-    }
-
-    /// Word `word` of `maps` as one map.
-    fn union(&self, region: &impl Region, maps: &[usize], word: usize) -> u64 {
-        maps.iter()
-            .fold(0, |acc, &map| acc | self.word(region, map, word))
-    }
-
-    /// The words of map `map` that its summary says may be set.
-    pub fn noted_words(&self, region: &impl Region, map: usize) -> Vec<usize> {
-        self.0.noted_words(self.within(region), map)
-    }
-
-    /// Word `word` of map `map`: blocks `64 word .. 64 word + 64`.
-    pub(super) fn word(&self, region: &impl Region, map: usize, word: usize) -> u64 {
-        self.0.word(self.within(region), map, word)
-    }
-
-    /// Store `value` as word `word` of map `map` (the discard plane's
-    /// masking, `state/discard.rs`).
-    pub fn put_word(&self, region: &mut impl Region, map: usize, word: usize, value: u64) {
-        self.0.put_word(self.within_mut(region), map, word, value);
-    }
-
-    /// Take blocks `first..first + count` out of map `map` (the discard
-    /// plane's clearing by a write, `state/discard.rs`).
-    pub fn remove_range(&self, region: &mut impl Region, map: usize, first: u64, count: u64) {
-        self.0
-            .remove_range(self.within_mut(region), map, first, count);
+    pub fn set_words<R: Region>(&self, region: &R, maps: &[usize]) -> (words: Vec<usize>)
+        requires usize::BITS == 64, self.inner().fits(region.view().len()),
+        ensures lists_words(found_in(self.inner(), region.view(), maps@), words@),
+    {
+        let ghost set = found_in(self.inner(), region.view(), maps@);
+        let mut words: Vec<usize> = Vec::new();
+        let mut from: u64 = 0;
+        proof { use_type_invariant(&self.0); }
+        loop
+            invariant
+                usize::BITS == 64, self.inner().fits(region.view().len()), set == found_in(self.inner(), region.view(), maps@),
+                words_below(set, words@, from as int),
+            decreases u64::MAX - from,
+        {
+            let Some(block) = self.next_in(region, maps, from) else {
+                proof { assert(ISet::new(|b: int| set.contains(b) && b < from) =~= set); }
+                return words;
+            };
+            let word = block / 64;
+            proof { word_listed(set, words@, from as int, block); }
+            words.push(word as usize);
+            from = (64 * word).saturating_add(64);
+        }
     }
 
     /// The blocks in any of `maps` from block `from` on, in order, at
     /// most `limit` of them (at least one); and the block after them in
     /// the maps, or `None` where there is none. A pass visits only the
     /// summary from `from` on and the words it names, until the limit.
-    pub fn blocks_from(
-        &self,
-        region: &impl Region,
-        maps: &[usize],
-        from: u64,
-        limit: usize,
-    ) -> (Vec<u64>, Option<u64>) {
-        let mut blocks = Vec::new();
-        let first_word = (from / 64) as usize;
-        let region = self.within(region);
-        for i in first_word / 64..self.0.summary_words() {
-            let mut summary = maps
-                .iter()
-                .fold(0, |acc, &map| acc | self.0.summary_word(region, map, i));
-            if i == first_word / 64 {
-                summary &= u64::MAX << (first_word % 64);
+    pub fn blocks_from<R: Region>(&self, region: &R, maps: &[usize], from: u64, limit: usize) -> (list: (Vec<u64>, Option<u64>))
+        requires self.inner().fits(region.view().len()),
+        ensures lists_first(found_in(self.inner(), region.view(), maps@), from as int, self.inner().block_count(), limit, (list.0@, list.1)),
+    {
+        let ghost set = found_in(self.inner(), region.view(), maps@);
+        let mut blocks: Vec<u64> = Vec::new();
+        let mut next = self.next_in(region, maps, from);
+        let ghost mut at = from as int;
+        loop
+            invariant
+                self.inner().fits(region.view().len()), set == found_in(self.inner(), region.view(), maps@), from <= at,
+                at <= self.inner().block_count() || at == from, blocks.len() <= at_most(limit), lists(set, blocks@, from as int, at), is_next(set, at, next),
+            decreases u64::MAX - at,
+        {
+            let Some(block) = next else {
+                proof { list_ends(set, blocks@, from as int, at, self.inner().block_count()); }
+                return (blocks, None);
+            };
+            proof { list_goes_on(set, blocks@, from as int, at, block); }
+            if blocks.len() >= limit && !blocks.is_empty() {
+                return (blocks, Some(block));
             }
-            while summary != 0 {
-                let word = i * 64 + summary.trailing_zeros() as usize;
-                summary &= summary - 1;
-                let mut bits = self.union(region, maps, word);
-                if word == first_word {
-                    bits &= u64::MAX << (from % 64);
-                }
-                while bits != 0 {
-                    let block = word as u64 * 64 + u64::from(bits.trailing_zeros());
-                    bits &= bits - 1;
-                    if block >= self.0.blocks() {
-                        return (blocks, None);
-                    }
-                    if blocks.len() >= limit.max(1) {
-                        return (blocks, Some(block));
-                    }
-                    blocks.push(block);
-                }
-            }
+            blocks.push(block);
+            next = self.next_in(region, maps, block + 1);
+            proof { at = block + 1; }
         }
-        (blocks, None)
-    }
-
-    /// The first block in any of `maps` in `from..until`, or `None`
-    /// where there is none. A look visits the summary over the range
-    /// only, and of the words it names those up to the first block: a
-    /// slice bounds each look for a run's end so, and the slices of a
-    /// cut read the summary once over (F4 of the review of #125).
-    pub fn first_in(
-        &self,
-        region: &impl Region,
-        maps: &[usize],
-        from: u64,
-        until: u64,
-    ) -> Option<u64> {
-        self.0.first_in(self.within(region), maps, from, until)
     }
 
     /// The blocks in any of `maps`, in order.
-    pub fn blocks(&self, region: &impl Region, maps: &[usize]) -> Vec<u64> {
-        let mut words: Vec<usize> = maps
-            .iter()
-            .flat_map(|&map| self.noted_words(region, map))
-            .collect();
-        words.sort_unstable();
-        words.dedup();
-        let mut blocks = Vec::new();
-        for word in words {
-            let mut bits = self.union(region, maps, word);
-            while bits != 0 {
-                let block = word as u64 * 64 + u64::from(bits.trailing_zeros());
-                if block < self.0.blocks() {
-                    blocks.push(block);
-                }
-                bits &= bits - 1;
-            }
-        }
-        blocks
+    pub fn blocks<R: Region>(&self, region: &R, maps: &[usize]) -> (blocks: Vec<u64>)
+        requires usize::BITS == 64, self.inner().fits(region.view().len()),
+        ensures lists(found_in(self.inner(), region.view(), maps@), blocks@, 0, self.inner().block_count()),
+    {
+        let list = self.blocks_from(region, maps, 0, usize::MAX);
+        proof { if let Some(next) = list.1 { list_is_short(list.0@, 0, next as int); } }
+        list.0
     }
 }
+
+} // verus!

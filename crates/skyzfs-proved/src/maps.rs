@@ -742,7 +742,7 @@ impl Maps {
 
 /// `x`, the word `word` of a map or of a summary, without the bits of
 /// what comes before `first`.
-fn from_on(x: u64, word: u64, first: u64) -> (kept: u64)
+pub(crate) fn from_on(x: u64, word: u64, first: u64) -> (kept: u64)
     requires first / 64 <= word,
     ensures forall|k: int| 0 <= k < 64 ==> #[trigger] bit(kept, k) == (bit(x, k) && first <= 64 * word + k),
 {
@@ -777,7 +777,7 @@ fn range_step(block: u64, end: u64) -> (step: (u64, u64, u64))
 }
 
 /// The lowest bit set in `x`, and `x` without it.
-fn take_lowest(x: u64) -> (split: (u32, u64))
+pub(crate) fn take_lowest(x: u64) -> (split: (u32, u64))
     requires x != 0,
     ensures
         split.0 < 64, bit(x, split.0 as int), split.1 < x,

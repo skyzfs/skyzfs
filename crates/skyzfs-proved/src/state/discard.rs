@@ -53,8 +53,8 @@ use vstd::prelude::*;
 
 use super::planted::MoreMutants;
 #[cfg(verus_keep_ghost)]
-use super::{spec::*, steps::*};
-use super::{CutState, Held, Parts, Region, Slice, MAPS};
+use super::{lists::*, spec::*, steps::*, stores::*};
+use super::{CutState, Parts, Region, MAPS};
 use crate::region::Words;
 
 verus! {
@@ -212,6 +212,96 @@ impl<R: Region> CutState<R> {
     }
 }
 
+// What a cut holds as discarded.
+impl<R: Region> CutState<R> {
+    /// Whether the map `parts` make up holds `block` as discarded.
+    pub(super) fn discarded_in(&self, parts: Parts, block: u64) -> (is_in: bool)
+        requires self.laid_out(), self.plane_fits(), parts.first < MAPS, parts.also matches Some(also) ==> also < MAPS,
+        ensures is_in == (self.noted_discards()[parts.first as int].contains(block as int)
+            || (parts.also matches Some(also) && self.noted_discards()[also as int].contains(block as int))),
+    {
+        let Some(plane) = &self.discards else {
+            return false;
+        };
+        proof { use_type_invariant(&self.dmaps.0); }
+        self.dmaps.0.contains(plane, parts.first, block) || match parts.also {
+            Some(also) => self.dmaps.0.contains(plane, also, block),
+            None => false,
+        }
+    }
+
+    /// The blocks held cut `number` holds as discarded, in order; none if
+    /// no such cut is held.
+    pub fn discarded(&self, number: u64) -> (blocks: Vec<u64>)
+        requires self.listable(),
+        ensures
+            forall|e: int| #[trigger] is_numbered(self.region_in(self.words()), number, e)
+                ==> lists(self.discarded_blocks(e), blocks@, 0, self.volume()),
+            (forall|e: int| !#[trigger] is_numbered(self.region_in(self.words()), number, e)) ==> blocks.len() == 0,
+    {
+        let cut = match self.hold(number) {
+            Some(cut) => cut,
+            None => return Vec::new(),
+        };
+        proof {
+            use_type_invariant(&self.dmaps.0);
+            numbers_differ(self.region_in(self.words()));
+            cut_found(self, &cut);
+            assert(is_numbered(self.region_in(self.words()), number, cut.entry as int));
+        }
+        match &self.discards {
+            Some(plane) => self.dmaps.blocks(plane, &cut.parts.list()),
+            None => Vec::new(),
+        }
+    }
+
+    /// The blocks of `maps` from `from` on as the upload lists them: the
+    /// changed ones, by the region, and the discarded ones, by the plane, in
+    /// order, at most `limit` of them (at least one), and the block after
+    /// them. Each block is looked for once in either.
+    pub(super) fn with_discarded(&self, plane: &Plane, maps: &[usize], from: u64, limit: usize) -> (list: (Vec<u64>, Option<u64>))
+        requires self.laid_out(), self.discards == Some(*plane), self.plane_fits(),
+        ensures lists_first(self.either_found(maps@), from as int, self.blocks as int, limit, (list.0@, list.1)),
+    {
+        proof { use_type_invariant(&self.maps.0); maps_fit(self); }
+        let ghost set = self.either_found(maps@);
+        let mut blocks: Vec<u64> = Vec::new();
+        let mut changed = self.maps.next_in(&self.region, maps, from);
+        let mut discarded = self.dmaps.next_in(plane, maps, from);
+        let ghost mut at = from as int;
+        loop
+            invariant
+                self.laid_out(), self.discards == Some(*plane), self.plane_fits(), self.maps.inner().fits(self.words().len()),
+                set == self.either_found(maps@), from <= at, at <= self.blocks || at == from, blocks.len() <= at_most(limit), lists(set, blocks@, from as int, at),
+                is_next(found_in(self.maps.inner(), self.words(), maps@), at, changed),
+                is_next(found_in(self.dmaps.inner(), crate::region::Words::view(plane), maps@), at, discarded),
+            decreases u64::MAX - at,
+        {
+            let block = match (changed, discarded) {
+                (Some(a), Some(b)) => if a < b { a } else { b },
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => {
+                    proof { list_ends(set, blocks@, from as int, at, self.blocks as int); }
+                    return (blocks, None);
+                },
+            };
+            proof { list_goes_on(set, blocks@, from as int, at, block); }
+            if blocks.len() >= limit && !blocks.is_empty() {
+                return (blocks, Some(block));
+            }
+            blocks.push(block);
+            if changed == Some(block) {
+                changed = self.maps.next_in(&self.region, maps, block + 1);
+            }
+            if discarded == Some(block) {
+                discarded = self.dmaps.next_in(plane, maps, block + 1);
+            }
+            proof { at = block + 1; }
+        }
+    }
+}
+
 } // verus!
 
 // What follows is not proved yet: `TRUSTED.md` has the row.
@@ -253,21 +343,10 @@ impl<R: Region> CutState<R> {
             return 0;
         }
         let dmaps = self.dmaps;
-        dmaps.insert_range(self.plane(), open, first, end - first);
+        let plane = self.plane();
+        debug_assert!(dmaps.0.end() <= plane.0.len());
+        dmaps.insert_range(plane, open, first, end - first);
         end - first
-    }
-
-    /// Whether the map `parts` make up holds `block` as discarded.
-    pub(super) fn discarded_in(&self, parts: Parts, block: u64) -> bool {
-        let Some(plane) = &self.discards else {
-            return false;
-        };
-        if block >= self.blocks {
-            return false;
-        }
-        std::iter::once(parts.first)
-            .chain(parts.also)
-            .any(|map| map < MAPS && self.dmaps.contains(plane, map, block))
     }
 
     /// Whether the state holds a `D` anywhere: for the tests.
@@ -278,72 +357,8 @@ impl<R: Region> CutState<R> {
                 self.dmaps
                     .noted_words(plane, map)
                     .into_iter()
-                    .any(|word| self.dmaps.word(plane, map, word) != 0)
+                    .any(|word| self.dmaps.0.word(plane, map, word) != 0)
             })
         })
-    }
-
-    /// The blocks held cut `number` holds as discarded, in order; none if
-    /// no such cut is held.
-    pub fn discarded(&self, number: u64) -> Vec<u64> {
-        let (Some(cut), Some(plane)) = (self.hold(number), &self.discards) else {
-            return Vec::new();
-        };
-        let maps: Vec<usize> = std::iter::once(cut.parts.first)
-            .chain(cut.parts.also)
-            .filter(|&map| map < MAPS)
-            .collect();
-        self.dmaps.blocks(plane, &maps)
-    }
-
-    /// The blocks of `maps` from `from` on as the upload lists them: the
-    /// changed ones (`changed`, from the region) and the discarded ones,
-    /// in order, at most `limit` of them, and the block after them.
-    pub(super) fn with_discarded(
-        &self,
-        maps: &[usize],
-        changed: (Vec<u64>, Option<u64>),
-        from: u64,
-        limit: usize,
-    ) -> (Vec<u64>, Option<u64>) {
-        let Some(plane) = &self.discards else {
-            return changed;
-        };
-        let maps: Vec<usize> = maps.iter().copied().filter(|&map| map < MAPS).collect();
-        let (discarded, dnext) = self.dmaps.blocks_from(plane, &maps, from, limit);
-        if discarded.is_empty() && dnext.is_none() {
-            return changed;
-        }
-        let (blocks, cnext) = changed;
-        let mut all: Vec<u64> = blocks.into_iter().chain(discarded).collect();
-        all.sort_unstable();
-        all.dedup();
-        let limit = limit.max(1);
-        // Every block of either list below the other's next is in `all`,
-        // so the first `limit` of it are the first of the union.
-        let mut next = all.get(limit).copied();
-        all.truncate(limit);
-        for after in [cnext, dnext].into_iter().flatten() {
-            next = Some(next.map_or(after, |next| next.min(after)));
-        }
-        (all, next)
-    }
-
-    /// Whether `block` of `cut` is one it holds as discarded: if so, it
-    /// goes into `slice`'s runs of discards (counted as saved where the
-    /// cut's map holds it as changed too, or the cut counts every
-    /// block).
-    pub(super) fn take_discarded(&self, cut: &Held, block: u64, slice: &mut Slice) -> bool {
-        if !self.discarded_in(cut.parts, block) {
-            return false;
-        }
-        if self.in_parts(cut.parts, block) || self.counts_every_block(cut) {
-            slice.discard_saved += 1;
-        }
-        match slice.discards.last_mut() {
-            Some((first, count)) if *first + *count == block => *count += 1,
-            _ => slice.discards.push((block, 1)),
-        }
-        true
     }
 }

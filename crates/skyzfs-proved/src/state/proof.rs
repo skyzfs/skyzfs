@@ -253,6 +253,68 @@ proof fn a_pass_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: 
     free_steps_keep(s, state.seen(v0), reached);
 }
 
+// ---- the reads of a cut, for the theorem ----
+
+/// **P30, P32, P64: what [`CutState::read`] answers for a held cut is right**
+/// (the note, §2.1), between any two operations: where the discards in memory
+/// are those of the theorem.
+proof fn a_read_is_right<R: Region>(state: &CutState<R>, s: theorem::State, number: u64, e: int, b: int, read: Read)
+    requires
+        state.rests(s), s.discards == state.noted_discards(), is_numbered(state.region_in(state.words()), number, e),
+        state.looks().answers(e, b, read.it()),
+    ensures s.right(e, b, read.it()),
+{
+    crate::cuts::stores::rule_reads_right(s);
+    assert(s.region.held(e) && s.answers(e, b, read.it()));
+}
+
+/// **P31: a slice says of each of its blocks what [`CutState::read`]
+/// answers**: `Image` or `Copy` of one to read, `Zero` of one in a run of
+/// zeros or of discards, and `Unchanged` of one that it does not name.
+proof fn a_slice_says_what_a_read_answers<R: Region>(state: &CutState<R>, e: int, from: int, limit: usize, slice: Slice, b: int, read: Read)
+    requires
+        state.is_slice(e, from, limit, slice), 0 <= from <= b < (match slice.next { Some(next) => next as int, None => state.volume() }),
+        state.looks().answers(e, b, read.it()),
+    ensures
+        slice.blocks@.contains(b as u64) <==> read is Image || read is Copy,
+        in_runs(slice.zeroes@, b) || in_runs(slice.discards@, b) <==> read is Zero,
+{
+    let s = state.looks();
+    assert(to_read(s, e).contains(b) <==> read is Image || read is Copy);
+    if slice.blocks@.contains(b as u64) {
+        assert(slice.blocks@[slice.blocks@.index_of(b as u64)] == b);
+    }
+}
+
+/// **P43: slices of different turns add up to the cut.** What the cut held
+/// when the first was read (`s`) and when the second was (`t`) is the volume
+/// at the one instant, and each says so of its own blocks: so a block that
+/// the second leaves out, or has as zeros, is right for the first too.
+proof fn slices_of_two_turns_are_of_one_cut(s: theorem::State, t: theorem::State, e: int, b: int)
+    requires
+        s.region.cuts[e] == t.region.cuts[e], s.past.at == t.past.at, s.files.base == t.files.base,
+        s.region.is_whole(e) == t.region.is_whole(e),
+    ensures
+        s.right(e, b, theorem::Answer::Zero) == t.right(e, b, theorem::Answer::Zero),
+        s.right(e, b, theorem::Answer::Unchanged) == t.right(e, b, theorem::Answer::Unchanged),
+{
+}
+
+/// **P33, P62: a block in no word that [`CutState::changed_after`] names
+/// holds what it held at the cut's instant**, for each held cut, so also for
+/// the one that was just uploaded, which the store asks of.
+proof fn a_word_not_named_did_not_change<R: Region>(state: &CutState<R>, s: theorem::State, number: u64, e: int, words: Seq<usize>, b: int)
+    requires
+        state.rests(s), is_numbered(state.region_in(state.words()), number, e), 0 <= b < state.volume(),
+        lists_words(changed_since(state.region_in(state.words()), number), words), !words.contains((b / 64) as usize),
+    ensures s.files.now(b) == Some((s.instant(e).content)(b)),
+{
+    let r = s.region;
+    assert(!changed_since(r, number).contains(b));
+    crate::cuts::stores::rule_reads_right(s);
+    lists::same_now(s, e, b);
+}
+
 // ---- the steps of the functions ----
 
 /// A word of a region that holds no state, other than the magic's, can be
