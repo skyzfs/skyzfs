@@ -1,0 +1,22 @@
+The defect: where a cut has changed blocks and discarded ones, a discard
+before the next changed block is not listed (rule P31 of
+docs/fip-0001-stage2-model.md). The object store would keep the old content of
+the block. With the lower of the two it is proved.
+
+Proof: skyzfs_proved::state::CutState::with_discarded
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index dc0088ea..96859099 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -278,7 +278,7 @@ impl<R: Region> CutState<R> {
+             decreases u64::MAX - at,
+         {
+             let block = match (changed, discarded) {
+-                (Some(a), Some(b)) => if a < b { a } else { b },
++                (Some(a), Some(_)) => a,
+                 (Some(a), None) => a,
+                 (None, Some(b)) => b,
+                 (None, None) => {

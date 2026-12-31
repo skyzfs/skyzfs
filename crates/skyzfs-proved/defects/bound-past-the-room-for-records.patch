@@ -1,0 +1,21 @@
+The defect: the status says the bound that the start was given, though the
+region has room for fewer copies (rule P48 of docs/fip-0001-stage2-model.md;
+CS187 of the list of defects). With the smaller of the two it is proved.
+
+Proof: skyzfs_proved::state::CutState::bound
+Package: skyzfs-local
+Test: inplace::state::tests::the_bound_in_force_is_no_more_than_the_room_for_records
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..310beb85 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -193,7 +193,7 @@ impl<R: Region> CutState<R> {
+         ensures bytes == least(self.bound as int, self.capacity * 4096),
+     {
+         let room = (self.capacity as u64).saturating_mul(BLOCK_SIZE);
+-        if self.bound < room { self.bound } else { room }
++        self.bound
+     }
+ 
+     /// The cuts abandoned, at the bound or for a copy that could not be

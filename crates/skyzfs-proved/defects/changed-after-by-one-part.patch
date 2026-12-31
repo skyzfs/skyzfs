@@ -1,0 +1,23 @@
+The defect: of a map in two parts, as a death can leave it, the second is not
+looked at (rules P31, P33 and P62 of docs/fip-0001-stage2-model.md; CS272 of
+the list of defects). The intent map would drop the bits of blocks that
+changed. With both parts it is proved.
+
+Proof: skyzfs_proved::state::Parts::list
+Package: skyzfs-local
+Test: inplace::state::tests::the_words_changed_after_a_cut_are_of_every_newer_map
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..b51a8f23 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -20,9 +20,6 @@ impl Parts {
+     {
+         let mut maps: Vec<usize> = Vec::with_capacity(2);
+         maps.push(self.first);
+-        if let Some(also) = self.also {
+-            maps.push(also);
+-        }
+         maps
+     }
+ }

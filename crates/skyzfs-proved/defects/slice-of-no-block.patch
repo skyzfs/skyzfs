@@ -1,0 +1,21 @@
+The defect: a slice that is asked for no block names none and goes on from
+itself (rule P60 of docs/fip-0001-stage2-model.md; CS305 of the list of
+defects). An upload by such slices would never end. With the line it is
+proved.
+
+Proof: skyzfs_proved::state::CutState::slice_with_holes
+Package: skyzfs-local
+Test: inplace::state::tests::a_slice_counts_the_discarded_blocks_in_its_limit
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..89ef11d9 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -404,7 +404,6 @@ impl<R: Region> CutState<R> {
+         let ghost (s, e) = (self.looks(), cut.entry as int);
+         proof { use_type_invariant(&self.dmaps.0); cut_found(self, cut); assert(self.region_in(self.words()).entry_right(e)); }
+         let maps = cut.parts.list();
+-        let limit = if limit == 0 { 1 } else { limit };
+         let mut slice = Slice { blocks: Vec::new(), zeroes: Vec::new(), next: None, discards: Vec::new(), discard_saved: 0 };
+         proof { nothing_sliced(s, e, from as int, slice); }
+         let mut block = from;

@@ -1,0 +1,20 @@
+The defect: a run of zeros takes the chunk after the last hole with it (rule
+P32 of docs/fip-0001-stage2-model.md). Without the 1 it is proved.
+
+Proof: skyzfs_proved::state::CutState::hole_run_end
+Package: skyzfs-local
+Test: inplace::state::tests::a_whole_cut_slices_its_holes_as_runs_of_zeros
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..ca594c2e 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -123,7 +123,7 @@ impl<R: Region> CutState<R> {
+             let none = from_on(!load, word, chunk);
+             let next = if none != 0 { take_lowest(none).0 as u64 } else { 64 };
+             proof { no_bits(); holes_of_word(self, base, chunk as int, load, none, next as int); }
+-            chunk = 64 * word + next;
++            chunk = 64 * word + next + 1;
+             if next < 64 {
+                 break;
+             }

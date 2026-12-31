@@ -1,0 +1,21 @@
+The defect: the list of the words that have a changed block leaves out one
+that follows another (rule P33 of docs/fip-0001-stage2-model.md). With 64 it
+is proved.
+
+Proof: skyzfs_proved::state::maps::Maps::set_words
+Package: skyzfs-local
+Test: inplace::state::tests::the_words_set_in_several_maps_are_those_not_zero_in_order
+
+diff --git a/crates/skyzfs-proved/src/state/maps.rs b/crates/skyzfs-proved/src/state/maps.rs
+index f180cee2..50fd9218 100644
+--- a/crates/skyzfs-proved/src/state/maps.rs
++++ b/crates/skyzfs-proved/src/state/maps.rs
+@@ -244,7 +244,7 @@ impl Maps {
+             let word = block / 64;
+             proof { word_listed(set, words@, from as int, block); }
+             words.push(word as usize);
+-            from = (64 * word).saturating_add(64);
++            from = (64 * word).saturating_add(128);
+         }
+     }
+ 

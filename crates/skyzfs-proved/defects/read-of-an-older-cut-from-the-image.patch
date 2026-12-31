@@ -1,0 +1,21 @@
+The defect: a read does not see that the next cut changed the block, and
+answers with the image, which has the newer content (rule P30 of
+docs/fip-0001-stage2-model.md). Without the 1 it is proved.
+
+Proof: skyzfs_proved::state::CutState::changed_since
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/reads.rs b/crates/skyzfs-proved/src/state/reads.rs
+index 7fd56b7f..c5bfd36a 100644
+--- a/crates/skyzfs-proved/src/state/reads.rs
++++ b/crates/skyzfs-proved/src/state/reads.rs
+@@ -285,7 +285,7 @@ impl<R: Region> CutState<R> {
+             decreases holds.len() - j,
+         {
+             proof { assert(holds[j as int].is_cut(r) && r.entry_right(holds[j as int].entry as int)); }
+-            if holds[j].number > cut.number && self.in_parts(holds[j].parts, block) {
++            if holds[j].number > cut.number + 1 && self.in_parts(holds[j].parts, block) {
+                 return true;
+             }
+             j += 1;
