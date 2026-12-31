@@ -286,10 +286,12 @@ proof fn a_slice_says_what_a_read_answers<R: Region>(state: &CutState<R>, e: int
     }
 }
 
-/// **P43: slices of different turns add up to the cut.** What the cut held
-/// when the first was read (`s`) and when the second was (`t`) is the volume
-/// at the one instant, and each says so of its own blocks: so a block that
-/// the second leaves out, or has as zeros, is right for the first too.
+/// **P43, in part: whether zeros, or "as before", is right for a block does
+/// not depend on when it is asked**, while the cut's entry, its instant, the
+/// base and whether it is whole are as they were (`s` at one turn, `t` at a
+/// later one). That they are so from one slice to the next, whatever is done
+/// in between, is assumed here and not proved: so this alone does not say that
+/// slices of different turns add up to the cut.
 proof fn slices_of_two_turns_are_of_one_cut(s: theorem::State, t: theorem::State, e: int, b: int)
     requires
         s.region.cuts[e] == t.region.cuts[e], s.past.at == t.past.at, s.files.base == t.files.base,

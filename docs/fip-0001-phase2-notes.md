@@ -755,7 +755,7 @@ made to say less:
 |---|---|---|
 | `a_read_is_right` | P30, P32, P64 | Between two operations each answer of `read` is right, as the table of the model note §2.1 has it |
 | `a_slice_says_what_a_read_answers` | P31 | A block is listed to be read exactly where `read` says `Image` or `Copy`, and lies in a run exactly where it says `Zero` |
-| `slices_of_two_turns_are_of_one_cut` | P43 | Whether zeros, or "as before", is right for a block depends on the cut and its instant alone, and not on when a slice was read |
+| `slices_of_two_turns_are_of_one_cut` | P43 | Whether zeros, or "as before", is right for a block depends on the cut's entry, its instant, the base and whether it is whole alone. That these are the same at a later turn is assumed, not proved |
 | `a_word_not_named_did_not_change` | P33, P62 | A block in no word that `changed_after` names holds what it held at the cut's instant. The store asks this of the cut that was just uploaded, while it is held, and then clears the bits of the intent map |
 
 **What is not proved in one piece, and who takes it.** Rows in `TRUSTED.md`.
@@ -767,8 +767,10 @@ made to say less:
   bits. A change never records a copy past that, which is proved of the part that
   copies, and no statement on the region says it. It belongs in the one rule of 11.
 - *P43 in its strong form*: that what the uploading cut's map holds does not change
-  while it is held. The third lemma says what the upload needs of it: each slice is
-  right when it is read, for the one instant, and the next begins where it ended.
+  while it is held, and so that slices read in different turns add up to the cut.
+  Proved is that each slice is right when it is read, and that the next begins
+  where it ended. The third lemma assumes that the cut, its instant and the base
+  are as they were.
 - *P39*, that slices go over the map and the hole set once, is a count of loads.
   No contract speaks of cost, and its tests stay.
 
