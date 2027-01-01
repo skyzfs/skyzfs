@@ -309,6 +309,16 @@ proof fn a_fill_keeps_the_rule<R: Region>(state: &CutState<R>, s: theorem::State
     super::lemmas::fill_keeps(s, ISet::new(|b: int| 0 <= b < state.blocks), reached);
 }
 
+/// **P70: a fill changes the open map alone.** Whatever `filled` admits, every
+/// word of the region that is not one of the open map's is as it was: those of
+/// the other maps too, and their summaries, which the theorem does not see.
+proof fn a_fill_changes_the_open_map_alone<R: Region>(state: &CutState<R>, now: &CutState<R>, k: int)
+    requires now.filled(state), 0 <= k < state.words().len(),
+        !maps_of(state.blocks as int).in_map(state.region_in(state.words()).open, k),
+    ensures now.words()[k] == state.words()[k],
+{
+}
+
 /// **P68: the policy may change here.** With every block present, no cut that
 /// the promotion waits for, and the open map filled if it was to be, the state
 /// keeps the rule as a `complete` volume's as well as a `cache` one's (`t` and

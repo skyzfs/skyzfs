@@ -1834,11 +1834,12 @@ impl<R: Region> CutState<R> {
 
     /// **Between two stores of that**, and after them: some blocks of the
     /// volume are in the open map more, `reached` says which. The other maps
-    /// have the blocks that they had, and every word of the region but the
-    /// maps' is as it was (P67, P70).
+    /// have the blocks that they had, and every word of the region that is not
+    /// one of the open map's, their summaries among them, is as it was (P67,
+    /// P70).
     pub open(super) spec fn filling(&self, v: Seq<u64>, reached: spec_fn(int) -> nat) -> bool {
         &&& v.len() == self.words().len() && self.summed(v)
-        &&& forall|k: int| 0 <= k < v.len() && !(at::HEADER <= k < record_at(self.blocks as int, 0)) ==> #[trigger] v[k] == self.words()[k]
+        &&& maps_of(self.blocks as int).only(self.words(), v, self.region_in(self.words()).open, self.region_in(self.words()).open)
         &&& self.region_in(v) == self.region_in(self.words()).setting(ISet::new(|b: int| 0 <= b < self.blocks), reached)
     }
 

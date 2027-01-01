@@ -31,7 +31,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 8a | The rig check of A5 (note §7, question 5) | testing | before 11 |
 | 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | done: CS312 to CS372 in `fip-0001-stage2-defects.md`; 14 caught by no test, 7 of them harmful, with three tests there for coding to add |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
-| 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | pin upgrade: done with that of task 2, over the parts of the cut state proved by then. Change: after 8 |
+| 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | pin upgrade: done with that of task 2, over the parts of the cut state proved by then (measured before pull request 11, at 1090 functions). Change: after 8 |
 | 11 | Gate 2 table | lead | after 9 and 10 |
 
 ## Upkeep, measured

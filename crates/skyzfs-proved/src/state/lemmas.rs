@@ -987,7 +987,6 @@ impl<R: Region> CutState<R> {
         or_zero();
         assert forall|i: int| 0 <= i < m.bits implies #[trigger] m.noted(v, n, i) by { assert(m.noted(v0, n, i)); }
         self.maps_changed(v0, v, n, n);
-        assert forall|k: int| 0 <= k < v.len() && !(at::HEADER <= k < record_at(self.blocks as int, 0)) implies #[trigger] v[k] == v0[k] by { m.layout(n); }
         assert forall|b: int| 0 <= b < self.blocks && r0.has(n, b) implies #[trigger] r.has(n, b) by {
             let (x, y) = (m.word_of(v0, n, b / 64), m.word_of(v, n, b / 64));
             assert(y == x || y == x | range_mask(b / 64, 0, end));
@@ -1007,6 +1006,19 @@ impl<R: Region> CutState<R> {
         }
     }
 
+    /// What a fill leaves outside the maps is as it was.
+    proof fn filled_outside_maps(&self, v: Seq<u64>)
+        requires
+            self.laid_out(), self.maps.inner().wf(), 0 <= self.region_in(self.words()).open < MAPS,
+            v.len() == self.words().len(),
+            maps_of(self.blocks as int).only(self.words(), v, self.region_in(self.words()).open, self.region_in(self.words()).open),
+        ensures
+            forall|k: int| 0 <= k < v.len() && !(at::HEADER <= k < record_at(self.blocks as int, 0)) ==> #[trigger] v[k] == self.words()[k],
+    {
+        maps_fit(self);
+        maps_of(self.blocks as int).layout(self.region_in(self.words()).open);
+    }
+
     /// Filling the open map keeps everything at rest.
     pub(super) proof fn fill_rests(&self, now: &Self)
         requires
@@ -1020,6 +1032,7 @@ impl<R: Region> CutState<R> {
             let s2 = theorem::State { region: r2, ..s };
             if self.is_to_fill() {
                 let all = ISet::new(|b: int| 0 <= b < self.blocks);
+                self.filled_outside_maps(now.words());
                 rest_is_calm(s);
                 fill_keeps(s, all, done());
                 step_bits(alive(s, true), all);
