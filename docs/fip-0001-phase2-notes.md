@@ -21,7 +21,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | # | Task | Who | State |
 |---|---|---|---|
 | 1 | CI check for T17 and the `TRUSTED.md` row | testing | done: #389 merged 2026-12-25 |
-| 2 | Upkeep change and pin upgrade | testing | change: proved 2026-12-25, measured below. Pin upgrade: not started |
+| 2 | Upkeep change and pin upgrade | testing | done: the change proved 2026-12-25, the pin upgraded 2027-01-01 (skyzfs/skyzfs#431), both measured below |
 | 3 | `verify` made a required check on `main` | owner (ruleset, admin only) | done 2026-12-25 |
 | 4 | Delete the seven tests of §6, with the table of §5.1; after task 3 | coding | done: #393 merged 2026-12-25 |
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | done: `fip-0001-stage2-model.md`, #391 merged 2026-12-25 |
@@ -31,7 +31,7 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 8a | The rig check of A5 (note §7, question 5) | testing | before 11 |
 | 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | done: CS312 to CS372 in `fip-0001-stage2-defects.md`; 14 caught by no test, 7 of them harmful, with three tests there for coding to add |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
-| 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | after 8 |
+| 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | pin upgrade: done with that of task 2, over the parts of the cut state proved by then. Change: after 8 |
 | 11 | Gate 2 table | lead | after 9 and 10 |
 
 ## Upkeep, measured
@@ -69,6 +69,49 @@ field as product.
   that is there passes.
 - One planted patch, `set-unwritten`, did not apply any more and was
   written again for the new lines around it. The defect is the same.
+
+**The pin upgrade** (2027-01-01, skyzfs/skyzfs#431). One release, from
+0.2026.12.20.7c69201 to 0.2026.12.27.fb52791, the latest stable one on that
+day, with `vstd` from 0.0.0-2026-12-20-0236 to 0.0.0-2026-12-27-0304. Z3
+(4.16.0) and the Rust that Verus brings (1.100.1) are the same in both.
+
+**Nothing broke.** No line of a proof, a statement, the code, a planted patch
+or a check changed, and nothing new is assumed. What changed is the pin, the
+version in `Cargo.toml`, and `vstd` and `verus_builtin_macros` in
+`Cargo.lock`.
+
+| `verus.sh verify`, on one machine with four cores | Before | After |
+|---|---|---|
+| Functions proved, with no error | 1090 | 1090 |
+| Solver time, two runs | 71.8 s, 69.3 s | 70.6 s, 66.8 s |
+| Slowest function of the two runs, of its 10 s | 4.16 s (`finish`) | 4.55 s (`finish`) |
+| Solver seeds 1 to 8 | all pass, 60.8 to 67.0 s | all pass, 62.1 to 69.9 s |
+
+All 106 planted defects are noticed as before: in CI the proofs and the tests
+that each patch names fail, and no other proof. The 14 jobs took 10 to 28
+minutes each, 236 in all (one run). With the old pin they took 244 and 238 in
+all (two runs). The longest, job 8, had 2 minutes left of its 30; its patches
+took 20 and 23 minutes there before.
+
+| Time, by an agent | |
+|---|---|
+| From the start to the crate proved on the new pin | 7 min, 3 of them for two runs on the old pin |
+| To the crate proved with eight seeds on each pin | 34 min, nearly all of it the solver's |
+| Changes to proofs | none |
+
+- **A small step.** `vstd` itself differs by one contract, for
+  `bool::then_some`, which the proved crate does not call; the macros differ in
+  the name of one attribute of theirs. So this shows what the procedure costs,
+  and not what an upgrade costs that breaks a proof.
+- **Finding the release** took a guess at a URL: the commit that `vstd` on
+  crates.io was published from is not the one in the release's name.
+  `https://github.com/verus-lang/verus/releases/latest/download/` with any
+  file's name after it redirects to the latest release, and that has the name.
+- A change of `Cargo.lock` starts the kernel rigs as well, so CI takes longer
+  than the proofs need.
+- **With skyzfs/skyzfs#430**, which was open then (at 960726af): the two merge
+  with no conflict, its 1129 functions are proved on the new pin, and the 24
+  patches that it adds or changes fail as they must.
 
 ## Stage 3, after gate 2
 
