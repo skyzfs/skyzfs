@@ -1,0 +1,21 @@
+The defect: the state of a `cache` volume notes a discard (rule P51 of
+docs/fip-0001-stage2-model.md; CS273). With the look at the kind of volume it
+is proved.
+
+Proof: skyzfs_proved::state::CutState::discard
+Package: skyzfs-local
+Test: inplace::state::tests::a_cache_volumes_state_notes_no_discard
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index 7feb8af6..75568ee8 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -361,7 +361,7 @@ impl<R: Region> CutState<R> {
+         ensures final(self).noted_more(old(self), first as int, count as int, noted as int),
+     {
+         let end = if count <= self.blocks && first <= self.blocks - count { first + count } else { self.blocks };
+-        if self.present_only || end <= first {
++        if end <= first {
+             proof { self.notes_nothing(first as int, end as int); }
+             return 0;
+         }

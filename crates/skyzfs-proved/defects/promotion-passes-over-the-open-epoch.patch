@@ -1,0 +1,22 @@
+The defect: a promotion does not wait where the open epoch alone counts the
+whole volume (rule P66 of docs/fip-0001-stage2-model.md; CS312). The next cut
+would be a whole one, without the blocks that were absent. With the look at
+it, it is proved.
+
+Proof: skyzfs_proved::state::CutState::whole_held
+Package: skyzfs-local
+Test: inplace::state::tests::the_newest_held_cut_is_named_where_only_the_open_epoch_is_whole
+
+diff --git a/crates/skyzfs-proved/src/state/promote.rs b/crates/skyzfs-proved/src/state/promote.rs
+index 3dc968b9..b081eb72 100644
+--- a/crates/skyzfs-proved/src/state/promote.rs
++++ b/crates/skyzfs-proved/src/state/promote.rs
+@@ -52,7 +52,7 @@ impl<R: Region> CutState<R> {
+         proof { none_of_list(holds@, r); }
+         if !holds.is_empty() && self.next_is_whole() {
+             proof { self.is_the_one(holds@.last().number, holds@.last().entry as int); }
+-            Some(holds[holds.len() - 1].number)
++            None
+         } else {
+             proof { lists_all(holds@, r); }
+             None

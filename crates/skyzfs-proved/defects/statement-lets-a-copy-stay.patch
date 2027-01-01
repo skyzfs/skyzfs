@@ -3,14 +3,20 @@ that no held cut needs (`nothing_left` in state/spec.rs; rule P56 of
 docs/fip-0001-stage2-model.md). It would count toward the bound. As it was,
 what there is at rest is proved.
 
-The lemmas on a flush, a new cut, a change and the giving up of every cut have
-to know of it before to say it after, so they fail too.
+The lemmas on a flush, a new cut, a change, the giving up of every cut, a
+discard and a promotion have to know of it before to say it after, so they
+fail too.
 
 Proof: skyzfs_proved::state::stores::a_state_at_rest
 Proof: skyzfs_proved::state::stores::flushed_leaves
 Proof: skyzfs_proved::state::stores::new_cut_leaves
 Proof: skyzfs_proved::state::CutState::goes_into_rest
 Proof: skyzfs_proved::state::CutState::starts_over
+Proof: skyzfs_proved::state::CutState::forgets
+Proof: skyzfs_proved::state::CutState::forgets_all
+Proof: skyzfs_proved::state::CutState::notes_more
+Proof: skyzfs_proved::state::CutState::fill_rests
+Proof: skyzfs_proved::state::proof::the_kind_may_change
 Package: skyzfs-proved
 Test: none
 

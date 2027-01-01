@@ -8,15 +8,15 @@ Package: skyzfs-proved
 Test: none
 
 diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
-index c26a9bf7..b5d973c3 100644
+index 749a75eb..1662107d 100644
 --- a/crates/skyzfs-proved/src/state/spec.rs
 +++ b/crates/skyzfs-proved/src/state/spec.rs
-@@ -1302,7 +1302,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
+@@ -1351,7 +1351,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
              && (exists|e: int| #[trigger] r.is_oldest(e) && b.gave_up(&a, e))
          ||| {
              let fail = if after.failed is Some { after.next } else { to };
 -            &&& self.failed is None && self.next < end && a.fits(self.next, to) && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)
 +            &&& self.failed is None && self.next < end && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)
-             &&& after.next == fail && (after.failed is Some ==> after.failed == Some(fail) && a.seen(a.words()).planned(self.next, to, fail))
+             &&& after.first == self.first && after.next == fail && (after.failed is Some ==> after.failed == Some(fail) && a.seen(a.words()).planned(self.next, to, fail))
              &&& forall|s: theorem::State| #[trigger] a.rests(s) && s.files == a.files() ==> b.rests(b.now(s))
          }

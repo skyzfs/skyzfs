@@ -2,11 +2,13 @@ The defect: an heir takes every discard of the map that it takes over, one
 of a block that it wrote itself included, and reads zeros there (the note,
 docs/fip-0001-stage2-model.md, P35).
 
-This is of the model of the cut state, which no test runs. The patch
-takes away one condition; with the two conditions the other way round it
-is proved.
+This is of the model of the cut state, which no test runs. The code is held
+to the model, so the lemma that its taking is the model's one fails too. The
+patch takes away one condition; with the two conditions the other way round
+it is proved.
 
 Proof: skyzfs_proved::cuts::takings::moved_keeps
+Proof: skyzfs_proved::state::plane::taken_whole
 Package: skyzfs-proved
 Test: none
 

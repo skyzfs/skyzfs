@@ -1,0 +1,20 @@
+The defect, in the statement: a write may leave its blocks discarded (`forgot`
+in state/spec.rs; rule P34 of docs/fip-0001-stage2-model.md). As it was, it is
+proved.
+
+Proof: skyzfs_proved::state::lemmas::Way::cleared
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 749a75eb..6a5971a3 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1222,7 +1222,6 @@ impl<R: Region> CutState<R> {
+     /// its parts, and nothing else is another (P34, `World::clear_written`).
+     pub open(super) spec fn forgot(&self, before: &Self, from: int, to: int) -> bool {
+         &&& *self == (CutState { discards: self.discards, ..*before })
+-        &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(alive(s, true).clear_written(from, to).state)
+     }
+ 
+     /// `before` went on to this, and the cuts given up are `gone` more.

@@ -8,23 +8,23 @@ Package: skyzfs-local
 Test: inplace::state::tests::a_death_while_a_mismatch_counts_the_present_blocks_leaves_none_out
 
 diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
-index 59cdacc9..55279f60 100644
+index 3366b953..486640c3 100644
 --- a/crates/skyzfs-proved/src/state/bound.rs
 +++ b/crates/skyzfs-proved/src/state/bound.rs
-@@ -383,6 +383,8 @@ impl<R: Region<Rest = Beside>> CutState<R> {
+@@ -395,6 +395,8 @@ impl<R: Region<Rest = Beside>> CutState<R> {
          let ghost (before, r, wanted) = (*self, s.region, ISet::new(|b: int| in_ranges(self.blocks as int, present@, b)));
          let ghost at = theorem::State { files: s.files, ..s0 };
          let ghost mut blocks = ISet::<int>::empty();
 +        let epoch = self.epoch();
 +        self.region.store(at::WHOLE, epoch);
-         proof { use_type_invariant(&self.maps.0); first.further_cleared(s0, &now, self, s); maps_fit(self); }
+         proof { use_type_invariant(&self.maps.0); first.further_cleared(s0, &now, self, way.s, s.discards); maps_fit(self); }
          proof { assert(self.summed(self.words())) by { reveal(CutState::rests); } self.none_opened(); self.opened_still(self, blocks); reveal(in_ranges); }
          let open = self.open().first;
-@@ -419,7 +421,6 @@ impl<R: Region<Rest = Beside>> CutState<R> {
+@@ -431,7 +433,6 @@ impl<R: Region<Rest = Beside>> CutState<R> {
              before.marked_whole(self.words(), blocks, epoch);
              first.allows_opened(s0, &before, s, v, blocks, epoch as nat);
          }
 -        self.region.store(at::WHOLE, epoch);
-         proof { now.started(&before, self, s, present@, wanted); }
+         proof { now.started(&before, self, way.s, present@, wanted); }
      }
  }

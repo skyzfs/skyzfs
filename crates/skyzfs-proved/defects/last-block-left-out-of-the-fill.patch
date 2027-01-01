@@ -1,0 +1,21 @@
+The defect: the volume's last block does not go into the open map before a
+promotion (rule P67 of docs/fip-0001-stage2-model.md; CS332). The next cut
+would leave it to a base that does not have it. With every block it is proved.
+
+Proof: skyzfs_proved::state::CutState::hold_every_block_if_whole
+Package: skyzfs-local
+Test: inplace::state::tests::the_cut_after_the_open_map_is_filled_holds_every_block
+
+diff --git a/crates/skyzfs-proved/src/state/promote.rs b/crates/skyzfs-proved/src/state/promote.rs
+index 3dc968b9..64ca2cc5 100644
+--- a/crates/skyzfs-proved/src/state/promote.rs
++++ b/crates/skyzfs-proved/src/state/promote.rs
+@@ -81,7 +81,7 @@ impl<R: Region> CutState<R> {
+                 let m = maps_of(self.blocks as int);
+                 assert forall|v: Seq<u64>| #[trigger] m.inserting_range(self.words(), v, open as int, 0, self.blocks as int) implies (self.region.rule())(v) by { self.fills(v); }
+             }
+-            self.maps.0.insert_range(&mut self.region, open, 0, self.blocks);
++            self.maps.0.insert_range(&mut self.region, open, 0, self.blocks - 1);
+             proof { old(self).fills(self.words()); }
+         }
+         proof { old(self).fill_rests(self); }

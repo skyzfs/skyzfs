@@ -256,16 +256,87 @@ proof fn a_pass_keeps_the_rule<R: Region>(state: &CutState<R>, v0: Seq<u64>, s: 
 // ---- the reads of a cut, for the theorem ----
 
 /// **P30, P32, P64: what [`CutState::read`] answers for a held cut is right**
-/// (the note, §2.1), between any two operations: where the discards in memory
-/// are those of the theorem.
+/// (the note, §2.1), between any two operations.
 proof fn a_read_is_right<R: Region>(state: &CutState<R>, s: theorem::State, number: u64, e: int, b: int, read: Read)
     requires
-        state.rests(s), s.discards == state.noted_discards(), is_numbered(state.region_in(state.words()), number, e),
+        state.rests(s), is_numbered(state.region_in(state.words()), number, e),
         state.looks().answers(e, b, read.it()),
     ensures s.right(e, b, read.it()),
 {
     crate::cuts::stores::rule_reads_right(s);
     assert(s.region.held(e) && s.answers(e, b, read.it()));
+}
+
+// ---- a discard, for the theorem ----
+
+/// **P34: a discard is of the open map alone.** Each held cut has the discards
+/// that it had, and the open map those of the range more. So the cut that the
+/// next freeze makes is the first to have them.
+proof fn a_discard_is_of_the_open_map<R: Region>(state: &CutState<R>, now: &CutState<R>, s: theorem::State, first: int, count: int, noted: int, e: int, b: int)
+    requires state.rests(s), now.noted_more(state, first, count, noted), 0 <= first,
+    ensures
+        s.region.held(e) ==> now.looks().discarded_in(e, b) == state.looks().discarded_in(e, b),
+        now.noted_open(b) == (state.noted_open(b) || (!state.is_cache() && first <= b < state.end_of(first, count))),
+{
+    assert(s.region.entry_right(e));
+}
+
+/// **P35, P36: what a held cut has as discarded was free at its instant**, also
+/// where the cut took over the map of an older one: a discard from before a
+/// write into the block is not among them. And a map that nothing names has
+/// none, so none comes to the next cut with it.
+proof fn what_is_noted_was_free<R: Region>(state: &CutState<R>, s: theorem::State, e: int, b: int, m: int)
+    requires state.rests(s),
+    ensures
+        s.region.held(e) && state.looks().discarded_in(e, b) ==> s.instant(e).free.contains(b),
+        state.noted_open(b) ==> s.past.free.contains(b),
+        0 <= m < MAPS && !s.region.named(m) ==> state.noted_discards()[m] == ISet::<int>::empty(),
+{
+    let r = s.region;
+    assert(s.free_in(r.open, r.also, s.past.free, b));
+    if r.held(e) { assert(r.entry_right(e) && s.free_in(r.cuts[e].first, r.cuts[e].also, s.instant(e).free, b)); }
+    if 0 <= m < MAPS && !r.named(m) { assert(s.clean(m)); }
+}
+
+// ---- a promotion, for the theorem ----
+
+/// **P67: a death while the open map is being filled** finds the rule of the
+/// theorem kept. So the region may be held to it (`may_fill`).
+proof fn a_fill_keeps_the_rule<R: Region>(state: &CutState<R>, s: theorem::State, v: Seq<u64>, reached: spec_fn(int) -> nat)
+    requires state.rests(s), state.is_to_fill(), state.filling(v, reached),
+    ensures (theorem::State { region: state.region_in(v), ..s }).rule(),
+{
+    super::lemmas::fill_keeps(s, ISet::new(|b: int| 0 <= b < state.blocks), reached);
+}
+
+/// **P68: the policy may change here.** With every block present, no cut that
+/// the promotion waits for, and the open map filled if it was to be, the state
+/// keeps the rule as a `complete` volume's as well as a `cache` one's (`t` and
+/// `c`), with nothing left to do. Each held cut gives the same answers either
+/// way, and reads the same content, which is what decides whether it needs a
+/// copy. And where the next cut counts the whole volume, it has every block of
+/// it by its map. That this stays so is the theorem's part: it holds of a
+/// `complete` volume from `c` on (`Op::Promoted` of the model).
+proof fn the_kind_may_change<R: Region>(state: &CutState<R>, now: &CutState<R>, s: theorem::State, i: int, b: int, a: theorem::Answer)
+    requires state.rests(s), s.files.present == ISet::<int>::full(), state.waits_for(None), now.filled(state),
+    ensures ({
+        let r = now.region_in(now.words());
+        let (t, c) = (theorem::State { cache: true, region: r, ..s }, theorem::State { cache: false, region: r, ..s });
+        &&& c.rule() && c.rest() && c.noted_right() && nothing_left(c)
+        &&& r.held(i) ==> t.answers(i, b, a) == c.answers(i, b, a) && t.reads(i, b) == c.reads(i, b)
+        &&& lo_after(r) < r.whole && 0 <= b < now.blocks ==> r.in_open(b)
+    }),
+{
+    hide(theorem::State::rule);
+    let r = now.region_in(now.words());
+    let (u, c) = (theorem::State { region: r, ..s }, theorem::State { cache: false, region: r, ..s });
+    assert(now.rests(u));
+    assert forall|i: int| #[trigger] r.held(i) implies !r.is_whole(i) by { assert(s.region.held(i)); }
+    crate::cuts::proof::rest_is_calm(u);
+    crate::cuts::proof::told_complete(u);
+    crate::cuts::proof::only_told(u, c);
+    crate::cuts::proof::calm_rests(c);
+    assert forall|k: int| 0 <= k < r.records.len() && r.records[k].block is Some implies #[trigger] c.needed(k, c.cache) by { assert(u.needed(k, u.cache)); }
 }
 
 /// **P31: a slice says of each of its blocks what [`CutState::read`]

@@ -1,0 +1,21 @@
+The defect: who takes a map takes its discards of blocks that it wrote itself
+too (rule P35 of docs/fip-0001-stage2-model.md). It would read zeros for them.
+With the heir's changed blocks taken out it is proved.
+
+Proof: skyzfs_proved::state::CutState::take_discards
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index 7feb8af6..aff8b7f1 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -153,7 +153,7 @@ impl<R: Region> CutState<R> {
+                 let changed = self.maps.0.word(&self.region, first, words[j]);
+                 let bits = self.dmaps.0.word(&plane, also, words[j]);
+                 if bits & changed != 0 {
+-                    self.dmaps.0.put_word(&mut plane, also, words[j], bits & !changed);
++                    self.dmaps.0.put_word(&mut plane, also, words[j], bits);
+                 }
+                 proof {
+                     masked_on(self.dmaps.inner(), v0, before, plane.view(), also as int, |i: int| self.maps.inner().word_of(self.words(), first as int, i), words@, j as int, bits, changed);

@@ -1,0 +1,22 @@
+The defect: `clear_discards` does nothing while a cut is held (rule P64 of
+docs/fip-0001-stage2-model.md; CS290). With all of them gone it is proved.
+
+Proof: skyzfs_proved::state::CutState::clear_discards
+Package: skyzfs-local
+Test: inplace::state::tests::clearing_the_discards_takes_those_of_the_held_cuts_too
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index 7feb8af6..2619034c 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -213,7 +213,9 @@ impl<R: Region> CutState<R> {
+     pub fn clear_discards(&mut self)
+         ensures final(self).forgot_all(old(self)),
+     {
+-        self.discards = None;
++        if self.holds().len() == 0 {
++            self.discards = None;
++        }
+         proof { old(self).forgets_every(self); }
+     }
+ 

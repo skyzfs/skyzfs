@@ -1,0 +1,22 @@
+The defect: the open map gets every block while a cut is held (rule P67 of
+docs/fip-0001-stage2-model.md; CS324). A later write would make no copy for
+that cut, which then reads the new content. With the look at the held cuts it
+is proved.
+
+Proof: skyzfs_proved::state::CutState::hold_every_block_if_whole
+Package: skyzfs-local
+Test: inplace::state::tests::the_open_map_is_filled_only_with_no_cut_held_and_the_open_epoch_whole
+
+diff --git a/crates/skyzfs-proved/src/state/promote.rs b/crates/skyzfs-proved/src/state/promote.rs
+index 3dc968b9..04d4885d 100644
+--- a/crates/skyzfs-proved/src/state/promote.rs
++++ b/crates/skyzfs-proved/src/state/promote.rs
+@@ -73,7 +73,7 @@ impl<R: Region> CutState<R> {
+     {
+         let holds = self.holds();
+         proof { ends_of_list(holds@, self.region_in(self.words())); lists_all(holds@, self.region_in(self.words())); }
+-        if holds.is_empty() && self.next_is_whole() {
++        if self.next_is_whole() {
+             let open = self.open().first;
+             proof {
+                 use_type_invariant(&self.maps.0);

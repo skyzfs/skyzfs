@@ -1,0 +1,21 @@
+The defect: a map that is let go keeps its discards (rule P36 of
+docs/fip-0001-stage2-model.md). The next freeze takes it for a clean one, and
+a later cut reads zeros where the volume had content. With the call it is
+proved.
+
+Proof: skyzfs_proved::state::CutState::let_go
+Package: skyzfs-local
+Test: inplace::state::tests::a_discard_where_no_block_changed_moves_and_goes_with_its_map
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 64e3545b..3e612e9a 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -337,7 +337,6 @@ impl<R: Region> CutState<R> {
+         if self.is_named(map) {
+             return;
+         }
+-        self.let_go_discards(map, Ghost(w));
+         let ghost now = *self;
+         proof {
+             maps_fit(self);

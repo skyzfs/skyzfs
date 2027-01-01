@@ -1,0 +1,21 @@
+The defect, in the statement: a promotion need not wait where the open epoch
+alone counts the whole volume (`waits_for` in state/spec.rs; rule P66 of
+docs/fip-0001-stage2-model.md). As it was, it is proved.
+
+Proof: skyzfs_proved::state::proof::the_kind_may_change
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 749a75eb..6a097f41 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1821,7 +1821,7 @@ impl<R: Region> CutState<R> {
+         if named is Some {
+             exists|number: u64, e: int| #[trigger] is_waited_for(r, number, e) && named == Some(number)
+         } else {
+-            (forall|o: int| #[trigger] r.held(o) ==> !r.is_whole(o)) && (lo_after(r) < r.whole ==> r.none_held())
++            (forall|o: int| #[trigger] r.held(o) ==> !r.is_whole(o))
+         }
+     }
+ 

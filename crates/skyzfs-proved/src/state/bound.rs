@@ -115,8 +115,8 @@ impl<R: Region<Rest = Beside>> CutState<R> {
             ({
                 let end = old(self).end_of(first as int, count as int);
                 &&& exists|turns: Seq<Turn<R>>, next: int| next >= end && #[trigger] leads(turns, end,
-                    Turn { at: *old(self), next: first as int, failed: None, calls: R::calls(old(io)) }, Turn { at: *final(self), next, failed: None, calls: R::calls(final(io)) })
-                &&& forall|b: int| first <= b < end ==> #[trigger] final(self).region_in(final(self).words()).in_open(b)
+                    Turn { at: *old(self), first: first as int, next: first as int, failed: None, calls: R::calls(old(io)) }, Turn { at: *final(self), first: first as int, next, failed: None, calls: R::calls(final(io)) })
+                &&& forall|b: int| first <= b < end ==> #[trigger] final(self).region_in(final(self).words()).in_open(b) && !final(self).noted_open(b)
             }),
             exists|s: theorem::State| #[trigger] final(self).rests(s) && s.files == final(self).files(),
     {
@@ -127,10 +127,13 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         hide(CutState::gave_up);
         hide(CutState::open_to);
         hide(CutState::crowded);
+        hide(CutState::further);
+        hide(CutState::plane_is);
         hide(how_many);
+        hide(wrote);
         hide(leads);
         let end = if count <= self.blocks && first <= self.blocks - count { first + count } else { self.blocks };
-        let ghost (zero, start) = (*self, Turn { at: *self, next: first as int, failed: None, calls: R::calls(io) });
+        let ghost (zero, start) = (*self, Turn { at: *self, first: first as int, next: first as int, failed: None, calls: R::calls(io) });
         proof { self.region.rule_is(); }
         let ghost mut way = zero.sets_out(start, end as int);
         // A write wins over a discard before it in the open epoch: its
@@ -139,23 +142,26 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         // bound for the run gives its own to the open map before
         // the run's changed blocks are noted there (the heir's mask then
         // does not yet hold them).
-        self.clear_written(first, end);
-        proof { way = way.cleared(&zero, self, start); }
         let ghost set_out = way;
+        if first < end {
+            proof { use_type_invariant(&self.maps.0); way.plane_ready(self); }
+            self.clear_written(first, end, Ghost(alive(way.s, true)));
+            proof { way = way.cleared(&zero, self, start, first as int, end as int); }
+        }
         let mut from = first;
         while from < end
             invariant
                 end == zero.end_of(first as int, count as int), end <= zero.blocks, first <= from, way.is_of(set_out), set_out.first == zero, set_out.start == start, set_out.end == end,
-                way.leads_to(self, Turn { at: *self, next: from as int, failed: None, calls: R::calls(io) }),
-                forall|b: int| first <= b < from ==> #[trigger] self.region_in(self.words()).in_open(b),
+                way.leads_to(self, Turn { at: *self, first: first as int, next: from as int, failed: None, calls: R::calls(io) }),
+                forall|b: int| first <= b < from ==> #[trigger] wrote(way.s, b),
             decreases end - from, how_many(self.region_in(self.words())),
         {
             let to = if end - from < RUN_BLOCKS { end } else { from + RUN_BLOCKS };
-            let ghost (before, was) = (*self, Turn { at: *self, next: from as int, failed: None, calls: R::calls(io) });
-            proof { zero.allows_part(way.s0, self, way.s, from as int, to as int); }
+            let ghost (before, was) = (*self, Turn { at: *self, first: first as int, next: from as int, failed: None, calls: R::calls(io) });
+            proof { use_type_invariant(&self.maps.0); way.plane_ready(self); zero.allows_part(way.s0, self, way.s, from as int, to as int); }
             let next = match self.change_part(from, to, io) {
                 Step::Done => {
-                    proof { self.region.rule_is(); way = way.went_on(&before, self, was, Turn { at: *self, next: to as int, failed: None, calls: R::calls(io) }); }
+                    proof { self.region.rule_is(); way = way.went_on(&before, self, was, Turn { at: *self, first: first as int, next: to as int, failed: None, calls: R::calls(io) }); }
                     to
                 }
                 Step::AtBound => {
@@ -170,19 +176,24 @@ impl<R: Region<Rest = Beside>> CutState<R> {
                     continue;
                 }
                 Step::Failed(block) => {
-                    let ghost now = Turn { at: *self, next: block as int, failed: Some(block as int), calls: R::calls(io) };
-                    proof { self.region.rule_is(); way = way.went_on(&before, self, was, now); }
+                    let ghost now = Turn { at: *self, first: first as int, next: block as int, failed: Some(block as int), calls: R::calls(io) };
+                    proof { self.region.rule_is(); way = way.went_on(&before, self, was, now); use_type_invariant(&self.maps.0); way.plane_ready(self); }
                     let Ghost(went) = self.go_without(block, Ghost(way), Ghost(now));
                     proof { way = went; }
                     block + 1
                 }
             };
-            let ghost (before, was) = (*self, Turn { at: *self, next: next as int, failed: None, calls: R::calls(io) });
-            self.clear_written(from, next);
-            proof { way = way.cleared(&before, self, was); }
+            let ghost (before, was) = (*self, Turn { at: *self, first: first as int, next: next as int, failed: None, calls: R::calls(io) });
+            let ghost ran = way;
+            proof { use_type_invariant(&self.maps.0); way.plane_ready(self); }
+            self.clear_written(from, next, Ghost(alive(way.s, true)));
+            proof {
+                way = way.cleared(&before, self, was, from as int, next as int);
+                assert forall|b: int| first <= b < next implies #[trigger] wrote(way.s, b) by { assert(wrote(ran.s, b) || self.region_in(self.words()).in_open(b)); }
+            }
             from = next;
         }
-        proof { reveal(leads); assert(leads(way.turns, end as int, start, Turn { at: *self, next: from as int, failed: None, calls: R::calls(io) })); }
+        proof { way.is_done(self, first as int, end as int); assert(leads(way.turns, end as int, start, Turn { at: *self, first: first as int, next: from as int, failed: None, calls: R::calls(io) })); }
     }
 
     /// A copy of block `block`'s content now could not be made: let go
@@ -199,7 +210,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         ensures
             went@.leads_to(final(self), Turn { at: *final(self), next: block + 1, failed: None, ..was }), went@.is_of(way),
             how_many(final(self).region_in(final(self).words())) <= how_many(old(self).region_in(old(self).words())),
-            final(self).region_in(final(self).words()).in_open(block as int), old(self).still_open(final(self)),
+            final(self).region_in(final(self).words()).in_open(block as int), old(self).still_open(final(self)), still_wrote(way.s, went@.s),
     {
         hide(CutState::rests);
         hide(leads);
@@ -207,7 +218,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         let ghost first = way;
         while let Some(newest) = self.needing(block)
             invariant
-                way.leads_to(self, Turn { at: *self, ..was }), way.is_of(first), block < self.blocks, was.failed == Some(block as int), old(self).still_open(self),
+                way.leads_to(self, Turn { at: *self, ..was }), way.is_of(first), still_wrote(first.s, way.s), block < self.blocks, was.failed == Some(block as int), old(self).still_open(self),
                 how_many(self.region_in(self.words())) <= how_many(old(self).region_in(old(self).words())),
             ensures !self.is_read(block as int),
             decreases how_many(self.region_in(self.words())),
@@ -230,7 +241,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
     fn give_up(&mut self, cut: &Held, Ghost(way): Ghost<Way<R>>) -> (now: Ghost<theorem::State>)
         requires way.is_at(old(self)), cut.is_cut(old(self).region_in(old(self).words())),
         ensures
-            way.first.further(way.s0, final(self), now@), final(self).gave_up(old(self), cut.entry as int), final(self).beside_same(old(self)), old(self).still_open(final(self)),
+            way.first.further(way.s0, final(self), now@), still_wrote(way.s, now@), final(self).gave_up(old(self), cut.entry as int), final(self).beside_same(old(self)), old(self).still_open(final(self)),
             how_many(final(self).region_in(final(self).words())) < how_many(old(self).region_in(old(self).words())),
     {
         hide(CutState::rests);
@@ -367,7 +378,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
     /// state before any cut went, and `now` the one before the discards did.
     fn count_all(&mut self, present: &[(u64, u64)], Ghost(way): Ghost<Way<R>>, Ghost(now): Ghost<Self>)
         requires
-            way.first.further(way.s0, &now, way.s), way.first.may_start_over(present@), now.beside_same(&way.first), *old(self) == now.no_discards(), way.s.region.none_held(),
+            way.first.further(way.s0, &now, way.s), way.first.may_start_over(present@), now.beside_same(&way.first), way.s.region.none_held(), old(self).forgot_all(&now),
             forall|v: Seq<u64>| #[trigger] way.first.starting_over(way.s0, v) ==> (way.first.over_region().rule())(v),
         ensures final(self).started_over(&now, present@),
     {
@@ -379,11 +390,12 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         hide(theorem::Region::shape);
         hide(CutState::indexed);
         hide(in_ranges);
-        let ghost (first, s0, s) = (way.first, way.s0, way.s);
+        let ghost (first, s0) = (way.first, way.s0);
+        let ghost s = theorem::State { discards: Seq::new(MAPS as nat, |m: int| ISet::empty()), ..way.s };
         let ghost (before, r, wanted) = (*self, s.region, ISet::new(|b: int| in_ranges(self.blocks as int, present@, b)));
         let ghost at = theorem::State { files: s.files, ..s0 };
         let ghost mut blocks = ISet::<int>::empty();
-        proof { use_type_invariant(&self.maps.0); first.further_cleared(s0, &now, self, s); maps_fit(self); }
+        proof { use_type_invariant(&self.maps.0); first.further_cleared(s0, &now, self, way.s, s.discards); maps_fit(self); }
         proof { assert(self.summed(self.words())) by { reveal(CutState::rests); } self.none_opened(); self.opened_still(self, blocks); reveal(in_ranges); }
         let open = self.open().first;
         let mut j: usize = 0;
@@ -420,7 +432,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
             first.allows_opened(s0, &before, s, v, blocks, epoch as nat);
         }
         self.region.store(at::WHOLE, epoch);
-        proof { now.started(&before, self, s, present@, wanted); }
+        proof { now.started(&before, self, way.s, present@, wanted); }
     }
 }
 

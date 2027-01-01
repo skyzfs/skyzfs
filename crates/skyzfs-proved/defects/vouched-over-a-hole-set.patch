@@ -1,0 +1,21 @@
+The defect: a promotion stores its word over a hole set that holds, or over
+that of a dropped one (rule P69 of docs/fip-0001-stage2-model.md; CS349). A
+cut would lose what it knows of the holes. With 0 alone replaced it is proved.
+
+Proof: skyzfs_proved::state::CutState::vouch_whole_cuts
+Package: skyzfs-local
+Test: inplace::state::tests::a_state_of_version_2_vouches_for_no_whole_cut
+
+diff --git a/crates/skyzfs-proved/src/state/promote.rs b/crates/skyzfs-proved/src/state/promote.rs
+index 3dc968b9..45ef6cde 100644
+--- a/crates/skyzfs-proved/src/state/promote.rs
++++ b/crates/skyzfs-proved/src/state/promote.rs
+@@ -113,7 +113,7 @@ impl<R: Region> CutState<R> {
+     {
+         if let Some(base) = self.holes_base {
+             let word = self.load(base);
+-            if vouched && word == 0 {
++            if vouched {
+                 self.region.store(base, NO_HOLES_VOUCHED);
+             } else if !vouched && word == NO_HOLES_VOUCHED {
+                 self.region.store(base, 0);
