@@ -965,13 +965,14 @@ of the region.
 - `vouch_whole_cuts` (`said`) changes its one word from 0 to 3 or back, and leaves the
   word of a hole set as it is.
 
-**The rules in their own words**, four lemmas in `state/proof.rs`:
+**The rules in their own words**, five lemmas in `state/proof.rs`:
 
 | Lemma | Rules | It says |
 |---|---|---|
 | `a_discard_is_of_the_open_map` | P34, P51 | Each held cut has the discards that it had, and the next one those of the range more, unless the volume is a `cache` one |
 | `what_is_noted_was_free` | P35, P36 | A block that a held cut has as discarded was free at the cut's instant, also where the cut took the map of an older one. A map that nothing names has none |
 | `a_fill_keeps_the_rule` | P67 | A death while the open map is being filled finds the theorem's rule kept |
+| `a_fill_changes_the_open_map_alone` | P70 | A fill changes no word of the region but the open map's, the summaries of the other maps among those it leaves |
 | `the_kind_may_change` | P68 | With every block present, `whole_held` naming none and the open map filled, the state keeps the rule as a `complete` volume's too. Each held cut gives the same answers either way and reads the same content. A next cut that counts the whole volume has every block by its map |
 
 **What is not proved in one piece.** Rows in `TRUSTED.md`.
@@ -1036,8 +1037,8 @@ part to compare.
 **So the total should stay below 5.00** at the end of 11, with room for about 1,780
 lines.
 
-**The patches.** Eighteen are new, 124 in all: fourteen defects of the code, each noticed
-by a proof and a test, and four of the statement, each noticed by a proof, three of them
+**The patches.** Nineteen are new, 125 in all: fourteen defects of the code, each noticed
+by a proof and a test, and five of the statement, each noticed by a proof, four of them
 by a lemma of the table above. Among the fourteen are the two that leave out
 `take_discards` (`discards-not-taken-over`) and `let_go_discards`
 (`discards-of-a-map-let-go-stay`), which nothing in the proofs noticed until now. Four
@@ -1070,7 +1071,7 @@ of the reviewer's list that no test noticed: CS275
 (`a_cache_volumes_state_notes_no_discard`), and CS290
 (`clearing_the_discards_takes_those_of_the_held_cuts_too`).
 
-**The time.** On a development machine with four cores `verus.sh verify` proves 1129
+**The time.** On a development machine with four cores `verus.sh verify` proved 1129
 functions in 71 s of solver time, the slowest (`twin_release`, of 7) in 3.7 s of its 10,
 and none of 10 is among the five slowest. `change` (of 8) says more now, and takes 2.8 s.
 With eight solver seeds at two fifths of the resource limit, the files of 10
@@ -1078,3 +1079,6 @@ and those that it changed (`state/plane.rs`, `state/discard.rs`, `state/promote.
 `state/lemmas.rs`, `state/bound.rs`, `state/proof.rs`, `state/stores.rs`) pass, but for one
 proof with one seed (`a_new_plane`). That was written again, and all of `state/plane.rs`
 passes with twelve seeds at a fifth.
+
+After the review of #430, which found that a fill could change the summaries of other maps,
+the crate proves 1131 functions.
