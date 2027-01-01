@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use super::proof::a_change_keeps_the_rule;
 #[cfg(verus_keep_ghost)]
-use super::{cuts::lives, steps::*, stores::*};
+use super::{cuts::lives, plane::none_noted, steps::*, stores::*};
 use super::{spec::Turn, *};
 use crate::cuts::spec as theorem;
 #[cfg(verus_keep_ghost)]
@@ -240,6 +240,16 @@ pub(super) proof fn abandoned_right<R: Region>(before: &CutState<R>, now: &CutSt
 
 // ---- a change ----
 
+/// Block `b` is in the open map, and not noted there as discarded.
+pub(super) open(super) spec fn wrote(s: theorem::State, b: int) -> bool {
+    s.region.in_open(b) && !s.discards[s.region.open].contains(b)
+}
+
+/// So is each block in `s2` that was in `s`.
+pub(super) open(super) spec fn still_wrote(s: theorem::State, s2: theorem::State) -> bool {
+    forall|b: int| #![trigger wrote(s, b)] #![trigger wrote(s2, b)] wrote(s, b) ==> wrote(s2, b)
+}
+
 /// How a change, or the giving up of every cut, has gone so far: what there
 /// was and what everything was as it began, what everything is now, and the
 /// steps of the change up to `end`, from the first.
@@ -281,22 +291,50 @@ impl<R: Region<Rest = Beside>> Way<R> {
         Way { s, turns, ..self }
     }
 
-    pub(super) proof fn cleared(self, before: &CutState<R>, now: &CutState<R>, was: Turn<R>) -> (way: Way<R>)
-        requires self.leads_to(before, was), now.plane_moved(before),
-        ensures way.leads_to(now, Turn { at: *now, ..was }), way.is_of(self),
+    /// The discards of blocks `from..to` went.
+    pub(super) proof fn cleared(self, before: &CutState<R>, now: &CutState<R>, was: Turn<R>, from: int, to: int) -> (way: Way<R>)
+        requires
+            self.leads_to(before, was), now.plane_moved(before), was.first <= from <= to <= self.end,
+            now.noted_discards() == alive(self.s, true).clear_written(from, to).state.discards,
+        ensures
+            way.leads_to(now, Turn { at: *now, ..was }), way.is_of(self), way.s.region == self.s.region, fewer(self.s, way.s),
+            still_wrote(self.s, way.s), forall|b: int| from <= b < to && self.s.region.in_open(b) ==> #[trigger] wrote(way.s, b),
     {
-        self.on(before, now, self.s, was, Turn { at: *now, ..was })
+        let s = alive(self.s, true).clear_written(from, to).state;
+        before.forgets(now, self.s, from, to);
+        self.first.further_cleared(self.s0, before, now, self.s, s.discards);
+        self.on(before, now, alive(self.s, true).clear_written(from, to).state, was, Turn { at: *now, ..was })
+    }
+
+    /// All of the change is done.
+    pub(super) proof fn is_done(self, now: &CutState<R>, first: int, end: int)
+        requires self.is_at(now), forall|b: int| first <= b < end ==> #[trigger] wrote(self.s, b),
+        ensures
+            now.rests(self.s) && self.s.files == now.files(),
+            forall|b: int| first <= b < end ==> #[trigger] now.region_in(now.words()).in_open(b) && !now.noted_open(b),
+    {
+        assert forall|b: int| first <= b < end implies #[trigger] now.region_in(now.words()).in_open(b) && !now.noted_open(b) by { assert(wrote(self.s, b)); }
+    }
+
+    /// What a change of the plane, or a part, asks for.
+    pub(super) proof fn plane_ready(self, now: &CutState<R>)
+        requires self.is_at(now), now.maps.inner().wf(),
+        ensures now.plane_is(alive(self.s, true)), self.s.region.shape(), now.ready(), now.blocks == self.first.blocks, self.s.region == now.region_in(now.words()),
+    {
     }
 
     pub(super) proof fn went_on(self, before: &CutState<R>, now: &CutState<R>, was: Turn<R>, last: Turn<R>) -> (way: Way<R>)
         requires
-            self.leads_to(before, was), was.failed is None, was.next < self.end, before.fits(was.next, part_to(was.next, self.end)), last.at == *now, now.ready(), now.rule_beside(), was.calls.is_prefix_of(last.calls),
+            self.leads_to(before, was), last.first == was.first, was.failed is None, was.next < self.end, before.fits(was.next, part_to(was.next, self.end)), last.at == *now, now.ready(), now.rule_beside(), was.calls.is_prefix_of(last.calls),
             now.went_on(before, was.next, part_to(was.next, self.end), last.next, more(was.calls, last.calls)),
             if last.failed is None { last.next == part_to(was.next, self.end) } else { last.failed == Some(last.next) && before.seen(before.words()).planned(was.next, part_to(was.next, self.end), last.next) },
         ensures
             way.leads_to(now, last), way.is_of(self), before.still_open(now), how_many(now.region_in(now.words())) == how_many(before.region_in(before.words())),
-            forall|b: int| was.next <= b < last.next ==> #[trigger] now.region_in(now.words()).in_open(b),
+            forall|b: int| was.next <= b < last.next ==> #[trigger] now.region_in(now.words()).in_open(b), still_wrote(self.s, way.s),
     {
+        hide(leads);
+        hide(CutState::rests);
+        hide(how_many);
         self.first.further_part(self.s0, before, now, self.s, was.next, part_to(was.next, self.end), last.next, more(was.calls, last.calls));
         self.on(before, now, now.now(self.s), was, last)
     }
@@ -341,9 +379,29 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         assert(but(self.words(), self.words(), at::ABANDONED) =~= self.words());
     }
 
-    pub(super) proof fn further_cleared(&self, s0: theorem::State, before: &Self, now: &Self, s: theorem::State)
-        requires self.further(s0, before, s), now.plane_moved(before),
-        ensures self.further(s0, now, s),
+    /// The discards of blocks `from..to` went, and nothing else did.
+    pub(super) proof fn forgets(&self, now: &Self, s: theorem::State, from: int, to: int)
+        requires self.rests(s), now.plane_moved(self), now.noted_discards() == alive(s, true).clear_written(from, to).state.discards,
+        ensures
+            now.forgot(self, from, to), fewer(s, alive(s, true).clear_written(from, to).state),
+            forall|b: int| from <= b < to ==> !#[trigger] alive(s, true).clear_written(from, to).state.discards[s.region.open].contains(b),
+    {
+        hide(theorem::State::rule);
+        assert forall|s2: theorem::State| #[trigger] self.rests(s2) implies now.rests(alive(s2, true).clear_written(from, to).state) by {
+            rest_is_calm(s2);
+            step_clear(alive(s2, true), from, to);
+            calm_rests(alive(s2, true).clear_written(from, to).state);
+            still_in_use(s2, alive(s2, true).clear_written(from, to).state);
+            newest_stays(self, now);
+        }
+        rest_is_calm(s);
+        step_clear(alive(s, true), from, to);
+    }
+
+    /// Only the plane changed, and `d` is what it notes.
+    pub(super) proof fn further_cleared(&self, s0: theorem::State, before: &Self, now: &Self, s: theorem::State, d: Seq<ISet<int>>)
+        requires self.further(s0, before, s), now.plane_moved(before), now.rests(theorem::State { discards: d, ..s }),
+        ensures self.further(s0, now, theorem::State { discards: d, ..s }),
     {
     }
 
@@ -395,7 +453,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
     pub(super) proof fn further_without(&self, s0: theorem::State, before: &Self, now: &Self, s: theorem::State, e: int)
         requires self.further(s0, before, s), s.region.held(e), now.went_without(before, 1), forall|s2: theorem::State| #[trigger] before.rests(s2) ==> now.rests(before.after_abandon(s2, e)),
         ensures
-            self.further(s0, now, before.after_abandon(s, e)), now.gave_up(before, e), before.still_open(now),
+            self.further(s0, now, before.after_abandon(s, e)), fewer(s, before.after_abandon(s, e)), now.gave_up(before, e), before.still_open(now),
             how_many(now.region_in(now.words())) < how_many(before.region_in(before.words())),
     {
         hide(theorem::State::rule);
@@ -711,6 +769,7 @@ impl<R: Region<Rest = Beside>> CutState<R> {
         holes_by_the_past(s2);
         phase_found(s2.region, theorem::Phase::Waiting);
         same_many(r, s2.region);
+        none_noted(self.blocks as int);
         assert forall|k: int| 0 <= k < r.records.len() && #[trigger] r.records[k].block is Some implies false by { assert(s.needed(k, s.cache)); }
     }
 }
@@ -812,6 +871,207 @@ proof fn a_copy_fails_only_under_the_bound<R: Region<Rest = Beside>>(turn: Turn<
     requires turn.goes_to(after, end), turn.failed is None, after.failed is Some,
     ensures !turn.at.crowded(turn.next, part_to(turn.next, end), blocks),
 {
+}
+
+// ---- a discard ----
+
+impl<R: Region> CutState<R> {
+    pub(super) proof fn forgets_every(&self, now: &Self)
+        requires *now == self.no_discards(),
+        ensures now.forgot_all(self),
+    {
+        none_noted(self.blocks as int);
+        assert forall|s: theorem::State| #[trigger] self.rests(s) implies now.rests(theorem::State { discards: Seq::new(MAPS as nat, |m: int| ISet::empty()), ..s }) by { self.forgets_all(now, s); }
+    }
+
+    /// Every discard went.
+    pub(super) proof fn forgets_all(&self, now: &Self, s: theorem::State)
+        requires self.rests(s), *now == self.no_discards(),
+        ensures now.rests(theorem::State { discards: Seq::new(MAPS as nat, |m: int| ISet::empty()), ..s }),
+    {
+        hide(theorem::State::rule);
+        let none = Seq::new(MAPS as nat, |m: int| ISet::<int>::empty());
+        let w = alive(s, true);
+        none_noted(self.blocks as int);
+        rest_is_calm(s);
+        cleared_keeps(w);
+        calm_rests(w.note(none).state);
+        still_in_use(s, w.note(none).state);
+        newest_stays(self, now);
+    }
+}
+
+proof fn of_no_block(s: theorem::State, first: int, end: int)
+    requires end <= first, 0 <= s.region.open < s.discards.len(), !s.cache,
+    ensures alive(s, true).discard(first, end).state == s,
+{
+    let (d, none) = (s.discards, ISet::new(|b: int| first <= b < end));
+    assert(d[s.region.open].union(none) =~= d[s.region.open]);
+    assert(d.update(s.region.open, d[s.region.open]) =~= d);
+    assert(s.past.free.union(none) =~= s.past.free);
+}
+
+impl<R: Region> CutState<R> {
+    /// None was noted, and that is the model's step too.
+    pub(super) proof fn notes_nothing(&self, first: int, end: int)
+        requires self.is_cache() || end <= first,
+        ensures forall|s: theorem::State| #[trigger] self.rests(s) ==> self.rests(alive(s, true).discard(first, end).state),
+    {
+        assert forall|s: theorem::State| #[trigger] self.rests(s) implies self.rests(alive(s, true).discard(first, end).state) by {
+            if !s.cache { of_no_block(s, first, end); }
+        }
+    }
+
+    pub(super) proof fn notes_more(&self, now: &Self, first: int, end: int)
+        requires
+            now.plane_moved(self), !self.is_cache(),
+            ({
+                let (open, d) = (self.region_in(self.words()).open, self.noted_discards());
+                now.noted_discards() == d.update(open, d[open].union(ISet::new(|b: int| first <= b < end)))
+            }),
+        ensures forall|s: theorem::State| #[trigger] self.rests(s) ==> now.rests(alive(s, true).discard(first, end).state),
+    {
+        hide(theorem::State::rule);
+        assert forall|s: theorem::State| #[trigger] self.rests(s) implies now.rests(alive(s, true).discard(first, end).state) by {
+            rest_is_calm(s);
+            discard_rests(alive(s, true), first, end);
+            calm_rests(alive(s, true).discard(first, end).state);
+            still_in_use(s, alive(s, true).discard(first, end).state);
+            newest_stays(self, now);
+        }
+    }
+}
+
+// ---- a promotion ----
+
+/// Cut `j` of the list is the first in it that counts the whole volume.
+pub(super) proof fn first_of_list(holds: Seq<Held>, r: theorem::Region, j: int)
+    requires lists_cuts(holds, r), 0 <= j < holds.len(), r.is_whole(holds[j].entry as int), forall|k: int| 0 <= k < j ==> !r.is_whole((#[trigger] holds[k]).entry as int),
+    ensures is_numbered(r, holds[j].number, holds[j].entry as int), forall|o: int| #[trigger] r.held(o) && r.is_whole(o) ==> holds[j].number <= r.cuts[o].number,
+{
+    assert(holds[j].is_cut(r));
+    assert forall|o: int| #[trigger] r.held(o) && r.is_whole(o) implies holds[j].number <= r.cuts[o].number by {
+        let k = choose|k: int| 0 <= k < holds.len() && (#[trigger] holds[k]).entry == o;
+        assert(holds[k].is_cut(r) && k >= j);
+        assert(k > j ==> holds[j].number <= holds[k].number);
+    }
+}
+
+pub(super) proof fn none_of_list(holds: Seq<Held>, r: theorem::Region)
+    requires lists_cuts(holds, r), forall|k: int| 0 <= k < holds.len() ==> !r.is_whole((#[trigger] holds[k]).entry as int),
+    ensures forall|o: int| #[trigger] r.held(o) ==> !r.is_whole(o), holds.len() > 0 ==> is_numbered(r, holds.last().number, holds.last().entry as int),
+{
+    assert(holds.len() > 0 ==> holds.last().is_cut(r));
+    assert forall|o: int| #[trigger] r.held(o) implies !r.is_whole(o) by { let k = choose|k: int| 0 <= k < holds.len() && (#[trigger] holds[k]).entry == o; }
+}
+
+impl<R: Region> CutState<R> {
+    pub(super) proof fn is_the_one(&self, number: u64, e: int)
+        requires is_waited_for(self.region_in(self.words()), number, e),
+        ensures self.waits_for(Some(number)),
+    {
+    }
+
+    /// What `insert_range` leaves of the open map, for the whole volume.
+    pub(super) proof fn fills(&self, v: Seq<u64>)
+        requires
+            self.laid_out(), self.maps.inner().wf(), self.summed(self.words()), 0 <= self.region_in(self.words()).open < MAPS,
+            maps_of(self.blocks as int).inserting_range(self.words(), v, self.region_in(self.words()).open, 0, self.blocks as int),
+        ensures
+            self.filling(v, |b: int| if self.region_in(v).has(self.region_in(self.words()).open, b) { 2nat } else { 0 }),
+            maps_of(self.blocks as int).inserted_range(self.words(), v, self.region_in(self.words()).open, 0, self.blocks as int) ==> self.filling(v, done()),
+    {
+        maps_fit(self);
+        let (m, v0, n, end) = (maps_of(self.blocks as int), self.words(), self.region_in(self.words()).open, self.blocks as int);
+        let (r0, r, all) = (self.region_in(v0), self.region_in(v), ISet::new(|b: int| 0 <= b < self.blocks));
+        or_zero();
+        assert forall|i: int| 0 <= i < m.bits implies #[trigger] m.noted(v, n, i) by { assert(m.noted(v0, n, i)); }
+        self.maps_changed(v0, v, n, n);
+        assert forall|b: int| 0 <= b < self.blocks && r0.has(n, b) implies #[trigger] r.has(n, b) by {
+            let (x, y) = (m.word_of(v0, n, b / 64), m.word_of(v, n, b / 64));
+            assert(y == x || y == x | range_mask(b / 64, 0, end));
+            range_bit(x, 0, end, b);
+        }
+        let reached = |b: int| if r.has(n, b) { 2nat } else { 0 };
+        assert forall|b: int| r.maps[n].contains(b) == #[trigger] r0.setting(all, reached).maps[n].contains(b) by {
+            assert(r.maps[n].contains(b) == r.has(n, b) && r0.maps[n].contains(b) == r0.has(n, b));
+            assert(r.has(n, b) || r0.has(n, b) ==> 0 <= b < self.blocks);
+        }
+        assert(r.maps[n] =~= r0.setting(all, reached).maps[n]);
+        assert(r.maps =~= r0.setting(all, reached).maps);
+        if m.inserted_range(v0, v, n, 0, end) {
+            assert forall|b: int| 0 <= b < self.blocks implies r.has(n, b) by { assert(m.has(v, n, b)); }
+            assert(r.maps[n] =~= r0.setting(all, done()).maps[n]);
+            assert(r.maps =~= r0.setting(all, done()).maps);
+        }
+    }
+
+    /// What a fill leaves outside the maps is as it was.
+    proof fn filled_outside_maps(&self, v: Seq<u64>)
+        requires
+            self.laid_out(), self.maps.inner().wf(), 0 <= self.region_in(self.words()).open < MAPS,
+            v.len() == self.words().len(),
+            maps_of(self.blocks as int).only(self.words(), v, self.region_in(self.words()).open, self.region_in(self.words()).open),
+        ensures
+            forall|k: int| 0 <= k < v.len() && !(at::HEADER <= k < record_at(self.blocks as int, 0)) ==> #[trigger] v[k] == self.words()[k],
+    {
+        maps_fit(self);
+        maps_of(self.blocks as int).layout(self.region_in(self.words()).open);
+    }
+
+    /// Filling the open map keeps everything at rest.
+    pub(super) proof fn fill_rests(&self, now: &Self)
+        requires
+            self.ready(), self.summed(self.words()), *now == (CutState { region: now.region, ..*self }), now.beside_same(self),
+            if self.is_to_fill() { self.filling(now.words(), done()) } else { now.words() == self.words() },
+        ensures now.filled(self),
+    {
+        hide(theorem::State::rule);
+        let r2 = now.region_in(now.words());
+        assert forall|s: theorem::State| #[trigger] self.rests(s) implies now.rests(theorem::State { region: r2, ..s }) by {
+            let s2 = theorem::State { region: r2, ..s };
+            if self.is_to_fill() {
+                let all = ISet::new(|b: int| 0 <= b < self.blocks);
+                self.filled_outside_maps(now.words());
+                rest_is_calm(s);
+                fill_keeps(s, all, done());
+                step_bits(alive(s, true), all);
+                assert(alive(s, true).set_bits(all).state == s2);
+                calm_rests(s2);
+                still_in_use(s, s2);
+                newest_stays(self, now);
+                same_many(s.region, r2);
+            } else {
+                assert(s2 == s);
+            }
+        }
+    }
+
+    /// That word says nothing that the theorem looks at.
+    pub(super) proof fn said_so(&self, now: &Self, vouched: bool)
+        requires
+            self.laid_out(), self.maps.inner().wf(), *now == (CutState { region: now.region, ..*self }), now.beside_same(self), now.words() == self.vouched_as(vouched),
+        ensures now.said(self, vouched),
+    {
+        let (v0, v) = (self.words(), now.words());
+        maps_fit(self);
+        self.header_changed(v0, v);
+        assert(now.region_in(v).cuts =~= self.region_in(v0).cuts);
+        assert(now.region_in(v) == self.region_in(v0));
+        assert forall|s: theorem::State| #[trigger] self.rests(s) implies now.rests(s) by {
+            newest_stays(self, now);
+            assert(now.indexed());
+        }
+    }
+}
+
+/// With no cut held any block may go into the open map.
+pub(super) proof fn fill_keeps(s: theorem::State, all: ISet<int>, reached: spec_fn(int) -> nat)
+    requires s.rule(), s.region.also is None, s.region.none_held(),
+    ensures (theorem::State { region: s.region.setting(all, reached), ..s }).rule(), forall|b: int| #[trigger] all.contains(b) ==> may_set(s, b),
+{
+    assert forall|b: int| #[trigger] all.contains(b) implies may_set(s, b) by { assert forall|i: int| #[trigger] s.region.held(i) && s.carries(i, b) implies s.region.covered(i, b) by {} }
+    bits_keep(s, all, reached);
 }
 
 } // verus!

@@ -20,10 +20,10 @@ STATE, CUTS, DISCARD = "src/state.rs", "src/state/cuts.rs", "src/state/discard.r
 # Where a plant goes in: before the functions of a map, which is inside
 # the macro `verus!`.
 HERE = "impl IntentMap {\n    /// A new map"
-# And before those of a cut state, in discard.rs: in the `impl` that is not
-# proved, since there is one that is.
-HERE_TOO = "#[cfg_attr(verus_keep_ghost, verifier::external)]\nimpl<R: Region> CutState<R> {\n"
-# In state.rs too that `impl` stands twice. This stands once, between two
+# And before those of a cut state, in discard.rs, where such an `impl` stands
+# more than once: at the last.
+HERE_TOO = "// A discard is noted.\nimpl<R: Region> CutState<R> {\n"
+# In state.rs too it stands more than once. This stands once, between two
 # items.
 IN_STATE = "/// Whose a state is:"
 TOKEN = "SyncToken { map: [0; 16], id: 1 }"
@@ -300,10 +300,10 @@ CHANGES = {
         STATE, "    fn over(region: R,", "    pub fn over(region: R,", "`pub fn over(",
     ),
     "a word is stored from outside": (
-        STATE,
-        "    fn store(&mut self, at: usize, value: u64) {\n        self",
-        "    pub fn store(&mut self, at: usize, value: u64) {\n        self",
-        "`pub fn store(&mut self,",
+        CUTS,
+        "    fn put_state(&mut self, base: usize, state: &State)",
+        "    pub fn put_state(&mut self, base: usize, state: &State)",
+        "`pub fn put_state(&mut self,",
     ),
     "a listed function is generic now": (
         CUTS,

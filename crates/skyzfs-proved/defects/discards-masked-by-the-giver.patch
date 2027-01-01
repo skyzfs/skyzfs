@@ -1,0 +1,22 @@
+The defect: when a map is taken over, its discards are masked by its own
+changed blocks, and not by those of who takes it (rule P35 of
+docs/fip-0001-stage2-model.md). A block that was written and then discarded
+would carry its old content. With `first` it is proved.
+
+Proof: skyzfs_proved::state::CutState::take_discards
+Package: skyzfs-local
+Test: inplace::state::tests::a_refused_copy_gives_the_discards_of_the_cuts_it_lets_go
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index 7feb8af6..2e273c36 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -150,7 +150,7 @@ impl<R: Region> CutState<R> {
+                 decreases words.len() - j,
+             {
+                 let ghost before = plane.view();
+-                let changed = self.maps.0.word(&self.region, first, words[j]);
++                let changed = self.maps.0.word(&self.region, also, words[j]);
+                 let bits = self.dmaps.0.word(&plane, also, words[j]);
+                 if bits & changed != 0 {
+                     self.dmaps.0.put_word(&mut plane, also, words[j], bits & !changed);

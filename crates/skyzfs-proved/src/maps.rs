@@ -31,11 +31,12 @@
 //! promises that what the region keeps beside its words
 //! ([`Region::Rest`]) is as it was.
 //!
-//! Three obligations are not preconditions, and no proof covers them
-//! (`TRUSTED.md`): a map that is cleared is one that nothing names;
-//! the words given to [`Maps::move_words`] and [`Maps::clear_words`]
-//! include every word of the map that is not zero; and the summary of the
-//! map given to [`Maps::insert`] names every such word already.
+//! Three obligations are not preconditions: a map that is cleared is one
+//! that nothing names; the words given to [`Maps::move_words`] and
+//! [`Maps::clear_words`] include every word of the map that is not zero; and
+//! the summary of the map given to [`Maps::insert`] names every such word
+//! already. The cut state's proofs show the three for it, and in the product
+//! nothing else calls these. For a caller from outside, no proof covers them.
 
 use vstd::prelude::*;
 

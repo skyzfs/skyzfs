@@ -1,0 +1,21 @@
+The defect, in the statement: the open map may stay as it is where it is to
+get every block (`filled` in state/spec.rs; rule P67 of
+docs/fip-0001-stage2-model.md). As it was, it is proved.
+
+Proof: skyzfs_proved::state::proof::the_kind_may_change
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 749a75eb..241f9a2b 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1854,7 +1854,7 @@ impl<R: Region> CutState<R> {
+     /// too. A state at rest is at rest after it.
+     pub open(super) spec fn filled(&self, before: &Self) -> bool {
+         &&& *self == (CutState { region: self.region, ..*before }) && self.beside_same(before)
+-        &&& if before.is_to_fill() { before.filling(self.words(), done()) } else { self.words() == before.words() }
++        &&& self.words() == before.words() || before.is_to_fill() && before.filling(self.words(), done())
+         &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(theorem::State { region: self.region_in(self.words()), ..s })
+     }
+ 

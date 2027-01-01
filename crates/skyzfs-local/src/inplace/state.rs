@@ -656,6 +656,22 @@ impl<R: Region> CutState<R> {
         self.state.flushed(number);
     }
 
+    /// [`skyzfs_proved::state::CutState::flush_failed`].
+    pub(crate) fn flush_failed(&mut self, number: u64) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.state.flush_failed_planted(number);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.state.flush_failed(number);
+    }
+
+    /// [`skyzfs_proved::state::CutState::release`].
+    pub(crate) fn release(&mut self, number: u64) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.state.release_planted(number);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        self.state.release(number)
+    }
+
     /// [`skyzfs_proved::state::CutState::change`], which has no error to
     /// give: a copy that cannot be made costs a cut, never the write. Only a
     /// planted defect fails here.

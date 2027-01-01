@@ -1,0 +1,21 @@
+The defect: a cut or the open map takes another's map and not its discards
+(rule P35 of docs/fip-0001-stage2-model.md). They stay with a map that the
+next freeze takes for a clean one, and the heir's upload carries the old
+content of the blocks. With the call it is proved.
+
+Proof: skyzfs_proved::state::CutState::join
+Package: skyzfs-local
+Test: inplace::state::tests::a_refused_copy_gives_the_discards_of_the_cuts_it_lets_go
+
+diff --git a/crates/skyzfs-proved/src/state/cuts.rs b/crates/skyzfs-proved/src/state/cuts.rs
+index 64e3545b..d7da9ab7 100644
+--- a/crates/skyzfs-proved/src/state/cuts.rs
++++ b/crates/skyzfs-proved/src/state/cuts.rs
+@@ -140,7 +140,6 @@ impl<R: Region> CutState<R> {
+         let (small, large) = if self.maps.weight(&self.region, also) <= self.maps.weight(&self.region, first) { (also, first) } else { (first, also) };
+         // The discard bits first, by role, while `first`'s changed blocks are
+         // as they were before the move (M4.2).
+-        self.take_discards(first, also, small, large, Ghost(w));
+         let ghost s = w.state;
+         let ghost now = *self;
+         proof {

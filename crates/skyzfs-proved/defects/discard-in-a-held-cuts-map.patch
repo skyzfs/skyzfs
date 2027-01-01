@@ -1,0 +1,22 @@
+The defect: a discard is noted in the oldest held cut's map (rule P34 of
+docs/fip-0001-stage2-model.md). That cut would read zeros where the volume had
+content at its instant. With the open map it is proved.
+
+Proof: skyzfs_proved::state::CutState::discard
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index 7feb8af6..2698fb99 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -365,7 +365,8 @@ impl<R: Region> CutState<R> {
+             proof { self.notes_nothing(first as int, end as int); }
+             return 0;
+         }
+-        let open = self.open().first;
++        let holds = self.holds();
++        let open = if holds.len() > 0 { holds[0].parts.first } else { self.open().first };
+         let mut plane = match self.discards.take() {
+             Some(plane) => plane,
+             None => Plane(vec![0; super::Maps::words(self.blocks)]),

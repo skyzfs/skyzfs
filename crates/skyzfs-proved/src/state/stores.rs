@@ -266,7 +266,7 @@ impl<R: Region> CutState<R> {
     /// The region is held to no more than what keeps the rule with the files
     /// and the past of `s2`: so it says itself, or `s` has the same.
     pub(super) open(super) spec fn held_on(&self, s: theorem::State, s2: theorem::State) -> bool {
-        self.held_to(s2) || (self.held_to(s) && s2 == (theorem::State { region: s2.region, ..s }))
+        s2.discards == s.discards && (self.held_to(s2) || (self.held_to(s) && s2 == (theorem::State { region: s2.region, ..s })))
     }
 
     pub(super) proof fn held_over(&self, s: theorem::State, s2: theorem::State)
@@ -636,11 +636,6 @@ proof fn lo_is_a_number(r: theorem::Region)
             else if r.held(1) && (r.held(2) ==> r.cuts[2].number <= r.cuts[1].number) { 1 } else { 2 };
         assert(r.held(a) && r.is_newest(any, a));
     }
-}
-
-/// The `lo` of a cut frozen now.
-pub(super) open(super) spec fn lo_after(r: theorem::Region) -> nat {
-    match r.newest(|i: int| true) { Some(i) => r.cuts[i].number, None => r.open_lo }
 }
 
 /// A cut `d` that waits gives way to cut `i`, whose flush is done
@@ -1072,7 +1067,7 @@ pub(super) proof fn released_right<R: Region>(before: &CutState<R>, now: &CutSta
 /// All that the model's steps go by is the same: the region that they leave
 /// is one, whatever the files hold.
 pub(super) open(super) spec fn twins(w: World, w2: World) -> bool {
-    w2.state.region == w.state.region && w2.state.cache == w.state.cache && w2.dead == w.dead && w2.steps == w.steps && w2.fate == w.fate
+    w2.state.region == w.state.region && w2.state.cache == w.state.cache && w2.state.discards == w.state.discards && w2.dead == w.dead && w2.steps == w.steps && w2.fate == w.fate
 }
 
 pub(super) proof fn twin_finish(w: World, w2: World, heir: model::Heir)
@@ -1304,6 +1299,8 @@ proof fn a_begun_state_rests<R: Region>(state: &CutState<R>, g: Given, s: theore
     let (v, m) = (state.words(), maps_of(state.blocks as int));
     begun_right(s);
     no_bits();
+    super::plane::none_noted(state.blocks as int);
+    assert(s.discards =~= state.noted_discards());
     assert(v[at::VERSION as int] == g.header(at::VERSION as int) && v[at::ABANDONED as int] == g.header(at::ABANDONED as int));
     all_count(0);
     assert forall|n: int, i: int| 0 <= n < MAPS && 0 <= i < m.bits implies #[trigger] m.noted(v, n, i) by {
@@ -1316,7 +1313,7 @@ proof fn a_begun_state_rests<R: Region>(state: &CutState<R>, g: Given, s: theore
 }
 
 /// Word `at` of map `n` is none of map `m`.
-proof fn apart(maps: crate::maps::Maps, n: int, m: int, at: int)
+pub(super) proof fn apart(maps: crate::maps::Maps, n: int, m: int, at: int)
     requires maps.wf(), 0 <= n < MAPS, 0 <= m < MAPS, n != m, 0 <= at < maps.stride(),
     ensures !maps.in_map(m, maps.at(n, at)),
 {

@@ -1,0 +1,24 @@
+The defect, in the statement: a fill of the open map may change a word of
+another map that the theorem does not see, its summary's among them
+(`filling` in state/spec.rs; rule P70 of docs/fip-0001-stage2-model.md). As
+it was, it is proved.
+
+Proof: skyzfs_proved::state::proof::a_fill_changes_the_open_map_alone
+Proof: skyzfs_proved::state::CutState::fill_rests
+Proof: skyzfs_proved::state::CutState::fills
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 7ab8c3d6..24fec239 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1839,7 +1839,7 @@ impl<R: Region> CutState<R> {
+     /// P70).
+     pub open(super) spec fn filling(&self, v: Seq<u64>, reached: spec_fn(int) -> nat) -> bool {
+         &&& v.len() == self.words().len() && self.summed(v)
+-        &&& maps_of(self.blocks as int).only(self.words(), v, self.region_in(self.words()).open, self.region_in(self.words()).open)
++        &&& forall|k: int| 0 <= k < v.len() && !(at::HEADER <= k < record_at(self.blocks as int, 0)) ==> #[trigger] v[k] == self.words()[k]
+         &&& self.region_in(v) == self.region_in(self.words()).setting(ISet::new(|b: int| 0 <= b < self.blocks), reached)
+     }
+ 

@@ -1,0 +1,21 @@
+The defect: a discard counts blocks past the end of the volume as noted (rule
+P64 of docs/fip-0001-stage2-model.md; CS275). With the range cut at the
+volume's end it is proved.
+
+Proof: skyzfs_proved::state::CutState::discard
+Package: skyzfs-local
+Test: inplace::state::tests::a_discard_notes_its_range_up_to_the_end_of_the_volume
+
+diff --git a/crates/skyzfs-proved/src/state/discard.rs b/crates/skyzfs-proved/src/state/discard.rs
+index 7feb8af6..31791665 100644
+--- a/crates/skyzfs-proved/src/state/discard.rs
++++ b/crates/skyzfs-proved/src/state/discard.rs
+@@ -360,7 +360,7 @@ impl<R: Region> CutState<R> {
+         requires old(self).ready(), old(self).plane_fits(), old(self).plane_summed(),
+         ensures final(self).noted_more(old(self), first as int, count as int, noted as int),
+     {
+-        let end = if count <= self.blocks && first <= self.blocks - count { first + count } else { self.blocks };
++        let end = if count <= self.blocks && first <= self.blocks - count { first + count } else { u64::MAX };
+         if self.present_only || end <= first {
+             proof { self.notes_nothing(first as int, end as int); }
+             return 0;

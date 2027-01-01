@@ -3661,6 +3661,105 @@ fn a_list_of_writes_and_discards_goes_on_over_the_looks() {
     }
 }
 
+/// A list of written blocks asks of the plane of the discards what lies
+/// up to the end of each word that it lists, and no more (the review of
+/// #429): 64 words here. The plane's summary still names each of them,
+/// since a write takes the bit of the word alone, so a look to the end of
+/// the stretch for each word of the list reads 64 of them, then 63, and so
+/// on: 2080, and the summary's word 64 times.
+#[test]
+fn a_list_of_written_blocks_reads_each_word_of_the_plane_once() {
+    const BLOCKS: u64 = 64 * 64;
+    let (_, mut state) = with_no_block_present(BLOCKS);
+    let written: Vec<u64> = (0..64).map(|word| 64 * word + 7).collect();
+    for &block in &written {
+        assert_eq!(state.discard(block, 1), 1);
+    }
+    for &block in &written {
+        state.change(block, 1, &mut NoCopies).expect("the change");
+    }
+    let number = state.freeze(&marked(1), true);
+    state.flushed(number);
+    let before = skyzfs_proved::state::planted::plane_loads();
+    let listed = state.map_from(number, 0, 64).expect("held");
+    let loads = skyzfs_proved::state::planted::plane_loads() - before;
+    assert_eq!(listed, (written, None));
+    // Each time the summary's word, and the one word that it names there.
+    assert_eq!(loads, 2 * 64, "words of the plane read");
+}
+
+/// A discard notes the blocks of its range that the volume has, and says
+/// how many those are, noted before or not (P64). None is noted past the
+/// end, nor for a range that begins there, however long.
+#[test]
+fn a_discard_notes_its_range_up_to_the_end_of_the_volume() {
+    let mut state = begun_in(&refusing_region());
+    for (first, count, noted) in [
+        (BLOCKS - 3, 10, 3),
+        (BLOCKS - 3, u64::MAX, 3),
+        (BLOCKS - 1, 1, 1),
+        (BLOCKS, 1, 0),
+        (BLOCKS + 5, u64::MAX, 0),
+        (u64::MAX, u64::MAX, 0),
+        (7, 0, 0),
+        (6, 2, 2),
+        (7, 2, 2),
+    ] {
+        assert_eq!(state.discard(first, count), noted, "{first} + {count}");
+    }
+    let cut = state.freeze(&marked(1), true);
+    let expected = [6, 7, 8, BLOCKS - 3, BLOCKS - 2, BLOCKS - 1];
+    assert_eq!(state.discarded(cut), expected);
+}
+
+/// A `cache` volume's state notes no discard (P51), so its cut holds the
+/// block's content, or leaves it as before; also once its open map was
+/// filled for a promotion, which does not make it a `complete` volume's
+/// (P70).
+#[test]
+fn a_cache_volumes_state_notes_no_discard() {
+    let present = [(3, 2)];
+    let region = refusing_region();
+    let owner = OWNER;
+    let mut state =
+        CutState::begin_present(region, SIZE, REFUSING_BOUND, owner, Mutants(0), &present);
+    assert_eq!(state.discard(3, 1), 0);
+    assert!(!state.holds_discards());
+    state.hold_every_block_if_whole();
+    assert_eq!(state.discard(3, 1), 0, "filled for a promotion");
+    assert!(!state.holds_discards());
+    let cut = state.freeze(&marked(1), true);
+    assert_eq!(state.discarded(cut), Vec::<u64>::new());
+    assert_eq!(state.read(cut, 3), Some(Read::Image));
+}
+
+/// Every discard goes at once with cuts held (P64): the open map's, those
+/// of the cut being uploaded, of the one that waits and of the one whose
+/// flush is under way. What changed stays.
+#[test]
+fn clearing_the_discards_takes_those_of_the_held_cuts_too() {
+    let region = refusing_region();
+    let (mut state, mut io) = first_uploaded(&region);
+    let mut maps = Vec::new();
+    for number in 2..=4 {
+        write_block(&mut state, &mut io, 10 * number, number);
+        assert_eq!(state.discard(100 + number, 1), 1);
+        assert_eq!(state.freeze(&marked(number), true), number);
+        if number < 4 {
+            state.flushed(number);
+        }
+        assert_eq!(state.discarded(number), [100 + number]);
+        maps.push((number, vec![10 * number]));
+    }
+    assert_eq!(state.discard(110, 1), 1);
+    state.clear_discards();
+    assert!(!state.holds_discards());
+    for (number, changed) in maps {
+        assert_eq!(state.discarded(number), Vec::<u64>::new(), "cut {number}");
+        assert_eq!(state.map(number), changed, "cut {number}");
+    }
+}
+
 /// Slices of the first cut over volumes of a few stretches of
 /// [`RUN_LOOK`] blocks and part of one, with holes and writes at
 /// random, many of them at or beside the edge of a stretch, of a hole

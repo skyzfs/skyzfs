@@ -27,11 +27,11 @@ missed with its work open goes to the owner; it does not by itself fail gate 2.
 | 5 | Design note: the model of image and copy writes, the theorem, and the three lists | coding | done: `fip-0001-stage2-model.md`, #391 merged 2026-12-25 |
 | 6 | List of defects for the cut state (§4.6.2) | reviewer, not the author | done: `fip-0001-stage2-defects.md`, 311 defects, planted on `319ce00f`; 68 caught by no test, 16 of them harmful, each with a test in `fip-0001-stage2-defects-tests.rs` |
 | 7 | Review of 5 with 6, then the owner's approval | reviewer, owner | done: approved by the owner 2026-12-25 |
-| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152, and 2026-12-28 with what pull request 6 adds, as at f52c18b3. And 2026-12-29 with what pull request 7 adds, as at f0296758. And 2026-12-30 with what pull request 8 adds and changes, as merged at 006da5aa. What pull request 9 adds is not yet approved ("Pull request 9", below) |
+| 8 | Move and prove the cut state, planted patches | coding | started 2026-12-25. The statement `state/spec.rs`: approved by the owner 2026-12-27, for version 4 as at 1acd3152, and 2026-12-28 with what pull request 6 adds, as at f52c18b3. And 2026-12-29 with what pull request 7 adds, as at f0296758. And 2026-12-30 with what pull request 8 adds and changes, as merged at 006da5aa. And 2026-12-31 with what pull request 9 adds, as merged at b82c0197. What pull request 10 adds and changes is not yet approved ("Pull request 10", below) |
 | 8a | The rig check of A5 (note §7, question 5) | testing | before 11 |
 | 8b | Defects for the four functions of #392 (note §7, question 12) | reviewer, not the author | done: CS312 to CS372 in `fip-0001-stage2-defects.md`; 14 caught by no test, 7 of them harmful, with three tests there for coding to add |
 | 9 | Throughput measurement, as §6 | testing | after 8 |
-| 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | pin upgrade: done with that of task 2, over the parts of the cut state proved by then. Change: after 8 |
+| 10 | Upkeep of the cut state: one change to it and one pin upgrade, as gate 1 | testing | pin upgrade: done with that of task 2, over the parts of the cut state proved by then (measured before pull request 11, at 1090 functions). Change: after 8 |
 | 11 | Gate 2 table | lead | after 9 and 10 |
 
 ## Upkeep, measured
@@ -174,6 +174,13 @@ group of §5.3 needs a refactoring and a proposal of its own.
 - 2026-12-31: pull request 9 of the stage, "reading" ("Pull request 9", below).
   It adds statements to `state/spec.rs` and changes no approved one. The total is
   3.91, and the forecast is below 5.00 in each of its rows.
+- 2026-12-31: **the owner approved** what pull request 9 adds to
+  `skyzfs-proved/src/state/spec.rs`, as merged at b82c0197 (skyzfs/skyzfs#429),
+  as the lead reported it.
+- 2026-12-31: pull request 10 of the stage, "discards and promotion" ("Pull
+  request 10", below). It adds statements to `state/spec.rs` and changes three
+  approved ones. The total is 4.10, and the forecast stays below 5.00 in each of its
+  rows.
 
 ## The cut state, proved part by part
 
@@ -188,14 +195,15 @@ in `TRUSTED.md`, "Words in the source".
 | 7: cuts, with what 5 and 6 have | P16, P17 and P20 to P23; P18, P19, P29, P52 to P56, P59 and P63 for the operations of 7; P40 for the count of replaced cuts; P41 and P49 for `is_whole_cut` | 4646 | 1255 | 3.70 |
 | 8: bound and repair, with what 5 to 7 have | P5, P11, P13, P14, P24 to P29, P40, P45 and P57; P52 to P56 and P63 for these operations and a start; P44's step to version 4 | 6539 | 1547 | 4.23 |
 | 9: reading, with what 5 to 8 have | P30 to P33, P43, P60 to P62 and P64 for a read; P40, P48 and P65 for the figures and a slice | 7461 | 1909 | 3.91 |
+| 10: discards and promotion, with what 5 to 9 have | P34 to P36, P64 and P66 to P70; P51 for a discard. P68 for the moment of the change, and P69 but for its last part (below) | 8164 | 1991 | 4.10 |
 
 Counted as `fip-0001-phase1-gate-lines.py` counts, on the files of the state
 between `verus! {` and its end (`state.rs`, `state/maps.rs`,
 `state/discard.rs`, from 6 on `state/records.rs` and `state/index.rs`, and
 from 7 on `state/cuts.rs`, `state/held.rs` and `state/planted.rs`, and from 8
-on `state/bound.rs` and `state/repair.rs`, and from 9 on `state/reads.rs`), and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
+on `state/bound.rs` and `state/repair.rs`, from 9 on `state/reads.rs`, and from 10 on `state/promote.rs`), and on `state/spec.rs`, `state/proof.rs`, from 6 on `state/steps.rs` and from
 7 on `state/stores.rs` whole, from 8 on `state/lemmas.rs` and
-`state/starts.rs`, and from 9 on `state/lists.rs`. With the constants and types counted as product it is 774 to 468, or
+`state/starts.rs`, from 9 on `state/lists.rs`, and from 10 on `state/plane.rs`. With the constants and types counted as product it is 774 to 468, or
 1.65, for 5, and 2780 to 953, or 2.92, for 6. The limit is 5.00. What 6 alone
 adds is 2006 lines to 418, or 4.80. The 121 lines that it adds to the proof of
 the model, `cuts/proof.rs`, are not in these: that proof is counted apart.
@@ -203,7 +211,8 @@ What 7
 alone adds is 1869 to 457, or 4.09. (From 7 on the line `verus! {` itself is not
 counted; without it 6 is 2777 to 798.) **What 8 alone adds is 1893 to 292, or
 6.48.** Of these 1893 lines, 60 are the four lemmas that say a rule in its own words
-("The patches" of 8). What 9 alone adds is 922 to 362, or 2.55.
+("The patches" of 8). What 9 alone adds is 922 to 362, or 2.55. (The review of 9 changed it to 7514 to
+1930, or 3.89.) What 10 alone adds to that is 650 to 61.
 
 ## Pull request 5: layout, begin, check
 
@@ -922,3 +931,154 @@ fifths, with all of `state/lists.rs` and `maps.rs`.
 cut is as it was then, passed with ten seeds and failed under a patch that has
 nothing to do with it. It is in two parts now. The planted defects found it: the patch's
 named proofs failed and one more.
+
+## Pull request 10: discards and promotion
+
+**The boundary.** Proved, in `state/discard.rs` with the proofs in
+`state/plane.rs`: `discard`, `clear_discards`, and what the other operations do
+with the discards (`take_discards`, `move_discards`, `let_go_discards`,
+`clear_written`). In `state/promote.rs`, which is new: `next_is_whole`,
+`whole_held`, `hold_every_block_if_whole`, `whole_cuts_vouched` and
+`vouch_whole_cuts`. With this each function of the cut state has its contract, but
+for `view`, which only gives a refusal its words. What is left for 11 is the one rule
+of the region.
+
+**What is said.**
+
+- *The discards in memory are the theorem's.* `stands`, which each operation keeps, says
+  so now, and that the summary of the plane names each word of theirs that is not zero.
+  So a taking, a map let go and a write are held to the model's `take_discards`,
+  `let_go` and `clear_written`, which the theorem was proved of. `a_read_is_right` no
+  longer asks for it. The row of `TRUSTED.md` on it says so no more.
+- A change leaves no discard on a block that it wrote (`forgot` at its beginning and
+  after each part, and the contract of `change` at its end).
+- `discard` (`noted_more`) notes the blocks of its range that lie in the volume, in the
+  open map and nowhere else, and says how many they are. In a `cache` volume's state it
+  notes none.
+- `clear_discards` (`forgot_all`) leaves none in any map, whatever cuts are held.
+- `whole_held` (`waits_for`) names the oldest held cut that is whole, or the newest one
+  where only the open epoch is.
+- `hold_every_block_if_whole` (`filled`) puts every block into the open map if no cut is
+  held and the open epoch is whole. If not, no word changes. Nothing else changes in
+  either case. Between two of its stores the open map has what it had, and more
+  (`filling`).
+- `vouch_whole_cuts` (`said`) changes its one word from 0 to 3 or back, and leaves the
+  word of a hole set as it is.
+
+**The rules in their own words**, five lemmas in `state/proof.rs`:
+
+| Lemma | Rules | It says |
+|---|---|---|
+| `a_discard_is_of_the_open_map` | P34, P51 | Each held cut has the discards that it had, and the next one those of the range more, unless the volume is a `cache` one |
+| `what_is_noted_was_free` | P35, P36 | A block that a held cut has as discarded was free at the cut's instant, also where the cut took the map of an older one. A map that nothing names has none |
+| `a_fill_keeps_the_rule` | P67 | A death while the open map is being filled finds the theorem's rule kept |
+| `a_fill_changes_the_open_map_alone` | P70 | A fill changes no word of the region but the open map's, the summaries of the other maps among those it leaves |
+| `the_kind_may_change` | P68 | With every block present, `whole_held` naming none and the open map filled, the state keeps the rule as a `complete` volume's too. Each held cut gives the same answers either way and reads the same content. A next cut that counts the whole volume has every block by its map |
+
+**What is not proved in one piece.** Rows in `TRUSTED.md`.
+
+- *P68 after that moment.* The lemma is of the moment when the kind changes. That it
+  stays so is the theorem's part, which holds of a `complete` volume from there on. That
+  the caller asked, filled and vouched in that order, with every block present, is A17
+  and A18.
+- *The last part of P69*: that after a begin nothing but `vouch_whole_cuts` and the drop
+  of the hole set stores the word. The other operations' contracts leave that word of
+  the region open, among those that tell of cuts and of the hole set. Which of the four
+  meanings the word has they do say, but 0 and 3 mean the same to the theorem. The rule
+  of 11 can say it.
+- *One store and not two* in `vouch_whole_cuts`. That there is none where the word says
+  already what it is to say is proved: a store needs the region's rule to allow it, and
+  `may_vouch` says so of the one alone that changes the word. That the same store is not made twice is left to the tests, which count.
+
+**What else changed in the code.** Every answer is what it was, and nothing on disk is touched.
+
+- *What a list reads of the discards* (the review of #429). For each word that a list has
+  from the changed blocks, `with_discarded` looked in the plane up to the end of the stretch
+  of 4096 blocks. Now it looks up to the end of that word, or of the stretch if there is
+  none. A list of 64 written blocks, one a word, each discarded before it was written, read
+  2144 words of the plane and reads 128. The test
+  `a_list_of_written_blocks_reads_each_word_of_the_plane_once` counts them, by a
+  counter in `Plane::load` that is there with the feature `planted-defects` alone, and
+  fails with the old look. No contract speaks of cost, so the old look has no patch: the
+  proof holds with it.
+- The passes over the plane call `move_into` and `clear` of stage 1, which go by the
+  plane's own summary (P36).
+- **No defect is planted in proved code any more.** Four of the discards were
+  branches in `state/discard.rs`. `state/planted.rs` plants them around the operations
+  now, by the same flags, so the tests and the rigs' `serve --plant` find them as before.
+- Two debug assertions and a look at the map's number are gone. The proof has them.
+
+**New statements for the owner**, in `state/spec.rs`: `discards_in`, `noted_open`, `forgot`;
+under "a discard" `is_planted`, `noted_more`, `forgot_all`; and under "a promotion"
+`is_waited_for`, `waits_for`, `is_to_fill`, `filling`, `may_fill`, `filled`,
+`is_vouched`, `vouched_as`, `may_vouch`, `said`. `lo_after` moved there from
+`state/stores.rs`.
+
+**Changed statements that were approved.** Each says more than it did:
+
+- `stands` (of 7): with `plane_summed`, and the discards in memory are the theorem's.
+- `Turn` (of 8) has the first block of the change (`first`), and `goes_to` says of the step
+  that takes discards back which ones go, where it said that the plane alone changes.
+- `noted_discards` (of 9) is by way of `discards_in`, and says what it said.
+
+`cuts/spec.rs` is as it was.
+
+**The size, ahead.** The cut state is at 8164 lines to 1991, or 4.10. 10 alone is 650
+to 61, just above the middle row of the last forecast (600). 11 has next to no
+product of its own, so its lines are given as a sum again. They are a guess, with no
+part to compare.
+
+| | 11, lines | Total |
+|---|---|---|
+| Low | 500 | 4.35 |
+| Middle | 850 | 4.53 |
+| High | 1200 | 4.71 |
+
+**So the total should stay below 5.00** at the end of 11, with room for about 1,780
+lines.
+
+**The patches.** Nineteen are new, 125 in all: fourteen defects of the code, each noticed
+by a proof and a test, and five of the statement, each noticed by a proof, four of them
+by a lemma of the table above. Among the fourteen are the two that leave out
+`take_discards` (`discards-not-taken-over`) and `let_go_discards`
+(`discards-of-a-map-let-go-stay`), which nothing in the proofs noticed until now. Four
+older ones did not apply any more and were written again, with the same defect each. Of the
+older ones, 98 had their proofs run again. Two heads name more proofs now, since 10 proves more
+from what the patch takes away: `statement-lets-a-copy-stay` and
+`model-discards-unmasked`, where the code's own proof fails now and not the model's alone.
+`ci.yml` runs them in sixteen jobs now, not fourteen, so each has 7 or 8 as before.
+
+**What a patch found.** The one that lets a promotion pass over a held cut where the open
+epoch alone is whole (`statement-lets-a-promotion-pass-the-open-epoch`) went unnoticed at
+first: `the_kind_may_change` spoke of the next cut's blocks only where no cut is held. It
+speaks of every state now, and fails.
+
+**Mutations that no test notices.** Sixteen more edits of the code of 10 were tried, one at a
+time. Fifteen make a proof fail. The sixteenth is the old look into the discards,
+which verifies, and which the test of its cost notices. Three of the fifteen fail no test:
+
+- A change without the first of its two calls that take back the discards of what is
+  written. The second one, after each part, takes the same ones, and no cut is frozen in
+  between, so no answer is another.
+- `clear_written` that leaves the open map's second part alone (CS279). The open map has
+  two parts only inside an operation, or after a death, which takes the discards.
+- `whole_held` that names the newest whole cut and not the oldest. Two whole cuts are
+  not held at once (CS317).
+
+**The tests.** Four are new: the count of what a list reads, above, and one each for defects
+of the reviewer's list that no test noticed: CS275
+(`a_discard_notes_its_range_up_to_the_end_of_the_volume`), CS273 and CS339
+(`a_cache_volumes_state_notes_no_discard`), and CS290
+(`clearing_the_discards_takes_those_of_the_held_cuts_too`).
+
+**The time.** On a development machine with four cores `verus.sh verify` proved 1129
+functions in 71 s of solver time, the slowest (`twin_release`, of 7) in 3.7 s of its 10,
+and none of 10 is among the five slowest. `change` (of 8) says more now, and takes 2.8 s.
+With eight solver seeds at two fifths of the resource limit, the files of 10
+and those that it changed (`state/plane.rs`, `state/discard.rs`, `state/promote.rs`,
+`state/lemmas.rs`, `state/bound.rs`, `state/proof.rs`, `state/stores.rs`) pass, but for one
+proof with one seed (`a_new_plane`). That was written again, and all of `state/plane.rs`
+passes with twelve seeds at a fifth.
+
+After the review of #430, which found that a fill could change the summaries of other maps,
+the crate proves 1131 functions.

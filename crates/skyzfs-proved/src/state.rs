@@ -2,8 +2,9 @@
 //! reads as the volume was at its instant (design §5.2, "What a cut
 //! needs from the store", and D7; work package M2.2).
 //!
-//! **A part of it is proved** (FIP-0001 stage 2,
-//! `docs/fip-0001-stage2-model.md`; [`spec`] has what): where everything
+//! **Each function of it is proved** (FIP-0001 stage 2,
+//! `docs/fip-0001-stage2-model.md`; [`spec`] has what), but for `view`,
+//! which words a refusal, and what prints it: where everything
 //! lies in the region, what a begin leaves there whole or not at all,
 //! which region a start takes up, the records of the copies with their
 //! index in memory, a part of a change (`state/records.rs`: which
@@ -11,15 +12,15 @@
 //! cuts (`state/cuts.rs`: a freeze, a flush that completes or fails, a
 //! release, and the maps that change hands), a change as a whole with the
 //! cuts that are given up (`state/bound.rs`), a start's repair and the
-//! imports' note (`state/repair.rs`), all but for the discards, and what a
-//! held cut reads, with the lists that its upload goes by
-//! (`state/reads.rs`). The rest, what a discard notes and what a promotion
-//! does, is marked
-//! `verifier::external`, and its tests alone speak for it until it is
-//! proved too: `TRUSTED.md` has the rows. The tests are `skyzfs-local`'s
+//! imports' note (`state/repair.rs`), what a held cut reads, with the lists
+//! that its upload goes by (`state/reads.rs`), what a discard notes
+//! (`state/discard.rs`), and what a promotion asks and does
+//! (`state/promote.rs`). What is left is one rule of the region that binds
+//! these to each other and to the next start: `TRUSTED.md` has the rows
+//! that wait for it. The tests are `skyzfs-local`'s
 //! (`inplace/state/tests.rs`), and so are the regions that a state lives in
-//! and the file of the daemon's own. What the tests plant in the part that
-//! is not proved is in [`planted`], and a shipped daemon has none of it.
+//! and the file of the daemon's own. The defects that the tests plant are in
+//! [`planted`], and a shipped daemon has none of them.
 //!
 //! # What it records
 //!
@@ -248,6 +249,8 @@ mod held;
 mod index;
 mod lemmas;
 mod lists;
+mod plane;
+mod promote;
 mod proof;
 mod reads;
 mod records;
@@ -861,7 +864,8 @@ pub struct CutState<R: Region> {
     /// The plane's layout: the maps', from word 0.
     dmaps: Maps,
     /// The defects of discard tracking (`MoreMutants`), planted after
-    /// the state is had ([`CutState::plant_more`]).
+    /// the state is had ([`CutState::plant_more`]). Only one reads it.
+    #[cfg_attr(not(feature = "planted-defects"), allow(dead_code))]
     more: MoreMutants,
 }
 
@@ -1493,8 +1497,8 @@ fn holds<R: Region>(region: &R, at: usize, id: [u8; 16]) -> (same: bool)
 
 } // verus!
 
-// The promotion of a `cache` volume is not proved yet, and the verifier does not
-// look at it: `TRUSTED.md` has the row.
+// The verifier does not look at the reader beside the daemon: `TRUSTED.md` has
+// the row.
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<R: Region> CutState<R> {
     /// The state that `region` holds, read as it is, with nothing
@@ -1513,77 +1517,6 @@ impl<R: Region> CutState<R> {
             let error = RegionError::of(refused, region.words(), size / BLOCK_SIZE);
             (error, region)
         })
-    }
-
-    fn store(&mut self, at: usize, value: u64) {
-        self.region.store(at, value);
-    }
-
-    /// Whether the next cut, made now, would hold the whole volume. Not
-    /// the same as that anything may have changed since some cut before
-    /// ([`CutState::changed_after`]), which a whole cut still held makes
-    /// true too, with the next one a delta onto it.
-    pub fn next_is_whole(&self) -> bool {
-        self.whole() > self.next_lo()
-    }
-
-    /// The held cut that counts the whole volume, if one is held (the
-    /// first, where more do), or the newest held where only the open
-    /// epoch does; `None` where neither does, or no cut is held. While
-    /// one is, a `cache` volume's state must not be taken up as a
-    /// `complete` one's: that cut leaves the blocks outside its map to
-    /// its base, no copy of them was made, and it would read them from
-    /// the image (`CutState::counts_every_block`; the promotion waits
-    /// for it, `hydrate.rs`).
-    pub fn whole_held(&self) -> Option<u64> {
-        let held = self.holds();
-        let open = self.next_is_whole();
-        held.iter()
-            .find(|cut| self.is_whole(cut))
-            .or(held.last().filter(|_| open))
-            .map(|cut| cut.number)
-    }
-
-    /// With no cut held and the whole volume counted as changed in the
-    /// open epoch, put every block in the open map: the next cut then
-    /// holds every block by its map, whether the state is a `cache`
-    /// volume's or is taken up as a `complete` one's, and every write
-    /// after its instant copies what it reads. Every block must be
-    /// present. Nothing else is changed: with a cut held, a bit set here
-    /// would keep a later write from making that cut's copy. A death in
-    /// between leaves a superset of the changes.
-    pub fn hold_every_block_if_whole(&mut self) {
-        if self.held().is_empty() && self.next_is_whole() {
-            let open = self.open().first;
-            debug_assert!(self.maps.0.end() <= self.region.words());
-            self.maps
-                .insert_range(&mut self.region, open, 0, self.blocks);
-        }
-    }
-
-    /// Whether a cut of this state that counts the whole volume is known
-    /// to hold every block, and not only those of its map: what the
-    /// region says of it, whoever kept it (the module's "The image's
-    /// holes"). False for every state of version 2, which has no word
-    /// for it.
-    pub fn whole_cuts_vouched(&self) -> bool {
-        self.holes_base.is_some_and(|base| self.load(base) != 0)
-    }
-
-    /// Say in the region that a cut that counts the whole volume holds
-    /// every block (`vouched`: the state of a `complete` volume, and of a
-    /// `cache` one about to be promoted), or that it holds those of its
-    /// map (a `cache` volume's). At most one store, and none in a state
-    /// of version 2.
-    pub fn vouch_whole_cuts(&mut self, vouched: bool) {
-        let Some(base) = self.holes_base else {
-            return;
-        };
-        match (vouched, self.load(base)) {
-            (true, 0) => self.store(base, NO_HOLES_VOUCHED),
-            (false, NO_HOLES_VOUCHED) => self.store(base, 0),
-            _ => {}
-        }
     }
 }
 

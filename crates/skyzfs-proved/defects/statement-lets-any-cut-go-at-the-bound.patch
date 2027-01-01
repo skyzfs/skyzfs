@@ -7,12 +7,12 @@ Package: skyzfs-proved
 Test: none
 
 diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
-index c26a9bf7..2f65d69f 100644
+index 749a75eb..20aea5c3 100644
 --- a/crates/skyzfs-proved/src/state/spec.rs
 +++ b/crates/skyzfs-proved/src/state/spec.rs
-@@ -1299,7 +1299,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
+@@ -1348,7 +1348,7 @@ impl<R: Region<Rest = Beside>> Turn<R> {
          let same = after == (Turn { at: b, ..self });
-         ||| same && b.plane_moved(&a)
+         ||| same && exists|from: int, to: int| self.first <= from <= to <= end && #[trigger] b.forgot(&a, from, to)
          ||| same && self.failed is None && self.next < end && (exists|blocks: Seq<int>| a.crowded(self.next, to, blocks))
 -            && (exists|e: int| #[trigger] r.is_oldest(e) && b.gave_up(&a, e))
 +            && (exists|e: int| #[trigger] r.held(e) && b.gave_up(&a, e))

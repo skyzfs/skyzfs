@@ -3,16 +3,13 @@
 //! §5.1).
 //!
 //! **They are in a build only with the feature `planted-defects`**, which
-//! the tests of `skyzfs-local` and its feature `test-hooks` turn on. In any
-//! other build each question below is answered `false` by the compiler, so
-//! the branch that it guards is not in the program: `scripts/ci/planted_off.sh`
-//! sees to it that no program has the feature by default. The module is
-//! here for as long as a part of [`super`] is not proved: what is proved of
-//! the cut state carries no such branch, but for those in
-//! `state/discard.rs`, whose proof so far says only what they leave alone.
-//! What a test still needs of a defect in proved code is planted around it:
-//! by the functions at the end of this module, in place of the call, or by
-//! `skyzfs-local` (below). A patch in `defects/` makes the defect itself.
+//! the tests of `skyzfs-local` and its feature `test-hooks` turn on. Any other
+//! build has the names of the defects alone, and nothing that asks for one:
+//! `scripts/ci/planted_off.sh` sees to it that no program has the feature by
+//! default. The proved code carries no branch for a defect. What a test needs
+//! of one is planted around it: by the functions of this module, in place of
+//! the call, or by `skyzfs-local` (below). A patch in `defects/` makes the
+//! defect itself.
 //!
 //! Defects that need no place inside the cut state are planted around it, by
 //! `skyzfs-local` (`inplace/state/planted.rs`). Its own lists of defects have
@@ -22,17 +19,14 @@ use vstd::prelude::*;
 #[cfg(feature = "planted-defects")]
 use {
     super::{
-        at, records::Step, Beside, CutState, Heir, Held, Holes, Medium, Phase, Region, Slice,
-        ABANDONING_SHIFT, RUN_BLOCKS, SLICE_ZERO_RUNS,
+        at, discard::Plane, records::Step, Beside, CutState, Heir, Held, Holes, Medium, Phase,
+        Region, Slice, ABANDONING_SHIFT, MAPS, RUN_BLOCKS, SLICE_ZERO_RUNS,
     },
     skyzfs_uberblock::State,
-    std::io,
+    std::{cell::Cell, io},
 };
 
 verus! {
-
-/// Whether a defect can be planted in this build.
-const PLANTED: bool = cfg!(feature = "planted-defects");
 
 /// Defects of the cut state, one a bit. A bit with no name here is one of
 /// `skyzfs-local`'s, and means nothing here.
@@ -61,7 +55,7 @@ impl Mutants {
 
     #[cfg(feature = "planted-defects")]
     pub(super) fn has(self, flag: u128) -> bool {
-        PLANTED && self.0 & flag != 0
+        self.0 & flag != 0
     }
 }
 
@@ -89,8 +83,9 @@ impl MoreMutants {
     /// discarded blocks in its limit.
     pub const SLICE_DISCARDS_UNCOUNTED: u32 = 1 << 21;
 
+    #[cfg(feature = "planted-defects")]
     pub(super) fn has(self, flag: u32) -> bool {
-        PLANTED && self.0 & flag != 0
+        self.0 & flag != 0
     }
 }
 
@@ -104,6 +99,115 @@ fn unproved<T>() -> Ghost<T> {
     Ghost::assume_new()
 }
 
+#[cfg(feature = "planted-defects")]
+thread_local! {
+    static PLANE_LOADS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A word of a plane of discards was read.
+#[cfg(feature = "planted-defects")]
+pub(super) fn count_load() {
+    PLANE_LOADS.with(|loads| loads.set(loads.get() + 1));
+}
+
+/// How many words of the planes of discards this thread has read, for the tests
+/// of what a list costs.
+#[cfg(feature = "planted-defects")]
+pub fn plane_loads() -> u64 {
+    PLANE_LOADS.with(Cell::get)
+}
+
+/// The defects of the plane of discards. The proved operation runs without a
+/// plane, and what it would do to it is done here first, with the defect.
+#[cfg(feature = "planted-defects")]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<R: Region> CutState<R> {
+    /// The operation `op`, in which the map `gives.1` goes to the part
+    /// `gives.0`, or the map `goes` is let go, if either does.
+    fn with_defects<T>(
+        &mut self,
+        gives: Option<(usize, usize)>,
+        goes: Option<usize>,
+        op: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let asked = MoreMutants::GIVE_NO_MASK
+            | MoreMutants::D_BY_C_SUMMARY
+            | MoreMutants::D_NOT_CLEARED_AT_LET_GO;
+        if !self.more.has(asked) {
+            return op(self);
+        }
+        let mut plane = self.discards.take();
+        if let Some(plane) = &mut plane {
+            if let Some((first, also)) = gives {
+                self.give_discards(plane, first, also);
+            }
+            let keeps = self.more.has(MoreMutants::D_NOT_CLEARED_AT_LET_GO);
+            if let Some(map) = goes.filter(|_| !keeps) {
+                let words = self.discard_words(plane, map);
+                self.dmaps.0.clear_words(plane, map, &words);
+            }
+        }
+        let done = op(self);
+        self.discards = plane;
+        done
+    }
+
+    /// `take_discards`, with [`MoreMutants::GIVE_NO_MASK`] and
+    /// [`MoreMutants::D_BY_C_SUMMARY`].
+    fn give_discards(&self, plane: &mut Plane, first: usize, also: usize) {
+        if !self.more.has(MoreMutants::GIVE_NO_MASK) {
+            for word in self.discard_words(plane, also) {
+                let changed = self.maps.0.word(&self.region, first, word);
+                let bits = self.dmaps.0.word(plane, also, word);
+                self.dmaps.0.put_word(plane, also, word, bits & !changed);
+            }
+        }
+        let weight = |map| self.maps.weight(&self.region, map);
+        let (small, large) = if weight(also) <= weight(first) {
+            (also, first)
+        } else {
+            (first, also)
+        };
+        let words = self.discard_words(plane, small);
+        self.dmaps.0.move_words(plane, small, large, &words);
+    }
+
+    /// The words of `map` that a pass over the plane walks: the plane's own
+    /// summary's, or under the defect [`MoreMutants::D_BY_C_SUMMARY`] the
+    /// changed blocks'.
+    fn discard_words(&self, plane: &Plane, map: usize) -> Vec<usize> {
+        if self.more.has(MoreMutants::D_BY_C_SUMMARY) {
+            return self.maps.0.noted_words(&self.region, map);
+        }
+        self.dmaps.0.noted_words(plane, map)
+    }
+
+    /// The part that held cut `cut`'s map goes to if the cut goes, and that
+    /// map.
+    fn gives(&self, cut: &Held) -> (usize, usize) {
+        let holds = self.holds();
+        let next = holds.iter().find(|h| h.number > cut.number);
+        let heir = next.map_or(self.open().first, |h| h.parts.first);
+        (heir, cut.parts.first)
+    }
+
+    /// Whether the state holds a `D` anywhere: for the tests.
+    pub fn holds_discards(&self) -> bool {
+        self.discards.as_ref().is_some_and(|plane| {
+            (0..MAPS).any(|map| {
+                self.dmaps
+                    .noted_words(plane, map)
+                    .into_iter()
+                    .any(|word| self.dmaps.0.word(plane, map, word) != 0)
+            })
+        })
+    }
+
+    fn store(&mut self, at: usize, value: u64) {
+        self.region.store(at, value);
+    }
+}
+
 /// The operations with a defect beside them. Where it can be, the proved
 /// function does its part, and the defect is done before or after it; where it
 /// cannot, the operation is here once more, with the defect in it.
@@ -113,18 +217,21 @@ impl<R: Region> CutState<R> {
     /// [`CutState::freeze`], with [`MoreMutants::DISCARD_NOT_FROZEN`] and
     /// [`Mutants::REPLACED_AT_INSTANT`].
     pub fn freeze_planted(&mut self, state: &State, itself: bool) -> u64 {
-        let number = self.freeze(state, itself);
+        let flushing = self
+            .in_phase_now(Phase::Flushing)
+            .map(|cut| self.gives(&cut));
+        let number = self.with_defects(flushing, None, |s| s.freeze(state, itself));
         let Some(cut) = self.hold(number) else {
             return number;
         };
         if self.more.has(MoreMutants::DISCARD_NOT_FROZEN) {
             // The defect: the open map's discards go to the next cut.
-            self.move_discards(cut.parts.first, self.open().first);
+            self.move_discards(cut.parts.first, self.open().first, unproved());
         }
         if self.mutants.has(Mutants::REPLACED_AT_INSTANT) {
             // The defect: the cut that waits is replaced at the newer
             // cut's instant, not when its flush completes.
-            if let Some(waiting) = self.waiting() {
+            if let Some(waiting) = self.in_phase_now(Phase::Waiting) {
                 self.give(waiting.entry, Heir::Cut(cut.entry), unproved());
                 self.free_all_of(waiting.number);
                 self.free_unneeded();
@@ -140,7 +247,7 @@ impl<R: Region> CutState<R> {
         let flushing = self
             .hold(number)
             .is_some_and(|cut| cut.phase == Phase::Flushing);
-        let waiting = self.waiting().filter(|_| flushing);
+        let waiting = self.in_phase_now(Phase::Waiting).filter(|_| flushing);
         if let (true, Some(waiting)) = (self.mutants.has(Mutants::REPLACED_MAP_DROPPED), waiting) {
             // The defect: the cut that waits goes, and its map with it. The
             // newer cut then finds none to replace.
@@ -148,19 +255,41 @@ impl<R: Region> CutState<R> {
             self.free_unneeded();
             self.replaced += 1;
         }
-        self.flushed(number);
+        let gives = self.in_phase_now(Phase::Waiting).filter(|_| flushing);
+        let gives = gives.map(|cut| self.gives(&cut));
+        self.with_defects(gives, None, |s| s.flushed(number));
         if let (true, Some(waiting)) = (self.mutants.has(Mutants::REPLACED_COPIES_FREED), waiting) {
             self.free_all_of(waiting.number);
         }
     }
 
-    /// The cut that waits.
-    fn waiting(&self) -> Option<super::Held> {
-        self.holds().into_iter().find(|h| h.phase == Phase::Waiting)
+    /// The cut in this phase.
+    fn in_phase_now(&self, phase: Phase) -> Option<Held> {
+        self.holds().into_iter().find(|h| h.phase == phase)
+    }
+
+    /// [`CutState::flush_failed`], with the defects of the plane.
+    pub fn flush_failed_planted(&mut self, number: u64) {
+        let gives = self.hold(number).map(|cut| self.gives(&cut));
+        self.with_defects(gives, None, |s| s.flush_failed(number));
+    }
+
+    /// [`CutState::release`], likewise.
+    pub fn release_planted(&mut self, number: u64) -> bool {
+        let uploading = self.in_phase_now(Phase::Uploading);
+        let goes = uploading.filter(|cut| cut.number == number);
+        self.with_defects(None, goes.map(|cut| cut.parts.first), |s| s.release(number))
+    }
+
+    /// `abandon`, likewise.
+    fn abandon_planted(&mut self, cut: &Held) {
+        let gives = self.gives(cut);
+        self.with_defects(Some(gives), None, |s| s.abandon(cut));
     }
 
     /// [`CutState::change`], with [`Mutants::COPY_FAILURE_FAILS`], those of
-    /// `abandon_oldest` and [`MoreMutants::DISCARD_COPY_SKIPPED`]:
+    /// `abandon_oldest`, [`MoreMutants::DISCARD_COPY_SKIPPED`],
+    /// [`MoreMutants::DISCARD_KEEPS_ON_WRITE`] and those of the plane:
     /// the same loop, with the defects in it.
     pub fn change_planted<Io: ?Sized>(
         &mut self,
@@ -173,13 +302,16 @@ impl<R: Region> CutState<R> {
     {
         if !self.abandons_wrongly()
             && !self.mutants.has(Mutants::COPY_FAILURE_FAILS)
-            && !self.more.has(MoreMutants::DISCARD_COPY_SKIPPED)
+            && self.more == MoreMutants::default()
         {
             self.change(first, count, io);
             return Ok(());
         }
         let end = first.saturating_add(count).min(self.blocks);
-        self.clear_written(first, end);
+        let clears = !self.more.has(MoreMutants::DISCARD_KEEPS_ON_WRITE);
+        if clears {
+            self.clear_written(first, end, unproved());
+        }
         let mut from = first;
         while from < end {
             let to = end.min(from.saturating_add(RUN_BLOCKS));
@@ -189,7 +321,11 @@ impl<R: Region> CutState<R> {
             let next = match self.change_part(from, to, io) {
                 Step::Done => to,
                 Step::AtBound => {
-                    self.abandon_oldest();
+                    if self.abandons_wrongly() {
+                        self.abandon_oldest();
+                    } else if let Some(oldest) = self.holds().first() {
+                        self.abandon_planted(oldest);
+                    }
                     continue;
                 }
                 Step::Failed(block) => {
@@ -197,13 +333,15 @@ impl<R: Region> CutState<R> {
                         return Err(io::Error::other("a copy could not be made"));
                     }
                     while let Some(newest) = self.needing(block) {
-                        self.abandon(&newest);
+                        self.abandon_planted(&newest);
                     }
                     self.set_bits(block, block + 1);
                     block + 1
                 }
             };
-            self.clear_written(from, next);
+            if clears {
+                self.clear_written(from, next, unproved());
+            }
             from = next;
         }
         Ok(())
@@ -310,7 +448,10 @@ impl<R: Region> CutState<R> {
     /// `abandon_oldest`.
     pub fn abandon_uploading_planted(&mut self, number: u64) -> bool {
         if !self.abandons_wrongly() {
-            return self.abandon_uploading(number);
+            let uploading = self.in_phase_now(Phase::Uploading);
+            let goes = uploading.filter(|cut| cut.number == number);
+            let gives = goes.map(|cut| self.gives(&cut));
+            return self.with_defects(gives, None, |s| s.abandon_uploading(number));
         }
         let uploading = self
             .hold(number)

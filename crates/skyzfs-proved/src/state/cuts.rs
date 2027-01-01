@@ -140,7 +140,7 @@ impl<R: Region> CutState<R> {
         let (small, large) = if self.maps.weight(&self.region, also) <= self.maps.weight(&self.region, first) { (also, first) } else { (first, also) };
         // The discard bits first, by role, while `first`'s changed blocks are
         // as they were before the move (M4.2).
-        self.take_discards(first, also, small, large);
+        self.take_discards(first, also, small, large, Ghost(w));
         let ghost s = w.state;
         let ghost now = *self;
         proof {
@@ -328,9 +328,7 @@ impl<R: Region> CutState<R> {
 
     /// Clear map `map` if nothing names it any more: its discard bits
     /// too, so that a map the next freeze takes as the clean open map
-    /// carries none (M4.2, hazard H). They are cleared first, while the
-    /// changed blocks' summary still names its words (which only the
-    /// defect `D_BY_C_SUMMARY` walks).
+    /// carries none (M4.2, hazard H).
     pub(super) fn let_go(&mut self, map: usize, Ghost(w): Ghost<World>)
         requires old(self).stands(w.state), old(self).held_to(w.state), good(w), lives(w, 1), map < MAPS,
         ensures final(self).went(old(self), w.let_go(map as int).state), lives(w.let_go(map as int), w.steps - 1),
@@ -339,7 +337,7 @@ impl<R: Region> CutState<R> {
         if self.is_named(map) {
             return;
         }
-        self.let_go_discards(map);
+        self.let_go_discards(map, Ghost(w));
         let ghost now = *self;
         proof {
             maps_fit(self);

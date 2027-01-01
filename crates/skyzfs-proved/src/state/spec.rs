@@ -1,14 +1,14 @@
 //! What the cut state does: the specification, apart from its proofs
 //! (`proof.rs`) and from the code (`state.rs`).
 //!
-//! **So far it is of ten things**: where everything lies in the region,
+//! **It is of these things**: where everything lies in the region,
 //! what a begin leaves there, which region a start takes up, which records
 //! are freed, what a part of a change does, what happens to the held
 //! cuts, which cuts a change gives up, what a start repairs, the
-//! imports' note, and what a held cut reads. The rest follows
-//! (`docs/fip-0001-stage2-model.md`, "the
-//! note"; `TRUSTED.md` has what the verifier does not look at yet). The rules
-//! P1 to P70 are those of the note's §3.1.
+//! imports' note, what a held cut reads, what a discard notes, and what a
+//! promotion does. One rule of the region that binds them follows
+//! (`docs/fip-0001-stage2-model.md`, "the note"; `TRUSTED.md` has what is
+//! assumed until then). The rules P1 to P70 are those of the note's §3.1.
 //!
 //! # How to read it
 //!
@@ -69,6 +69,20 @@
 //!   (`lists_words`). A block that no word names holds what it held at the
 //!   cut's instant (`a_word_not_named_did_not_change`).
 //! - **The figures** (P40, P48, P65): `figures_of`.
+//! - **A discard** (P34 to P36, P51, P64): `noted_more` is what it notes,
+//!   `forgot` what a write takes back of it, and `forgot_all` is after
+//!   [`CutState::clear_discards`]. What becomes of the discards when a map
+//!   goes to another cut or is let go is in the model's operations, which
+//!   the held cuts and the changes above are held to: `stands` says that the
+//!   plane in memory is the discards of the theorem's state. The rules in
+//!   their own words are in `proof.rs`: `a_discard_is_of_the_open_map` and
+//!   `what_is_noted_was_free`.
+//! - **A promotion** (P66 to P70): `waits_for` is which cut it waits for,
+//!   `filled` what the filling of the open map leaves, with `filling` for
+//!   between two stores, and `said` what the word that vouches is after it.
+//!   `a_fill_keeps_the_rule` and `the_kind_may_change` in `proof.rs`: the
+//!   theorem's rule holds after a fill, and of the state read as a
+//!   `complete` volume's, where the caller did what A17 asks.
 //! - **`region_of`** reads the words as the region of the theorem of the
 //!   held cuts ([`crate::cuts::spec`]). A begin leaves one that the theorem
 //!   may begin with: `begun_as_the_theorem_asks` in `proof.rs`.
@@ -876,11 +890,12 @@ impl<R: Region> CutState<R> {
         forall|v: Seq<u64>| #[trigger] self.keeps(s, v) ==> (self.over_region().rule())(v)
     }
 
-    /// **`s` is everything at this moment**, and its region the one that
-    /// lies in the words: it keeps the rule of the theorem.
+    /// **`s` is everything at this moment**: its region is the one that lies
+    /// in the words, and its discards are those noted in memory, whose
+    /// summaries name each word. It keeps the rule of the theorem.
     pub open(super) spec fn stands(&self, s: theorem::State) -> bool {
-        &&& self.ready() && self.summed(self.words()) && self.plane_fits()
-        &&& s.region == self.region_in(self.words()) && s.cache == self.is_cache()
+        &&& self.ready() && self.summed(self.words()) && self.plane_fits() && self.plane_summed()
+        &&& s.region == self.region_in(self.words()) && s.cache == self.is_cache() && s.discards == self.noted_discards()
         &&& s.rule()
     }
 
@@ -923,8 +938,9 @@ impl<R: Region> CutState<R> {
     }
 
     /// Nothing changed in memory but the index, the free slots, the discards
-    /// (pull request 10 says how) and the count of replaced cuts, which has
-    /// `replaced` more.
+    /// and the count of replaced cuts, which has `replaced` more. The discards
+    /// are those of the theorem's state ([`Self::stands`]), which each
+    /// operation says.
     pub open(super) spec fn like(&self, before: &Self, replaced: int) -> bool {
         self.replaced == before.replaced + replaced
             && self.as_it_was(&CutState { replaced: self.replaced, discards: self.discards, ..*before })
@@ -1196,6 +1212,19 @@ impl<R: Region> CutState<R> {
         exists|s: theorem::State| #[trigger] self.rests(s) && forall|v: Seq<u64>| #[trigger] self.abandoning(s, v, e) ==> (self.over_region().rule())(v)
     }
 
+    /// Block `b` is noted as discarded in the open map, in either part.
+    pub open(super) spec fn noted_open(&self, b: int) -> bool {
+        let (r, d) = (self.region_in(self.words()), self.noted_discards());
+        d[r.open].contains(b) || (r.also matches Some(also) && d[also].contains(b))
+    }
+
+    /// `before` forgot the discards of blocks `from..to` in the open map, both
+    /// its parts, and nothing else is another (P34, `World::clear_written`).
+    pub open(super) spec fn forgot(&self, before: &Self, from: int, to: int) -> bool {
+        &&& *self == (CutState { discards: self.discards, ..*before })
+        &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(alive(s, true).clear_written(from, to).state)
+    }
+
     /// `before` went on to this, and the cuts given up are `gone` more.
     pub open(super) spec fn went_without(&self, before: &Self, gone: int) -> bool {
         &&& self.ready() && self.like(before, 0) && self.beside_same(before)
@@ -1206,12 +1235,13 @@ impl<R: Region> CutState<R> {
 
 // ---- a change, cut by cut ----
 
-/// **A moment of a change** (P13, P14): the state, the block that it has come
-/// to, one whose copy failed and whose bit is not set yet, and the calls so
-/// far.
+/// **A moment of a change** (P13, P14): the state, the block that the change
+/// began with, the one that it has come to, one whose copy failed and whose
+/// bit is not set yet, and the calls so far.
 #[verifier::reject_recursive_types(R)]
 pub ghost struct Turn<R: Region> {
     pub at: CutState<R>,
+    pub first: int,
     pub next: int,
     pub failed: Option<int>,
     pub calls: Seq<Call>,
@@ -1302,7 +1332,8 @@ pub open spec fn part_to(next: int, end: int) -> int {
 impl<R: Region<Rest = Beside>> Turn<R> {
     /// **One step of a change of blocks up to `end`**, and there is no other:
     ///
-    /// 1. the discards of what is written go (pull request 10 says which);
+    /// 1. the discards of some of the blocks that are written go from the open
+    ///    map, and no other (P34);
     /// 2. a part does not fit under the bound, and **the oldest cut** is given
     ///    up for it (P11, P13);
     /// 3. a part whose copies all fit goes on, to its end or to a block whose
@@ -1315,13 +1346,13 @@ impl<R: Region<Rest = Beside>> Turn<R> {
         let (a, b, to) = (self.at, after.at, part_to(self.next, end));
         let r = a.region_in(a.words());
         let same = after == (Turn { at: b, ..self });
-        ||| same && b.plane_moved(&a)
+        ||| same && exists|from: int, to: int| self.first <= from <= to <= end && #[trigger] b.forgot(&a, from, to)
         ||| same && self.failed is None && self.next < end && (exists|blocks: Seq<int>| a.crowded(self.next, to, blocks))
             && (exists|e: int| #[trigger] r.is_oldest(e) && b.gave_up(&a, e))
         ||| {
             let fail = if after.failed is Some { after.next } else { to };
             &&& self.failed is None && self.next < end && a.fits(self.next, to) && b.went_on(&a, self.next, to, fail, more(self.calls, after.calls)) && self.calls.is_prefix_of(after.calls)
-            &&& after.next == fail && (after.failed is Some ==> after.failed == Some(fail) && a.seen(a.words()).planned(self.next, to, fail))
+            &&& after.first == self.first && after.next == fail && (after.failed is Some ==> after.failed == Some(fail) && a.seen(a.words()).planned(self.next, to, fail))
             &&& forall|s: theorem::State| #[trigger] a.rests(s) && s.files == a.files() ==> b.rests(b.now(s))
         }
         ||| same && (self.failed matches Some(f) && a.is_read(f)) && (exists|e: int| #[trigger] r.is_last(e) && b.gave_up(&a, e))
@@ -1627,8 +1658,7 @@ impl<R: Region> CutState<R> {
     /// The discards that are noted in memory, map by map: none without a
     /// plane.
     pub open(super) spec fn noted_discards(&self) -> Seq<ISet<int>> {
-        Seq::new(4, |m: int| ISet::new(|b: int| 0 <= b < self.blocks
-            && (self.discards matches Some(plane) && maps_of_plane(self.blocks as int).has(crate::region::Words::view(&plane), m, b))))
+        discards_in(self.blocks as int, self.discards)
     }
 
     /// The theorem's state as a read of a cut sees it: the region, whether the
@@ -1707,6 +1737,12 @@ impl<R: Region> CutState<R> {
     }
 }
 
+/// The same of this plane.
+pub(super) open(super) spec fn discards_in(blocks: int, plane: Option<discard::Plane>) -> Seq<ISet<int>> {
+    Seq::new(4, |m: int| ISet::new(|b: int| 0 <= b < blocks
+        && (plane matches Some(plane) && maps_of_plane(blocks).has(crate::region::Words::view(&plane), m, b))))
+}
+
 /// The maps of the discards: those of the region, from word 0 on.
 pub open(crate) spec fn maps_of_plane(blocks: int) -> crate::maps::Maps {
     crate::maps::Maps { base: 0, ..maps_of(blocks) }
@@ -1721,6 +1757,139 @@ pub open(super) spec fn figures_of<R: Region>(state: &CutState<R>, figures: Figu
     &&& figures.abandoned == count_of(v[at::ABANDONED as int]) && figures.replaced == state.replaced
     &&& figures.holes == match state.holes_base { Some(base) => holes_of(v[base as int]), None => Holes::None }
     &&& figures.hole_chunks == match state.holes_base { Some(base) => v[base + 1], None => 0 }
+}
+
+// ---- a discard ----
+
+impl<R: Region> CutState<R> {
+    /// `before` with these defects to plant, and nothing else another.
+    pub open(super) spec fn is_planted(&self, before: &Self, more: MoreMutants) -> bool {
+        *self == (CutState { more, ..*before })
+    }
+
+    /// **A discard of `count` blocks from `first` on** (P34, P51, P64): `noted`
+    /// is how many it noted, those of its range that lie in the volume, whether
+    /// they were noted before or not, and none in a `cache` volume's state. The
+    /// open map's first part has them as discarded then. No other map notes
+    /// another block, no word of the region is another, and nothing else in
+    /// memory is. It is the model's step (`World::discard`).
+    pub open(super) spec fn noted_more(&self, before: &Self, first: int, count: int, noted: int) -> bool {
+        let (end, open) = (before.end_of(first, count), before.region_in(before.words()).open);
+        &&& self.plane_moved(before)
+        &&& noted == if before.is_cache() || end <= first { 0 } else { end - first }
+        &&& self.noted_discards() == if noted == 0 { before.noted_discards() } else {
+            before.noted_discards().update(open, before.noted_discards()[open].union(ISet::new(|b: int| first <= b < end)))
+        }
+        &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(alive(s, true).discard(first, end).state)
+    }
+}
+
+impl<R: Region> CutState<R> {
+    /// **Every discard went** (P64), of every map, whatever cuts are held: the
+    /// open map's and each cut's. Nothing else is another.
+    pub open(super) spec fn forgot_all(&self, before: &Self) -> bool {
+        let none = Seq::new(MAPS as nat, |m: int| ISet::<int>::empty());
+        &&& *self == before.no_discards() && self.noted_discards() == none
+        &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(theorem::State { discards: none, ..s })
+    }
+}
+
+// ---- a promotion ----
+
+/// Entry `e` is the cut that a promotion waits for, and has this number.
+pub open(super) spec fn is_waited_for(r: theorem::Region, number: u64, e: int) -> bool {
+    &&& is_numbered(r, number, e)
+    &&& if r.is_whole(e) {
+        forall|o: int| #[trigger] r.held(o) && r.is_whole(o) ==> number <= r.cuts[o].number
+    } else {
+        r.is_last(e) && lo_after(r) < r.whole && forall|o: int| #[trigger] r.held(o) ==> !r.is_whole(o)
+    }
+}
+
+/// The `lo` of a cut frozen now.
+pub open(super) spec fn lo_after(r: theorem::Region) -> nat {
+    match r.newest(|i: int| true) { Some(i) => r.cuts[i].number, None => r.open_lo }
+}
+
+impl<R: Region> CutState<R> {
+    /// **P66, the cut that a promotion waits for**: the oldest held one that
+    /// counts the whole volume, or the newest held where only the open epoch
+    /// does. So where there is none, no held cut counts it, and the open epoch
+    /// does only if no cut is held.
+    pub open(super) spec fn waits_for(&self, named: Option<u64>) -> bool {
+        let r = self.region_in(self.words());
+        if named is Some {
+            exists|number: u64, e: int| #[trigger] is_waited_for(r, number, e) && named == Some(number)
+        } else {
+            (forall|o: int| #[trigger] r.held(o) ==> !r.is_whole(o)) && (lo_after(r) < r.whole ==> r.none_held())
+        }
+    }
+
+    /// No cut is held, and the next one would count the whole volume: the open
+    /// map is to get every block (P67).
+    pub open(super) spec fn is_to_fill(&self) -> bool {
+        let r = self.region_in(self.words());
+        r.none_held() && r.open_lo < r.whole
+    }
+
+    /// **Between two stores of that**, and after them: some blocks of the
+    /// volume are in the open map more, `reached` says which. The other maps
+    /// have the blocks that they had, and every word of the region that is not
+    /// one of the open map's, their summaries among them, is as it was (P67,
+    /// P70).
+    pub open(super) spec fn filling(&self, v: Seq<u64>, reached: spec_fn(int) -> nat) -> bool {
+        &&& v.len() == self.words().len() && self.summed(v)
+        &&& maps_of(self.blocks as int).only(self.words(), v, self.region_in(self.words()).open, self.region_in(self.words()).open)
+        &&& self.region_in(v) == self.region_in(self.words()).setting(ISet::new(|b: int| 0 <= b < self.blocks), reached)
+    }
+
+    /// The region's rule allows all of that. `a_fill_keeps_the_rule` in
+    /// `proof.rs`: it keeps the rule of the theorem.
+    pub open(super) spec fn may_fill(&self) -> bool {
+        self.is_to_fill() ==> forall|v: Seq<u64>, reached: spec_fn(int) -> nat| #[trigger] self.filling(v, reached) ==> (self.over_region().rule())(v)
+    }
+
+    /// **P67, P70, once it is done**: the open map has every block if it was to
+    /// get them, and else no word is another. What the state is in memory is as
+    /// it was, so what is discarded, the cuts replaced and the kind of volume
+    /// too. A state at rest is at rest after it.
+    pub open(super) spec fn filled(&self, before: &Self) -> bool {
+        &&& *self == (CutState { region: self.region, ..*before }) && self.beside_same(before)
+        &&& if before.is_to_fill() { before.filling(self.words(), done()) } else { self.words() == before.words() }
+        &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(theorem::State { region: self.region_in(self.words()), ..s })
+    }
+
+    /// **P69: whether whole cuts are vouched for**: the state has a word for it,
+    /// one of version 3 or 4, and that is not 0.
+    pub open(super) spec fn is_vouched(&self) -> bool {
+        self.holes_base matches Some(base) && self.words()[base as int] != 0
+    }
+
+    /// The words once the word says so, or does not. Only 0 and
+    /// `NO_HOLES_VOUCHED` are ever changed into each other: a word that tells of
+    /// a hole set, held or dropped, stays, and so does one that says already
+    /// what it is to say.
+    pub open(super) spec fn vouched_as(&self, vouched: bool) -> Seq<u64> {
+        match self.holes_base {
+            Some(base) if vouched && self.words()[base as int] == 0 => self.words().update(base as int, NO_HOLES_VOUCHED),
+            Some(base) if !vouched && self.words()[base as int] == NO_HOLES_VOUCHED => self.words().update(base as int, 0),
+            _ => self.words(),
+        }
+    }
+
+    /// The region's rule allows that one store, if there is one.
+    pub open(super) spec fn may_vouch(&self, vouched: bool) -> bool {
+        self.vouched_as(vouched) == self.words() || (self.over_region().rule())(self.vouched_as(vouched))
+    }
+
+    /// **P69, P70: it is said.** That word alone may be another, and nothing in
+    /// memory is. What the region means to the theorem is the same, the hole
+    /// set too, so whatever was so before is so after it.
+    pub open(super) spec fn said(&self, before: &Self, vouched: bool) -> bool {
+        &&& *self == (CutState { region: self.region, ..*before }) && self.beside_same(before)
+        &&& self.words() == before.vouched_as(vouched) && self.region_in(self.words()) == before.region_in(before.words())
+        &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(s)
+    }
 }
 
 } // verus!

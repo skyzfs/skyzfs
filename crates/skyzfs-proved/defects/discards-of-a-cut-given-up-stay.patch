@@ -1,0 +1,21 @@
+The defect: a write takes back the discards of its blocks once, before it
+begins, and not again when a cut that it gave up at the bound has left its own
+to the open map (rules P34 and P35 of docs/fip-0001-stage2-model.md). A cut
+frozen after it would read zeros. With the second call it is proved.
+
+Proof: skyzfs_proved::state::CutState::change
+Package: skyzfs-local
+Test: inplace::state::tests::every_held_cut_reads_as_the_volume_at_its_instant
+
+diff --git a/crates/skyzfs-proved/src/state/bound.rs b/crates/skyzfs-proved/src/state/bound.rs
+index 3366b953..9d6ea6f2 100644
+--- a/crates/skyzfs-proved/src/state/bound.rs
++++ b/crates/skyzfs-proved/src/state/bound.rs
+@@ -186,7 +186,6 @@ impl<R: Region<Rest = Beside>> CutState<R> {
+             let ghost (before, was) = (*self, Turn { at: *self, first: first as int, next: next as int, failed: None, calls: R::calls(io) });
+             let ghost ran = way;
+             proof { use_type_invariant(&self.maps.0); way.plane_ready(self); }
+-            self.clear_written(from, next, Ghost(alive(way.s, true)));
+             proof {
+                 way = way.cleared(&before, self, was, from as int, next as int);
+                 assert forall|b: int| first <= b < next implies #[trigger] wrote(way.s, b) by { assert(wrote(ran.s, b) || self.region_in(self.words()).in_open(b)); }

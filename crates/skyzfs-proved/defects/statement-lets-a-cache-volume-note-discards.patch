@@ -1,0 +1,26 @@
+The defect, in the statement: the state of a `cache` volume may note a
+discard, and what is noted is not held to the model's step, which notes none
+there (`noted_more` in state/spec.rs; rule P51 of
+docs/fip-0001-stage2-model.md). As it was, it is proved.
+
+Proof: skyzfs_proved::state::proof::a_discard_is_of_the_open_map
+Package: skyzfs-proved
+Test: none
+
+diff --git a/crates/skyzfs-proved/src/state/spec.rs b/crates/skyzfs-proved/src/state/spec.rs
+index 749a75eb..3639fb18 100644
+--- a/crates/skyzfs-proved/src/state/spec.rs
++++ b/crates/skyzfs-proved/src/state/spec.rs
+@@ -1776,11 +1776,10 @@ impl<R: Region> CutState<R> {
+     pub open(super) spec fn noted_more(&self, before: &Self, first: int, count: int, noted: int) -> bool {
+         let (end, open) = (before.end_of(first, count), before.region_in(before.words()).open);
+         &&& self.plane_moved(before)
+-        &&& noted == if before.is_cache() || end <= first { 0 } else { end - first }
++        &&& noted == (if end <= first { 0 } else { end - first }) || before.is_cache() && noted == 0
+         &&& self.noted_discards() == if noted == 0 { before.noted_discards() } else {
+             before.noted_discards().update(open, before.noted_discards()[open].union(ISet::new(|b: int| first <= b < end)))
+         }
+-        &&& forall|s: theorem::State| #[trigger] before.rests(s) ==> self.rests(alive(s, true).discard(first, end).state)
+     }
+ }
+ 
